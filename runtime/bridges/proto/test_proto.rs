@@ -18,7 +18,7 @@ fn bridge_proto_matches_the_c_header() {
         ("OB_CH_CONTROL", OB_CH_CONTROL.into()), ("OB_CH_HAPTIC", OB_CH_HAPTIC.into()), ("OB_CH_HCI", OB_CH_HCI.into()),
         ("OB_CH_CAMERA", OB_CH_CAMERA.into()), ("OB_CH_BRIGHTNESS", OB_CH_BRIGHTNESS.into()),
         ("OB_CH_BATTERY", OB_CH_BATTERY.into()), ("OB_CH_THERMAL", OB_CH_THERMAL.into()),
-        ("OB_CH_CELL", OB_CH_CELL.into()), ("OB_CH_COUNT", OB_CH_COUNT.into()),
+        ("OB_CH_CELL", OB_CH_CELL.into()), ("OB_CH_GNSS", OB_CH_GNSS.into()), ("OB_CH_COUNT", OB_CH_COUNT.into()),
         ("OB_CTL_HELLO", OB_CTL_HELLO.into()), ("OB_CTL_SHUTDOWN", OB_CTL_SHUTDOWN.into()),
         ("OB_FEAT_HAPTIC_IMPACT", OB_FEAT_HAPTIC_IMPACT.into()),
         ("OB_HAPTIC_VIB", OB_HAPTIC_VIB.into()), ("OB_HAPTIC_STOP", OB_HAPTIC_STOP.into()),

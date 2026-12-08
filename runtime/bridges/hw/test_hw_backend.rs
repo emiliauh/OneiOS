@@ -109,6 +109,8 @@ fn host_device() {
                     | "container-fix"
                     | "host-storage-statfs"
                     | "cpufreq-classes"
+                    | "disable-jobs-add"
+                    | "gnss"
                     | "sensors-hz"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");

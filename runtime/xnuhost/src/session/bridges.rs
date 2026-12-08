@@ -1651,8 +1651,8 @@ fn install_gnss_backend(bridge: &Arc<bridge_dev::GnssBridge>) {
         }
         match BinderGnssTransport::open_with_listener(None, Some(Arc::clone(&listener))) {
             Ok(tp) => {
-                let ver = tp.version();
                 let mut sess = GnssSession::from_transport(tp);
+                let ver = sess.version();
                 if let Err(rc) = sess.set_callback() {
                     logi!("gnss: IGnss::setCallback failed ({rc})");
                     return;

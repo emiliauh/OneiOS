@@ -466,7 +466,10 @@ fn the_keystore_edit_fits_the_pinned_source() {
     assert!(at_gate < at_switch, "passcode gate must precede switch(selector)");
     assert_eq!(staged.matches("oneios_keystore_passcode(selector, args)").count(), 1);
     assert_eq!(staged.matches("case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;").count(), 1);
-    assert_eq!(staged.matches("case 34: case 93: rc = oneios_keystore_migration(selector, args); break;").count(), 1);
+    assert_eq!(
+        staged.matches("case 34: case 65: case 93: case 107: rc = oneios_keystore_migration(selector, args); break;").count(),
+        1
+    );
     for sel in [7, 8, 9, 12, 13, 15, 17, 26, 31, 32, 35, 40, 42, 105] {
         assert!(staged.contains(&format!("selector == {sel}")), "selector {sel} covered by passcode gate");
     }

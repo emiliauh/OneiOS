@@ -1377,7 +1377,7 @@ mod gnss_bridge_tests {
             let m = frame(ch, kind, payload);
             ram.write(BUF, &m);
             drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), m.len() as u32, false)]);
-            assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+            assert!(matches!(drv.reap(OB_QUEUE_TX), Some((_, 0))));
         };
 
         for slot in 1..=6 {

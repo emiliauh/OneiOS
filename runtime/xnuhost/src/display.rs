@@ -251,6 +251,14 @@ impl ZeroCopyPool {
         let full = (0, 0, frame_w, frame_h);
         let mut slots = Vec::with_capacity(pool.fds.len());
         for fd in pool.fds {
+            // SAFETY: `libc::stat` is plain old data; all fields are overwritten by `fstat`.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `fd` is an open descriptor and `st` is writable.
+            if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0
+                || u64::try_from(st.st_size).ok().is_none_or(|len| len < map_bytes as u64)
+            {
+                return None;
+            }
             let map = Map::new(fd.as_fd(), map_bytes, true).ok()?;
             slots.push(ZeroCopySlot {
                 buf: Arc::new(Mutex::new(ZeroCopyBuf { fd, map })),

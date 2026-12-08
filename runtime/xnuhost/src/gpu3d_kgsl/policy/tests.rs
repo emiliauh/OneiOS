@@ -1525,8 +1525,9 @@ fn s25_ultra_a830_deadline_three_tier() {
     p.frame_done(&f_heavy, 9000);
     assert_eq!(p.level, Level::Top);
 
-    // Once fast 1.8 ms frames return and idle settles past TOUCH_HOLD_NS, ladder steps Top -> Mid -> Governor.
-    for _ in 0..32 {
+    // Once fast 1.8 ms frames return, 16 frames cleanly step Top -> Mid (`down_need = 16` after the Mid miss),
+    // and expiring touch hysteresis settles Mid -> Governor.
+    for _ in 0..16 {
         t += 8333 * US;
         frame(&mut p, Class::Render, t, 0, 1800);
     }

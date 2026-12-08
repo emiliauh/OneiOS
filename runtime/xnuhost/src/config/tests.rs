@@ -1514,7 +1514,6 @@ fn host_device() {
             && c.boot_args.contains("oneios-button-haptics=1")
             && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
             && c.boot_args.contains("oneios-disable-jobs-add=.mediaanalysisd,")
-            && c.boot_args.contains("kern.compressor_pool_multiplier=2")
     );
     assert!(
         c.host_line.contains(

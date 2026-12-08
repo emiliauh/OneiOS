@@ -1131,7 +1131,7 @@ fn cell_state_merge_radio(
     radio: &onecell::client::RadioSlotState,
 ) -> onebridges::proto::ObCellState {
     use onebridges::proto::*;
-    use onecell::iradio::{AppState, CardState, DataCallActive, RadioState, RegState};
+    use onecell::iradio::{AppState, CardState, RadioState, RegState};
 
     let mut st = *base;
     if let Some(slot) = radio.slot {
@@ -1468,7 +1468,7 @@ fn build_volatile_sim_operator_numeric(current_raw: &str, slot_idx: usize, sim_p
 }
 
 fn restore_volatile_sim_operator_numeric_if_empty(getprop: &str, slot_idx: usize, sim_prefix: &str) {
-    let raw = onecell_parse::props::parse_getprop(getprop).get("gsm.sim.operator.numeric").cloned().unwrap_or_default();
+    let raw = onecell::props::parse_getprop(getprop).get("gsm.sim.operator.numeric").cloned().unwrap_or_default();
     let Some(next) = build_volatile_sim_operator_numeric(&raw, slot_idx, sim_prefix) else {
         return;
     };

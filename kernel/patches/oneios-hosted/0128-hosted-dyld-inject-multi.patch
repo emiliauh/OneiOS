@@ -32,7 +32,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif /* XNU_HOSTED */
  
  #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
-@@ -6990,6 +6995,247 @@
+@@ -6990,7 +6995,248 @@
  	vnode_put(vp);
  	marker_present = 1;
  	return kind;

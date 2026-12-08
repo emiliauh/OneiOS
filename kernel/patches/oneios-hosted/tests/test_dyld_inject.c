@@ -437,8 +437,9 @@ case_dt_multi_colon_concat_and_prior_env(void)
 	g_leaf = "SpringBoard";
 
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == (ONEIOS_INJECT_CELL_UI | ONEIOS_INJECT_S25U_UI));
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 1, mask) == 0);
+	CHECK(mask == (ONEIOS_EXTRA_INJECT_CELL_UI | ONEIOS_EXTRA_INJECT_S25U_UI));
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8,
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib", mask) == 0);
 	CHECK(count_env(&imgp, "DYLD_INSERT_LIBRARIES=") == 1);
 	const char *val = find_env(&imgp, "DYLD_INSERT_LIBRARIES=");
 	CHECK(val != NULL && strcmp(val,
@@ -460,8 +461,8 @@ case_s25u_only_targets_and_existing_env(void)
 	g_leaf = "WidgetRenderer_Default";
 
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_S25U_UI);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_S25U_UI);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib") == 0);
 	CHECK(count_env(&imgp, "ONEIOS_S25U_UI=") == 1);
@@ -481,8 +482,8 @@ case_cell_sms_marker_and_targets(void)
 
 	g_leaf = "imagent";
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_CELL_SMS);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_CELL_SMS);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellsms.dylib") == 0);
 	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=") == NULL);
@@ -490,8 +491,8 @@ case_cell_sms_marker_and_targets(void)
 	init_imgp(&imgp, NULL);
 	g_leaf = "MobileSMS";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_CELL_SMS);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_CELL_SMS);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellsms.dylib") == 0);
 
@@ -515,8 +516,8 @@ case_cell_voice_dt_and_targets(void)
 
 	g_leaf = "callservicesd";
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_CELL_VOICE);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_CELL_VOICE);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellvoice.dylib") == 0);
 	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=") == NULL);
@@ -524,8 +525,8 @@ case_cell_voice_dt_and_targets(void)
 	init_imgp(&imgp, NULL);
 	g_leaf = "MobilePhone";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_CELL_VOICE);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_CELL_VOICE);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellvoice.dylib") == 0);
 
@@ -553,11 +554,11 @@ case_bootarg_enable_and_cell_killswitch(void)
 	g_has_voice_dylib = 1;
 
 	g_leaf = "MobileSMS";
-	CHECK(oneios_extra_inject_mask(&imgp) == (ONEIOS_INJECT_S25U_UI | ONEIOS_INJECT_CELL_SMS));
+	CHECK(oneios_extra_inject_mask(&imgp) == (ONEIOS_EXTRA_INJECT_S25U_UI | ONEIOS_EXTRA_INJECT_CELL_SMS));
 	g_leaf = "MobilePhone";
-	CHECK(oneios_extra_inject_mask(&imgp) == (ONEIOS_INJECT_S25U_UI | ONEIOS_INJECT_CELL_VOICE));
+	CHECK(oneios_extra_inject_mask(&imgp) == (ONEIOS_EXTRA_INJECT_S25U_UI | ONEIOS_EXTRA_INJECT_CELL_VOICE));
 	g_leaf = "Camera";
-	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_EXTRA_INJECT_S25U_UI);
 
 	/* oneios-cell=0 turns off cellui/cellsms/cellvoice while leaving s25u-ui unaffected */
 	oneios_cell_arg = 0;
@@ -569,11 +570,11 @@ case_bootarg_enable_and_cell_killswitch(void)
 	g_leaf = "FTMInternal";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	g_leaf = "MobileSMS";
-	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_EXTRA_INJECT_S25U_UI);
 	g_leaf = "MobilePhone";
-	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_EXTRA_INJECT_S25U_UI);
 	g_leaf = "SpringBoard";
-	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_EXTRA_INJECT_S25U_UI);
 }
 
 static void
@@ -587,8 +588,8 @@ case_gnss_dt_marker_and_cell_independence(void)
 
 	g_leaf = "locationd";
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_GNSS);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_GNSS);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-gnss.dylib") == 0);
 	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=") == NULL);
@@ -606,7 +607,7 @@ case_gnss_dt_marker_and_cell_independence(void)
 	g_dt_gnss = false;
 	oneios_gnss_arg = 1;
 	g_has_gnss_marker = 1;
-	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_GNSS);
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_EXTRA_INJECT_GNSS);
 }
 
 static void
@@ -626,8 +627,8 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	/* FTMInternal gets liboneios-cellui.dylib (gated on cell=1), not s25u-ui. */
 	g_leaf = "FTMInternal";
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_CELL_UI);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_CELL_UI);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellui.dylib") == 0);
 
@@ -635,8 +636,8 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	init_imgp(&imgp, NULL);
 	g_leaf = "Maps";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_S25U_UI);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_S25U_UI);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib") == 0);
 	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=1") != NULL);
@@ -645,8 +646,8 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	init_imgp(&imgp, NULL);
 	g_leaf = "InputUI";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_S25U_UI);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_S25U_UI);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib") == 0);
 	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=1") != NULL);
@@ -655,8 +656,8 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	init_imgp(&imgp, NULL);
 	g_leaf = "MobileSMS";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == (ONEIOS_INJECT_S25U_UI | ONEIOS_INJECT_CELL_SMS));
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == (ONEIOS_EXTRA_INJECT_S25U_UI | ONEIOS_EXTRA_INJECT_CELL_SMS));
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib:/System/Library/Extensions/liboneios-cellsms.dylib") == 0);
 
@@ -664,8 +665,8 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	init_imgp(&imgp, NULL);
 	g_leaf = "MobilePhone";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == (ONEIOS_INJECT_S25U_UI | ONEIOS_INJECT_CELL_VOICE));
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == (ONEIOS_EXTRA_INJECT_S25U_UI | ONEIOS_EXTRA_INJECT_CELL_VOICE));
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib:/System/Library/Extensions/liboneios-cellvoice.dylib") == 0);
 
@@ -674,9 +675,9 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	g_leaf = "FTMInternal";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	g_leaf = "Maps";
-	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_EXTRA_INJECT_S25U_UI);
 	g_leaf = "InputUI";
-	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_EXTRA_INJECT_S25U_UI);
 }
 
 static void
@@ -690,9 +691,10 @@ case_fairplay_stub_lane_and_dedup(void)
 
 	g_leaf = "fairplayd.H2";
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_FAIRPLAY);
-	/* Even if sapd_kind == 2 also selects liboneios-fairplay.dylib, list append deduplicates. */
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 2, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_FAIRPLAY);
+	/* Even if 0124 sapd_env also selects liboneios-fairplay.dylib, list append deduplicates. */
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8,
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-fairplay.dylib", mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-fairplay.dylib") == 0);
 
@@ -717,23 +719,23 @@ case_bio_lane_multi_targets_and_pearl_job(void)
 
 	g_leaf = "biometrickitd";
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_BIO);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_BIO);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-bio.dylib") == 0);
 
 	init_imgp(&imgp, NULL);
 	g_leaf = "Preferences";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == (ONEIOS_INJECT_S25U_UI | ONEIOS_INJECT_BIO));
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == (ONEIOS_EXTRA_INJECT_S25U_UI | ONEIOS_EXTRA_INJECT_BIO));
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib:/System/Library/Extensions/liboneios-bio.dylib") == 0);
 
 	init_imgp(&imgp, NULL);
 	g_leaf = "SpringBoard";
 	mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == (ONEIOS_INJECT_S25U_UI | ONEIOS_INJECT_BIO));
+	CHECK(mask == (ONEIOS_EXTRA_INJECT_S25U_UI | ONEIOS_EXTRA_INJECT_BIO));
 
 	g_leaf = "coreauthd";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
@@ -774,14 +776,24 @@ case_anisette_lane_and_dt_env(void)
 	/* akd gets liboneios-anisette.dylib + ONEIOS_ANISETTE_URL + ONEIOS_ANISETTE_CLIENT_INFO */
 	g_leaf = "akd";
 	unsigned mask = oneios_extra_inject_mask(&imgp);
-	CHECK(mask == ONEIOS_INJECT_ANISETTE);
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(mask == ONEIOS_EXTRA_INJECT_ANISETTE);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, mask) == 0);
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-anisette.dylib") == 0);
 	CHECK(strcmp(find_env(&imgp, "ONEIOS_ANISETTE_URL="),
 	    "ONEIOS_ANISETTE_URL=https://anisette.example.com:6969/v3") == 0);
 	CHECK(strcmp(find_env(&imgp, "ONEIOS_ANISETTE_CLIENT_INFO="),
 	    "ONEIOS_ANISETTE_CLIENT_INFO=<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1>") == 0);
+
+	/* Multi-dylib 0124 sapd_env colon-joins cleanly with ONEIOS_EXTRA_INJECT_ANISETTE without duplicates. */
+	init_imgp(&imgp, NULL);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8,
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib",
+	    ONEIOS_EXTRA_INJECT_ANISETTE) == 0);
+	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib:"
+	    "/System/Library/Extensions/liboneios-appleid.dylib:"
+	    "/System/Library/Extensions/liboneios-anisette.dylib") == 0);
 
 	/* URL scheme/ASCII validation rejects invalid URLs and skips env injection cleanly */
 	const char *const bad_urls[] = {
@@ -795,7 +807,7 @@ case_anisette_lane_and_dt_env(void)
 		init_imgp(&imgp, NULL);
 		g_dt_anisette_url = bad_urls[i];
 		g_dt_anisette_client_info = NULL;
-		CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, ONEIOS_INJECT_ANISETTE) == 0);
+		CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, ONEIOS_EXTRA_INJECT_ANISETTE) == 0);
 		CHECK(find_env(&imgp, "ONEIOS_ANISETTE_URL=") == NULL);
 		CHECK(find_env(&imgp, "ONEIOS_ANISETTE_CLIENT_INFO=") == NULL);
 	}
@@ -809,7 +821,7 @@ case_anisette_lane_and_dt_env(void)
 	init_imgp(&imgp, existing);
 	g_dt_anisette_url = "https://other.example/v3";
 	g_dt_anisette_client_info = "other";
-	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, ONEIOS_INJECT_ANISETTE) == 0);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, NULL, ONEIOS_EXTRA_INJECT_ANISETTE) == 0);
 	CHECK(count_env(&imgp, "ONEIOS_ANISETTE_URL=") == 1);
 	CHECK(strcmp(find_env(&imgp, "ONEIOS_ANISETTE_URL="), "ONEIOS_ANISETTE_URL=http://127.0.0.1:1234") == 0);
 	CHECK(count_env(&imgp, "ONEIOS_ANISETTE_CLIENT_INFO=") == 1);

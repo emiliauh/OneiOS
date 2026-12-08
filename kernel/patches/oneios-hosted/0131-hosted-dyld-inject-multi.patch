@@ -87,14 +87,16 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif /* XNU_HOSTED */
  
  #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
-@@ -6990,7 +6995,491 @@
- 	vnode_put(vp);
- 	marker_present = 1;
- 	return kind;
+@@ -7081,9 +7086,507 @@
+ 	if ((mask & ONEIOS_INJECT_LOCATION) &&
+ 	    !oneios_path_present(ONEIOS_LOCATION_DYLIB_PATH, &location_present)) {
+ 		mask &= ~ONEIOS_INJECT_LOCATION;
+ 	}
+ 	return mask;
  }
 +
 +/*
-+ * OneiOS hosted (0128): opt-in multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cellular UI
++ * OneiOS hosted (0131): opt-in multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cellular UI
 + * (liboneios-cellui.dylib), S25 Ultra Dynamic Island/UI scaling (liboneios-s25u-ui.dylib), Stage 4 SMS
 + * bridge (liboneios-cellsms.dylib), Stage 4 voice bridge (liboneios-cellvoice.dylib), GNSS bridge
 + * (liboneios-gnss.dylib), FairPlay stub (liboneios-fairplay.dylib), Biometric bridge
@@ -102,14 +104,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * explicitly enabled via boot-arg, /chosen/xnuhost DT flag, or enabled marker AND the dylib vnode is present.
 + */
 +enum {
-+	ONEIOS_INJECT_CELL_UI    = 1u << 0,
-+	ONEIOS_INJECT_S25U_UI    = 1u << 1,
-+	ONEIOS_INJECT_CELL_SMS   = 1u << 2,
-+	ONEIOS_INJECT_CELL_VOICE = 1u << 3,
-+	ONEIOS_INJECT_GNSS       = 1u << 4,
-+	ONEIOS_INJECT_FAIRPLAY   = 1u << 5,
-+	ONEIOS_INJECT_BIO        = 1u << 6,
-+	ONEIOS_INJECT_ANISETTE   = 1u << 7,
++	ONEIOS_EXTRA_INJECT_CELL_UI    = 1u << 0,
++	ONEIOS_EXTRA_INJECT_S25U_UI    = 1u << 1,
++	ONEIOS_EXTRA_INJECT_CELL_SMS   = 1u << 2,
++	ONEIOS_EXTRA_INJECT_CELL_VOICE = 1u << 3,
++	ONEIOS_EXTRA_INJECT_GNSS       = 1u << 4,
++	ONEIOS_EXTRA_INJECT_FAIRPLAY   = 1u << 5,
++	ONEIOS_EXTRA_INJECT_BIO        = 1u << 6,
++	ONEIOS_EXTRA_INJECT_ANISETTE   = 1u << 7,
 +};
 +
 +static TUNABLE(int, oneios_cell_arg, "oneios-cell", 1);
@@ -177,7 +179,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +
 +static const struct oneios_inject_lane oneios_inject_lanes[] = {
 +	{
-+		.bit = ONEIOS_INJECT_CELL_UI,
++		.bit = ONEIOS_EXTRA_INJECT_CELL_UI,
 +		.boot_arg = &oneios_cell_ui_arg,
 +		.gated_on_cell = true,
 +		.dt_prop = "cell-ui",
@@ -187,7 +189,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.target_count = sizeof(oneios_cellui_targets) / sizeof(oneios_cellui_targets[0]),
 +	},
 +	{
-+		.bit = ONEIOS_INJECT_S25U_UI,
++		.bit = ONEIOS_EXTRA_INJECT_S25U_UI,
 +		.boot_arg = &oneios_s25u_ui_arg,
 +		.gated_on_cell = false,
 +		.dt_prop = "s25u-ui",
@@ -197,7 +199,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.target_count = sizeof(oneios_s25u_ui_targets) / sizeof(oneios_s25u_ui_targets[0]),
 +	},
 +	{
-+		.bit = ONEIOS_INJECT_CELL_SMS,
++		.bit = ONEIOS_EXTRA_INJECT_CELL_SMS,
 +		.boot_arg = &oneios_cell_sms_arg,
 +		.gated_on_cell = true,
 +		.dt_prop = "cell-sms",
@@ -207,7 +209,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.target_count = sizeof(oneios_cellsms_targets) / sizeof(oneios_cellsms_targets[0]),
 +	},
 +	{
-+		.bit = ONEIOS_INJECT_CELL_VOICE,
++		.bit = ONEIOS_EXTRA_INJECT_CELL_VOICE,
 +		.boot_arg = &oneios_cell_voice_arg,
 +		.gated_on_cell = true,
 +		.dt_prop = "cell-voice",
@@ -217,7 +219,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.target_count = sizeof(oneios_cellvoice_targets) / sizeof(oneios_cellvoice_targets[0]),
 +	},
 +	{
-+		.bit = ONEIOS_INJECT_GNSS,
++		.bit = ONEIOS_EXTRA_INJECT_GNSS,
 +		.boot_arg = &oneios_gnss_arg,
 +		.gated_on_cell = false,
 +		.dt_prop = "gnss",
@@ -227,7 +229,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.target_count = sizeof(oneios_gnss_targets) / sizeof(oneios_gnss_targets[0]),
 +	},
 +	{
-+		.bit = ONEIOS_INJECT_FAIRPLAY,
++		.bit = ONEIOS_EXTRA_INJECT_FAIRPLAY,
 +		.boot_arg = &oneios_fairplay_stub_arg,
 +		.gated_on_cell = false,
 +		.dt_prop = "fairplay-stub",
@@ -237,7 +239,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.target_count = sizeof(oneios_fairplay_targets) / sizeof(oneios_fairplay_targets[0]),
 +	},
 +	{
-+		.bit = ONEIOS_INJECT_BIO,
++		.bit = ONEIOS_EXTRA_INJECT_BIO,
 +		.boot_arg = &oneios_bio_arg,
 +		.gated_on_cell = false,
 +		.dt_prop = "bio",
@@ -247,7 +249,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.target_count = sizeof(oneios_bio_targets) / sizeof(oneios_bio_targets[0]),
 +	},
 +	{
-+		.bit = ONEIOS_INJECT_ANISETTE,
++		.bit = ONEIOS_EXTRA_INJECT_ANISETTE,
 +		.boot_arg = &oneios_anisette_arg,
 +		.gated_on_cell = false,
 +		.dt_prop = "anisette",
@@ -395,6 +397,36 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	return 0;
 +}
 +
++static int
++oneios_dyld_list_append_colon(char *env, size_t cap, size_t *used, const char *list)
++{
++	if (list == NULL) {
++		return 0;
++	}
++	const char *p = list;
++	while (*p != '\0') {
++		const char *colon = p;
++		while (*colon != '\0' && *colon != ':') {
++			colon++;
++		}
++		size_t seg_len = (size_t)(colon - p);
++		if (seg_len > 0) {
++			char seg[256];
++			int error;
++			if (seg_len >= sizeof(seg)) {
++				return E2BIG;
++			}
++			memcpy(seg, p, seg_len);
++			seg[seg_len] = '\0';
++			if ((error = oneios_dyld_list_append(env, cap, used, seg)) != 0) {
++				return error;
++			}
++		}
++		p = (*colon == ':') ? colon + 1 : colon;
++	}
++	return 0;
++}
++
 +static bool
 +oneios_valid_ascii_str(const char *s, unsigned char lo, size_t max_len)
 +{
@@ -429,7 +461,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +}
 +
 +static int
-+oneios_dyld_inject_env_apply(struct image_params *imgp, int ptr_size, int sapd_kind, unsigned extra_mask)
++oneios_dyld_inject_env_apply(struct image_params *imgp, int ptr_size, const char *sapd_env, unsigned extra_mask)
 +{
 +	static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
 +	static const char prior_key[] = "ONEIOS_PRIOR_DYLD_INS=";
@@ -445,25 +477,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	memcpy(env, prefix, sizeof(prefix));
 +	for (char *s = imgp->ip_endargv; s < imgp->ip_strendp; s += strlen(s) + 1) {
 +		if (strncmp(s, prefix, sizeof(prefix) - 1) == 0) {
-+			const char *p = s + (sizeof(prefix) - 1);
-+			while (*p != '\0') {
-+				const char *colon = p;
-+				while (*colon != '\0' && *colon != ':') {
-+					colon++;
-+				}
-+				size_t seg_len = (size_t)(colon - p);
-+				if (seg_len > 0) {
-+					char seg[256];
-+					if (seg_len >= sizeof(seg)) {
-+						return E2BIG;
-+					}
-+					memcpy(seg, p, seg_len);
-+					seg[seg_len] = '\0';
-+					if ((error = oneios_dyld_list_append(env, sizeof(env), &used, seg)) != 0) {
-+						return error;
-+					}
-+				}
-+				p = (*colon == ':') ? colon + 1 : colon;
++			if ((error = oneios_dyld_list_append_colon(env, sizeof(env), &used, s + (sizeof(prefix) - 1))) != 0) {
++				return error;
 +			}
 +			memcpy(s, prior_key, sizeof(prefix) - 1);
 +		} else if (strncmp(s, "ONEIOS_S25U_UI=", 15) == 0) {
@@ -474,13 +489,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			has_anisette_ci_env = true;
 +		}
 +	}
-+	if (sapd_kind == 2 &&
-+	    (error = oneios_dyld_list_append(env, sizeof(env), &used, "/System/Library/Extensions/liboneios-fairplay.dylib")) != 0) {
-+		return error;
-+	}
-+	if (sapd_kind == 1 &&
-+	    (error = oneios_dyld_list_append(env, sizeof(env), &used, "/System/Library/Extensions/libhakios-mescal.dylib")) != 0) {
-+		return error;
++	if (sapd_env != NULL) {
++		const char *sapd_list = sapd_env;
++		if (strncmp(sapd_list, prefix, sizeof(prefix) - 1) == 0) {
++			sapd_list += sizeof(prefix) - 1;
++		}
++		if ((error = oneios_dyld_list_append_colon(env, sizeof(env), &used, sapd_list)) != 0) {
++			return error;
++		}
 +	}
 +	for (size_t i = 0; i < sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]); ++i) {
 +		const struct oneios_inject_lane *lane = &oneios_inject_lanes[i];
@@ -498,7 +514,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	imgp->ip_argspace -= ptr_size;
 +	imgp->ip_envc++;
 +	bool added_s25u_env = false;
-+	if ((extra_mask & ONEIOS_INJECT_S25U_UI) && !has_s25u_env) {
++	if ((extra_mask & ONEIOS_EXTRA_INJECT_S25U_UI) && !has_s25u_env) {
 +		if ((error = exec_add_user_string(imgp, CAST_USER_ADDR_T(s25u_env), UIO_SYSSPACE, TRUE)) != 0) {
 +			return error;
 +		}
@@ -509,7 +525,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		imgp->ip_envc++;
 +		added_s25u_env = true;
 +	}
-+	if (extra_mask & ONEIOS_INJECT_ANISETTE) {
++	if (extra_mask & ONEIOS_EXTRA_INJECT_ANISETTE) {
 +		extern bool oneios_dt_xnuhost_str(const char *prop, char *out, size_t cap);
 +		char dt_val[256];
 +		if (!has_anisette_url_env &&
@@ -579,14 +595,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif /* XNU_HOSTED */
  
  /*
-@@ -7211,17 +7700,10 @@
- 	int sapd_kind = oneios_sapd_inject_target(imgp);
--	if (sapd_kind) {
--		const char *env = (sapd_kind == 2) ? ONEIOS_FAIRPLAY_INJECT_ENV : ONEIOS_SAPD_INJECT_ENV;
+@@ -7305,19 +7808,13 @@
+ 	 * evaluated before this edit. The printf is a lasting xnuhost.log proof.
+ 	 */
+ 	int sapd_mask = oneios_sapd_inject_target(imgp);
+-	const char *env = sapd_mask ? oneios_sapd_inject_env(sapd_mask) : NULL;
+-	if (env != NULL) {
 -		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE);
++	const char *sapd_env = sapd_mask ? oneios_sapd_inject_env(sapd_mask) : NULL;
 +	unsigned extra_mask = oneios_extra_inject_mask(imgp);
-+	if (sapd_kind || extra_mask) {
-+		error = oneios_dyld_inject_env_apply(imgp, new_ptr_size, sapd_kind, extra_mask);
++	if (sapd_env != NULL || extra_mask) {
++		error = oneios_dyld_inject_env_apply(imgp, new_ptr_size, sapd_env, extra_mask);
  		if (error) {
  			goto bad;
  		}
@@ -600,7 +619,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	}
  #endif /* XNU_HOSTED */
  
-@@ -11456,7 +11938,7 @@
+@@ -11548,7 +12045,7 @@
  	oneios_icon_store_refresh(p, scratch);        /* 0036 */
  	oneios_lsd_first_boot_done(p, scratch);       /* 0037 */
  	oneios_store_report(p, scratch);              /* 0060 */

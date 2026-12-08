@@ -141,11 +141,14 @@ pub struct CellStatus {
 
 type CellListener = Arc<dyn Fn(&ObCellState) + Send + Sync>;
 type CellDataToggleFn = Arc<dyn Fn(bool) + Send + Sync>;
+type CellIpcCallback = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
 
 struct CellStatusInner {
     state: Option<ObCellState>,
     listener: Option<CellListener>,
     on_set_data: Option<CellDataToggleFn>,
+    ipc_handler: Option<CellIpcCallback>,
+    ipc_sender: Option<CellIpcCallback>,
     data_enabled: Option<bool>,
 }
 
@@ -275,7 +278,16 @@ impl CellStatus {
             st.seq = 1;
             st
         });
-        Self { inner: Mutex::new(CellStatusInner { state, listener: None, on_set_data: None, data_enabled: None }) }
+        Self {
+            inner: Mutex::new(CellStatusInner {
+                state,
+                listener: None,
+                on_set_data: None,
+                ipc_handler: None,
+                ipc_sender: None,
+                data_enabled: None,
+            }),
+        }
     }
 
     /// True once cellular telemetry has been populated (`OB_CH_CELL` is advertised in `HELLO`).
@@ -367,6 +379,42 @@ impl CellStatus {
             f(enabled);
         }
     }
+
+    /// Registers or clears the callback invoked for incoming guest -> host SMS/voice IPC messages on `OB_CH_CELL`.
+    pub fn set_ipc_handler(&self, handler: Option<CellIpcCallback>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).ipc_handler = handler;
+    }
+
+    /// Registers or clears the bridge transport sender used by [`CellStatus::send_ipc`].
+    pub fn set_ipc_sender(&self, sender: Option<CellIpcCallback>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).ipc_sender = sender;
+    }
+
+    /// Sends a host -> guest SMS/voice IPC payload (`OB_CELL_SMS_TX_RESULT`, `OB_CELL_SMS_RX`,
+    /// `OB_CELL_VOICE_EVENT`, or `OB_CELL_VOICE_IMS_STATUS`) on `OB_CH_CELL` when a bridge sender is attached.
+    pub fn send_ipc(&self, msg_type: u16, payload: &[u8]) -> bool {
+        if !is_cell_host_ipc_kind(msg_type) || payload.len() > OB_CELL_IPC_MAX_PAYLOAD {
+            return false;
+        }
+        let sender = self.inner.lock().unwrap_or_else(PoisonError::into_inner).ipc_sender.clone();
+        let Some(tx) = sender else {
+            return false;
+        };
+        tx(msg_type, payload);
+        true
+    }
+
+    /// Dispatches an incoming guest -> host SMS/voice IPC frame (`OB_CELL_SMS_TX`, `OB_CELL_SMS_RX_ACK`, or
+    /// `OB_CELL_VOICE_CMD`) outside the lock.
+    pub fn handle_guest_ipc(&self, msg_type: u16, payload: &[u8]) {
+        if !is_cell_guest_ipc_kind(msg_type) || payload.len() > OB_CELL_IPC_MAX_PAYLOAD {
+            return;
+        }
+        let handler = self.inner.lock().unwrap_or_else(PoisonError::into_inner).ipc_handler.clone();
+        if let Some(h) = handler {
+            h(msg_type, payload);
+        }
+    }
 }
 
 /// What makes the HCI controller when the guest first opens it (bt::hci_hidl::open_hidl on the phone).
@@ -443,6 +491,13 @@ fn sender(dev: &Virtio<BridgeDevice>) -> impl Fn(u16, u16, &[u8]) + Send + Sync 
             to_guest(&dev, channel, kind, payload);
         }
     }
+}
+
+fn attach_cell_ipc_sender(dev: &Virtio<BridgeDevice>, cell: &CellStatus) {
+    let send = sender(dev);
+    cell.set_ipc_sender(Some(Arc::new(move |kind, payload| {
+        send(OB_CH_CELL, kind, payload);
+    })));
 }
 
 fn hci_state_message(state: HciState, address_path: &str) -> Vec<u8> {
@@ -527,6 +582,11 @@ impl BridgeDevice {
             | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE)
             | bit(c.oslog.is_some(), OB_CH_OSLOG)
             | bit(c.cell.as_ref().is_some_and(|cell| cell.is_active()), OB_CH_CELL);
+        if let Some(cell) = &c.cell {
+            if cell.is_active() {
+                attach_cell_ipc_sender(dev, cell);
+            }
+        }
         let reply = if c.haptic.as_ref().is_some_and(|h| h.impacts_available()) {
             ObCtlHelloExt { version: OB_PROTO_VERSION, channels, features: OB_FEAT_HAPTIC_IMPACT }.to_bytes()
         } else {
@@ -711,6 +771,7 @@ impl BridgeDevice {
                 if let Some(cell) = &self.config.cell {
                     if let Some(state) = cell.get() {
                         let send = sender(dev);
+                        attach_cell_ipc_sender(dev, cell);
                         cell.listen(Some(Arc::new(move |st: &ObCellState| {
                             send(OB_CH_CELL, OB_CELL_STATE, &st.to_bytes());
                         })));
@@ -724,6 +785,11 @@ impl BridgeDevice {
                     if let Some(cell) = &self.config.cell {
                         cell.handle_guest_set_data(req.enabled != 0);
                     }
+                }
+            }
+            OB_CH_CELL if is_cell_guest_ipc_kind(h.kind) => {
+                if let Some(cell) = &self.config.cell {
+                    cell.handle_guest_ipc(h.kind, payload);
                 }
             }
             _ => {}
@@ -780,6 +846,7 @@ impl Device for BridgeDevice {
         }
         if let Some(cell) = &self.config.cell {
             cell.listen(None);
+            cell.set_ipc_sender(None);
         }
     }
 
@@ -805,6 +872,9 @@ pub fn create(base: u64, spi: u32, config: BridgeConfig) -> Option<Arc<Virtio<Br
     };
     let dev = Virtio::create(base, spi, info, device, "oneios-bridge").ok()?;
     *dev.lock().me.borrow_mut() = Arc::downgrade(&dev);
+    if let Some(cell) = dev.lock().config.cell.clone() {
+        attach_cell_ipc_sender(&dev, &cell);
+    }
     *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&dev));
     Some(dev)
 }
@@ -884,5 +954,43 @@ mod cell_toggle_tests {
         assert_eq!(cell.data_enabled(), Some(true));
         assert_eq!(cell.get().unwrap().flags & OB_CELL_FLAG_DATA_ENABLED, OB_CELL_FLAG_DATA_ENABLED);
         assert_eq!(*seen.lock().unwrap(), vec![false, true]);
+    }
+
+    #[test]
+    fn cell_status_ipc_routes_guest_and_host_frames_cleanly() {
+        type IpcLog = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
+        let cell = CellStatus::new(None);
+        assert!(!cell.send_ipc(OB_CELL_SMS_TX_RESULT, &ObCellSmsTxResult::default().to_bytes()));
+
+        let host_sent: IpcLog = Arc::default();
+        let host_sent_cb = Arc::clone(&host_sent);
+        cell.set_ipc_sender(Some(Arc::new(move |k, p| {
+            host_sent_cb.lock().unwrap_or_else(PoisonError::into_inner).push((k, p.to_vec()));
+        })));
+
+        // Guest-bound kind is rejected by send_ipc; host-bound kind routes cleanly.
+        assert!(!cell.send_ipc(OB_CELL_SMS_TX, &ObCellSmsTx::default().to_bytes()));
+        let ims = ObCellVoiceImsStatus { version: 1, reg_sip_code: 200, reg_state: 2, slot: 1, ..Default::default() };
+        assert!(cell.send_ipc(OB_CELL_VOICE_IMS_STATUS, &ims.to_bytes()));
+        assert_eq!(host_sent.lock().unwrap().as_slice(), &[(OB_CELL_VOICE_IMS_STATUS, ims.to_bytes())]);
+
+        let guest_seen: IpcLog = Arc::default();
+        let guest_seen_cb = Arc::clone(&guest_seen);
+        cell.set_ipc_handler(Some(Arc::new(move |k, p| {
+            guest_seen_cb.lock().unwrap_or_else(PoisonError::into_inner).push((k, p.to_vec()));
+        })));
+
+        // Non-guest IPC kind is ignored; valid guest IPC kinds invoke the handler outside locks.
+        cell.handle_guest_ipc(OB_CELL_VOICE_EVENT, &ObCellVoiceEvent::default().to_bytes());
+        assert!(guest_seen.lock().unwrap().is_empty());
+
+        let cmd = ObCellVoiceCmd { seq: 7, call_id: 3, op: 1, slot: 1, ..Default::default() };
+        cell.handle_guest_ipc(OB_CELL_VOICE_CMD, &cmd.to_bytes());
+        let ack = ObCellSmsRxAck { msg_id: 9, ok: 1, cause: OB_CELL_SMS_ACK_CAUSE_OK, reserved: 0 };
+        cell.handle_guest_ipc(OB_CELL_SMS_RX_ACK, &ack.to_bytes());
+        assert_eq!(
+            guest_seen.lock().unwrap().as_slice(),
+            &[(OB_CELL_VOICE_CMD, cmd.to_bytes()), (OB_CELL_SMS_RX_ACK, ack.to_bytes())]
+        );
     }
 }

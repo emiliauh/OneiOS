@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -471,6 +471,13 @@ pub struct Bridges {
     pub cell: Option<Arc<onecell::client::RadioClient>>,
     /// Stage 4 OB_CH_CELL sanitized telemetry channel (active when wifi=cell or cell-iradio=1 runs)
     pub cell_status: Option<Arc<bridge_dev::CellStatus>>,
+    /// Opt-in AIDL IRadioMessaging / IMS SMS bridge (`cell-sms=1`)
+    cell_sms_bridge: Option<Arc<onecell::sms_bridge::SmsBridge>>,
+    /// Opt-in VoLTE/IMS + IRadioVoice call bridge (`cell-voice=1`)
+    cell_voice_bridge: Option<Arc<Mutex<onecell::voice_bridge::VoiceBridge>>>,
+    cell_voice_sim: Option<Arc<onecell::iradio_voice::SimAkaClient>>,
+    cell_voice_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
+    cell_voice_thread: Option<JoinHandle<()>>,
     /// Resolved carrier APN profile for IRadioData `setDataProfile` / `setupDataCall`
     cell_profile: Option<onecell::iradio::DataProfileInfo>,
     /// Transient `<=6`-digit SIM home numeric prefix from `getImsiForApp` / `getprop` (zero PII, never logged)
@@ -1667,6 +1674,281 @@ impl Bridges {
         }
         (snap, cell_uplink)
     }
+
+    fn start_cell_sms_voice(
+        &mut self,
+        config: &Config,
+        cell_status: &Arc<bridge_dev::CellStatus>,
+        want_sms: bool,
+        want_voice: bool,
+        apn_override: Option<&str>,
+    ) {
+        if !want_sms && !want_voice {
+            return;
+        }
+        if self.cell.is_none() {
+            let _ = self.start_cell(cell_status, true, false, apn_override);
+        }
+
+        let slot = self
+            .cell
+            .as_ref()
+            .map(|c| c.slot())
+            .or_else(|| cell_status.get().and_then(|s| onecell::iradio::RadioSlot::from_number(s.active_slot)))
+            .unwrap_or(onecell::iradio::RadioSlot::Slot1);
+
+        if want_voice {
+            let mut vb = onecell::voice_bridge::VoiceBridge::new(slot);
+            vb.ims.silent_test_default =
+                config.boot_args.split_ascii_whitespace().any(|w| w == "oneios-cell-voice-silent=1");
+            let status_sink = Arc::clone(cell_status);
+            vb.set_event_sink(Some(Arc::new(move |msg_type, payload| {
+                let _ = status_sink.send_ipc(msg_type, &payload);
+            })));
+            match onecell::iradio_voice::VoiceClient::open(None, slot) {
+                Ok(vc) => {
+                    vb.set_voice_radio(Some(Box::new(vc)));
+                    logi!("cell: voice: IRadioVoice slot{} ready", slot.number());
+                }
+                Err(e) => {
+                    logi!("cell: voice: IRadioVoice slot{} unavailable ({e}); IMS-only if registered", slot.number());
+                }
+            }
+            match onecell::iradio_voice::SimAkaClient::open(None, slot) {
+                Ok(sa) => {
+                    self.cell_voice_sim = Some(Arc::new(sa));
+                    logi!("cell: voice: SimAkaClient slot{} ready", slot.number());
+                }
+                Err(e) => {
+                    logi!("cell: voice: SimAkaClient slot{} unavailable ({e})", slot.number());
+                }
+            }
+            vb.emit_ims_status();
+            self.cell_voice_bridge = Some(Arc::new(Mutex::new(vb)));
+        }
+
+        if want_sms {
+            if let Some(client) = &self.cell {
+                let ims_sender: Option<Arc<dyn onecell::sms_bridge::ImsSmsSender>> =
+                    self.cell_voice_bridge.as_ref().map(|vb| {
+                        Arc::new(VoiceImsSmsAdapter { voice: Arc::clone(vb), radio: Arc::clone(client) })
+                            as Arc<dyn onecell::sms_bridge::ImsSmsSender>
+                    });
+                let status_sink = Arc::clone(cell_status);
+                let sms_sink: onecell::sms_bridge::GuestSmsSink = Arc::new(move |msg_type, payload| {
+                    let _ = status_sink.send_ipc(msg_type, payload);
+                });
+                let sms = Arc::new(onecell::sms_bridge::SmsBridge::start(
+                    client,
+                    Arc::clone(client) as Arc<dyn onecell::sms_bridge::SmsRadioBackend>,
+                    ims_sender.clone(),
+                    true,
+                    Some(sms_sink),
+                ));
+                logi!("cell: sms: SmsBridge active on slot{} (ims_fallback={})", slot.number(), ims_sender.is_some());
+                self.cell_sms_bridge = Some(sms);
+            } else {
+                logi!("cell: sms: skipped (IRadio slot{} unavailable)", slot.number());
+            }
+        }
+
+        if self.cell_sms_bridge.is_some() || self.cell_voice_bridge.is_some() {
+            let sms_cb = self.cell_sms_bridge.clone();
+            let voice_cb = self.cell_voice_bridge.clone();
+            cell_status.set_ipc_handler(Some(Arc::new(move |msg_type, payload| {
+                dispatch_cell_ipc_frame(sms_cb.as_deref(), voice_cb.as_deref(), msg_type, payload);
+            })));
+        }
+
+        if let Some(voice_arc) = self.cell_voice_bridge.clone() {
+            let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop_worker = Arc::clone(&stop_pair);
+            let client = self.cell.clone();
+            let sim_aka = self.cell_voice_sim.clone();
+            let imsi_prefix = self.cell_imsi_prefix.clone();
+            let sms_rx_fwd = self.cell_sms_bridge.clone();
+            let registered_plmn =
+                client.as_ref().and_then(|c| c.state().data_reg.map(|r| r.registered_plmn)).filter(|s| !s.is_empty());
+
+            let handle = std::thread::Builder::new()
+                .name("onecell-voice".into())
+                .spawn(move || {
+                    let is_stopped = || *stop_worker.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let (Some(rc), Some(sim)) = (client.as_ref(), sim_aka.as_ref()) {
+                        match onecell::ims::probe::probe_ims_pdn(
+                            rc,
+                            imsi_prefix.as_deref(),
+                            registered_plmn.as_deref(),
+                            Some(sim.as_ref()),
+                            Duration::from_secs(3),
+                        ) {
+                            Ok(probe) => {
+                                logi!(
+                                    "cell: ims: pdn_up={} ifname={} volte_capable={}",
+                                    probe.ims_pdn_up,
+                                    probe.ifname.as_deref().unwrap_or("none"),
+                                    probe.is_volte_capable()
+                                );
+                                if probe.is_volte_capable() && !is_stopped() {
+                                    let reg = voice_arc
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .start_ims_registration(probe, sim.as_ref(), Duration::from_secs(3));
+                                    match reg {
+                                        Ok(code) => logi!("cell: ims: REGISTER completed with SIP {code}"),
+                                        Err(e) => logi!("cell: ims: REGISTER deferred/failed: {e}"),
+                                    }
+                                }
+                            }
+                            Err(e) => logi!("cell: ims: PDN probe failed: {e}"),
+                        }
+                    }
+
+                    let mut sip_buf = [0u8; 4096];
+                    let mut ticks = 0u32;
+                    loop {
+                        let mut sms_over_ims = Vec::new();
+                        {
+                            let mut vb = voice_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                            for _ in 0..16 {
+                                let rx =
+                                    vb.ims.transport.as_mut().and_then(|tp| {
+                                        tp.recv_from(&mut sip_buf, Duration::from_millis(1)).ok().flatten()
+                                    });
+                                let Some((n, _)) = rx else { break };
+                                if let Ok(onecell::voice_bridge::VoiceBridgeRxEffect::SmsOverIms { rp_data }) =
+                                    vb.on_sip_rx(&sip_buf[..n])
+                                {
+                                    sms_over_ims.push(rp_data);
+                                }
+                            }
+                            for sess in vb.ims.rtp_sessions.values_mut() {
+                                let _ = sess.poll_rx();
+                            }
+                            ticks = ticks.wrapping_add(1);
+                            if ticks % 40 == 0 {
+                                vb.sync_cs_calls(Duration::from_millis(500));
+                            }
+                        }
+                        if let Some(sms) = &sms_rx_fwd {
+                            for rp_data in sms_over_ims {
+                                if let Some((_mr, tpdu)) = onecell::ims::sip::decode_rp_data_mt(&rp_data) {
+                                    let mut raw = Vec::with_capacity(1 + tpdu.len());
+                                    raw.push(0);
+                                    raw.extend_from_slice(&tpdu);
+                                    let _ = sms.core().process_incoming_pdu(&raw);
+                                }
+                            }
+                        }
+
+                        let (lock, cv) = &*stop_worker;
+                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) =
+                            cv.wait_timeout(guard, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+            self.cell_voice_stop = Some(stop_pair);
+            self.cell_voice_thread = handle;
+        }
+    }
+}
+
+struct VoiceImsSmsAdapter {
+    voice: Arc<Mutex<onecell::voice_bridge::VoiceBridge>>,
+    radio: Arc<onecell::client::RadioClient>,
+}
+
+fn extract_smsc_addr(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split(',').next().unwrap_or("")
+    }
+}
+
+impl onecell::sms_bridge::ImsSmsSender for VoiceImsSmsAdapter {
+    fn send_ims_sms(&self, _slot: u8, to: &str, body: &str, mr: u8, timeout: Duration) -> Result<i32, i32> {
+        let pdus = onecell::sms_pdu::encode_submit_pdus(to, body, mr).map_err(|_| -libc::EINVAL)?;
+        let smsc_raw = self.radio.get_smsc_address(Duration::from_millis(1200)).unwrap_or_default();
+        let smsc = extract_smsc_addr(&smsc_raw);
+        let mut last_ref = i32::from(mr);
+        let mut vb = self.voice.lock().unwrap_or_else(PoisonError::into_inner);
+        for (part_mr, pdu_hex) in pdus {
+            let tpdu = onecell::sms_pdu::decode_hex(&pdu_hex).map_err(|_| -libc::EINVAL)?;
+            match vb.send_ims_sms_pdu(smsc, part_mr, to, &tpdu, timeout) {
+                Ok(res) if (200..300).contains(&res.sip_code) => last_ref = i32::from(res.rp_mr),
+                Ok(_) => return Err(-libc::EIO),
+                Err(onecell::ims::ImsEngineError::NotRegistered | onecell::ims::ImsEngineError::NoPdnOrPcscf) => {
+                    return Err(-libc::ENOTCONN);
+                }
+                Err(onecell::ims::ImsEngineError::Timeout) => return Err(-libc::ETIMEDOUT),
+                Err(_) => return Err(-libc::EIO),
+            }
+        }
+        Ok(last_ref)
+    }
+}
+
+fn cell_ipc_opts_in_with(
+    conf_val: bool,
+    given_in_conf: bool,
+    boot_args: &str,
+    enable_arg: &str,
+    disable_arg: &str,
+    env_val: Option<&str>,
+) -> bool {
+    let has_tok = |tok| boot_args.split_ascii_whitespace().any(|w| w == tok);
+    if has_tok("oneios-cell=0") || has_tok(disable_arg) {
+        return false;
+    }
+    if conf_val || has_tok(enable_arg) {
+        return true;
+    }
+    if given_in_conf {
+        return false;
+    }
+    env_val.is_some_and(|v| v == "1")
+}
+
+fn cell_ipc_opts_in(
+    conf_val: bool,
+    given_in_conf: bool,
+    boot_args: &str,
+    enable_arg: &str,
+    disable_arg: &str,
+    env_key: &str,
+) -> bool {
+    let env_val = std::env::var(env_key).ok();
+    cell_ipc_opts_in_with(conf_val, given_in_conf, boot_args, enable_arg, disable_arg, env_val.as_deref())
+}
+
+fn dispatch_cell_ipc_frame(
+    sms: Option<&onecell::sms_bridge::SmsBridge>,
+    voice: Option<&Mutex<onecell::voice_bridge::VoiceBridge>>,
+    msg_type: u16,
+    payload: &[u8],
+) {
+    match msg_type {
+        onebridges::proto::OB_CELL_SMS_TX | onebridges::proto::OB_CELL_SMS_RX_ACK => {
+            if let Some(s) = sms {
+                let _ = s.handle_guest_message(msg_type, payload);
+            }
+        }
+        onebridges::proto::OB_CELL_VOICE_CMD => {
+            if let Some(v) = voice {
+                let _ = v.lock().unwrap_or_else(PoisonError::into_inner).handle_wire_command(msg_type, payload);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `oneios-net.sh`'s gateway text as an address: `A.B.C.D`, or None (`none`, anything else).
@@ -2365,6 +2647,26 @@ impl Bridges {
             Wifi::Sim => {}
         }
 
+        let want_cell_sms = cell_ipc_opts_in(
+            config.cell_sms,
+            config.given("cell-sms"),
+            &config.boot_args,
+            "oneios-cell-sms=1",
+            "oneios-cell-sms=0",
+            "ONEIOS_CELL_SMS",
+        );
+        let want_cell_voice = cell_ipc_opts_in(
+            config.cell_voice,
+            config.given("cell-voice"),
+            &config.boot_args,
+            "oneios-cell-voice=1",
+            "oneios-cell-voice=0",
+            "ONEIOS_CELL_VOICE",
+        );
+        if have_bridge && (want_cell_sms || want_cell_voice) {
+            self.start_cell_sms_voice(config, &cell_status, want_cell_sms, want_cell_voice, apn_override);
+        }
+
         // Sound: the helper's stream (bin/oneios-audio), else silence.
         let audio: Arc<dyn AudioBackend> =
             match runtime_path(&config.runtime, "oneios-audio").and_then(|p| AudioHelper::spawn(&p)) {
@@ -2575,6 +2877,25 @@ impl Bridges {
         if self.net_up || self.net_up_dynamic.load(Acquire) {
             net_script(&self.runtime, "down");
         }
+        if let Some((lock, cv)) = self.cell_voice_stop.take().as_deref() {
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.cell_voice_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(status) = &self.cell_status {
+            status.set_ipc_handler(None);
+            status.on_set_data(None);
+            status.listen(None);
+        }
+        if let Some(sms) = &self.cell_sms_bridge {
+            sms.core().nack_pending_on_shutdown();
+        }
+        drop(self.cell_voice_bridge.take());
+        if let Some(sim) = self.cell_voice_sim.take() {
+            sim.close();
+        }
         if let Some(guard) = self.cell_route_cleanup.take() {
             guard.teardown();
         }
@@ -2585,10 +2906,10 @@ impl Bridges {
             cell.on_state_change(None);
             cell.close(); // detach IRadio* callbacks cleanly before One UI's com.android.phone restarts
         }
-        if let Some(status) = self.cell_status.take() {
-            status.on_set_data(None);
-            status.listen(None);
+        if let Some(sms) = self.cell_sms_bridge.take() {
+            sms.close(); // joins RX/TX threads after cell.close() closes the SMS RX channel
         }
+        self.cell_status.take();
     }
 }
 
@@ -2974,5 +3295,91 @@ mod uplink_tests {
         assert_eq!(super::build_volatile_sim_operator_numeric("310280,310260", 0, "310280"), None);
         assert_eq!(super::build_volatile_sim_operator_numeric("", 1, "310280").as_deref(), Some(",310280"));
         assert_eq!(super::build_volatile_sim_operator_numeric("", 0, "123"), None);
+    }
+
+    #[test]
+    fn cell_sms_and_voice_opt_in_gating_and_ipc_routing() {
+        use onebridges::devices::bridge_dev::CellStatus;
+        use onebridges::proto::{Wire, OB_CELL_VOICE_CMD, OB_CELL_VOICE_IMS_STATUS};
+        use onecell::iradio::RadioSlot;
+        use onecell::voice_bridge::{ObCellVoiceCmd, VoiceBridge, OB_CELL_VOICE_OP_IMS_PROBE};
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        // Default off: neither cell-sms nor cell-voice activates when unconfigured.
+        assert!(!super::cell_ipc_opts_in_with(
+            false,
+            false,
+            "serial=3",
+            "oneios-cell-sms=1",
+            "oneios-cell-sms=0",
+            None
+        ));
+        assert!(super::cell_ipc_opts_in_with(true, true, "serial=3", "oneios-cell-sms=1", "oneios-cell-sms=0", None));
+        assert!(super::cell_ipc_opts_in_with(
+            false,
+            false,
+            "oneios-cell-voice=1",
+            "oneios-cell-voice=1",
+            "oneios-cell-voice=0",
+            None
+        ));
+        assert!(super::cell_ipc_opts_in_with(false, false, "", "oneios-cell-sms=1", "oneios-cell-sms=0", Some("1")));
+        assert!(!super::cell_ipc_opts_in_with(false, true, "", "oneios-cell-sms=1", "oneios-cell-sms=0", Some("1")));
+        assert!(!super::cell_ipc_opts_in_with(
+            true,
+            true,
+            "oneios-cell-voice=1 oneios-cell-voice=0",
+            "oneios-cell-voice=1",
+            "oneios-cell-voice=0",
+            Some("1")
+        ));
+        assert!(!super::cell_ipc_opts_in_with(
+            true,
+            true,
+            "oneios-cell=0 oneios-cell-sms=1",
+            "oneios-cell-sms=1",
+            "oneios-cell-sms=0",
+            Some("1")
+        ));
+
+        assert_eq!(super::extract_smsc_addr("\"+12063130004\",145"), "+12063130004");
+        assert_eq!(super::extract_smsc_addr("+12063130004,145"), "+12063130004");
+        assert_eq!(super::extract_smsc_addr(""), "");
+
+        // VoiceBridge <-> CellStatus IPC routing emits OB_CELL_VOICE_IMS_STATUS on OB_CELL_VOICE_OP_IMS_PROBE.
+        type FrameLog = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
+        let status = Arc::new(CellStatus::new(None));
+        let emitted: FrameLog = Arc::default();
+        let emitted_cb = Arc::clone(&emitted);
+        status.set_ipc_sender(Some(Arc::new(move |kind, bytes| {
+            emitted_cb.lock().unwrap_or_else(PoisonError::into_inner).push((kind, bytes.to_vec()));
+        })));
+
+        let mut vb = VoiceBridge::new(RadioSlot::Slot1);
+        let status_sink = Arc::clone(&status);
+        vb.set_event_sink(Some(Arc::new(move |kind, payload| {
+            let _ = status_sink.send_ipc(kind, &payload);
+        })));
+        let voice_arc = Arc::new(Mutex::new(vb));
+        let voice_cb = Arc::clone(&voice_arc);
+        status.set_ipc_handler(Some(Arc::new(move |kind, payload| {
+            super::dispatch_cell_ipc_frame(None, Some(voice_cb.as_ref()), kind, payload);
+        })));
+
+        let probe = onebridges::proto::ObCellVoiceCmd {
+            seq: 1,
+            call_id: 0,
+            op: OB_CELL_VOICE_OP_IMS_PROBE,
+            slot: 1,
+            flags: 0,
+            dtmf: 0,
+            addr: [0u8; onebridges::proto::OB_CELL_ADDR_MAX],
+        };
+        let _ = ObCellVoiceCmd::SIZE;
+        status.handle_guest_ipc(OB_CELL_VOICE_CMD, &probe.to_bytes());
+        let seen = emitted.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, OB_CELL_VOICE_IMS_STATUS);
+        assert_eq!(seen[0].1.len(), onebridges::proto::ObCellVoiceImsStatus::SIZE);
     }
 }

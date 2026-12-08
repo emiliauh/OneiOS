@@ -706,12 +706,14 @@ p0128=kernel/patches/oneios-hosted/0128-hosted-dyld-inject-multi.patch
 grep -qFx '0128-hosted-dyld-inject-multi.patch' kernel/patches/oneios-hosted/series || fail "0128: missing from series"
 grep -qF 'DYLD_INSERT_LIBRARIES=' "$p0128" &&
   grep -qF '/System/Library/Extensions/liboneios-cellui.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-s25u-ui.dylib' "$p0128" ||
-  fail "0128: missing cellui/s25u-ui Extension paths"
+  grep -qF '/System/Library/Extensions/liboneios-s25u-ui.dylib' "$p0128" &&
+  grep -qF '/System/Library/Extensions/liboneios-cellsms.dylib' "$p0128" &&
+  grep -qF '/System/Library/Extensions/liboneios-cellvoice.dylib' "$p0128" ||
+  fail "0128: missing cellui/s25u-ui/cellsms/cellvoice Extension paths"
 # Guard rule: kill switches must be evaluated before imgp->ip_strings / oneios_exec_leaf(imgp).
 awk '
   /^\+oneios_extra_inject_mask\(struct image_params \*imgp\)$/ { infn = 1 }
-  infn && /^\+.*if \(!cell_gate && !s25u_gate\)/ { gate = NR }
+  infn && /^\+.*if \(allowed_mask == 0\)/ { gate = NR }
   infn && /imgp->ip_strings/ && !gate { print "0128: imgp field read before boot-arg gate"; bad = 1 }
   infn && /oneios_exec_leaf\(imgp\)/ && !gate { print "0128: leaf read before boot-arg gate"; bad = 1 }
   infn && /^\+\}/ { infn = 0 }

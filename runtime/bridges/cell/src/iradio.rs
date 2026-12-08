@@ -202,14 +202,16 @@ pub const CONFIG_RESP_SET_PREFERRED_DATA_MODEM: u32 = 6;
 // IRadioConfigIndication
 pub const CONFIG_IND_SIM_SLOTS_STATUS_CHANGED: u32 = 1;
 
-// IRadioMessaging (v2 & v3 identical)
+// IRadioMessaging (v2 & v3 identical; AOSP aidl_api/android.hardware.radio.messaging/2)
 pub const MSG_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS: u32 = 3;
+pub const MSG_GET_SMSC_ADDRESS: u32 = 8;
 pub const MSG_RESPONSE_ACK: u32 = 10;
 pub const MSG_SEND_SMS: u32 = 14;
 pub const MSG_SET_RESPONSE_FUNCTIONS: u32 = 20;
-// IRadioMessagingResponse (alphabetical: acknowledgeRequest is #4)
+// IRadioMessagingResponse (alphabetical: acknowledgeRequest is #4; getSmscAddressResponse is #9)
 pub const MSG_RESP_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS: u32 = 3;
 pub const MSG_RESP_ACK_REQUEST: u32 = 4;
+pub const MSG_RESP_GET_SMSC_ADDRESS: u32 = 9;
 pub const MSG_RESP_SEND_SMS: u32 = 15;
 // IRadioMessagingIndication
 pub const MSG_IND_NEW_SMS: u32 = 4;
@@ -2131,4 +2133,14 @@ pub fn encode_acknowledge_last_incoming_gsm_sms(serial: i32, success: bool, caus
     p.put_i32(success as i32);
     p.put_i32(cause as i32);
     p
+}
+
+/// Encodes `IRadioMessaging.getSmscAddress(serial)` (v2 & v3).
+pub fn encode_get_smsc_address(serial: i32) -> Parcel {
+    encode_serial_request(RADIO_MESSAGING, serial)
+}
+
+/// Decodes the `String smsc` payload of `IRadioMessagingResponse.getSmscAddressResponse(info, smsc)`.
+pub fn decode_get_smsc_address_response(r: &mut Reader<'_>) -> Result<String, i32> {
+    r.string(128).ok_or(-libc::EPROTO)
 }

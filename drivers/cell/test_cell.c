@@ -21,8 +21,19 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
+#include <kern/locks.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+
+#ifndef FREAD
+#define FREAD 0x0001
+#endif
+#ifndef FIONBIO
+#define FIONBIO 0x8004667eUL
+#endif
+#ifndef IO_NDELAY
+#define IO_NDELAY 0x04
+#endif
 
 #include "oneios_bridge.h"
 #include "oneios_cell_proto.h"
@@ -43,12 +54,24 @@ static int mock_bridge_calls = 0;
 static int mock_queries_sent = 0;
 static int mock_set_data_sent = 0;
 static struct ob_cell_set_data mock_last_set_data;
+static int mock_ipc_sent = 0;
+static uint16_t mock_last_ipc_type = 0;
+static uint32_t mock_last_ipc_len = 0;
+static uint8_t mock_last_ipc_payload[OB_CELL_IPC_MAX_PAYLOAD];
 static int mock_cdev_added = 0;
-static int mock_devfs_mode = 0;
-static char mock_devfs_name[64];
+static int mock_devfs_count = 0;
+static int mock_devfs_modes[4];
+static int mock_devfs_minors[4];
+static char mock_devfs_names[4][64];
 static const struct cdevsw *mock_cdev = NULL;
 static oneios_bridge_handler mock_listener = NULL;
 static void *mock_listener_ctx = NULL;
+static int mock_msleep_calls = 0;
+static int mock_selrecord_calls = 0;
+static int mock_selwakeup_calls = 0;
+static void (*mock_msleep_inject_fn)(void) = NULL;
+
+struct selinfo_stub;
 
 bool
 PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len)
@@ -87,6 +110,14 @@ oneios_bridge_send(uint16_t channel, uint16_t type, const void *payload, uint32_
 		mock_set_data_sent++;
 		return 0;
 	}
+	if (channel == ONEIOS_CH_CELL && payload != NULL && length <= sizeof(mock_last_ipc_payload) &&
+	    (type == OB_CELL_SMS_TX || type == OB_CELL_SMS_RX_ACK || type == OB_CELL_VOICE_CMD)) {
+		mock_ipc_sent++;
+		mock_last_ipc_type = type;
+		mock_last_ipc_len = length;
+		memcpy(mock_last_ipc_payload, payload, length);
+		return 0;
+	}
 	return -1;
 }
 
@@ -111,13 +142,50 @@ cdevsw_add(int index, const struct cdevsw *csw)
 void *
 devfs_make_node(dev_t dev, int chrblk, uint32_t uid, uint32_t gid, int perms, const char *fmt, ...)
 {
-	(void)dev;
 	(void)chrblk;
 	(void)uid;
 	(void)gid;
-	mock_devfs_mode = perms;
-	snprintf(mock_devfs_name, sizeof(mock_devfs_name), "%s", fmt);
-	return (void *)0x1;
+	if (mock_devfs_count < 4) {
+		mock_devfs_minors[mock_devfs_count] = (int)((uint32_t)dev & 0xffffffu);
+		mock_devfs_modes[mock_devfs_count] = perms;
+		snprintf(mock_devfs_names[mock_devfs_count], sizeof(mock_devfs_names[0]), "%s", fmt);
+	}
+	mock_devfs_count++;
+	return (void *)(uintptr_t)mock_devfs_count;
+}
+
+int
+oneios_test_msleep(void *chan, lck_mtx_t *mtx, int pri, const char *wmesg, void *ts)
+{
+	(void)chan;
+	(void)mtx;
+	(void)pri;
+	(void)wmesg;
+	(void)ts;
+	mock_msleep_calls++;
+	if (mock_msleep_inject_fn) {
+		void (*fn)(void) = mock_msleep_inject_fn;
+		mock_msleep_inject_fn = NULL;
+		fn();
+		return 0;
+	}
+	return EWOULDBLOCK;
+}
+
+void
+oneios_test_selrecord(struct proc *p, void *si, void *wql)
+{
+	(void)p;
+	(void)si;
+	(void)wql;
+	mock_selrecord_calls++;
+}
+
+void
+oneios_test_selwakeup(void *si)
+{
+	(void)si;
+	mock_selwakeup_calls++;
 }
 
 int
@@ -138,6 +206,18 @@ uiomove(const char *cp, int n, struct uio *uio)
 		return EINVAL;
 	}
 	memcpy((uint8_t *)uio->buf + uio->offset, cp, (size_t)n);
+	uio->offset += (size_t)n;
+	uio->resid -= (size_t)n;
+	return 0;
+}
+
+int
+oneios_test_uiomove_in(void *dst, int n, struct uio *uio)
+{
+	if (!dst || !uio || !uio->buf || n < 0 || (size_t)n > uio->resid) {
+		return EINVAL;
+	}
+	memcpy(dst, (const uint8_t *)uio->buf + uio->offset, (size_t)n);
 	uio->offset += (size_t)n;
 	uio->resid -= (size_t)n;
 	return 0;
@@ -294,8 +374,13 @@ case_active_channel_updates_and_readers(void)
 	oneios_cell_start();
 	assert(mock_queries_sent == 1);
 	assert(mock_cdev_added == 1);
-	assert(mock_devfs_mode == 0444);
-	assert(strcmp(mock_devfs_name, "oneios-cell") == 0);
+	assert(mock_devfs_count == 3);
+	assert(mock_devfs_minors[0] == 0 && mock_devfs_modes[0] == 0444 &&
+	    strcmp(mock_devfs_names[0], "oneios-cell") == 0);
+	assert(mock_devfs_minors[1] == 1 && mock_devfs_modes[1] == 0666 &&
+	    strcmp(mock_devfs_names[1], "oneios-cell-sms") == 0);
+	assert(mock_devfs_minors[2] == 2 && mock_devfs_modes[2] == 0666 &&
+	    strcmp(mock_devfs_names[2], "oneios-cell-voice") == 0);
 	assert(mock_listener == oneios_cell_rx);
 
 	/* Deliver SM-S938U SIM2 5G NR / 464XLAT state (zero PII). */
@@ -386,13 +471,229 @@ case_active_channel_updates_and_readers(void)
 	assert(mock_cdev->d_close(0, 0, 0, NULL) == 0);
 }
 
+static void
+test_sms_and_voice_proto_helpers(void)
+{
+	struct ob_cell_sms_tx tx;
+	struct ob_cell_sms_rx rx;
+
+	assert(sizeof(struct ob_cell_sms_tx) == 1676);
+	assert(sizeof(struct ob_cell_sms_tx_result) == 16);
+	assert(sizeof(struct ob_cell_sms_rx) == 1688);
+	assert(sizeof(struct ob_cell_sms_rx_ack) == 8);
+	assert(sizeof(struct ob_cell_voice_cmd) == 76);
+	assert(sizeof(struct ob_cell_voice_event) == 80);
+	assert(sizeof(struct ob_cell_voice_ims_status) == 80);
+	assert(sizeof(struct ob_cell_ipc_frame) == 2056);
+
+	assert(ob_cell_ipc_expected_len(OB_CELL_SMS_TX) == 1676);
+	assert(ob_cell_ipc_expected_len(OB_CELL_SMS_TX_RESULT) == 16);
+	assert(ob_cell_ipc_expected_len(OB_CELL_SMS_RX) == 1688);
+	assert(ob_cell_ipc_expected_len(OB_CELL_SMS_RX_ACK) == 8);
+	assert(ob_cell_ipc_expected_len(OB_CELL_VOICE_CMD) == 76);
+	assert(ob_cell_ipc_expected_len(OB_CELL_VOICE_EVENT) == 80);
+	assert(ob_cell_ipc_expected_len(OB_CELL_VOICE_IMS_STATUS) == 80);
+	assert(ob_cell_ipc_expected_len(999) == 0);
+
+	memset(&tx, 0xaa, sizeof(tx));
+	tx.seq = 1;
+	tx.addr_len = 0;
+	tx.body_len = 2;
+	assert(!ob_cell_sms_tx_valid(&tx));
+	tx.addr_len = 5;
+	tx.body_len = OB_CELL_SMS_BODY_MAX + 1;
+	assert(!ob_cell_sms_tx_valid(&tx));
+	tx.body_len = 4;
+	tx.slot = 9;
+	tx.flags = 0xff;
+	memcpy(tx.addr, "+1555", 5);
+	memcpy(tx.body, "Test", 4);
+	assert(ob_cell_sms_tx_valid(&tx));
+	ob_cell_sms_sanitize_tx(&tx);
+	assert(tx.slot == 0 && tx.flags == OB_CELL_SMS_FLAG_PREFER_IMS && tx.reserved == 0);
+	for (size_t i = 5; i < OB_CELL_ADDR_MAX; i++) {
+		assert(tx.addr[i] == '\0');
+	}
+	for (size_t i = 4; i < OB_CELL_SMS_BODY_MAX; i++) {
+		assert(tx.body[i] == 0);
+	}
+
+	memset(&rx, 0xbb, sizeof(rx));
+	rx.msg_id = 7;
+	rx.timestamp_ms = 1700000000000ULL;
+	rx.addr_len = 6;
+	rx.body_len = 3;
+	rx.slot = 8;
+	assert(ob_cell_sms_rx_valid(&rx));
+	ob_cell_sms_sanitize_rx(&rx);
+	assert(rx.pad == 0 && rx.slot == 0 && rx.reserved == 0);
+	for (size_t i = 6; i < OB_CELL_ADDR_MAX; i++) {
+		assert(rx.addr[i] == '\0');
+	}
+	for (size_t i = 3; i < OB_CELL_SMS_BODY_MAX; i++) {
+		assert(rx.body[i] == 0);
+	}
+}
+
+static void
+inject_sms_tx_result_on_msleep(void)
+{
+	struct ob_cell_sms_tx_result res;
+	memset(&res, 0, sizeof(res));
+	res.seq = 77;
+	res.error_code = 0;
+	res.message_ref = 19;
+	res.ok = 1;
+	res.transport = OB_CELL_SMS_TRANSPORT_NAS;
+	oneios_cell_rx(NULL, OB_CELL_SMS_TX_RESULT, (const uint8_t *)&res, sizeof(res));
+}
+
+static void
+case_sms_and_voice_ipc_nodes(void)
+{
+	const dev_t sms_dev = makedev(42, 1);
+	const dev_t voice_dev = makedev(42, 2);
+	const dev_t bad_dev = makedev(42, 3);
+	struct ob_cell_ipc_frame frame;
+	struct uio uio;
+	int fion = -1;
+
+	mock_boot_enabled = 1;
+	mock_bridge_up = true;
+	mock_channels = (1u << ONEIOS_CH_CELL);
+	oneios_cell_start();
+
+	assert(mock_cdev->d_open(sms_dev, FWRITE, 0, NULL) == 0);
+	assert(mock_cdev->d_open(voice_dev, FWRITE, 0, NULL) == 0);
+	assert(mock_cdev->d_open(bad_dev, 0, 0, NULL) == ENXIO);
+
+	/* Empty SMS ring: FIONREAD=0, FIONBIO=0, IO_NDELAY returns EWOULDBLOCK, select(FREAD) records. */
+	assert(mock_cdev->d_ioctl(sms_dev, FIONREAD, (caddr_t)&fion, 0, NULL) == 0 && fion == 0);
+	assert(mock_cdev->d_ioctl(sms_dev, FIONBIO, NULL, 0, NULL) == 0);
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_read(sms_dev, &uio, IO_NDELAY) == EWOULDBLOCK);
+	assert(mock_cdev->d_select(sms_dev, FREAD, NULL, NULL) == 0);
+	assert(mock_selrecord_calls == 1);
+	assert(mock_cdev->d_select(sms_dev, FWRITE, NULL, NULL) == 1);
+
+	/* Write OB_CELL_SMS_TX (with garbage after len) -> sanitized and sent to bridge. */
+	struct ob_cell_sms_tx sms_tx;
+	memset(&sms_tx, 0xcc, sizeof(sms_tx));
+	sms_tx.seq = 77;
+	sms_tx.addr_len = 5;
+	sms_tx.body_len = 2;
+	sms_tx.slot = 1;
+	sms_tx.flags = OB_CELL_SMS_FLAG_PREFER_IMS;
+	memcpy(sms_tx.addr, "+1555", 5);
+	memcpy(sms_tx.body, "Hi", 2);
+	memset(&frame, 0, sizeof(frame));
+	frame.msg_type = OB_CELL_SMS_TX;
+	frame.payload_len = sizeof(sms_tx);
+	memcpy(frame.payload, &sms_tx, sizeof(sms_tx));
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_write(sms_dev, &uio, 0) == 0);
+	assert(mock_ipc_sent == 1 && mock_last_ipc_type == OB_CELL_SMS_TX && mock_last_ipc_len == sizeof(sms_tx));
+	const struct ob_cell_sms_tx *sent_tx = (const struct ob_cell_sms_tx *)mock_last_ipc_payload;
+	assert(sent_tx->seq == 77 && sent_tx->addr[5] == '\0' && sent_tx->body[2] == 0);
+
+	/* Compact write (8 + payload_len) also accepted for OB_CELL_SMS_RX_ACK. */
+	struct ob_cell_sms_rx_ack rx_ack = { .msg_id = 55, .ok = 1, .cause = 0, .reserved = 0 };
+	memset(&frame, 0, sizeof(frame));
+	frame.msg_type = OB_CELL_SMS_RX_ACK;
+	frame.payload_len = sizeof(rx_ack);
+	memcpy(frame.payload, &rx_ack, sizeof(rx_ack));
+	uio = (struct uio){ &frame, 8u + sizeof(rx_ack), 0 };
+	assert(mock_cdev->d_write(sms_dev, &uio, 0) == 0);
+	assert(mock_ipc_sent == 2 && mock_last_ipc_type == OB_CELL_SMS_RX_ACK && mock_last_ipc_len == sizeof(rx_ack));
+
+	/* Wrong message type for SMS minor or invalid addr_len rejected with EINVAL. */
+	frame.msg_type = OB_CELL_VOICE_CMD;
+	frame.payload_len = sizeof(struct ob_cell_voice_cmd);
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_write(sms_dev, &uio, 0) == EINVAL);
+
+	/* Blocking read wakes via msleep when OB_CELL_SMS_TX_RESULT arrives. */
+	mock_msleep_inject_fn = inject_sms_tx_result_on_msleep;
+	memset(&frame, 0, sizeof(frame));
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_read(sms_dev, &uio, 0) == 0);
+	assert(mock_msleep_calls == 1 && mock_selwakeup_calls >= 1);
+	assert(frame.msg_type == OB_CELL_SMS_TX_RESULT && frame.payload_len == sizeof(struct ob_cell_sms_tx_result));
+	const struct ob_cell_sms_tx_result *got_res = (const struct ob_cell_sms_tx_result *)frame.payload;
+	assert(got_res->seq == 77 && got_res->message_ref == 19 && got_res->ok == 1);
+
+	/* 32-slot bounded ring overflow drops oldest 3 frames cleanly (1..35 -> reads 4..35). */
+	for (uint32_t i = 1; i <= 35; i++) {
+		struct ob_cell_sms_rx rx;
+		memset(&rx, 0, sizeof(rx));
+		rx.msg_id = i;
+		rx.timestamp_ms = 1700000000000ULL + i;
+		rx.addr_len = 4;
+		rx.body_len = 1;
+		memcpy(rx.addr, "1234", 4);
+		rx.body[0] = 'x';
+		oneios_cell_rx(NULL, OB_CELL_SMS_RX, (const uint8_t *)&rx, sizeof(rx));
+	}
+	assert(mock_cdev->d_ioctl(sms_dev, FIONREAD, (caddr_t)&fion, 0, NULL) == 0 && fion == (int)sizeof(frame));
+	assert(mock_cdev->d_select(sms_dev, FREAD, NULL, NULL) == 1);
+	for (uint32_t expected_id = 4; expected_id <= 35; expected_id++) {
+		memset(&frame, 0, sizeof(frame));
+		uio = (struct uio){ &frame, sizeof(frame), 0 };
+		assert(mock_cdev->d_read(sms_dev, &uio, IO_NDELAY) == 0);
+		assert(frame.msg_type == OB_CELL_SMS_RX);
+		const struct ob_cell_sms_rx *got_rx = (const struct ob_cell_sms_rx *)frame.payload;
+		assert(got_rx->msg_id == expected_id);
+	}
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_read(sms_dev, &uio, IO_NDELAY) == EWOULDBLOCK);
+
+	/* /dev/oneios-cell-voice accepts OB_CELL_VOICE_CMD, rejects OB_CELL_SMS_TX, receives events/ims status. */
+	struct ob_cell_voice_cmd vcmd;
+	memset(&vcmd, 0, sizeof(vcmd));
+	vcmd.seq = 12;
+	vcmd.call_id = 3;
+	vcmd.op = 1;
+	snprintf(vcmd.addr, sizeof(vcmd.addr), "+15551234567");
+	memset(&frame, 0, sizeof(frame));
+	frame.msg_type = OB_CELL_VOICE_CMD;
+	frame.payload_len = sizeof(vcmd);
+	memcpy(frame.payload, &vcmd, sizeof(vcmd));
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_write(voice_dev, &uio, 0) == 0);
+	assert(mock_ipc_sent == 3 && mock_last_ipc_type == OB_CELL_VOICE_CMD && mock_last_ipc_len == sizeof(vcmd));
+
+	frame.msg_type = OB_CELL_SMS_TX;
+	frame.payload_len = sizeof(sms_tx);
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_write(voice_dev, &uio, 0) == EINVAL);
+
+	struct ob_cell_voice_event vev = { .seq = 5, .call_id = 3, .state = 2, .direction = 1, .transport = 2 };
+	struct ob_cell_voice_ims_status vims = { .version = 1, .flags = 1, .reg_sip_code = 200, .reg_state = 1, .slot = 1 };
+	oneios_cell_rx(NULL, OB_CELL_VOICE_EVENT, (const uint8_t *)&vev, sizeof(vev));
+	oneios_cell_rx(NULL, OB_CELL_VOICE_IMS_STATUS, (const uint8_t *)&vims, sizeof(vims));
+	assert(mock_cdev->d_select(sms_dev, FREAD, NULL, NULL) == 0);
+	assert(mock_cdev->d_select(voice_dev, FREAD, NULL, NULL) == 1);
+
+	memset(&frame, 0, sizeof(frame));
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_read(voice_dev, &uio, IO_NDELAY) == 0 && frame.msg_type == OB_CELL_VOICE_EVENT);
+	memset(&frame, 0, sizeof(frame));
+	uio = (struct uio){ &frame, sizeof(frame), 0 };
+	assert(mock_cdev->d_read(voice_dev, &uio, IO_NDELAY) == 0 && frame.msg_type == OB_CELL_VOICE_IMS_STATUS);
+
+	assert(mock_cdev->d_close(sms_dev, 0, 0, NULL) == 0);
+	assert(mock_cdev->d_close(voice_dev, 0, 0, NULL) == 0);
+}
+
 int
 main(void)
 {
 	test_proto_sanitize_and_wire();
+	test_sms_and_voice_proto_helpers();
 	run_forked(case_disabled_by_boot_arg);
 	run_forked(case_no_host_channel);
 	run_forked(case_active_channel_updates_and_readers);
-	printf("drivers/cell: proto layout, sanitizer, boot-arg gate, sysctl, and /dev/oneios-cell ok\n");
+	run_forked(case_sms_and_voice_ipc_nodes);
+	printf("drivers/cell: proto layout, sanitizer, boot-arg gate, sysctl, and /dev/oneios-cell{,-sms,-voice} ok\n");
 	return 0;
 }

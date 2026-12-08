@@ -128,6 +128,23 @@ fn cell_proto_matches_the_c_header() {
         ("OB_CELL_QUERY", OB_CELL_QUERY.into()),
         ("OB_CELL_STATE", OB_CELL_STATE.into()),
         ("OB_CELL_SET_DATA", OB_CELL_SET_DATA.into()),
+        ("OB_CELL_SMS_TX", OB_CELL_SMS_TX.into()),
+        ("OB_CELL_SMS_TX_RESULT", OB_CELL_SMS_TX_RESULT.into()),
+        ("OB_CELL_SMS_RX", OB_CELL_SMS_RX.into()),
+        ("OB_CELL_SMS_RX_ACK", OB_CELL_SMS_RX_ACK.into()),
+        ("OB_CELL_VOICE_CMD", OB_CELL_VOICE_CMD.into()),
+        ("OB_CELL_VOICE_EVENT", OB_CELL_VOICE_EVENT.into()),
+        ("OB_CELL_VOICE_IMS_STATUS", OB_CELL_VOICE_IMS_STATUS.into()),
+        ("OB_CELL_ADDR_MAX", OB_CELL_ADDR_MAX as i64),
+        ("OB_CELL_SMS_BODY_MAX", OB_CELL_SMS_BODY_MAX as i64),
+        ("OB_CELL_SMS_FLAG_PREFER_IMS", OB_CELL_SMS_FLAG_PREFER_IMS.into()),
+        ("OB_CELL_SMS_TRANSPORT_NONE", OB_CELL_SMS_TRANSPORT_NONE.into()),
+        ("OB_CELL_SMS_TRANSPORT_NAS", OB_CELL_SMS_TRANSPORT_NAS.into()),
+        ("OB_CELL_SMS_TRANSPORT_IMS", OB_CELL_SMS_TRANSPORT_IMS.into()),
+        ("OB_CELL_SMS_ACK_CAUSE_OK", OB_CELL_SMS_ACK_CAUSE_OK.into()),
+        ("OB_CELL_SMS_ACK_CAUSE_MEM_FULL", OB_CELL_SMS_ACK_CAUSE_MEM_FULL.into()),
+        ("OB_CELL_SMS_ACK_CAUSE_UNSPEC", OB_CELL_SMS_ACK_CAUSE_UNSPEC.into()),
+        ("OB_CELL_IPC_MAX_PAYLOAD", OB_CELL_IPC_MAX_PAYLOAD as i64),
         ("OB_CELL_FLAG_SIM_PRESENT", OB_CELL_FLAG_SIM_PRESENT.into()),
         ("OB_CELL_FLAG_SIM_READY", OB_CELL_FLAG_SIM_READY.into()),
         ("OB_CELL_FLAG_ESIM", OB_CELL_FLAG_ESIM.into()),
@@ -154,6 +171,14 @@ fn cell_proto_matches_the_c_header() {
     assert_eq!(ObCellStateV1::SIZE, 52);
     assert_eq!(ObCellState::SIZE, 84);
     assert_eq!(ObCellSetData::SIZE, 8);
+    assert_eq!(ObCellSmsTx::SIZE, 1676);
+    assert_eq!(ObCellSmsTxResult::SIZE, 16);
+    assert_eq!(ObCellSmsRx::SIZE, 1688);
+    assert_eq!(ObCellSmsRxAck::SIZE, 8);
+    assert_eq!(ObCellVoiceCmd::SIZE, 76);
+    assert_eq!(ObCellVoiceEvent::SIZE, 80);
+    assert_eq!(ObCellVoiceImsStatus::SIZE, 80);
+    assert_eq!(ObCellIpcFrame::SIZE, 2056);
     #[rustfmt::skip]
     check_struct::<ObCellStateV1>(&h, "ob_cell_state_v1", &[
         "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
@@ -167,5 +192,37 @@ fn cell_proto_matches_the_c_header() {
     #[rustfmt::skip]
     check_struct::<ObCellSetData>(&h, "ob_cell_set_data", &[
         "version", "enabled", "reserved",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellSmsTx>(&h, "ob_cell_sms_tx", &[
+        "seq", "addr_len", "body_len", "slot", "flags", "reserved", "addr", "body",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellSmsTxResult>(&h, "ob_cell_sms_tx_result", &[
+        "seq", "error_code", "message_ref", "ok", "transport", "reserved",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellSmsRx>(&h, "ob_cell_sms_rx", &[
+        "msg_id", "pad", "timestamp_ms", "addr_len", "body_len", "slot", "flags", "reserved", "addr", "body",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellSmsRxAck>(&h, "ob_cell_sms_rx_ack", &[
+        "msg_id", "ok", "cause", "reserved",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellVoiceCmd>(&h, "ob_cell_voice_cmd", &[
+        "seq", "call_id", "op", "slot", "flags", "dtmf", "addr",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellVoiceEvent>(&h, "ob_cell_voice_event", &[
+        "seq", "call_id", "state", "direction", "transport", "cause", "sip_code", "addr",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellVoiceImsStatus>(&h, "ob_cell_voice_ims_status", &[
+        "version", "flags", "reg_sip_code", "reg_state", "slot", "codec", "reserved", "pcscf",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellIpcFrame>(&h, "ob_cell_ipc_frame", &[
+        "msg_type", "payload_len", "payload",
     ]);
 }

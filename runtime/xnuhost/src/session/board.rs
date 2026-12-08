@@ -959,6 +959,9 @@ impl Session {
         machine.container_fix = config.container_fix;
         machine.host_storage_statfs = config.host_storage_statfs;
         machine.cpufreq_classes = config.cpufreq_classes;
+        machine.aks_passcode = config.aks_passcode;
+        machine.cell_sms = config.cell_sms;
+        machine.cell_voice = config.cell_voice;
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;

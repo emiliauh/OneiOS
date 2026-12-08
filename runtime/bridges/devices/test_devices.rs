@@ -951,9 +951,30 @@ fn bridge_cell_status_advertises_answers_and_pushes_sanitized_updates() {
     assert_eq!(&st2.operator_name[..9], b"Carrier5G");
     assert!(st2.operator_name[9..].iter().all(|&b| b == 0));
 
-    // Device reset detaches the push listener so updates after reset do not queue into the old guest.
+    // SMS/Voice IPC round-trip over OB_CH_CELL (guest -> ipc_handler and send_ipc -> guest).
+    let guest_ipc = Arc::new(std::sync::Mutex::new(Vec::<(u16, Vec<u8>)>::new()));
+    let guest_ipc_cb = Arc::clone(&guest_ipc);
+    cell.set_ipc_handler(Some(Arc::new(move |kind, payload| {
+        guest_ipc_cb.lock().unwrap().push((kind, payload.to_vec()));
+    })));
+    let sms_tx = ObCellSmsTx { seq: 11, addr_len: 5, body_len: 2, slot: 1, ..Default::default() };
+    g.send_message(OB_CH_CELL, OB_CELL_SMS_TX, &sms_tx.to_bytes());
+    let voice_cmd = ObCellVoiceCmd { seq: 12, call_id: 1, op: 1, slot: 1, ..Default::default() };
+    g.send_message(OB_CH_CELL, OB_CELL_VOICE_CMD, &voice_cmd.to_bytes());
+    assert_eq!(
+        guest_ipc.lock().unwrap().as_slice(),
+        &[(OB_CELL_SMS_TX, sms_tx.to_bytes()), (OB_CELL_VOICE_CMD, voice_cmd.to_bytes())]
+    );
+    let tx_res = ObCellSmsTxResult { seq: 11, error_code: 0, message_ref: 4, ok: 1, transport: 1, reserved: 0 };
+    g.post1(OB_QUEUE_RX, 5, OB_MAX_MESSAGE, true);
+    assert!(cell.send_ipc(OB_CELL_SMS_TX_RESULT, &tx_res.to_bytes()));
+    assert_eq!(g.reap(OB_QUEUE_RX), Some((ObHeader::SIZE + ObCellSmsTxResult::SIZE) as u32));
+    assert_eq!(ObCellSmsTxResult::read_from(&g.body(5, ObCellSmsTxResult::SIZE)), tx_res);
+
+    // Device reset detaches the push listener and IPC sender so updates after reset do not queue into the old guest.
     g.drv.write(0x70, 0);
     updated.bars = 1;
     assert!(cell.update(updated));
+    assert!(!cell.send_ipc(OB_CELL_SMS_TX_RESULT, &tx_res.to_bytes()));
     assert_eq!(g.reap(OB_QUEUE_RX), None);
 }

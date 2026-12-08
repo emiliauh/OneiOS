@@ -642,6 +642,8 @@ const GIVEN_KEYS: &[&str] = &[
     "cpu-pin-core-ctl",
     "wifi-cell-if-no-wifi",
     "cell-iradio",
+    "cell-sms",
+    "cell-voice",
     "cell-apn",
     "map-defer",
     "wifi-ring-wait",
@@ -699,6 +701,7 @@ const GIVEN_KEYS: &[&str] = &[
     "container-fix",
     "host-storage-statfs",
     "cpufreq-classes",
+    "aks-passcode",
 ];
 
 /// xnuhost's settings. Before [`Config::finish`] they are what was set; after it, what the session uses.
@@ -983,6 +986,10 @@ pub struct Config {
     pub container_fix: bool,
     pub host_storage_statfs: bool,
     pub cpufreq_classes: u32,
+    /// Opt-in `/chosen/xnuhost/aks-passcode`, `cell-sms`, `cell-voice` (`default: false` preserves S24U defaults).
+    pub aks_passcode: bool,
+    pub cell_sms: bool,
+    pub cell_voice: bool,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1513,6 +1520,9 @@ impl Config {
             container_fix: false,
             host_storage_statfs: false,
             cpufreq_classes: 0,
+            aks_passcode: false,
+            cell_sms: false,
+            cell_voice: false,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1801,6 +1811,9 @@ impl Config {
             "soc-generation" => self.soc_generation = parse_dt_text(value)?,
             "front-cam-offset" => self.front_cam_offset = parse_dt_u32x5(value)?,
             "side-button-location" => self.side_button_location = parse_dt_u32x5(value)?,
+            "aks-passcode" => self.aks_passcode = flag(value)?,
+            "cell-sms" => self.cell_sms = flag(value)?,
+            "cell-voice" => self.cell_voice = flag(value)?,
             "s25u-ui" => self.s25u_ui = flag(value)?,
             "cell-ui" => self.cell_ui = flag(value)?,
             "container-fix" => self.container_fix = flag(value)?,
@@ -2253,6 +2266,8 @@ impl Config {
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
         take_device!(self, image, device, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
         take_device!(self, image, device, "cell-iradio", cell_iradio);
+        take_device!(self, image, device, "cell-sms", cell_sms);
+        take_device!(self, image, device, "cell-voice", cell_voice);
         take_device!(self, image, device, "cell-apn", cell_apn);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
@@ -2359,6 +2374,7 @@ impl Config {
         take_device!(self, image, device, "container-fix", container_fix);
         take_device!(self, image, device, "host-storage-statfs", host_storage_statfs);
         take_device!(self, image, device, "cpufreq-classes", cpufreq_classes);
+        take_device!(self, image, device, "aks-passcode", aks_passcode);
         take!(self, image, "ios16-fixup", ios16_fixup);
         if self.text_fixups.is_empty() {
             self.text_fixups = image.text_fixups.clone();
@@ -2845,10 +2861,13 @@ impl Config {
             | "container-fix"
             | "host-storage-statfs"
             | "cpufreq-classes"
+            | "aks-passcode"
             | "display-zero-copy"
             | "task-trim-idle"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "cell-sms"
+            | "cell-voice"
             | "cell-apn"
             | "sensors-hz" => self.given(key) || image.given(key),
             "boot-args-add" => false,
@@ -2997,10 +3016,13 @@ fn device_key(key: &str) -> bool {
             | "container-fix"
             | "host-storage-statfs"
             | "cpufreq-classes"
+            | "aks-passcode"
             | "display-zero-copy"
             | "task-trim-idle"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "cell-sms"
+            | "cell-voice"
             | "cell-apn"
             | "sensors-hz"
     ) || key.starts_with("hw-backend")

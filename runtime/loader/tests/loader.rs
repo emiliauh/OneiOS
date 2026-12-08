@@ -489,6 +489,9 @@ fn machine_v54ap_product_island_board_wifi_and_ethernet() {
     m.s25u_ui = true;
     m.cell_ui = true;
     m.container_fix = true;
+    m.aks_passcode = true;
+    m.cell_sms = true;
+    m.cell_voice = true;
 
     let t = m.tree().unwrap();
     let ch = t.find("chosen").unwrap();
@@ -498,6 +501,9 @@ fn machine_v54ap_product_island_board_wifi_and_ethernet() {
     assert_eq!(u32_of(xh, "s25u-ui"), Some(1));
     assert_eq!(u32_of(xh, "cell-ui"), Some(1));
     assert_eq!(u32_of(xh, "container-fix"), Some(1));
+    assert_eq!(u32_of(xh, "aks-passcode"), Some(1));
+    assert_eq!(u32_of(xh, "cell-sms"), Some(1));
+    assert_eq!(u32_of(xh, "cell-voice"), Some(1));
     assert_eq!(t.get("compatible").unwrap().value, b"oneios,xnuhost\0");
 
     let pr = t.find("product").unwrap();

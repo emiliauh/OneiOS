@@ -1,0 +1,277 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Host unit tests for userland/cellvoice/cellvoice_map.h wire layouts,
+ * 2056-byte struct ob_cell_ipc_frame encode/decode, gating, tel: dial
+ * sanitization, and strict PII redaction.
+ * Compile & run:
+ *   cc -std=c11 -Wall -Wextra -Werror userland/cellvoice/tests/test_cellvoice.c -o /tmp/test_cellvoice && /tmp/test_cellvoice
+ */
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../cellvoice_map.h"
+
+static void
+test_process_and_optin_gating(void)
+{
+	assert(cellvoice_classify_process("callservicesd") == CELLVOICE_PROCESS_CALLSERVICESD);
+	assert(cellvoice_classify_process("MobilePhone") == CELLVOICE_PROCESS_MOBILEPHONE);
+	assert(cellvoice_classify_process("SpringBoard") == CELLVOICE_PROCESS_IGNORE);
+	assert(cellvoice_classify_process("Preferences") == CELLVOICE_PROCESS_IGNORE);
+	assert(cellvoice_classify_process("backboardd") == CELLVOICE_PROCESS_IGNORE);
+	assert(cellvoice_classify_process("imagent") == CELLVOICE_PROCESS_IGNORE);
+	assert(cellvoice_classify_process(NULL) == CELLVOICE_PROCESS_IGNORE);
+
+	/* Off by default when no opt-in signal is present */
+	assert(!cellvoice_should_activate("serial=3", false, NULL));
+	assert(!cellvoice_should_activate("oneios-cell-ui=1", false, "liboneios-cellui.dylib"));
+
+	/* Opt-in via bootarg, DT flag, or DYLD_INSERT_LIBRARIES */
+	assert(cellvoice_should_activate("serial=3 oneios-cell-voice=1", false, NULL));
+	assert(cellvoice_should_activate("", true, NULL));
+	assert(cellvoice_should_activate("", false, "/System/Library/Extensions/liboneios-cellvoice.dylib"));
+	assert(cellvoice_should_activate("", false,
+	    "/System/Library/Extensions/liboneios-cellui.dylib:/System/Library/Extensions/liboneios-cellvoice.dylib"));
+
+	/* Kill switches always override any opt-in signal */
+	assert(!cellvoice_should_activate("oneios-cell-voice=0", true, "liboneios-cellvoice.dylib"));
+	assert(!cellvoice_should_activate("oneios-cell=0 oneios-cell-voice=1", true, "liboneios-cellvoice.dylib"));
+
+	/* Silent test flag */
+	assert(!cellvoice_silent_test_requested("oneios-cell-voice=1"));
+	assert(cellvoice_silent_test_requested("oneios-cell-voice=1 oneios-cell-voice-silent=1"));
+}
+
+static void
+test_wire_layouts_and_command_builders(void)
+{
+	assert(ONEIOS_CH_CELL == 9u);
+	assert(OB_CELL_IPC_MAX_PAYLOAD == 2048u);
+	assert(OB_CELL_VOICE_ADDR_MAX == 64u);
+	assert(OB_CELL_VOICE_CMD == 8u);
+	assert(OB_CELL_VOICE_EVENT == 9u);
+	assert(OB_CELL_VOICE_IMS_STATUS == 10u);
+
+	assert(sizeof(struct ob_cell_voice_cmd) == 76u);
+	assert(offsetof(struct ob_cell_voice_cmd, seq) == 0u);
+	assert(offsetof(struct ob_cell_voice_cmd, call_id) == 4u);
+	assert(offsetof(struct ob_cell_voice_cmd, op) == 8u);
+	assert(offsetof(struct ob_cell_voice_cmd, slot) == 9u);
+	assert(offsetof(struct ob_cell_voice_cmd, flags) == 10u);
+	assert(offsetof(struct ob_cell_voice_cmd, dtmf) == 11u);
+	assert(offsetof(struct ob_cell_voice_cmd, addr) == 12u);
+
+	assert(sizeof(struct ob_cell_voice_event) == 80u);
+	assert(offsetof(struct ob_cell_voice_event, seq) == 0u);
+	assert(offsetof(struct ob_cell_voice_event, call_id) == 4u);
+	assert(offsetof(struct ob_cell_voice_event, state) == 8u);
+	assert(offsetof(struct ob_cell_voice_event, direction) == 9u);
+	assert(offsetof(struct ob_cell_voice_event, transport) == 10u);
+	assert(offsetof(struct ob_cell_voice_event, cause) == 11u);
+	assert(offsetof(struct ob_cell_voice_event, sip_code) == 12u);
+	assert(offsetof(struct ob_cell_voice_event, addr) == 16u);
+
+	assert(sizeof(struct ob_cell_voice_ims_status) == 80u);
+	assert(offsetof(struct ob_cell_voice_ims_status, version) == 0u);
+	assert(offsetof(struct ob_cell_voice_ims_status, flags) == 4u);
+	assert(offsetof(struct ob_cell_voice_ims_status, reg_sip_code) == 8u);
+	assert(offsetof(struct ob_cell_voice_ims_status, reg_state) == 12u);
+	assert(offsetof(struct ob_cell_voice_ims_status, slot) == 13u);
+	assert(offsetof(struct ob_cell_voice_ims_status, codec) == 14u);
+	assert(offsetof(struct ob_cell_voice_ims_status, reserved) == 15u);
+	assert(offsetof(struct ob_cell_voice_ims_status, pcscf) == 16u);
+
+	assert(sizeof(struct ob_cell_ipc_frame) == 2056u);
+	assert(offsetof(struct ob_cell_ipc_frame, msg_type) == 0u);
+	assert(offsetof(struct ob_cell_ipc_frame, payload_len) == 4u);
+	assert(offsetof(struct ob_cell_ipc_frame, payload) == 8u);
+
+	assert(ob_cell_ipc_expected_len(OB_CELL_VOICE_CMD) == 76u);
+	assert(ob_cell_ipc_expected_len(OB_CELL_VOICE_EVENT) == 80u);
+	assert(ob_cell_ipc_expected_len(OB_CELL_VOICE_IMS_STATUS) == 80u);
+
+	struct ob_cell_voice_cmd cmd;
+	cellvoice_cmd_init_dial(&cmd, 7u, 3u, 1u, true, "tel:+1 (555) 234-5678?foo=bar");
+	assert(cmd.seq == 7u);
+	assert(cmd.call_id == 3u);
+	assert(cmd.op == OB_CELL_VOICE_OP_DIAL);
+	assert(cmd.slot == 1u);
+	assert((cmd.flags & OB_CELL_VOICE_FLAG_SILENT_TEST) != 0u);
+	assert(strcmp(cmd.addr, "+1555234-5678") == 0);
+
+	/* Dial scheme variants & truncation */
+	char extracted[64];
+	assert(cellvoice_extract_dial_addr("  tel://+15559876543;ext=9", extracted, sizeof(extracted)) > 0u);
+	assert(strcmp(extracted, "+15559876543") == 0);
+	assert(cellvoice_extract_dial_addr("telprompt://611", extracted, sizeof(extracted)) == 3u);
+	assert(strcmp(extracted, "611") == 0);
+	assert(cellvoice_extract_dial_addr(NULL, extracted, sizeof(extracted)) == 0u);
+
+	char redacted[48];
+	cellvoice_redact_addr(cmd.addr, redacted, sizeof(redacted));
+	assert(strstr(redacted, "555234") == NULL);
+	assert(strstr(redacted, "len=") != NULL);
+
+	struct ob_cell_voice_cmd dtmf;
+	cellvoice_cmd_init_op(&dtmf, 8u, 3u, OB_CELL_VOICE_OP_DTMF, 1u, OB_CELL_VOICE_FLAG_SILENT_TEST, (uint8_t)'#');
+	assert(dtmf.op == OB_CELL_VOICE_OP_DTMF);
+	assert(dtmf.dtmf == (uint8_t)'#');
+
+	/* Frame packing for OB_CELL_VOICE_CMD (2056-byte struct ob_cell_ipc_frame) */
+	struct ob_cell_ipc_frame frame;
+	memset(&frame, 0xaa, sizeof(frame));
+	assert(cellvoice_pack_cmd_frame(&frame, &cmd));
+	assert(frame.msg_type == OB_CELL_VOICE_CMD);
+	assert(frame.payload_len == sizeof(struct ob_cell_voice_cmd));
+	struct ob_cell_voice_cmd unpacked_cmd;
+	memcpy(&unpacked_cmd, frame.payload, sizeof(unpacked_cmd));
+	assert(memcmp(&unpacked_cmd, &cmd, sizeof(cmd)) == 0);
+	for (size_t i = sizeof(struct ob_cell_voice_cmd); i < OB_CELL_IPC_MAX_PAYLOAD; i++) {
+		assert(frame.payload[i] == 0u);
+	}
+
+	/* Non-NUL addr and out-of-range slot are sanitized when packed */
+	struct ob_cell_voice_cmd dirty_cmd;
+	memset(&dirty_cmd, 0, sizeof(dirty_cmd));
+	dirty_cmd.seq = 15u;
+	dirty_cmd.call_id = 2u;
+	dirty_cmd.op = OB_CELL_VOICE_OP_DIAL;
+	dirty_cmd.slot = 9u;
+	memset(dirty_cmd.addr, '9', sizeof(dirty_cmd.addr));
+	assert(cellvoice_pack_cmd_frame(&frame, &dirty_cmd));
+	memcpy(&unpacked_cmd, frame.payload, sizeof(unpacked_cmd));
+	assert(unpacked_cmd.slot == 0u);
+	assert(unpacked_cmd.addr[OB_CELL_ADDR_MAX - 1u] == '\0');
+
+	/* Convenience pack wrappers */
+	assert(cellvoice_pack_dial_frame(&frame, 21u, 9u, 2u, true, "telprompt:+15550109999"));
+	assert(frame.msg_type == OB_CELL_VOICE_CMD && frame.payload_len == 76u);
+	memcpy(&unpacked_cmd, frame.payload, sizeof(unpacked_cmd));
+	assert(unpacked_cmd.seq == 21u && unpacked_cmd.call_id == 9u && unpacked_cmd.slot == 2u);
+	assert(unpacked_cmd.op == OB_CELL_VOICE_OP_DIAL);
+	assert((unpacked_cmd.flags & OB_CELL_VOICE_FLAG_SILENT_TEST) != 0u);
+	assert(strcmp(unpacked_cmd.addr, "+15550109999") == 0);
+
+	assert(cellvoice_pack_op_frame(
+	    &frame, 22u, 9u, OB_CELL_VOICE_OP_MUTE, 1u, OB_CELL_VOICE_FLAG_MUTED, 1u));
+	assert(frame.msg_type == OB_CELL_VOICE_CMD && frame.payload_len == 76u);
+	memcpy(&unpacked_cmd, frame.payload, sizeof(unpacked_cmd));
+	assert(unpacked_cmd.seq == 22u && unpacked_cmd.op == OB_CELL_VOICE_OP_MUTE);
+	assert((unpacked_cmd.flags & OB_CELL_VOICE_FLAG_MUTED) != 0u && unpacked_cmd.dtmf == 1u);
+
+	/* Reject NULL arguments */
+	assert(!cellvoice_pack_cmd_frame(NULL, &cmd));
+	assert(!cellvoice_pack_cmd_frame(&frame, NULL));
+	assert(!cellvoice_pack_dial_frame(NULL, 1u, 1u, 1u, false, "+1555"));
+	assert(!cellvoice_pack_op_frame(NULL, 1u, 0u, OB_CELL_VOICE_OP_IMS_PROBE, 1u, 0u, 0u));
+}
+
+static void
+test_event_and_ims_decoding_and_callkit_mapping(void)
+{
+	struct ob_cell_event_wire_check {
+		struct ob_cell_ipc_frame frame;
+	} w;
+	struct ob_cell_voice_event ev;
+	memset(&ev, 0, sizeof(ev));
+	ev.seq = 12u;
+	ev.call_id = 4u;
+	ev.state = OB_CELL_CALL_ACTIVE;
+	ev.direction = OB_CELL_DIR_OUT;
+	ev.transport = OB_CELL_VOICE_TRANSPORT_VOLTE_IMS;
+	ev.cause = 0u;
+	ev.sip_code = 200;
+	snprintf(ev.addr, sizeof(ev.addr), "+15550001111");
+
+	struct ob_cell_voice_event decoded;
+	assert(!cellvoice_decode_event((const uint8_t *)&ev, sizeof(ev) - 1u, &decoded));
+	assert(cellvoice_decode_event((const uint8_t *)&ev, sizeof(ev), &decoded));
+	assert(decoded.call_id == 4u);
+	assert(decoded.state == OB_CELL_CALL_ACTIVE);
+	assert(decoded.transport == OB_CELL_VOICE_TRANSPORT_VOLTE_IMS);
+	assert(strcmp(decoded.addr, "+15550001111") == 0);
+
+	/* Unpack OB_CELL_VOICE_EVENT from struct ob_cell_ipc_frame */
+	memset(&w.frame, 0, sizeof(w.frame));
+	w.frame.msg_type = OB_CELL_VOICE_EVENT;
+	w.frame.payload_len = (uint32_t)sizeof(ev);
+	memcpy(w.frame.payload, &ev, sizeof(ev));
+	/* Force unterminated wire addr to verify NUL-termination clamp */
+	memset(w.frame.payload + offsetof(struct ob_cell_voice_event, addr), '5', OB_CELL_ADDR_MAX);
+	memset(&decoded, 0, sizeof(decoded));
+	assert(cellvoice_unpack_event(&w.frame, &decoded));
+	assert(decoded.seq == 12u && decoded.call_id == 4u && decoded.sip_code == 200);
+	assert(decoded.addr[OB_CELL_ADDR_MAX - 1u] == '\0');
+
+	/* Reject wrong msg_type / payload_len / NULL */
+	w.frame.msg_type = OB_CELL_VOICE_IMS_STATUS;
+	assert(!cellvoice_unpack_event(&w.frame, &decoded));
+	w.frame.msg_type = OB_CELL_VOICE_EVENT;
+	w.frame.payload_len = (uint32_t)sizeof(ev) - 1u;
+	assert(!cellvoice_unpack_event(&w.frame, &decoded));
+	w.frame.payload_len = (uint32_t)sizeof(ev) + 1u;
+	assert(!cellvoice_unpack_event(&w.frame, &decoded));
+	assert(!cellvoice_unpack_event(NULL, &decoded));
+	assert(!cellvoice_unpack_event(&w.frame, NULL));
+
+	struct ob_cell_voice_ims_status st;
+	memset(&st, 0, sizeof(st));
+	st.version = OB_CELL_IMS_PROTO_VERSION;
+	st.flags = OB_CELL_IMS_FLAG_PDN_UP | OB_CELL_IMS_FLAG_IPSEC_READY | OB_CELL_IMS_FLAG_VOLTE_CAPABLE;
+	st.reg_sip_code = 200;
+	st.reg_state = OB_CELL_IMS_REGISTERED;
+	st.slot = 1u;
+	st.codec = 1u;
+	snprintf(st.pcscf, sizeof(st.pcscf), "2001:1890:1001:2::1");
+
+	struct ob_cell_voice_ims_status dec_st;
+	assert(!cellvoice_decode_ims_status((const uint8_t *)&st, sizeof(st) - 1u, &dec_st));
+	assert(cellvoice_decode_ims_status((const uint8_t *)&st, sizeof(st), &dec_st));
+	assert(dec_st.reg_state == OB_CELL_IMS_REGISTERED);
+	assert(strcmp(dec_st.pcscf, "2001:1890:1001:2::1") == 0);
+
+	/* Unpack OB_CELL_VOICE_IMS_STATUS from struct ob_cell_ipc_frame */
+	memset(&w.frame, 0, sizeof(w.frame));
+	w.frame.msg_type = OB_CELL_VOICE_IMS_STATUS;
+	w.frame.payload_len = (uint32_t)sizeof(st);
+	memcpy(w.frame.payload, &st, sizeof(st));
+	memset(&dec_st, 0, sizeof(dec_st));
+	assert(cellvoice_unpack_ims_status(&w.frame, &dec_st));
+	assert(dec_st.version == OB_CELL_IMS_PROTO_VERSION);
+	assert(dec_st.reg_sip_code == 200 && dec_st.reg_state == OB_CELL_IMS_REGISTERED);
+	assert(dec_st.slot == 1u && dec_st.codec == 1u);
+	assert(strcmp(dec_st.pcscf, "2001:1890:1001:2::1") == 0);
+
+	/* Unterminated pcscf gets NUL-terminated */
+	memset(w.frame.payload + offsetof(struct ob_cell_voice_ims_status, pcscf), 'f', OB_CELL_ADDR_MAX);
+	assert(cellvoice_unpack_ims_status(&w.frame, &dec_st));
+	assert(dec_st.pcscf[OB_CELL_ADDR_MAX - 1u] == '\0');
+
+	/* Reject wrong msg_type / payload_len / NULL */
+	w.frame.msg_type = OB_CELL_VOICE_EVENT;
+	assert(!cellvoice_unpack_ims_status(&w.frame, &dec_st));
+	w.frame.msg_type = OB_CELL_VOICE_IMS_STATUS;
+	w.frame.payload_len = 0u;
+	assert(!cellvoice_unpack_ims_status(&w.frame, &dec_st));
+	assert(!cellvoice_unpack_ims_status(NULL, &dec_st));
+	assert(!cellvoice_unpack_ims_status(&w.frame, NULL));
+
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_FAILED, 503) == 1L);
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 408) == 3L);
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 480) == 3L);
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 403) == 1L);
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 200) == 2L);
+}
+
+int
+main(void)
+{
+	test_process_and_optin_gating();
+	test_wire_layouts_and_command_builders();
+	test_event_and_ims_decoding_and_callkit_mapping();
+	printf("test_cellvoice: all assertions passed\n");
+	return 0;
+}

@@ -1,0 +1,32 @@
+# Guest CallKit & Telephony Voice Bridge (`userland/cellvoice/`)
+
+Guest-side `arm64e` dylib (`liboneios-cellvoice.dylib`, bundle ID `com.oneios.cellvoice`) for iOS 27 (`24B156`) that registers a `CallKit` `CXProvider` (`CXHandleTypePhoneNumber`) and hooks `TelephonyUtilities` (`TUCallCenter`) / `MobilePhone` `tel:` URL opens to bridge voice calls over `/dev/oneios-cell-voice` (`OB_CH_CELL` voice messages `8..=10`).
+
+## Wire Transport (`/dev/oneios-cell-voice`)
+
+- Uses the shared protocol structs and framing from [`drivers/cell/oneios_cell_proto.h`](../../drivers/cell/oneios_cell_proto.h):
+  - `write()` sends `2056`-byte `struct ob_cell_ipc_frame` frames with `msg_type = OB_CELL_VOICE_CMD` (`8`) and `payload_len = 76` (`struct ob_cell_voice_cmd`).
+  - A background `poll()` reader thread on the `O_RDWR | O_NONBLOCK | O_CLOEXEC` device descriptor drains `2056`-byte `struct ob_cell_ipc_frame` frames via `read()` and dispatches `OB_CELL_VOICE_EVENT` (`9`, `80`-byte `struct ob_cell_voice_event`) and `OB_CELL_VOICE_IMS_STATUS` (`10`, `80`-byte `struct ob_cell_voice_ims_status`) onto the serial bridge queue.
+
+## Verified Framework Symbols & Selectors
+
+Inspected directly against Xcode `iPhoneOS27.2.sdk/System/Library/Frameworks/CallKit.framework` and macOS `/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd`:
+
+- **`CallKit.framework` (`CXProvider`, `CXProviderConfiguration`, `CXCallController`, `CXHandle`, `CXCallUpdate`, `CXTransaction`, `CXStartCallAction`, `CXAnswerCallAction`, `CXEndCallAction`, `CXSetHeldCallAction`, `CXSetMutedCallAction`, `CXPlayDTMFCallAction`):**
+  - `initWithConfiguration:`, `setDelegate:queue:`, `reportNewIncomingCallWithUUID:update:completion:`, `reportOutgoingCallWithUUID:startedConnectingAtDate:`, `reportOutgoingCallWithUUID:connectedAtDate:`, `reportCallWithUUID:endedAtDate:reason:`, `requestTransaction:completion:`, `supportedHandleTypes`, `fulfillWithDateStarted:`, `fulfillWithDateConnected:`, `fulfillWithDateEnded:`
+- **`TelephonyUtilities.framework` / `callservicesd` (`TUCallCenter`, `TUCallProviderManager`, `TUDialRequest`, `TUHandle`, `CSDCallController`):**
+  - `dialWithRequest:completionWithError:`, `dialWithRequest:reply:`, `answerCallWithRequest:`, `disconnectCall:`, `holdCall:`, `unholdCall:`, `setUplinkMuted:`, `telephonyProvider`, `handle`, `uniqueProxyIdentifier`
+
+## Gating, Silent Test Mode, & Privacy
+
+- **Process scope:** activates **only** inside `callservicesd` and `MobilePhone`; immediately inert in every other process.
+- **Opt-in gating:** activates only when `kern.bootargs` contains `oneios-cell-voice=1`, `/chosen/xnuhost/cell-voice == 1`, or `DYLD_INSERT_LIBRARIES` contains `liboneios-cellvoice.dylib` (injected by `0128-hosted-dyld-inject-multi.patch` on `oneios-cell-voice=1`, DT `/chosen/xnuhost/cell-voice == 1`, or `/private/var/oneios/enabled/cellvoice`). Always disabled by `oneios-cell-voice=0` or `oneios-cell=0` (leaving S24 Ultra defaults unchanged).
+- **Silent test flag (`flags & 1`):** when `kern.bootargs` contains `oneios-cell-voice-silent=1`, all outgoing/incoming commands carry `OB_CELL_VOICE_FLAG_SILENT_TEST` so host `voice_bridge` + `ims::rtp` perform real SIP + RTP comfort-noise signaling with zero loudspeaker output.
+- **Privacy invariant:** phone numbers, `tel:` addresses, and handles are scrubbed cleanly and redacted (`<redacted len=...>`) in all `os_log` output.
+
+## Build & Host Test
+
+```sh
+sh userland/cellvoice/build.sh
+cc -std=c11 -Wall -Wextra -Werror userland/cellvoice/tests/test_cellvoice.c -o /tmp/test_cellvoice && /tmp/test_cellvoice
+```

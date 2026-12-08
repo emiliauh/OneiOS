@@ -1,10 +1,14 @@
-# Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection for S25U UI & Stage 4 cellular UI (colon-concatenated).
+# Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection for S25U UI & Stage 4 cellular overlays (colon-concatenated).
 # Leaves 0124-sapd-dyld-inject.patch untouched and patches kern_exec.c after 0124:
 # - Gates liboneios-cellui.dylib (SpringBoard, Preferences) on oneios-cell != 0 && oneios-cell-ui != 0 and
 #   (oneios-cell-ui=1 boot-arg, /chosen/xnuhost cell-ui=1, or /private/var/oneios/enabled/cellui) + dylib vnode present.
 # - Gates liboneios-s25u-ui.dylib (SpringBoard, Preferences, WidgetRenderer_Default, MobileSafari, Camera) on
 #   oneios-s25u-ui != 0 and (oneios-s25u-ui=1 boot-arg, /chosen/xnuhost s25u-ui=1, or /private/var/oneios/enabled/s25u-ui)
 #   + dylib vnode present, also injecting ONEIOS_S25U_UI=1.
+# - Gates liboneios-cellsms.dylib (imagent, MobileSMS) on oneios-cell != 0 && oneios-cell-sms != 0 and
+#   (oneios-cell-sms=1 boot-arg, /chosen/xnuhost cell-sms=1, or /private/var/oneios/enabled/cellsms) + dylib vnode present.
+# - Gates liboneios-cellvoice.dylib (callservicesd, MobilePhone) on oneios-cell != 0 && oneios-cell-voice != 0 and
+#   (oneios-cell-voice=1 boot-arg, /chosen/xnuhost cell-voice=1, or /private/var/oneios/enabled/cellvoice) + dylib vnode present.
 # - Gates are evaluated strictly BEFORE any imgp->ip_strings / oneios_exec_leaf(imgp) dereference.
 # - Colon-concatenates all matching dylibs (plus any caller DYLD_INSERT_LIBRARIES, renaming any prior key to
 #   ONEIOS_PRIOR_DYLD_INS=) into ONE DYLD_INSERT_LIBRARIES=... entry so overlapping targets (SpringBoard, Preferences)
@@ -32,7 +36,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif /* XNU_HOSTED */
  
  #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
-@@ -6990,7 +6995,248 @@
+@@ -6990,7 +6995,319 @@
  	vnode_put(vp);
  	marker_present = 1;
  	return kind;
@@ -40,17 +44,22 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +
 +/*
 + * OneiOS hosted (0128): opt-in multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cellular UI
-+ * (liboneios-cellui.dylib) and S25 Ultra Dynamic Island/UI scaling (liboneios-s25u-ui.dylib), inert unless
++ * (liboneios-cellui.dylib), S25 Ultra Dynamic Island/UI scaling (liboneios-s25u-ui.dylib), Stage 4 SMS
++ * bridge (liboneios-cellsms.dylib), and Stage 4 voice bridge (liboneios-cellvoice.dylib), inert unless
 + * explicitly enabled via boot-arg, /chosen/xnuhost DT flag, or enabled marker AND the dylib vnode is present.
 + */
 +enum {
-+	ONEIOS_INJECT_CELL_UI = 1u << 0,
-+	ONEIOS_INJECT_S25U_UI = 1u << 1,
++	ONEIOS_INJECT_CELL_UI    = 1u << 0,
++	ONEIOS_INJECT_S25U_UI    = 1u << 1,
++	ONEIOS_INJECT_CELL_SMS   = 1u << 2,
++	ONEIOS_INJECT_CELL_VOICE = 1u << 3,
 +};
 +
 +static TUNABLE(int, oneios_cell_arg, "oneios-cell", 1);
 +static TUNABLE(int, oneios_cell_ui_arg, "oneios-cell-ui", -1);
 +static TUNABLE(int, oneios_s25u_ui_arg, "oneios-s25u-ui", -1);
++static TUNABLE(int, oneios_cell_sms_arg, "oneios-cell-sms", -1);
++static TUNABLE(int, oneios_cell_voice_arg, "oneios-cell-voice", -1);
 +
 +static const char * const oneios_cellui_targets[] = {
 +	"SpringBoard", "Preferences",
@@ -58,11 +67,77 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static const char * const oneios_s25u_ui_targets[] = {
 +	"SpringBoard", "Preferences", "WidgetRenderer_Default", "MobileSafari", "Camera",
 +};
++static const char * const oneios_cellsms_targets[] = {
++	"imagent", "MobileSMS",
++};
++static const char * const oneios_cellvoice_targets[] = {
++	"callservicesd", "MobilePhone",
++};
 +
 +#define ONEIOS_CELLUI_DYLIB       "/System/Library/Extensions/liboneios-cellui.dylib"
 +#define ONEIOS_S25U_UI_DYLIB      "/System/Library/Extensions/liboneios-s25u-ui.dylib"
++#define ONEIOS_CELLSMS_DYLIB      "/System/Library/Extensions/liboneios-cellsms.dylib"
++#define ONEIOS_CELLVOICE_DYLIB    "/System/Library/Extensions/liboneios-cellvoice.dylib"
 +#define ONEIOS_CELLUI_MARKER      "/private/var/oneios/enabled/cellui"
 +#define ONEIOS_S25U_UI_MARKER     "/private/var/oneios/enabled/s25u-ui"
++#define ONEIOS_CELLSMS_MARKER     "/private/var/oneios/enabled/cellsms"
++#define ONEIOS_CELLVOICE_MARKER   "/private/var/oneios/enabled/cellvoice"
++
++struct oneios_inject_lane {
++	unsigned bit;
++	const int *boot_arg;
++	bool gated_on_cell;
++	const char *dt_prop;
++	const char *marker_path;
++	const char *dylib_path;
++	const char * const *targets;
++	size_t target_count;
++};
++
++static const struct oneios_inject_lane oneios_inject_lanes[] = {
++	{
++		.bit = ONEIOS_INJECT_CELL_UI,
++		.boot_arg = &oneios_cell_ui_arg,
++		.gated_on_cell = true,
++		.dt_prop = "cell-ui",
++		.marker_path = ONEIOS_CELLUI_MARKER,
++		.dylib_path = ONEIOS_CELLUI_DYLIB,
++		.targets = oneios_cellui_targets,
++		.target_count = sizeof(oneios_cellui_targets) / sizeof(oneios_cellui_targets[0]),
++	},
++	{
++		.bit = ONEIOS_INJECT_S25U_UI,
++		.boot_arg = &oneios_s25u_ui_arg,
++		.gated_on_cell = false,
++		.dt_prop = "s25u-ui",
++		.marker_path = ONEIOS_S25U_UI_MARKER,
++		.dylib_path = ONEIOS_S25U_UI_DYLIB,
++		.targets = oneios_s25u_ui_targets,
++		.target_count = sizeof(oneios_s25u_ui_targets) / sizeof(oneios_s25u_ui_targets[0]),
++	},
++	{
++		.bit = ONEIOS_INJECT_CELL_SMS,
++		.boot_arg = &oneios_cell_sms_arg,
++		.gated_on_cell = true,
++		.dt_prop = "cell-sms",
++		.marker_path = ONEIOS_CELLSMS_MARKER,
++		.dylib_path = ONEIOS_CELLSMS_DYLIB,
++		.targets = oneios_cellsms_targets,
++		.target_count = sizeof(oneios_cellsms_targets) / sizeof(oneios_cellsms_targets[0]),
++	},
++	{
++		.bit = ONEIOS_INJECT_CELL_VOICE,
++		.boot_arg = &oneios_cell_voice_arg,
++		.gated_on_cell = true,
++		.dt_prop = "cell-voice",
++		.marker_path = ONEIOS_CELLVOICE_MARKER,
++		.dylib_path = ONEIOS_CELLVOICE_DYLIB,
++		.targets = oneios_cellvoice_targets,
++		.target_count = sizeof(oneios_cellvoice_targets) / sizeof(oneios_cellvoice_targets[0]),
++	},
++};
++
++_Static_assert(sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]) == 4, "lane cache count");
 +
 +static bool
 +oneios_leaf_in(const char *leaf, const char * const *list, size_t count)
@@ -118,40 +193,41 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static unsigned
 +oneios_extra_inject_mask(struct image_params *imgp)
 +{
-+	static int dt_cell_ui = -1, dt_s25u_ui = -1;
-+	static int cell_marker = 0, cell_dylib = 0;
-+	static int s25u_marker = 0, s25u_dylib = 0;
-+	const bool cell_gate = (oneios_cell_arg != 0 && oneios_cell_ui_arg != 0);
-+	const bool s25u_gate = (oneios_s25u_ui_arg != 0);
-+	if (!cell_gate && !s25u_gate) {
++	static int dt_cache[4] = { -1, -1, -1, -1 };
++	static int marker_cache[4] = { 0, 0, 0, 0 };
++	static int dylib_cache[4] = { 0, 0, 0, 0 };
++	unsigned allowed_mask = 0;
++
++	for (size_t i = 0; i < sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]); ++i) {
++		const struct oneios_inject_lane *lane = &oneios_inject_lanes[i];
++		if (lane->gated_on_cell && oneios_cell_arg == 0) {
++			continue;
++		}
++		if (*lane->boot_arg == 0) {
++			continue;
++		}
++		allowed_mask |= lane->bit;
++	}
++	if (allowed_mask == 0) {
 +		return 0;
 +	}
 +	const char *leaf = oneios_exec_leaf(imgp);
 +	if (leaf == NULL) {
 +		return 0;
 +	}
-+	unsigned want = 0;
-+	if (cell_gate && oneios_leaf_in(leaf, oneios_cellui_targets,
-+	    sizeof(oneios_cellui_targets) / sizeof(oneios_cellui_targets[0]))) {
-+		want |= ONEIOS_INJECT_CELL_UI;
-+	}
-+	if (s25u_gate && oneios_leaf_in(leaf, oneios_s25u_ui_targets,
-+	    sizeof(oneios_s25u_ui_targets) / sizeof(oneios_s25u_ui_targets[0]))) {
-+		want |= ONEIOS_INJECT_S25U_UI;
-+	}
-+	if (want == 0) {
-+		return 0;
-+	}
 +	unsigned active = 0;
-+	if ((want & ONEIOS_INJECT_CELL_UI) &&
-+	    oneios_extra_lane_active(oneios_cell_ui_arg, "cell-ui", ONEIOS_CELLUI_MARKER, ONEIOS_CELLUI_DYLIB,
-+	        &dt_cell_ui, &cell_marker, &cell_dylib)) {
-+		active |= ONEIOS_INJECT_CELL_UI;
-+	}
-+	if ((want & ONEIOS_INJECT_S25U_UI) &&
-+	    oneios_extra_lane_active(oneios_s25u_ui_arg, "s25u-ui", ONEIOS_S25U_UI_MARKER, ONEIOS_S25U_UI_DYLIB,
-+	        &dt_s25u_ui, &s25u_marker, &s25u_dylib)) {
-+		active |= ONEIOS_INJECT_S25U_UI;
++	for (size_t i = 0; i < sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]); ++i) {
++		const struct oneios_inject_lane *lane = &oneios_inject_lanes[i];
++		if ((allowed_mask & lane->bit) == 0) {
++			continue;
++		}
++		if (!oneios_leaf_in(leaf, lane->targets, lane->target_count)) {
++			continue;
++		}
++		if (oneios_extra_lane_active(*lane->boot_arg, lane->dt_prop, lane->marker_path, lane->dylib_path,
++		    &dt_cache[i], &marker_cache[i], &dylib_cache[i])) {
++			active |= lane->bit;
++		}
 +	}
 +	return active;
 +}
@@ -246,13 +322,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	    (error = oneios_dyld_list_append(env, sizeof(env), &used, "/System/Library/Extensions/libhakios-mescal.dylib")) != 0) {
 +		return error;
 +	}
-+	if ((extra_mask & ONEIOS_INJECT_CELL_UI) &&
-+	    (error = oneios_dyld_list_append(env, sizeof(env), &used, ONEIOS_CELLUI_DYLIB)) != 0) {
-+		return error;
-+	}
-+	if ((extra_mask & ONEIOS_INJECT_S25U_UI) &&
-+	    (error = oneios_dyld_list_append(env, sizeof(env), &used, ONEIOS_S25U_UI_DYLIB)) != 0) {
-+		return error;
++	for (size_t i = 0; i < sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]); ++i) {
++		const struct oneios_inject_lane *lane = &oneios_inject_lanes[i];
++		if ((extra_mask & lane->bit) &&
++		    (error = oneios_dyld_list_append(env, sizeof(env), &used, lane->dylib_path)) != 0) {
++			return error;
++		}
 +	}
 +	if ((error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE)) != 0) {
 +		return error;
@@ -281,7 +356,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif /* XNU_HOSTED */
  
  /*
-@@ -7211,17 +7457,10 @@
+@@ -7211,17 +7528,10 @@
  	int sapd_kind = oneios_sapd_inject_target(imgp);
 -	if (sapd_kind) {
 -		const char *env = (sapd_kind == 2) ? ONEIOS_FAIRPLAY_INJECT_ENV : ONEIOS_SAPD_INJECT_ENV;

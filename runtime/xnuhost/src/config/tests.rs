@@ -3413,6 +3413,9 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     assert!(!def.container_fix);
     assert!(!def.host_storage_statfs);
     assert_eq!(def.cpufreq_classes, 0);
+    assert!(!def.aks_passcode);
+    assert!(!def.cell_sms);
+    assert!(!def.cell_voice);
 
     // Every new + promoted device-table key is registered with GIVEN_KEYS, device_key(), and given_above().
     for key in [
@@ -3435,10 +3438,13 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
         "s25u-ui",
         "cell-ui",
         "container-fix",
+        "aks-passcode",
         "display-zero-copy",
         "task-trim-idle",
         "wifi-cell-if-no-wifi",
         "cell-iradio",
+        "cell-sms",
+        "cell-voice",
     ] {
         assert!(device_key(key), "{key} must be accepted by device_key()");
         let mut cli = Config::new();
@@ -3451,10 +3457,13 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
             | "s25u-ui"
             | "cell-ui"
             | "container-fix"
+            | "aks-passcode"
             | "host-storage-statfs"
             | "display-zero-copy"
             | "wifi-cell-if-no-wifi"
-            | "cell-iradio" => "1",
+            | "cell-iradio"
+            | "cell-sms"
+            | "cell-voice" => "1",
             "cpufreq-classes" => "968",
             "task-trim-idle" => "15",
             "data-store-size" => "manifest",
@@ -3497,7 +3506,10 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     c.set("container-fix", "1").unwrap();
     c.set("host-storage-statfs", "1").unwrap();
     c.set("cpufreq-classes", "968").unwrap();
-    assert!(c.container_fix && c.host_storage_statfs);
+    c.set("aks-passcode", "1").unwrap();
+    c.set("cell-sms", "1").unwrap();
+    c.set("cell-voice", "1").unwrap();
+    assert!(c.container_fix && c.host_storage_statfs && c.aks_passcode && c.cell_sms && c.cell_voice);
     assert_eq!(c.cpufreq_classes, 0x3c8);
 
     for (k, v) in [
@@ -3527,6 +3539,9 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
         ("host-storage-statfs", "2"),
         ("cpufreq-classes", "-1"),
         ("cpufreq-classes", "1024"),
+        ("aks-passcode", "2"),
+        ("cell-sms", "2"),
+        ("cell-voice", "2"),
     ] {
         assert!(Config::default().set(k, v).is_err(), "{k}={v:?} must be refused");
     }

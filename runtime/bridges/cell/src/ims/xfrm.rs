@@ -1,0 +1,727 @@
+// SPDX-License-Identifier: MIT
+//! Linux `NETLINK_XFRM` IPsec ESP transport SA & policy programmer for 3GPP TS 33.203 Gm interface.
+//!
+//! Installs and cleans up the 4 unidirectional ESP transport-mode Security Associations + Security Policies
+//! `(client_c/s <-> server_c/s)` with automatic RAII removal (`XFRM_MSG_DELSA` / `XFRM_MSG_DELPOLICY`) on `Drop`
+//! so One UI's `com.sec.imsservice` never sees stale SAs after session return.
+//!
+//! Pure-Rust Netlink UAPI serialization (`include/uapi/linux/xfrm.h` exact layouts) verified by unit tests.
+//! Privacy invariant: raw IPsec auth/encryption keys are redacted in `Debug` and volatile-zeroized on `Drop`.
+
+use crate::ims::aka::{IpsecEncAlg, IpsecIntegrityAlg};
+use crate::iradio_voice::zeroize_bytes;
+use std::fmt;
+use std::net::IpAddr;
+
+// ---- Linux UAPI Netlink & XFRM constants (`include/uapi/linux/xfrm.h` & `netlink.h`) -------------------------------
+
+pub const NETLINK_XFRM: i32 = 6;
+
+pub const NLM_F_REQUEST: u16 = 0x0001;
+pub const NLM_F_ACK: u16 = 0x0004;
+pub const NLM_F_CREATE: u16 = 0x0400;
+pub const NLM_F_EXCL: u16 = 0x0200;
+
+pub const NLMSG_ERROR: u16 = 0x0002;
+
+pub const XFRM_MSG_NEWSA: u16 = 0x0010;
+pub const XFRM_MSG_DELSA: u16 = 0x0011;
+pub const XFRM_MSG_NEWPOLICY: u16 = 0x0013;
+pub const XFRM_MSG_DELPOLICY: u16 = 0x0014;
+
+pub const XFRMA_ALG_AUTH: u16 = 1;
+pub const XFRMA_ALG_CRYPT: u16 = 2;
+pub const XFRMA_TMPL: u16 = 5;
+pub const XFRMA_ALG_AUTH_TRUNC: u16 = 20;
+
+pub const XFRM_MODE_TRANSPORT: u8 = 0;
+pub const XFRM_POLICY_IN: u8 = 0;
+pub const XFRM_POLICY_OUT: u8 = 1;
+pub const XFRM_POLICY_ALLOW: u8 = 0;
+pub const XFRM_SHARE_ANY: u8 = 0;
+
+pub const IPPROTO_ESP: u8 = 50;
+pub const XFRM_INF: u64 = u64::MAX;
+
+pub const NLMSG_HDR_LEN: usize = 16;
+pub const XFRM_USERSA_INFO_SIZE: usize = 224;
+pub const XFRM_USERSA_ID_SIZE: usize = 24;
+pub const XFRM_USERPOLICY_INFO_SIZE: usize = 168;
+pub const XFRM_USERPOLICY_ID_SIZE: usize = 64;
+pub const XFRM_USER_TMPL_SIZE: usize = 64;
+
+fn nla_align(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn encode_xfrm_addr(ip: IpAddr) -> ([u8; 16], u16, u8) {
+    let mut bytes = [0u8; 16];
+    match ip {
+        IpAddr::V4(v4) => {
+            bytes[0..4].copy_from_slice(&v4.octets());
+            (bytes, libc::AF_INET as u16, 32)
+        }
+        IpAddr::V6(v6) => {
+            bytes.copy_from_slice(&v6.octets());
+            (bytes, libc::AF_INET6 as u16, 128)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XfrmSelectorSpec {
+    pub saddr: IpAddr,
+    pub daddr: IpAddr,
+    pub sport: u16,
+    pub dport: u16,
+    pub proto: u8,
+}
+
+impl XfrmSelectorSpec {
+    /// Serializes `struct xfrm_selector` (56 bytes, host endianness for Linux kernel fields, network order for IPs/ports).
+    pub fn to_bytes(self) -> [u8; 56] {
+        let mut out = [0u8; 56];
+        let (daddr_b, fam_d, plen_d) = encode_xfrm_addr(self.daddr);
+        let (saddr_b, fam_s, plen_s) = encode_xfrm_addr(self.saddr);
+        let family = if fam_d == fam_s { fam_d } else { libc::AF_UNSPEC as u16 };
+        out[0..16].copy_from_slice(&daddr_b);
+        out[16..32].copy_from_slice(&saddr_b);
+        out[32..34].copy_from_slice(&self.dport.to_be_bytes());
+        out[34..36].copy_from_slice(&0xffffu16.to_be_bytes());
+        out[36..38].copy_from_slice(&self.sport.to_be_bytes());
+        out[38..40].copy_from_slice(&0xffffu16.to_be_bytes());
+        out[40..42].copy_from_slice(&family.to_ne_bytes());
+        out[42] = plen_d;
+        out[43] = plen_s;
+        out[44] = self.proto;
+        // [45..48] pad = 0, [48..52] ifindex = 0, [52..56] user = 0
+        out
+    }
+}
+
+fn write_infinite_lifetime(out: &mut [u8]) {
+    debug_assert_eq!(out.len(), 64);
+    for chunk in out.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&XFRM_INF.to_ne_bytes());
+    }
+}
+
+/// Complete specification of one IPsec ESP transport SA. Redacts keys in `Debug` & zeroizes on `Drop`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IpsecSaSpec {
+    pub saddr: IpAddr,
+    pub daddr: IpAddr,
+    pub sport: u16,
+    pub dport: u16,
+    pub spi: u32,
+    pub reqid: u32,
+    pub auth_alg: IpsecIntegrityAlg,
+    pub auth_key: Vec<u8>,
+    pub enc_alg: IpsecEncAlg,
+    pub enc_key: Vec<u8>,
+    pub replay_window: u8,
+}
+
+impl fmt::Debug for IpsecSaSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpsecSaSpec")
+            .field("saddr", &self.saddr)
+            .field("daddr", &self.daddr)
+            .field("sport", &self.sport)
+            .field("dport", &self.dport)
+            .field("spi", &format_args!("0x{:08x}", self.spi))
+            .field("reqid", &self.reqid)
+            .field("auth_alg", &self.auth_alg)
+            .field("auth_key_len", &self.auth_key.len())
+            .field("enc_alg", &self.enc_alg)
+            .field("enc_key_len", &self.enc_key.len())
+            .finish()
+    }
+}
+
+impl Drop for IpsecSaSpec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.auth_key);
+        zeroize_bytes(&mut self.enc_key);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpsecPolicySpec {
+    pub saddr: IpAddr,
+    pub daddr: IpAddr,
+    pub sport: u16,
+    pub dport: u16,
+    pub dir: u8, // XFRM_POLICY_IN or XFRM_POLICY_OUT
+    pub spi: u32,
+    pub reqid: u32,
+    pub priority: u32,
+}
+
+/// The 4 bidirectional ESP transport-mode SAs + 4 policies negotiated via SIP `Security-Client`/`Security-Server`.
+#[derive(Clone, Debug)]
+pub struct ImsIpsecBundle {
+    pub sas: [IpsecSaSpec; 4],
+    pub policies: [IpsecPolicySpec; 4],
+}
+
+impl ImsIpsecBundle {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_negotiation(
+        ue_ip: IpAddr,
+        pcscf_ip: IpAddr,
+        ue_port_c: u16,
+        ue_port_s: u16,
+        ue_spi_c: u32,
+        ue_spi_s: u32,
+        pcscf_port_c: u16,
+        pcscf_port_s: u16,
+        pcscf_spi_c: u32,
+        pcscf_spi_s: u32,
+        auth_alg: IpsecIntegrityAlg,
+        ik: &[u8],
+        enc_alg: IpsecEncAlg,
+        ck: &[u8],
+        reqid_base: u32,
+    ) -> Self {
+        let auth_key = auth_alg.derive_esp_key(ik);
+        let enc_key = enc_alg.derive_esp_key(ck);
+
+        let make_sa = |saddr, daddr, sport, dport, spi, reqid| IpsecSaSpec {
+            saddr,
+            daddr,
+            sport,
+            dport,
+            spi,
+            reqid,
+            auth_alg,
+            auth_key: auth_key.clone(),
+            enc_alg,
+            enc_key: enc_key.clone(),
+            replay_window: 32,
+        };
+        let make_pol = |saddr, daddr, sport, dport, dir, spi, reqid| IpsecPolicySpec {
+            saddr,
+            daddr,
+            sport,
+            dport,
+            dir,
+            spi,
+            reqid,
+            priority: 1000,
+        };
+
+        // TS 33.203 Section 7.1 4 unidirectional SAs:
+        // 1. OUT: UE port_c -> P-CSCF port_s (SPI = pcscf_spi_s)
+        // 2. IN:  P-CSCF port_s -> UE port_c (SPI = ue_spi_c)
+        // 3. IN:  P-CSCF port_c -> UE port_s (SPI = ue_spi_s)
+        // 4. OUT: UE port_s -> P-CSCF port_c (SPI = pcscf_spi_c)
+        let sas = [
+            make_sa(ue_ip, pcscf_ip, ue_port_c, pcscf_port_s, pcscf_spi_s, reqid_base),
+            make_sa(pcscf_ip, ue_ip, pcscf_port_s, ue_port_c, ue_spi_c, reqid_base + 1),
+            make_sa(pcscf_ip, ue_ip, pcscf_port_c, ue_port_s, ue_spi_s, reqid_base + 2),
+            make_sa(ue_ip, pcscf_ip, ue_port_s, pcscf_port_c, pcscf_spi_c, reqid_base + 3),
+        ];
+        let policies = [
+            make_pol(ue_ip, pcscf_ip, ue_port_c, pcscf_port_s, XFRM_POLICY_OUT, pcscf_spi_s, reqid_base),
+            make_pol(pcscf_ip, ue_ip, pcscf_port_s, ue_port_c, XFRM_POLICY_IN, ue_spi_c, reqid_base + 1),
+            make_pol(pcscf_ip, ue_ip, pcscf_port_c, ue_port_s, XFRM_POLICY_IN, ue_spi_s, reqid_base + 2),
+            make_pol(ue_ip, pcscf_ip, ue_port_s, pcscf_port_c, XFRM_POLICY_OUT, pcscf_spi_c, reqid_base + 3),
+        ];
+        Self { sas, policies }
+    }
+}
+
+// ---- Exact Netlink XFRM Message Builders -------------------------------------------------------------------------
+
+fn append_nlmsghdr(msg_type: u16, flags: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let total_len = NLMSG_HDR_LEN + payload.len();
+    let mut out = Vec::with_capacity(nla_align(total_len));
+    out.extend_from_slice(&(total_len as u32).to_ne_bytes());
+    out.extend_from_slice(&msg_type.to_ne_bytes());
+    out.extend_from_slice(&flags.to_ne_bytes());
+    out.extend_from_slice(&seq.to_ne_bytes());
+    out.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid = 0 (kernel)
+    out.extend_from_slice(payload);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn append_nlattr(dst: &mut Vec<u8>, attr_type: u16, body: &[u8]) {
+    let len = 4 + body.len();
+    dst.extend_from_slice(&(len as u16).to_ne_bytes());
+    dst.extend_from_slice(&attr_type.to_ne_bytes());
+    dst.extend_from_slice(body);
+    while dst.len() % 4 != 0 {
+        dst.push(0);
+    }
+}
+
+fn encode_algo_crypt(name: &str, key: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 68 + key.len()];
+    let nb = name.as_bytes();
+    let copy_n = nb.len().min(63);
+    out[..copy_n].copy_from_slice(&nb[..copy_n]);
+    let key_bits = (key.len() as u32) * 8;
+    out[64..68].copy_from_slice(&key_bits.to_ne_bytes());
+    out[68..].copy_from_slice(key);
+    out
+}
+
+fn encode_algo_auth_trunc(name: &str, trunc_bits: u32, key: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 72 + key.len()];
+    let nb = name.as_bytes();
+    let copy_n = nb.len().min(63);
+    out[..copy_n].copy_from_slice(&nb[..copy_n]);
+    let key_bits = (key.len() as u32) * 8;
+    out[64..68].copy_from_slice(&key_bits.to_ne_bytes());
+    out[68..72].copy_from_slice(&trunc_bits.to_ne_bytes());
+    out[72..].copy_from_slice(key);
+    out
+}
+
+/// Serializes `XFRM_MSG_NEWSA` (`nlmsghdr` + `xfrm_usersa_info` (224B) + `XFRMA_ALG_AUTH_TRUNC` + `XFRMA_ALG_CRYPT`).
+pub fn build_newsa_msg(seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
+    let mut body = vec![0u8; XFRM_USERSA_INFO_SIZE];
+    let sel =
+        XfrmSelectorSpec { saddr: sa.saddr, daddr: sa.daddr, sport: sa.sport, dport: sa.dport, proto: 0 }.to_bytes();
+    body[0..56].copy_from_slice(&sel);
+
+    // xfrm_id (24 bytes at 56..80): daddr (16), spi (be32), proto (u8)
+    let (daddr_b, family, _) = encode_xfrm_addr(sa.daddr);
+    let (saddr_b, _, _) = encode_xfrm_addr(sa.saddr);
+    body[56..72].copy_from_slice(&daddr_b);
+    body[72..76].copy_from_slice(&sa.spi.to_be_bytes());
+    body[76] = IPPROTO_ESP;
+
+    // saddr (16 bytes at 80..96)
+    body[80..96].copy_from_slice(&saddr_b);
+    // lft (64 bytes at 96..160)
+    write_infinite_lifetime(&mut body[96..160]);
+    // curlft (32 bytes at 160..192) = 0, stats (12 bytes at 192..204) = 0
+    body[204..208].copy_from_slice(&seq.to_ne_bytes());
+    body[208..212].copy_from_slice(&sa.reqid.to_ne_bytes());
+    body[212..214].copy_from_slice(&family.to_ne_bytes());
+    body[214] = XFRM_MODE_TRANSPORT;
+    body[215] = sa.replay_window;
+    body[216] = 0; // flags
+
+    let mut auth_buf = encode_algo_auth_trunc(sa.auth_alg.xfrm_name(), sa.auth_alg.trunc_bits(), &sa.auth_key);
+    append_nlattr(&mut body, XFRMA_ALG_AUTH_TRUNC, &auth_buf);
+    zeroize_bytes(&mut auth_buf);
+
+    let mut crypt_buf = encode_algo_crypt(sa.enc_alg.xfrm_name(), &sa.enc_key);
+    append_nlattr(&mut body, XFRMA_ALG_CRYPT, &crypt_buf);
+    zeroize_bytes(&mut crypt_buf);
+
+    let msg = append_nlmsghdr(XFRM_MSG_NEWSA, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq, &body);
+    zeroize_bytes(&mut body);
+    msg
+}
+
+/// Serializes `XFRM_MSG_DELSA` (`nlmsghdr` + `xfrm_usersa_id` (24B)).
+pub fn build_delsa_msg(seq: u32, saddr_ignored: IpAddr, daddr: IpAddr, spi: u32) -> Vec<u8> {
+    let _ = saddr_ignored;
+    let mut body = [0u8; XFRM_USERSA_ID_SIZE];
+    let (daddr_b, family, _) = encode_xfrm_addr(daddr);
+    body[0..16].copy_from_slice(&daddr_b);
+    body[16..20].copy_from_slice(&spi.to_be_bytes());
+    body[20..22].copy_from_slice(&family.to_ne_bytes());
+    body[22] = IPPROTO_ESP;
+    append_nlmsghdr(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK, seq, &body)
+}
+
+/// Serializes `XFRM_MSG_NEWPOLICY` (`nlmsghdr` + `xfrm_userpolicy_info` (168B) + `XFRMA_TMPL` (64B)).
+pub fn build_newpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
+    let mut body = vec![0u8; XFRM_USERPOLICY_INFO_SIZE];
+    let sel = XfrmSelectorSpec { saddr: pol.saddr, daddr: pol.daddr, sport: pol.sport, dport: pol.dport, proto: 0 }
+        .to_bytes();
+    body[0..56].copy_from_slice(&sel);
+    write_infinite_lifetime(&mut body[56..120]);
+    body[152..156].copy_from_slice(&pol.priority.to_ne_bytes());
+    body[156..160].copy_from_slice(&0u32.to_ne_bytes()); // index = 0 (kernel assigns)
+    body[160] = pol.dir;
+    body[161] = XFRM_POLICY_ALLOW;
+    body[162] = 0; // flags
+    body[163] = XFRM_SHARE_ANY;
+
+    // xfrm_user_tmpl (64 bytes):
+    //   id (24: daddr 16, spi 4, proto 1, pad 3)
+    //   family (2) + pad (2)
+    //   saddr (16)
+    //   reqid (4)
+    //   mode (1), share (1), optional (1), pad (1)
+    //   aalgos (4), ealgos (4), calgos (4)
+    let mut tmpl = [0u8; XFRM_USER_TMPL_SIZE];
+    let (daddr_b, family, _) = encode_xfrm_addr(pol.daddr);
+    let (saddr_b, _, _) = encode_xfrm_addr(pol.saddr);
+    tmpl[0..16].copy_from_slice(&daddr_b);
+    tmpl[16..20].copy_from_slice(&pol.spi.to_be_bytes());
+    tmpl[20] = IPPROTO_ESP;
+    tmpl[24..26].copy_from_slice(&family.to_ne_bytes());
+    tmpl[28..44].copy_from_slice(&saddr_b);
+    tmpl[44..48].copy_from_slice(&pol.reqid.to_ne_bytes());
+    tmpl[48] = XFRM_MODE_TRANSPORT;
+    tmpl[49] = XFRM_SHARE_ANY;
+    tmpl[50] = 0; // mandatory
+    tmpl[52..56].copy_from_slice(&u32::MAX.to_ne_bytes());
+    tmpl[56..60].copy_from_slice(&u32::MAX.to_ne_bytes());
+    tmpl[60..64].copy_from_slice(&u32::MAX.to_ne_bytes());
+    append_nlattr(&mut body, XFRMA_TMPL, &tmpl);
+
+    append_nlmsghdr(XFRM_MSG_NEWPOLICY, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq, &body)
+}
+
+/// Serializes `XFRM_MSG_DELPOLICY` (`nlmsghdr` + `xfrm_userpolicy_id` (64B)).
+pub fn build_delpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
+    let mut body = [0u8; XFRM_USERPOLICY_ID_SIZE];
+    let sel = XfrmSelectorSpec { saddr: pol.saddr, daddr: pol.daddr, sport: pol.sport, dport: pol.dport, proto: 0 }
+        .to_bytes();
+    body[0..56].copy_from_slice(&sel);
+    body[56..60].copy_from_slice(&0u32.to_ne_bytes()); // index = 0 (match by selector+dir)
+    body[60] = pol.dir;
+    append_nlmsghdr(XFRM_MSG_DELPOLICY, NLM_F_REQUEST | NLM_F_ACK, seq, &body)
+}
+
+// ---- Backend Trait, Live Linux Netlink Socket Client, & RAII Cleanup Guard -----------------------------------------
+
+pub trait XfrmBackend: Send + Sync {
+    fn add_sa(&self, sa: &IpsecSaSpec) -> Result<(), i32>;
+    fn del_sa(&self, daddr: IpAddr, spi: u32) -> Result<(), i32>;
+    fn add_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32>;
+    fn del_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32>;
+}
+
+/// Live Linux `NETLINK_XFRM` client.
+pub struct NetlinkXfrmClient {
+    seq: std::sync::atomic::AtomicU32,
+}
+
+impl Default for NetlinkXfrmClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetlinkXfrmClient {
+    pub fn new() -> Self {
+        Self { seq: std::sync::atomic::AtomicU32::new(1) }
+    }
+
+    fn next_seq(&self) -> u32 {
+        self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn send_and_ack(&self, mut msg: Vec<u8>) -> Result<(), i32> {
+        let last_errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+        // SAFETY: opens a dedicated AF_NETLINK/NETLINK_XFRM socket, binds to local kernel pid,
+        // sends a valid Netlink request, reads NLMSG_ERROR ack, and closes the fd unconditionally.
+        unsafe {
+            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_XFRM);
+            if fd < 0 {
+                let err = last_errno();
+                zeroize_bytes(&mut msg);
+                return Err(-err);
+            }
+            let mut local: libc::sockaddr_nl = std::mem::zeroed();
+            local.nl_family = libc::AF_NETLINK as _;
+            if libc::bind(
+                fd,
+                (&local as *const libc::sockaddr_nl).cast(),
+                std::mem::size_of::<libc::sockaddr_nl>() as _,
+            ) < 0
+            {
+                let err = last_errno();
+                libc::close(fd);
+                zeroize_bytes(&mut msg);
+                return Err(-err);
+            }
+            let mut peer: libc::sockaddr_nl = std::mem::zeroed();
+            peer.nl_family = libc::AF_NETLINK as _;
+            let sent = libc::sendto(
+                fd,
+                msg.as_ptr().cast(),
+                msg.len(),
+                0,
+                (&peer as *const libc::sockaddr_nl).cast(),
+                std::mem::size_of::<libc::sockaddr_nl>() as _,
+            );
+            zeroize_bytes(&mut msg);
+            if sent < 0 {
+                let err = last_errno();
+                libc::close(fd);
+                return Err(-err);
+            }
+            let mut ack_buf = [0u8; 512];
+            let recvd = libc::recv(fd, ack_buf.as_mut_ptr().cast(), ack_buf.len(), 0);
+            let recv_err = if recvd < 0 { last_errno() } else { 0 };
+            libc::close(fd);
+            if recvd < 0 {
+                return Err(-recv_err);
+            }
+            let n = recvd as usize;
+            if n < NLMSG_HDR_LEN + 4 {
+                return Err(-libc::EPROTO);
+            }
+            let msg_type = u16::from_ne_bytes(ack_buf[4..6].try_into().expect("2 bytes"));
+            if msg_type != NLMSG_ERROR {
+                return Err(-libc::EPROTO);
+            }
+            let err_code = i32::from_ne_bytes(ack_buf[NLMSG_HDR_LEN..NLMSG_HDR_LEN + 4].try_into().expect("4 bytes"));
+            if err_code == 0 {
+                Ok(())
+            } else {
+                Err(err_code)
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn send_and_ack(&self, mut msg: Vec<u8>) -> Result<(), i32> {
+        zeroize_bytes(&mut msg);
+        Err(-libc::ENOSYS)
+    }
+}
+
+impl XfrmBackend for NetlinkXfrmClient {
+    fn add_sa(&self, sa: &IpsecSaSpec) -> Result<(), i32> {
+        let msg = build_newsa_msg(self.next_seq(), sa);
+        self.send_and_ack(msg)
+    }
+
+    fn del_sa(&self, daddr: IpAddr, spi: u32) -> Result<(), i32> {
+        let msg = build_delsa_msg(self.next_seq(), daddr, daddr, spi);
+        self.send_and_ack(msg)
+    }
+
+    fn add_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
+        let msg = build_newpolicy_msg(self.next_seq(), pol);
+        self.send_and_ack(msg)
+    }
+
+    fn del_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
+        let msg = build_delpolicy_msg(self.next_seq(), pol);
+        self.send_and_ack(msg)
+    }
+}
+
+/// RAII IPsec guard that installs all 4 SAs + 4 policies and deletes them cleanly on `Drop`.
+pub struct ImsIpsecGuard {
+    backend: Box<dyn XfrmBackend>,
+    installed_sas: Vec<(IpAddr, u32)>,
+    installed_policies: Vec<IpsecPolicySpec>,
+    torn_down: bool,
+}
+
+impl fmt::Debug for ImsIpsecGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImsIpsecGuard")
+            .field("sa_count", &self.installed_sas.len())
+            .field("policy_count", &self.installed_policies.len())
+            .field("torn_down", &self.torn_down)
+            .finish()
+    }
+}
+
+impl ImsIpsecGuard {
+    pub fn install(backend: Box<dyn XfrmBackend>, bundle: &ImsIpsecBundle) -> Result<Self, i32> {
+        let mut guard = Self {
+            backend,
+            installed_sas: Vec::with_capacity(4),
+            installed_policies: Vec::with_capacity(4),
+            torn_down: false,
+        };
+        for sa in &bundle.sas {
+            if let Err(rc) = guard.backend.add_sa(sa) {
+                guard.teardown();
+                return Err(rc);
+            }
+            guard.installed_sas.push((sa.daddr, sa.spi));
+        }
+        for pol in &bundle.policies {
+            if let Err(rc) = guard.backend.add_policy(pol) {
+                guard.teardown();
+                return Err(rc);
+            }
+            guard.installed_policies.push(*pol);
+        }
+        Ok(guard)
+    }
+
+    pub fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        for pol in self.installed_policies.drain(..).rev() {
+            let _ = self.backend.del_policy(&pol);
+        }
+        for (daddr, spi) in self.installed_sas.drain(..).rev() {
+            let _ = self.backend.del_sa(daddr, spi);
+        }
+    }
+}
+
+impl Drop for ImsIpsecGuard {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn netlink_xfrm_message_byte_layouts() {
+        let ue: IpAddr = "2600:387:1:2::5".parse().unwrap();
+        let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
+        let bundle = ImsIpsecBundle::from_negotiation(
+            ue,
+            pcscf,
+            6100,
+            6101,
+            0x1122_3344,
+            0x5566_7788,
+            31100,
+            31101,
+            0x99aa_bbcc,
+            0xddee_ff00,
+            IpsecIntegrityAlg::HmacSha196,
+            &[0x12; 16],
+            IpsecEncAlg::Null,
+            &[],
+            100,
+        );
+
+        let newsa = build_newsa_msg(7, &bundle.sas[0]);
+        // nlmsghdr (16) + xfrm_usersa_info (224) + nla_auth (4 + 72 + 20 = 96) + nla_crypt (4 + 68 + 0 = 72) = 408
+        assert_eq!(newsa.len(), 408);
+        assert_eq!(u32::from_ne_bytes(newsa[0..4].try_into().unwrap()), 408);
+        assert_eq!(u16::from_ne_bytes(newsa[4..6].try_into().unwrap()), XFRM_MSG_NEWSA);
+        // SPI in xfrm_id at payload offset 72 (msg offset 16 + 72 = 88) in big-endian
+        assert_eq!(u32::from_be_bytes(newsa[88..92].try_into().unwrap()), 0xddee_ff00);
+        assert_eq!(newsa[92], IPPROTO_ESP);
+        // mode at payload offset 214 (msg offset 230) = XFRM_MODE_TRANSPORT (0)
+        assert_eq!(newsa[230], XFRM_MODE_TRANSPORT);
+        // XFRMA_ALG_AUTH_TRUNC header at msg offset 16 + 224 = 240
+        assert_eq!(u16::from_ne_bytes(newsa[240..242].try_into().unwrap()), 96);
+        assert_eq!(u16::from_ne_bytes(newsa[242..244].try_into().unwrap()), XFRMA_ALG_AUTH_TRUNC);
+        assert_eq!(&newsa[244..254], b"hmac(sha1)");
+
+        let delsa = build_delsa_msg(8, ue, pcscf, 0xddee_ff00);
+        assert_eq!(delsa.len(), 16 + 24);
+        assert_eq!(u16::from_ne_bytes(delsa[4..6].try_into().unwrap()), XFRM_MSG_DELSA);
+
+        let newpol = build_newpolicy_msg(9, &bundle.policies[0]);
+        // nlmsghdr (16) + xfrm_userpolicy_info (168) + nla_tmpl (4 + 64 = 68) = 252
+        assert_eq!(newpol.len(), 252);
+        assert_eq!(u16::from_ne_bytes(newpol[4..6].try_into().unwrap()), XFRM_MSG_NEWPOLICY);
+
+        let delpol = build_delpolicy_msg(10, &bundle.policies[0]);
+        assert_eq!(delpol.len(), 16 + 64);
+        assert_eq!(u16::from_ne_bytes(delpol[4..6].try_into().unwrap()), XFRM_MSG_DELPOLICY);
+
+        // Redacted Debug check on SA
+        let dbg = format!("{:?}", bundle.sas[0]);
+        assert!(!dbg.contains("121212"), "{dbg}");
+    }
+
+    #[derive(Default)]
+    struct MockXfrm {
+        ops: Mutex<Vec<String>>,
+        fail_on_op: Option<usize>,
+    }
+
+    impl XfrmBackend for MockXfrm {
+        fn add_sa(&self, sa: &IpsecSaSpec) -> Result<(), i32> {
+            let mut g = self.ops.lock().unwrap();
+            let idx = g.len();
+            if self.fail_on_op == Some(idx) {
+                return Err(-libc::EPERM);
+            }
+            g.push(format!("add_sa:{:08x}", sa.spi));
+            Ok(())
+        }
+        fn del_sa(&self, _daddr: IpAddr, spi: u32) -> Result<(), i32> {
+            self.ops.lock().unwrap().push(format!("del_sa:{spi:08x}"));
+            Ok(())
+        }
+        fn add_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
+            let mut g = self.ops.lock().unwrap();
+            let idx = g.len();
+            if self.fail_on_op == Some(idx) {
+                return Err(-libc::EPERM);
+            }
+            g.push(format!("add_pol:{}", pol.dir));
+            Ok(())
+        }
+        fn del_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
+            self.ops.lock().unwrap().push(format!("del_pol:{}", pol.dir));
+            Ok(())
+        }
+    }
+
+    struct SharedMock(Arc<MockXfrm>);
+    impl XfrmBackend for SharedMock {
+        fn add_sa(&self, sa: &IpsecSaSpec) -> Result<(), i32> {
+            self.0.add_sa(sa)
+        }
+        fn del_sa(&self, daddr: IpAddr, spi: u32) -> Result<(), i32> {
+            self.0.del_sa(daddr, spi)
+        }
+        fn add_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
+            self.0.add_policy(pol)
+        }
+        fn del_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
+            self.0.del_policy(pol)
+        }
+    }
+
+    #[test]
+    fn raii_guard_cleans_up_on_drop_and_rollback() {
+        let ue: IpAddr = "2600:387:1:2::5".parse().unwrap();
+        let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
+        let bundle = ImsIpsecBundle::from_negotiation(
+            ue,
+            pcscf,
+            6100,
+            6101,
+            1,
+            2,
+            31100,
+            31101,
+            3,
+            4,
+            IpsecIntegrityAlg::HmacSha196,
+            &[0x11; 16],
+            IpsecEncAlg::Null,
+            &[],
+            1,
+        );
+
+        let mock = Arc::new(MockXfrm::default());
+        {
+            let _guard = ImsIpsecGuard::install(Box::new(SharedMock(Arc::clone(&mock))), &bundle).unwrap();
+            assert_eq!(mock.ops.lock().unwrap().len(), 8);
+        }
+        let ops = mock.ops.lock().unwrap().clone();
+        assert_eq!(ops.len(), 16);
+        assert!(ops[8..12].iter().all(|s| s.starts_with("del_pol:")));
+        assert!(ops[12..16].iter().all(|s| s.starts_with("del_sa:")));
+
+        // Partial install failure rolls back all previously installed SAs cleanly.
+        let mock_fail = Arc::new(MockXfrm { ops: Mutex::new(Vec::new()), fail_on_op: Some(2) });
+        assert_eq!(
+            ImsIpsecGuard::install(Box::new(SharedMock(Arc::clone(&mock_fail))), &bundle).unwrap_err(),
+            -libc::EPERM
+        );
+        let rollback = mock_fail.ops.lock().unwrap().clone();
+        assert_eq!(rollback.len(), 4); // 2 adds + 2 dels
+        assert!(rollback[2].starts_with("del_sa:") && rollback[3].starts_with("del_sa:"));
+    }
+}

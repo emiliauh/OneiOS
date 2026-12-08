@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: MIT
+//! IMS PDN activation, P-CSCF address extraction, `/dev/socket/imsd` inspection, and ISIM identity probing.
+//!
+//! Privacy invariant: `IsimIdentity` redacts IMPI/IMPU in `Debug` and zeroizes on `Drop`; no subscriber phone
+//! numbers, IMSI, IMEI, or ICCID are logged.
+
+use crate::apn;
+use crate::client::{RadioClient, RadioClientError};
+use crate::iradio::{
+    AccessNetwork, DataProfileInfo, DataRequestReason, PdpProtocolType, RadioTech, SetupDataCallResult,
+    INFRASTRUCTURE_CELLULAR,
+};
+use crate::iradio_voice::{IsimIdentity, SimAkaBackend};
+use onecell_parse::props::parse_getprop;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::time::Duration;
+
+pub const IMS_APN_TYPE_BIT: i32 = 64; // Telephony.Carriers.ApnTypes.IMS
+pub const IMSD_SOCKET_PATH: &str = "/dev/socket/imsd";
+pub const PROC_IF_INET6_PATH: &str = "/proc/net/if_inet6";
+
+pub const IMS_STATUS_FLAG_PDN_UP: u32 = 1 << 0;
+pub const IMS_STATUS_FLAG_IPSEC_READY: u32 = 1 << 1;
+pub const IMS_STATUS_FLAG_VOLTE_CAPABLE: u32 = 1 << 2;
+pub const IMS_STATUS_FLAG_SMS_OVER_IMS_CAPABLE: u32 = 1 << 3;
+
+/// Result of probing IMS PDN connectivity, P-CSCF endpoints, and ISIM/USIM identity.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ImsProbeResult {
+    pub ims_pdn_up: bool,
+    pub cid: Option<i32>,
+    pub owned_cid: bool,
+    pub ifname: Option<String>,
+    pub local_ipv6: Vec<Ipv6Addr>,
+    pub local_ipv4: Vec<Ipv4Addr>,
+    pub pcscf_addrs: Vec<IpAddr>,
+    pub imsd_socket_present: bool,
+    pub isim_identity: Option<IsimIdentity>,
+    pub vonr_enabled: Option<bool>,
+    pub mmtel_supported: Option<bool>,
+    pub lte_voice_supported: Option<bool>,
+}
+
+impl fmt::Debug for ImsProbeResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImsProbeResult")
+            .field("ims_pdn_up", &self.ims_pdn_up)
+            .field("cid", &self.cid)
+            .field("owned_cid", &self.owned_cid)
+            .field("ifname", &self.ifname)
+            .field("local_ipv6_count", &self.local_ipv6.len())
+            .field("local_ipv4_count", &self.local_ipv4.len())
+            .field("pcscf_addrs", &self.pcscf_addrs)
+            .field("imsd_socket_present", &self.imsd_socket_present)
+            .field("isim_identity", &self.isim_identity)
+            .field("vonr_enabled", &self.vonr_enabled)
+            .field("mmtel_supported", &self.mmtel_supported)
+            .field("lte_voice_supported", &self.lte_voice_supported)
+            .finish()
+    }
+}
+
+impl ImsProbeResult {
+    pub fn has_usable_ip(&self) -> bool {
+        !self.local_ipv6.is_empty() || !self.local_ipv4.is_empty()
+    }
+
+    pub fn is_volte_capable(&self) -> bool {
+        self.ims_pdn_up && self.has_usable_ip() && !self.pcscf_addrs.is_empty()
+    }
+
+    pub fn status_flags(&self, ipsec_ready: bool) -> u32 {
+        let mut f = 0u32;
+        if self.ims_pdn_up {
+            f |= IMS_STATUS_FLAG_PDN_UP;
+        }
+        if ipsec_ready {
+            f |= IMS_STATUS_FLAG_IPSEC_READY;
+        }
+        if self.is_volte_capable() {
+            f |= IMS_STATUS_FLAG_VOLTE_CAPABLE | IMS_STATUS_FLAG_SMS_OVER_IMS_CAPABLE;
+        }
+        f
+    }
+
+    pub fn primary_pcscf(&self) -> Option<IpAddr> {
+        // Prefer IPv6 P-CSCF when we hold an IPv6 address on the IMS PDN (live S25U rmnet_data1 behavior).
+        if !self.local_ipv6.is_empty() {
+            if let Some(v6) = self.pcscf_addrs.iter().find(|ip| ip.is_ipv6()).copied() {
+                return Some(v6);
+            }
+        }
+        self.pcscf_addrs.first().copied()
+    }
+
+    pub fn primary_local_ip_for(&self, peer: IpAddr) -> Option<IpAddr> {
+        match peer {
+            IpAddr::V6(_) => self.local_ipv6.first().copied().map(IpAddr::V6),
+            IpAddr::V4(_) => self.local_ipv4.first().copied().map(IpAddr::V4),
+        }
+    }
+}
+
+/// Builds a fallback IMS [`DataProfileInfo`] (`ApnTypes.IMS = 64`, `IPV4V6`).
+pub fn ims_default_profile(apn_name: &str) -> DataProfileInfo {
+    DataProfileInfo {
+        profile_id: 0,
+        apn: apn_name.to_owned(),
+        protocol: PdpProtocolType::Ipv4v6,
+        roaming_protocol: PdpProtocolType::Ipv4v6,
+        auth_type: crate::iradio::ApnAuthType::NoPapNoChap,
+        user: String::new(),
+        password: String::new(),
+        profile_type: 1,
+        max_conns_time: 0,
+        max_conns: 0,
+        wait_time: 0,
+        enabled: true,
+        supported_apn_types_bitmap: IMS_APN_TYPE_BIT,
+        bearer_bitmap: 0,
+        mtu_v4: 0,
+        mtu_v6: 0,
+        preferred: true,
+        persistent: false,
+        always_on: false,
+        infrastructure_bitmap: INFRASTRUCTURE_CELLULAR,
+    }
+}
+
+/// Parses a P-CSCF address string from `SetupDataCallResult.pcscf` (`addr`, `addr/prefix`, `[v6]:port`, or `v4:port`).
+pub fn parse_pcscf_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_cidr = trimmed.split('/').next().unwrap_or(trimmed).trim();
+    let host = if let Some(rest) = no_cidr.strip_prefix('[') {
+        rest.split(']').next()?.trim()
+    } else if no_cidr.matches(':').count() == 1 {
+        no_cidr.split(':').next()?.trim()
+    } else {
+        no_cidr
+    };
+    let ip: IpAddr = host.parse().ok()?;
+    let usable = match ip {
+        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_loopback() && !v4.is_multicast(),
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
+    };
+    usable.then_some(ip)
+}
+
+fn parse_link_ipv6(raw: &str) -> Option<Ipv6Addr> {
+    let host = raw.trim().split('/').next()?.trim();
+    let ip: Ipv6Addr = host.parse().ok()?;
+    let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !is_link_local).then_some(ip)
+}
+
+fn parse_link_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    let host = raw.trim().split('/').next()?.trim();
+    let ip: Ipv4Addr = host.parse().ok()?;
+    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()).then_some(ip)
+}
+
+/// Parses Linux `/proc/net/if_inet6` for global-scope IPv6 addresses on `ifname`.
+pub fn parse_proc_net_if_inet6(content: &str, ifname: &str) -> Vec<Ipv6Addr> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || cols[5] != ifname || cols[0].len() != 32 {
+            continue;
+        }
+        let Ok(scope) = u8::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        if scope != 0 {
+            continue;
+        }
+        let mut octets = [0u8; 16];
+        let mut ok = true;
+        for (i, slot) in octets.iter_mut().enumerate() {
+            match u8::from_str_radix(&cols[0][2 * i..2 * i + 2], 16) {
+                Ok(b) => *slot = b,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let ip = Ipv6Addr::from(octets);
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// Parses Samsung/Android VoNR/VoLTE capability properties from `getprop` output for `slot_idx` (`0` or `1`).
+pub fn parse_ims_props(getprop_text: &str, slot_idx: usize) -> (Option<bool>, Option<bool>, Option<bool>) {
+    let map = parse_getprop(getprop_text);
+    let parse_bool = |v: &str| -> Option<bool> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    };
+    let vonr = map
+        .get(&format!("persist.radio.is_vonr_enabled_{slot_idx}"))
+        .or_else(|| map.get("persist.radio.is_vonr_enabled_0"))
+        .and_then(|v| parse_bool(v));
+    let mmtel = map
+        .get(&format!("persist.sys.ims.supportmmtel{}", slot_idx + 1))
+        .or_else(|| map.get("persist.sys.ims.supportmmtel1"))
+        .and_then(|v| parse_bool(v));
+    let lte_voice = map.get("ril.ims.ltevoicesupport").and_then(|csv| {
+        let parts: Vec<&str> = csv.split(',').collect();
+        parts.get(slot_idx).copied().and_then(parse_bool)
+    });
+    (vonr, mmtel, lte_voice)
+}
+
+/// Selects an already-up IMS data call from `IRadioData.getDataCallList` (matching active/dormant calls with
+/// P-CSCF entries or IPv6-only interface lacking IPv4 gateway).
+pub fn find_existing_ims_call(calls: &[SetupDataCallResult]) -> Option<&SetupDataCallResult> {
+    calls.iter().find(|dc| dc.active.is_up() && !dc.pcscf.is_empty()).or_else(|| {
+        calls.iter().find(|dc| {
+            dc.active.is_up() && !dc.ifname.is_empty() && dc.ipv4_addr_cidr().is_none() && dc.ipv6_addr_cidr().is_some()
+        })
+    })
+}
+
+/// Extracts [`ImsProbeResult`] fields from a `SetupDataCallResult` plus optional `/proc/net/if_inet6` text.
+pub fn probe_result_from_data_call(
+    dc: &SetupDataCallResult,
+    owned_cid: bool,
+    proc_if_inet6: Option<&str>,
+    imsd_exists: bool,
+) -> ImsProbeResult {
+    let mut local_ipv6 = Vec::new();
+    let mut local_ipv4 = Vec::new();
+    for addr in &dc.addresses {
+        if let Some(v6) = parse_link_ipv6(&addr.address) {
+            if !local_ipv6.contains(&v6) {
+                local_ipv6.push(v6);
+            }
+        }
+        if let Some(v4) = parse_link_ipv4(&addr.address) {
+            if !local_ipv4.contains(&v4) {
+                local_ipv4.push(v4);
+            }
+        }
+    }
+    if local_ipv6.is_empty() && !dc.ifname.is_empty() {
+        if let Some(text) = proc_if_inet6 {
+            local_ipv6 = parse_proc_net_if_inet6(text, &dc.ifname);
+        }
+    }
+    let mut pcscf_addrs = Vec::new();
+    for raw in &dc.pcscf {
+        if let Some(ip) = parse_pcscf_ip(raw) {
+            if !pcscf_addrs.contains(&ip) {
+                pcscf_addrs.push(ip);
+            }
+        }
+    }
+    ImsProbeResult {
+        ims_pdn_up: dc.active.is_up() && dc.cause == 0,
+        cid: Some(dc.cid),
+        owned_cid,
+        ifname: (!dc.ifname.is_empty()).then(|| dc.ifname.clone()),
+        local_ipv6,
+        local_ipv4,
+        pcscf_addrs,
+        imsd_socket_present: imsd_exists,
+        isim_identity: None,
+        vonr_enabled: None,
+        mmtel_supported: None,
+        lte_voice_supported: None,
+    }
+}
+
+/// Probes or establishes the `ims` PDN on a live [`RadioClient`], extracts `rmnet_data*` IPv6 + P-CSCF addresses,
+/// checks `/dev/socket/imsd`, reads carrier VoNR/VoLTE props, and optionally resolves ISIM/USIM identity.
+pub fn probe_ims_pdn(
+    client: &RadioClient,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+    sim_aka: Option<&dyn SimAkaBackend>,
+    timeout: Duration,
+) -> Result<ImsProbeResult, RadioClientError> {
+    let imsd_exists = Path::new(IMSD_SOCKET_PATH).exists();
+    let existing = client.get_data_call_list(timeout).unwrap_or_default();
+    let (dc, owned_cid) = if let Some(hit) = find_existing_ims_call(&existing) {
+        (hit.clone(), client.owns_cid(hit.cid))
+    } else {
+        let (profile, _src) = apn::resolve_ims_profile(sim_imsi_prefix, registered_plmn)
+            .unwrap_or_else(|| (ims_default_profile("ims"), "default (ims)".to_owned()));
+        let rat = client.state().data_reg.map_or(RadioTech::Lte, |r| r.rat);
+        let an = match AccessNetwork::from_radio_tech(rat) {
+            AccessNetwork::Unknown => AccessNetwork::Eutran,
+            other => other,
+        };
+        let created = client.setup_data_call(an, &profile, true, DataRequestReason::Normal, timeout)?;
+        (created, true)
+    };
+
+    let proc_v6 = std::fs::read_to_string(PROC_IF_INET6_PATH).ok();
+    let mut res = probe_result_from_data_call(&dc, owned_cid, proc_v6.as_deref(), imsd_exists);
+
+    if let Ok(out) = std::process::Command::new("getprop").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let slot_idx = usize::try_from(client.slot().index()).unwrap_or(0);
+            let (vonr, mmtel, lte_voice) = parse_ims_props(&text, slot_idx);
+            res.vonr_enabled = vonr;
+            res.mmtel_supported = mmtel;
+            res.lte_voice_supported = lte_voice;
+        }
+    }
+
+    if let Some(sim) = sim_aka {
+        res.isim_identity = sim.resolve_ims_identity(timeout).ok();
+    }
+
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iradio::{DataCallActive, LinkAddress};
+
+    #[test]
+    fn extracts_rmnet_data1_ipv6_and_pcscf_from_s25u_ims_call() {
+        let calls = vec![
+            SetupDataCallResult {
+                cause: 0,
+                cid: 0,
+                active: DataCallActive::Active,
+                protocol: PdpProtocolType::Ipv4v6,
+                ifname: "rmnet_data0".into(),
+                addresses: vec![LinkAddress { address: "100.64.10.2/30".into(), ..Default::default() }],
+                gateways: vec!["100.64.10.1".into()],
+                ..Default::default()
+            },
+            SetupDataCallResult {
+                cause: 0,
+                cid: 1,
+                active: DataCallActive::Active,
+                protocol: PdpProtocolType::Ipv6,
+                ifname: "rmnet_data1".into(),
+                addresses: vec![LinkAddress { address: "fe80::1/64".into(), ..Default::default() }],
+                pcscf: vec!["[2001:1890:1001:2::1]:5060".into(), "2001:1890:1001:2::2/128".into()],
+                ..Default::default()
+            },
+        ];
+
+        let ims_call = find_existing_ims_call(&calls).expect("should find rmnet_data1 IMS call");
+        assert_eq!(ims_call.ifname, "rmnet_data1");
+
+        let proc_inet6 = "26000387000100020000000000000005 22 40 00 80 rmnet_data1\n\
+                          fe800000000000000000000000000001 22 40 20 80 rmnet_data1\n";
+        let res = probe_result_from_data_call(ims_call, false, Some(proc_inet6), true);
+        assert!(res.ims_pdn_up);
+        assert_eq!(res.ifname.as_deref(), Some("rmnet_data1"));
+        assert_eq!(res.local_ipv6, vec!["2600:387:1:2::5".parse::<Ipv6Addr>().unwrap()]);
+        assert_eq!(
+            res.pcscf_addrs,
+            vec!["2001:1890:1001:2::1".parse::<IpAddr>().unwrap(), "2001:1890:1001:2::2".parse::<IpAddr>().unwrap(),]
+        );
+        assert!(res.is_volte_capable());
+        assert_eq!(res.status_flags(true), 0x0f);
+    }
+
+    #[test]
+    fn parses_live_s25u_att_ims_props() {
+        let gp = "\
+[persist.radio.is_vonr_enabled_0]: [true]\n\
+[persist.sys.ims.supportmmtel1]: [1]\n\
+[ril.ims.ltevoicesupport]: [1,0]\n\
+[gsm.sim.operator.numeric]: [310280,]\n";
+        assert_eq!(parse_ims_props(gp, 0), (Some(true), Some(true), Some(true)));
+        assert_eq!(parse_ims_props(gp, 1), (Some(true), Some(true), Some(false)));
+    }
+}

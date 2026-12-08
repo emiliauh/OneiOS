@@ -259,13 +259,16 @@ pub struct Machine {
     /// /arm-io soc-generation (C string, e.g. `"H18"` -> `"H18\0"` 4 B): None omits it.
     pub soc_generation: Option<String>,
     /// Zero-bootarg dylib/container/storage/cpufreq settings written under `/chosen/xnuhost` (`s25u-ui = 1`, `cell-ui = 1`,
-    /// `container-fix = 1`, `host-storage-statfs = 1`, `cpufreq-classes = MASK`) for hosted `0115`/`0124`/`0127`/`0130`
-    /// without consuming `boot-args` space. Default false/0 keeps S24U's tree unchanged.
+    /// `container-fix = 1`, `host-storage-statfs = 1`, `cpufreq-classes = MASK`, `aks-passcode = 1`, `cell-sms = 1`,
+    /// `cell-voice = 1`) for hosted patches without consuming `boot-args` space. Default false/0 keeps S24U's tree unchanged.
     pub s25u_ui: bool,
     pub cell_ui: bool,
     pub container_fix: bool,
     pub host_storage_statfs: bool,
     pub cpufreq_classes: u32,
+    pub aks_passcode: bool,
+    pub cell_sms: bool,
+    pub cell_voice: bool,
     /// The root's model-number (the part number, e.g. `MXYZ3HN/A`): MobileGestalt answers ModelNumber and the region
     /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
     /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
@@ -366,6 +369,9 @@ impl Default for Machine {
             container_fix: false,
             host_storage_statfs: false,
             cpufreq_classes: 0,
+            aks_passcode: false,
+            cell_sms: false,
+            cell_voice: false,
             model_number: None,
             text_fixups: None,
             host_vector: 0,
@@ -944,6 +950,15 @@ impl Machine {
             }
             if self.cpufreq_classes != 0 {
                 host.put_u32("cpufreq-classes", self.cpufreq_classes);
+            }
+            if self.aks_passcode {
+                host.put_u32("aks-passcode", 1);
+            }
+            if self.cell_sms {
+                host.put_u32("cell-sms", 1);
+            }
+            if self.cell_voice {
+                host.put_u32("cell-voice", 1);
             }
         }
         Ok(())

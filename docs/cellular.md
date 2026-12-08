@@ -72,7 +72,22 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
      `arm64e` Mach-O `/System/Library/Extensions/liboneios-cellui.dylib` (`com.oneios.cellui`) for `SpringBoard`
      (`STStatusBarOverridesStatusDomainPublisher` + `STTelephony*`) and `Preferences` (About `Carrier`/`Modem Firmware`
      + read-only `Cellular` summary), injected via `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost cell-ui=1` or
-     `/private/var/oneios/enabled/cellui` or `oneios-cell-ui=1`, kill-switched by `oneios-cell=0`/`oneios-cell-ui=0`). Not yet phone-booted.
+      `(/private/var/oneios/enabled/cellui` or `oneios-cell-ui=1`, kill-switched by `oneios-cell=0`/`oneios-cell-ui=0`).
+      Boot 4 (`R5CXC3LHCEZ`) proved status bar 5G NR / bars / operator + Settings Cellular live; About in-place specifier
+      mutation fix pending Boot 5.
+5. **Stage 5 (Opt-in SMS + VoLTE/IMS + CallKit voice over `OB_CH_CELL`, built & host-tested — not yet iOS-booted):**
+   - `drivers/cell/` (`oneios_cell_proto.h`, `OneiOSCell.c`, `tests/host.sh`): extends `OB_CH_CELL` with `2056`-byte
+     `struct ob_cell_ipc_frame` multiplexing `/dev/oneios-cell-sms` (minor `1`, `0666`) and `/dev/oneios-cell-voice`
+     (minor `2`, `0666`) for `OB_CELL_SMS_{TX,TX_RESULT,RX,RX_ACK}` (`4..7`) and `OB_CELL_VOICE_{CMD,EVENT,IMS_STATUS}`
+     (`8..10`), gated by `oneios-cell=0`.
+   - `runtime/bridges/cell/src/` (`sms_pdu.rs`, `sms_bridge.rs`, `iradio_voice.rs`, `ims/*`, `voice_bridge.rs`): adds
+     GSM 03.40/03.38/UCS-2 SMS codec + `IRadioMessaging` (`getSmscAddress` `8`/`9`) + optional `ImsSmsSender` fallback,
+     `IRadioVoice` v2/v3 + ISIM AKA + `ims` PDN / `NETLINK_XFRM` IPsec ESP / TS 24.229 SIP UA / RTP (including `flags & 1`
+     silent comfort-noise mode).
+   - `runtime/switches/src/lib.rs`, `runtime/loader/src/machine.rs`, `runtime/xnuhost/src/{config.rs,session/bridges.rs}`,
+     and `0128-hosted-dyld-inject-multi.patch`: opt-in `cell-sms=0|1` & `cell-voice=0|1` switches (`default: false`),
+     injecting `/System/Library/Extensions/liboneios-cellsms.dylib` (`imagent`, `MobileSMS`) and
+     `/System/Library/Extensions/liboneios-cellvoice.dylib` (`callservicesd`, `MobilePhone`).
 
 **Why cellular and eSIM do not work in iOS on the owner's phone (traced 2026-12-06, read-only, beside a running
 session) [F]:**
@@ -299,8 +314,11 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` / `v4-rmnet_data*` -> `<base>` table `1037`), configures `oneios0` MTU (`1436` / `1280` on 464XLAT/CLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, emits `uplink:` / `mtu:` / `gateway:` (`gateway: none` on `192.0.0.*` and `rmnet*`/`ccmni*`/`v4-*`), clears `rp_filter` on `oneios0` |
 | `onebridges::net` | Host tap backend, DHCP & `DnsRelay` | Advertises DHCP Option 26 (`Interface MTU`) when `< 1500`, scales UDP DNS truncation cap to tap MTU (`1408` bytes at MTU `1436`), retries/keeps `SO_BINDTODEVICE` on `DnsRelay` (paired with `ip rule` `uidrange 0-0` `11000`/`11050` in `bridges.rs`) with transient unbound fallback that resets gen for rebind, prefers carrier IPv4 DNS from `SetupDataCallResult` |
 | `cellctl` | `cellctl probe \| snapshot \| apn \| imsi-check \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `apn` checks `/data` + `/data_mirror` + `ril.attach.apn{slot}` + IMS profile; `imsi-check` verifies `/data_mirror/...` + `getImsiForApp` prefix lookup (digit count + APN source only, zero PII; refuses while `com.android.phone` runs unless `--force`); `status` same guard |
-| `drivers/cell/` | Stage 4 guest cellular status protocol & BSD driver | `oneios_cell_proto.h` (`OB_CH_CELL = 9`, 84-byte v2 `struct ob_cell_state` with `OB_CELL_FLAG_DATA_ENABLED = 1u << 8` & `baseband_version`, 52-byte v1 decode, `OB_CELL_SET_DATA = 3` / `struct ob_cell_set_data` 8 bytes, `OB_CELL_IOC_SET_DATA`, zero PII) + `OneiOSCell.c` (`oneios-cell=0` gate, `sysctl kern.oneios_cell_state`, writable `sysctl kern.oneios_cell_data_enabled`, `/dev/oneios-cell` 0444 with ioctl) |
-| `userland/cellui/` | Stage 4 guest cellular UI dylib | `liboneios-cellui.dylib` (`com.oneios.cellui`, `arm64e`): `SpringBoard` status bar (retryable `STStatusBarOverridesStatusDomainPublisher` with `SystemStatus.framework` `dlopen`, `displayRawValue = NO`, `customOverrides` fallback, `UIApplication` lifecycle observers, `+3/+8/+15s` bounded retries, `STTelephonyStatusDomainDataProvider` & `STTelephonyStateProvider` `_updateDataForSlot:` hooks, `os_log` diagnostics) and `Preferences` (`Carrier`/`Modem Firmware`/`Cellular`) |
+| `drivers/cell/` | Stage 4-5 guest cellular status & IPC BSD driver | `oneios_cell_proto.h` (`OB_CH_CELL = 9`, 84-byte v2 `struct ob_cell_state` with `OB_CELL_FLAG_DATA_ENABLED = 1u << 8` & `baseband_version`, 52-byte v1 decode, `OB_CELL_SET_DATA = 3` / `struct ob_cell_set_data` 8 bytes, `OB_CELL_IOC_SET_DATA`, `2056`-byte `struct ob_cell_ipc_frame` for `OB_CELL_SMS_*` `4..7` & `OB_CELL_VOICE_*` `8..10`, zero PII) + `OneiOSCell.c` (`oneios-cell=0` gate, `sysctl kern.oneios_cell_state`, writable `sysctl kern.oneios_cell_data_enabled`, `/dev/oneios-cell` 0444 with ioctl, `/dev/oneios-cell-sms` 0666, `/dev/oneios-cell-voice` 0666) |
+| `userland/cellui/` | Stage 4 guest cellular UI dylib | `liboneios-cellui.dylib` (`com.oneios.cellui`, `arm64e`): `SpringBoard` status bar (`STStatusBarOverridesStatusDomainPublisher` + `STTelephony*` hooks) and `Preferences` (`Cellular` + in-place `PSGAboutDataSource` `Carrier`/`Modem Firmware` specifiers) |
+| `userland/cellsms/` | Stage 5 opt-in guest SMS dylib | `liboneios-cellsms.dylib` (`com.oneios.cellsms`, `arm64e`, gated by `cell-sms=1`): injected into `imagent` & `MobileSMS` over `/dev/oneios-cell-sms` (`ob_cell_ipc_frame`, zero PII/content logged) |
+| `userland/cellvoice/` | Stage 5 opt-in guest VoLTE/CallKit dylib | `liboneios-cellvoice.dylib` (`com.oneios.cellvoice`, `arm64e`, gated by `cell-voice=1`): injected into `callservicesd` & `MobilePhone` over `/dev/oneios-cell-voice` (`ob_cell_ipc_frame` + `CXProvider`/`TUCallCenter`) |
+| `onecell` (`sms_*`, `voice_bridge`, `ims/`, `iradio_voice`) | Stage 5 opt-in SMS & VoLTE/IMS host bridges | GSM 03.40/03.38/UCS-2 SMS PDU codec + `IRadioMessaging` (`getSmscAddress` `8`/`9`) + `ImsSmsSender` fallback; `IRadioVoice` v2/v3 + ISIM AKA + `ims` PDN / `NETLINK_XFRM` ESP SA guard / TS 24.229 SIP UA / RTP (plus silent comfort-noise `flags & 1`), `cellctl sms-send\|sms-watch` |
 | `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` gracefully during an open session), privacy-safe summary + eSIM readiness + `cellctl` probe wrapper |
 
 Host & device verification (2026-12-07):

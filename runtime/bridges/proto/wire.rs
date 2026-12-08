@@ -4,7 +4,7 @@
 //! structs have none: their test checks each offset against the C header).
 
 /// A field type of a wire struct.
-pub trait Le: Sized + Copy + Default {
+pub trait Le: Sized + Copy {
     const SIZE: usize;
     fn put(self, out: &mut [u8]);
     fn get(bytes: &[u8]) -> Self;
@@ -25,10 +25,7 @@ macro_rules! le_int {
 }
 le_int!(u8, u16, u32, i32, u64);
 
-impl<const N: usize> Le for [u8; N]
-where
-    [u8; N]: Default,
-{
+impl<const N: usize> Le for [u8; N] {
     const SIZE: usize = N;
     fn put(self, out: &mut [u8]) {
         out[..N].copy_from_slice(&self);
@@ -74,8 +71,17 @@ pub trait Wire: Sized {
 macro_rules! wire_struct {
     ($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident: $t:ty),* $(,)? }) => {
         $(#[$m])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct $name { $($(#[$fm])* pub $f: $t),* }
+
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                // Zero-initialized wire representation avoids `[u8; N]: Default` (capped at N <= 32 in std).
+                const ZEROES: [u8; <$name as $crate::proto::wire::Wire>::SIZE] =
+                    [0u8; <$name as $crate::proto::wire::Wire>::SIZE];
+                <$name as $crate::proto::wire::Wire>::read_from(&ZEROES)
+            }
+        }
 
         impl $crate::proto::wire::Wire for $name {
             const SIZE: usize = 0 $(+ <$t as $crate::proto::wire::Le>::SIZE)*;

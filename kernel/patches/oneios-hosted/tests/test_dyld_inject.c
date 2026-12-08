@@ -36,10 +36,16 @@ struct image_params {
 static const char *g_leaf = NULL;
 static bool g_dt_cell_ui = false;
 static bool g_dt_s25u_ui = false;
+static bool g_dt_cell_sms = false;
+static bool g_dt_cell_voice = false;
 static int g_has_cell_marker = 0;
 static int g_has_s25u_marker = 0;
+static int g_has_sms_marker = 0;
+static int g_has_voice_marker = 0;
 static int g_has_cell_dylib = 0;
 static int g_has_s25u_dylib = 0;
+static int g_has_sms_dylib = 0;
+static int g_has_voice_dylib = 0;
 static int g_leaf_calls = 0;
 
 static const char *
@@ -63,6 +69,12 @@ oneios_dt_xnuhost_flag(const char *prop)
 	if (strcmp(prop, "s25u-ui") == 0) {
 		return g_dt_s25u_ui;
 	}
+	if (strcmp(prop, "cell-sms") == 0) {
+		return g_dt_cell_sms;
+	}
+	if (strcmp(prop, "cell-voice") == 0) {
+		return g_dt_cell_voice;
+	}
 	return false;
 }
 
@@ -85,11 +97,27 @@ vnode_lookup(const char *path, int flags, vnode_t *vpp, vfs_context_t ctx)
 		*vpp = (vnode_t)1;
 		return 0;
 	}
+	if (strcmp(path, "/private/var/oneios/enabled/cellsms") == 0 && g_has_sms_marker) {
+		*vpp = (vnode_t)1;
+		return 0;
+	}
+	if (strcmp(path, "/private/var/oneios/enabled/cellvoice") == 0 && g_has_voice_marker) {
+		*vpp = (vnode_t)1;
+		return 0;
+	}
 	if (strcmp(path, "/System/Library/Extensions/liboneios-cellui.dylib") == 0 && g_has_cell_dylib) {
 		*vpp = (vnode_t)1;
 		return 0;
 	}
 	if (strcmp(path, "/System/Library/Extensions/liboneios-s25u-ui.dylib") == 0 && g_has_s25u_dylib) {
+		*vpp = (vnode_t)1;
+		return 0;
+	}
+	if (strcmp(path, "/System/Library/Extensions/liboneios-cellsms.dylib") == 0 && g_has_sms_dylib) {
+		*vpp = (vnode_t)1;
+		return 0;
+	}
+	if (strcmp(path, "/System/Library/Extensions/liboneios-cellvoice.dylib") == 0 && g_has_voice_dylib) {
 		*vpp = (vnode_t)1;
 		return 0;
 	}
@@ -201,8 +229,13 @@ case_s24u_default_inert_even_with_dylibs(void)
 	init_imgp(&imgp, NULL);
 	g_has_cell_dylib = 1;
 	g_has_s25u_dylib = 1;
-	g_leaf = "SpringBoard";
-	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_has_sms_dylib = 1;
+	g_has_voice_dylib = 1;
+	const char *const targets[] = { "SpringBoard", "Preferences", "imagent", "MobileSMS", "callservicesd", "MobilePhone" };
+	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+		g_leaf = targets[i];
+		CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	}
 }
 
 static void
@@ -212,11 +245,21 @@ case_kill_switches_before_leaf_read(void)
 	init_imgp(&imgp, NULL);
 	oneios_cell_ui_arg = 0;
 	oneios_s25u_ui_arg = 0;
+	oneios_cell_sms_arg = 0;
+	oneios_cell_voice_arg = 0;
 	g_dt_cell_ui = true;
 	g_dt_s25u_ui = true;
+	g_dt_cell_sms = true;
+	g_dt_cell_voice = true;
 	g_has_cell_dylib = 1;
 	g_has_s25u_dylib = 1;
+	g_has_sms_dylib = 1;
+	g_has_voice_dylib = 1;
 	g_leaf = "SpringBoard";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "imagent";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "callservicesd";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	CHECK(g_leaf_calls == 0);
 }
@@ -228,9 +271,17 @@ case_missing_dylib_never_aborts_exec(void)
 	init_imgp(&imgp, NULL);
 	g_dt_s25u_ui = true;
 	g_dt_cell_ui = true;
+	g_dt_cell_sms = true;
+	g_dt_cell_voice = true;
 	g_has_cell_dylib = 0;
 	g_has_s25u_dylib = 0;
+	g_has_sms_dylib = 0;
+	g_has_voice_dylib = 0;
 	g_leaf = "SpringBoard";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "imagent";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "callservicesd";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 }
 
@@ -281,6 +332,105 @@ case_s25u_only_targets_and_existing_env(void)
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 }
 
+static void
+case_cell_sms_marker_and_targets(void)
+{
+	struct image_params imgp;
+	init_imgp(&imgp, NULL);
+	g_has_sms_marker = 1;
+	g_has_sms_dylib = 1;
+
+	g_leaf = "imagent";
+	unsigned mask = oneios_extra_inject_mask(&imgp);
+	CHECK(mask == ONEIOS_INJECT_CELL_SMS);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellsms.dylib") == 0);
+	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=") == NULL);
+
+	init_imgp(&imgp, NULL);
+	g_leaf = "MobileSMS";
+	mask = oneios_extra_inject_mask(&imgp);
+	CHECK(mask == ONEIOS_INJECT_CELL_SMS);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellsms.dylib") == 0);
+
+	g_leaf = "SpringBoard";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "callservicesd";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+
+	oneios_cell_sms_arg = 0;
+	g_leaf = "imagent";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+}
+
+static void
+case_cell_voice_dt_and_targets(void)
+{
+	struct image_params imgp;
+	init_imgp(&imgp, NULL);
+	g_dt_cell_voice = true;
+	g_has_voice_dylib = 1;
+
+	g_leaf = "callservicesd";
+	unsigned mask = oneios_extra_inject_mask(&imgp);
+	CHECK(mask == ONEIOS_INJECT_CELL_VOICE);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellvoice.dylib") == 0);
+	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=") == NULL);
+
+	init_imgp(&imgp, NULL);
+	g_leaf = "MobilePhone";
+	mask = oneios_extra_inject_mask(&imgp);
+	CHECK(mask == ONEIOS_INJECT_CELL_VOICE);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-cellvoice.dylib") == 0);
+
+	g_leaf = "imagent";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "backboardd";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+
+	oneios_cell_voice_arg = 0;
+	g_leaf = "callservicesd";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+}
+
+static void
+case_bootarg_enable_and_cell_killswitch(void)
+{
+	struct image_params imgp;
+	init_imgp(&imgp, NULL);
+	oneios_cell_sms_arg = 1;
+	oneios_cell_voice_arg = 1;
+	oneios_s25u_ui_arg = 1;
+	g_has_cell_dylib = 1;
+	g_has_s25u_dylib = 1;
+	g_has_sms_dylib = 1;
+	g_has_voice_dylib = 1;
+
+	g_leaf = "MobileSMS";
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_CELL_SMS);
+	g_leaf = "MobilePhone";
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_CELL_VOICE);
+	g_leaf = "Camera";
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+
+	/* oneios-cell=0 turns off cellui/cellsms/cellvoice while leaving s25u-ui unaffected */
+	oneios_cell_arg = 0;
+	oneios_cell_ui_arg = 1;
+	g_leaf = "MobileSMS";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "MobilePhone";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "SpringBoard";
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+}
+
 int
 main(void)
 {
@@ -290,8 +440,11 @@ main(void)
 	bad += run_child(case_missing_dylib_never_aborts_exec);
 	bad += run_child(case_dt_multi_colon_concat_and_prior_env);
 	bad += run_child(case_s25u_only_targets_and_existing_env);
+	bad += run_child(case_cell_sms_marker_and_targets);
+	bad += run_child(case_cell_voice_dt_and_targets);
+	bad += run_child(case_bootarg_enable_and_cell_killswitch);
 	if (bad == 0) {
-		printf("0128: multi-dylib inject gates + colon concat + missing-dylib guard: 5 cases\n");
+		printf("0128: multi-dylib inject gates + colon concat + missing-dylib guard: 8 cases\n");
 	}
 	return bad != 0;
 }

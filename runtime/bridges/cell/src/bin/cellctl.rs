@@ -20,16 +20,27 @@
 //!                                      is running unless --force): binds callbacks, reads baseband,
 //!                                      SIM/eUICC CardStatus, operator, data reg, signal strength and
 //!                                      active data calls, then detaches with setResponseFunctions(null, null).
+//!   cellctl sms-send <to> <text> [--slot 1|2] [--timeout-ms N] [--force]
+//!                                      session-only GSM 03.40 SMS-SUBMIT test via IRadioMessaging.sendSms
+//!                                      (with getSmscAddress retry if empty SMSC fails); prints redacted
+//!                                      telemetry only (never phone numbers or bodies).
+//!   cellctl sms-watch [--slot 1|2] [--timeout-ms N] [--count N] [--ack] [--force]
+//!                                      session-only listener on IRadioMessaging.newSms (off Binder thread);
+//!                                      decodes & reassembles incoming PDUs (prints lengths/timestamps only;
+//!                                      NACKs MemoryCapacityExceeded unless --ack is passed).
 //!
-//! Each command ends with `ok` or `failed`. Never prints ICCID, IMSI, EID, phone numbers, or cell IDs.
+//! Each command ends with `ok` or `failed`. Never prints ICCID, IMSI, EID, phone numbers, SMS bodies, or cell IDs.
 
 use onecell::apn::{PREFERRED_FULL_APN_XML, TELEPHONY_SHARED_PREFS_DIR, TELEPHONY_SHARED_PREFS_MIRROR_DIR};
 use onecell::client::{probe_config, probe_slot, RadioClient};
-use onecell::iradio::RadioSlot;
+use onecell::iradio::{RadioSlot, SmsAcknowledgeFailCause};
+use onecell::sms_bridge::send_sms_with_fallback;
+use onecell::sms_pdu::{decode_deliver_pdu, ConcatReassembler};
 use onecell::Snapshot;
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 fn run_cmd(prog: &str, args: &[&str]) -> String {
     Command::new(prog).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
@@ -308,9 +319,242 @@ fn cmd_imsi_check(args: &[String]) -> bool {
     !profile.apn.is_empty() || digits > 0
 }
 
+fn default_session_slot() -> RadioSlot {
+    let getprop = run_cmd("getprop", &[]);
+    Snapshot::parse_session(&getprop, "").data_slot().map_or(RadioSlot::Slot1, |idx| {
+        if idx == 1 {
+            RadioSlot::Slot2
+        } else {
+            RadioSlot::Slot1
+        }
+    })
+}
+
+fn cmd_sms_send(args: &[String]) -> bool {
+    let mut force = false;
+    let mut timeout_ms: u64 = 10_000;
+    let mut slot_arg: Option<RadioSlot> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("cellctl: --timeout-ms needs N");
+                    return false;
+                };
+                timeout_ms = val.parse::<u64>().unwrap_or(10_000).clamp(500, 60_000);
+                i += 2;
+            }
+            "--slot" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("cellctl: --slot needs 1 or 2");
+                    return false;
+                };
+                match val.parse::<u8>().ok().and_then(RadioSlot::from_number) {
+                    Some(s) => slot_arg = Some(s),
+                    None => {
+                        eprintln!("cellctl: invalid --slot {val} (want 1 or 2)");
+                        return false;
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                pos.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    if pos.len() < 2 {
+        eprintln!("cellctl: sms-send requires <to> <text>");
+        return false;
+    }
+    if !force && phone_process_running() {
+        eprintln!(
+            "cellctl: refused: com.android.phone is running (One UI active). \
+             Run inside a session or pass --force only if you accept re-registering rild callbacks."
+        );
+        return false;
+    }
+    let to = &pos[0];
+    let text = pos[1..].join(" ");
+    let slot = slot_arg.unwrap_or_else(default_session_slot);
+    let client = match RadioClient::open(None, slot) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cellctl: slot{}: {e}", slot.number());
+            return false;
+        }
+    };
+    let timeout = Duration::from_millis(timeout_ms);
+    let outcome = send_sms_with_fallback(&client, None, slot.number(), to, &text, false, 1, timeout);
+    client.close();
+
+    println!(
+        "cellctl: sms-send slot={} ok={} parts={} message_ref={} error_code={} addr_len={} body_len={}",
+        slot.number(),
+        outcome.ok,
+        outcome.parts,
+        outcome.message_ref,
+        outcome.error_code,
+        to.len(),
+        text.len()
+    );
+    outcome.ok
+}
+
+fn cmd_sms_watch(args: &[String]) -> bool {
+    let mut force = false;
+    let mut ack_pos = false;
+    let mut timeout_ms: u64 = 30_000;
+    let mut count_limit: usize = 1;
+    let mut slot_arg: Option<RadioSlot> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--ack" => {
+                ack_pos = true;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("cellctl: --timeout-ms needs N");
+                    return false;
+                };
+                timeout_ms = val.parse::<u64>().unwrap_or(30_000).clamp(500, 300_000);
+                i += 2;
+            }
+            "--count" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("cellctl: --count needs N");
+                    return false;
+                };
+                count_limit = val.parse::<usize>().unwrap_or(1);
+                i += 2;
+            }
+            "--slot" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("cellctl: --slot needs 1 or 2");
+                    return false;
+                };
+                match val.parse::<u8>().ok().and_then(RadioSlot::from_number) {
+                    Some(s) => slot_arg = Some(s),
+                    None => {
+                        eprintln!("cellctl: invalid --slot {val} (want 1 or 2)");
+                        return false;
+                    }
+                }
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if !force && phone_process_running() {
+        eprintln!(
+            "cellctl: refused: com.android.phone is running (One UI active). \
+             Run inside a session or pass --force only if you accept re-registering rild callbacks."
+        );
+        return false;
+    }
+
+    let slot = slot_arg.unwrap_or_else(default_session_slot);
+    let client = match RadioClient::open(None, slot) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cellctl: slot{}: {e}", slot.number());
+            return false;
+        }
+    };
+    let rx = client.subscribe_sms_rx(32);
+    let mut reasm = ConcatReassembler::default();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut received_msgs = 0usize;
+
+    println!(
+        "cellctl: sms-watch slot={} waiting timeout_ms={} count={} ack_mode={}",
+        slot.number(),
+        timeout_ms,
+        count_limit,
+        if ack_pos { "ack" } else { "nack-hold" }
+    );
+
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(rem) {
+            Ok(raw_pdu) => match decode_deliver_pdu(&raw_pdu) {
+                Ok(part) => {
+                    println!(
+                        "cellctl: sms-watch part slot={} pdu_len={} sender_len={} body_len={} ts_ms={} concat={:?}",
+                        slot.number(),
+                        raw_pdu.len(),
+                        part.sender.len(),
+                        part.body.len(),
+                        part.timestamp_ms,
+                        part.concat
+                    );
+                    let is_intermediate = part.concat.is_some_and(|c| c.total > 1);
+                    if let Some(full) = reasm.push(part) {
+                        received_msgs += 1;
+                        println!(
+                            "cellctl: sms-watch msg#{} slot={} parts={} sender_len={} body_len={} ts_ms={}",
+                            received_msgs,
+                            slot.number(),
+                            full.parts,
+                            full.sender.len(),
+                            full.body.len(),
+                            full.timestamp_ms
+                        );
+                        let _ = client.acknowledge_last_incoming_gsm_sms(
+                            ack_pos,
+                            if ack_pos {
+                                SmsAcknowledgeFailCause::UnspecifiedError
+                            } else {
+                                SmsAcknowledgeFailCause::MemoryCapacityExceeded
+                            },
+                            Duration::from_secs(5),
+                        );
+                        if count_limit > 0 && received_msgs >= count_limit {
+                            break;
+                        }
+                    } else if is_intermediate {
+                        // Acknowledge intermediate segment so rild delivers subsequent concatenated parts.
+                        let _ = client.acknowledge_last_incoming_gsm_sms(
+                            true,
+                            SmsAcknowledgeFailCause::UnspecifiedError,
+                            Duration::from_secs(5),
+                        );
+                    }
+                }
+                Err(e) => {
+                    println!("cellctl: sms-watch decode failed pdu_len={} err={e}", raw_pdu.len());
+                    let _ = client.acknowledge_last_incoming_gsm_sms(
+                        false,
+                        SmsAcknowledgeFailCause::UnspecifiedError,
+                        Duration::from_secs(5),
+                    );
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    client.close();
+    received_msgs > 0
+}
+
 fn usage() {
     eprintln!(
-        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | apn [--slot 1|2] [--apn NAME] | imsi-check [--slot 1|2] [--timeout-ms N] [--force] [--apn NAME] | status [--slot 1|2] [--timeout-ms N] [--force]"
+        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | apn [--slot 1|2] [--apn NAME] | imsi-check [--slot 1|2] [--timeout-ms N] [--force] [--apn NAME] | status [--slot 1|2] [--timeout-ms N] [--force] | sms-send <to> <text> [--slot 1|2] [--timeout-ms N] [--force] | sms-watch [--slot 1|2] [--timeout-ms N] [--count N] [--ack] [--force]"
     );
 }
 
@@ -322,6 +566,8 @@ fn main() -> ExitCode {
         Some("apn") => cmd_apn(&args[2..]),
         Some("imsi-check") => cmd_imsi_check(&args[2..]),
         Some("status") => cmd_status(&args[2..]),
+        Some("sms-send") => cmd_sms_send(&args[2..]),
+        Some("sms-watch") => cmd_sms_watch(&args[2..]),
         _ => {
             usage();
             return ExitCode::from(2);

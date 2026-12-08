@@ -9,8 +9,16 @@
  *   guest -> host  OB_CELL_QUERY (1): empty payload; host answers with OB_CELL_STATE and sends updates on change.
  *   host -> guest  OB_CELL_STATE (2): struct ob_cell_state (84 bytes v2, or 52 bytes v1, little-endian).
  *   guest -> host  OB_CELL_SET_DATA (3): struct ob_cell_set_data (8 bytes; user cellular data toggle).
+ *   guest -> host  OB_CELL_SMS_TX (4): struct ob_cell_sms_tx (1676 bytes; /dev/oneios-cell-sms).
+ *   host -> guest  OB_CELL_SMS_TX_RESULT (5): struct ob_cell_sms_tx_result (16 bytes; /dev/oneios-cell-sms).
+ *   host -> guest  OB_CELL_SMS_RX (6): struct ob_cell_sms_rx (1688 bytes; /dev/oneios-cell-sms).
+ *   guest -> host  OB_CELL_SMS_RX_ACK (7): struct ob_cell_sms_rx_ack (8 bytes; /dev/oneios-cell-sms).
+ *   guest -> host  OB_CELL_VOICE_CMD (8): struct ob_cell_voice_cmd (76 bytes; /dev/oneios-cell-voice).
+ *   host -> guest  OB_CELL_VOICE_EVENT (9): struct ob_cell_voice_event (80 bytes; /dev/oneios-cell-voice).
+ *   host -> guest  OB_CELL_VOICE_IMS_STATUS (10): struct ob_cell_voice_ims_status (80 bytes; /dev/oneios-cell-voice).
  *
- * Privacy invariant: NEVER carries ICCID, IMSI, EID, IMEI, phone numbers, cell tower IDs, or exact locations.
+ * Privacy invariant: status channel (OB_CELL_STATE) NEVER carries ICCID, IMSI, EID, IMEI, phone numbers,
+ * cell tower IDs, or exact locations. SMS/voice nodes are opt-in and never log addresses or message bodies.
  */
 #ifndef ONEIOS_CELL_PROTO_H
 #define ONEIOS_CELL_PROTO_H
@@ -31,10 +39,28 @@
 #define OB_CELL_SIGNAL_UNKNOWN    ((int16_t)-32768)
 
 enum {
-	OB_CELL_QUERY    = 1,               /* guest -> host: no payload; host replies OB_CELL_STATE */
-	OB_CELL_STATE    = 2,               /* host -> guest: struct ob_cell_state */
-	OB_CELL_SET_DATA = 3,               /* guest -> host: struct ob_cell_set_data */
+	OB_CELL_QUERY            = 1,       /* guest -> host: no payload; host replies OB_CELL_STATE */
+	OB_CELL_STATE            = 2,       /* host -> guest: struct ob_cell_state */
+	OB_CELL_SET_DATA         = 3,       /* guest -> host: struct ob_cell_set_data */
+	OB_CELL_SMS_TX           = 4,       /* guest -> host: struct ob_cell_sms_tx */
+	OB_CELL_SMS_TX_RESULT    = 5,       /* host -> guest: struct ob_cell_sms_tx_result */
+	OB_CELL_SMS_RX           = 6,       /* host -> guest: struct ob_cell_sms_rx */
+	OB_CELL_SMS_RX_ACK       = 7,       /* guest -> host: struct ob_cell_sms_rx_ack */
+	OB_CELL_VOICE_CMD        = 8,       /* guest -> host: struct ob_cell_voice_cmd */
+	OB_CELL_VOICE_EVENT      = 9,       /* host -> guest: struct ob_cell_voice_event */
+	OB_CELL_VOICE_IMS_STATUS = 10,      /* host -> guest: struct ob_cell_voice_ims_status */
 };
+
+#define OB_CELL_ADDR_MAX                 64u
+#define OB_CELL_SMS_BODY_MAX             1600u
+#define OB_CELL_SMS_FLAG_PREFER_IMS      (1u << 0)
+#define OB_CELL_SMS_TRANSPORT_NONE       0u
+#define OB_CELL_SMS_TRANSPORT_NAS        1u
+#define OB_CELL_SMS_TRANSPORT_IMS        2u
+#define OB_CELL_SMS_ACK_CAUSE_OK         0u
+#define OB_CELL_SMS_ACK_CAUSE_MEM_FULL   0xD3u
+#define OB_CELL_SMS_ACK_CAUSE_UNSPEC     0xFFu
+#define OB_CELL_IPC_MAX_PAYLOAD          2048u
 
 enum {
 	OB_CELL_FLAG_SIM_PRESENT    = 1u << 0,
@@ -310,6 +336,210 @@ ob_cell_reg_name(uint8_t reg_state)
 	case OB_CELL_REG_ROAMING:   return "roaming";
 	case OB_CELL_REG_EMERGENCY: return "emergency";
 	default:                    return "not registered";
+	}
+}
+
+/* ---- SMS & Voice IPC protocol on OB_CH_CELL (/dev/oneios-cell-sms, /dev/oneios-cell-voice) ---- */
+
+struct ob_cell_sms_tx {
+	uint32_t seq;
+	uint16_t addr_len;
+	uint16_t body_len;
+	uint8_t  slot;                      /* 0 = active, 1 = SIM1, 2 = SIM2 */
+	uint8_t  flags;                     /* bit 0 = prefer_ims (OB_CELL_SMS_FLAG_PREFER_IMS) */
+	uint16_t reserved;
+	char     addr[OB_CELL_ADDR_MAX];
+	uint8_t  body[OB_CELL_SMS_BODY_MAX]; /* UTF-8 text */
+}; /* 1676 bytes */
+
+struct ob_cell_sms_tx_result {
+	uint32_t seq;
+	int32_t  error_code;
+	int32_t  message_ref;
+	uint8_t  ok;
+	uint8_t  transport;                 /* 0 = none, 1 = nas, 2 = ims */
+	uint16_t reserved;
+}; /* 16 bytes */
+
+/* Explicit 4-byte `pad` aligns `timestamp_ms` on 8-byte LP64 boundary (matches cheader.rs/wire_struct!). */
+struct ob_cell_sms_rx {
+	uint32_t msg_id;
+	uint32_t pad;
+	uint64_t timestamp_ms;
+	uint16_t addr_len;
+	uint16_t body_len;
+	uint8_t  slot;
+	uint8_t  flags;
+	uint16_t reserved;
+	char     addr[OB_CELL_ADDR_MAX];
+	uint8_t  body[OB_CELL_SMS_BODY_MAX];
+}; /* 1688 bytes */
+
+struct ob_cell_sms_rx_ack {
+	uint32_t msg_id;
+	uint8_t  ok;
+	uint8_t  cause;
+	uint16_t reserved;
+}; /* 8 bytes */
+
+struct ob_cell_voice_cmd {
+	uint32_t seq;
+	uint32_t call_id;
+	uint8_t  op;
+	uint8_t  slot;
+	uint8_t  flags;
+	uint8_t  dtmf;
+	char     addr[OB_CELL_ADDR_MAX];
+}; /* 76 bytes */
+
+struct ob_cell_voice_event {
+	uint32_t seq;
+	uint32_t call_id;
+	uint8_t  state;
+	uint8_t  direction;
+	uint8_t  transport;
+	uint8_t  cause;
+	int32_t  sip_code;
+	char     addr[OB_CELL_ADDR_MAX];
+}; /* 80 bytes */
+
+struct ob_cell_voice_ims_status {
+	uint32_t version;
+	uint32_t flags;
+	int32_t  reg_sip_code;
+	uint8_t  reg_state;
+	uint8_t  slot;
+	uint8_t  codec;
+	uint8_t  reserved;
+	char     pcscf[OB_CELL_ADDR_MAX];
+}; /* 80 bytes */
+
+struct ob_cell_ipc_frame {
+	uint32_t msg_type;
+	uint32_t payload_len;
+	uint8_t  payload[OB_CELL_IPC_MAX_PAYLOAD];
+}; /* 2056 bytes */
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct ob_cell_sms_tx) == 1676, "ob_cell_sms_tx wire layout");
+_Static_assert(offsetof(struct ob_cell_sms_tx, addr_len) == 4, "ob_cell_sms_tx addr_len offset");
+_Static_assert(offsetof(struct ob_cell_sms_tx, body_len) == 6, "ob_cell_sms_tx body_len offset");
+_Static_assert(offsetof(struct ob_cell_sms_tx, slot) == 8, "ob_cell_sms_tx slot offset");
+_Static_assert(offsetof(struct ob_cell_sms_tx, addr) == 12, "ob_cell_sms_tx addr offset");
+_Static_assert(offsetof(struct ob_cell_sms_tx, body) == 76, "ob_cell_sms_tx body offset");
+
+_Static_assert(sizeof(struct ob_cell_sms_tx_result) == 16, "ob_cell_sms_tx_result wire layout");
+_Static_assert(offsetof(struct ob_cell_sms_tx_result, error_code) == 4, "ob_cell_sms_tx_result error_code offset");
+_Static_assert(offsetof(struct ob_cell_sms_tx_result, message_ref) == 8, "ob_cell_sms_tx_result message_ref offset");
+_Static_assert(offsetof(struct ob_cell_sms_tx_result, ok) == 12, "ob_cell_sms_tx_result ok offset");
+_Static_assert(offsetof(struct ob_cell_sms_tx_result, transport) == 13, "ob_cell_sms_tx_result transport offset");
+
+_Static_assert(sizeof(struct ob_cell_sms_rx) == 1688, "ob_cell_sms_rx wire layout");
+_Static_assert(offsetof(struct ob_cell_sms_rx, pad) == 4, "ob_cell_sms_rx pad offset");
+_Static_assert(offsetof(struct ob_cell_sms_rx, timestamp_ms) == 8, "ob_cell_sms_rx timestamp_ms offset");
+_Static_assert(offsetof(struct ob_cell_sms_rx, addr_len) == 16, "ob_cell_sms_rx addr_len offset");
+_Static_assert(offsetof(struct ob_cell_sms_rx, body_len) == 18, "ob_cell_sms_rx body_len offset");
+_Static_assert(offsetof(struct ob_cell_sms_rx, slot) == 20, "ob_cell_sms_rx slot offset");
+_Static_assert(offsetof(struct ob_cell_sms_rx, addr) == 24, "ob_cell_sms_rx addr offset");
+_Static_assert(offsetof(struct ob_cell_sms_rx, body) == 88, "ob_cell_sms_rx body offset");
+
+_Static_assert(sizeof(struct ob_cell_sms_rx_ack) == 8, "ob_cell_sms_rx_ack wire layout");
+_Static_assert(offsetof(struct ob_cell_sms_rx_ack, ok) == 4, "ob_cell_sms_rx_ack ok offset");
+_Static_assert(offsetof(struct ob_cell_sms_rx_ack, cause) == 5, "ob_cell_sms_rx_ack cause offset");
+
+_Static_assert(sizeof(struct ob_cell_voice_cmd) == 76, "ob_cell_voice_cmd wire layout");
+_Static_assert(offsetof(struct ob_cell_voice_cmd, call_id) == 4, "ob_cell_voice_cmd call_id offset");
+_Static_assert(offsetof(struct ob_cell_voice_cmd, op) == 8, "ob_cell_voice_cmd op offset");
+_Static_assert(offsetof(struct ob_cell_voice_cmd, addr) == 12, "ob_cell_voice_cmd addr offset");
+
+_Static_assert(sizeof(struct ob_cell_voice_event) == 80, "ob_cell_voice_event wire layout");
+_Static_assert(offsetof(struct ob_cell_voice_event, sip_code) == 12, "ob_cell_voice_event sip_code offset");
+_Static_assert(offsetof(struct ob_cell_voice_event, addr) == 16, "ob_cell_voice_event addr offset");
+
+_Static_assert(sizeof(struct ob_cell_voice_ims_status) == 80, "ob_cell_voice_ims_status wire layout");
+_Static_assert(offsetof(struct ob_cell_voice_ims_status, reg_sip_code) == 8, "ob_cell_voice_ims_status reg_sip_code offset");
+_Static_assert(offsetof(struct ob_cell_voice_ims_status, pcscf) == 16, "ob_cell_voice_ims_status pcscf offset");
+
+_Static_assert(sizeof(struct ob_cell_ipc_frame) == 2056, "ob_cell_ipc_frame wire layout");
+_Static_assert(offsetof(struct ob_cell_ipc_frame, payload_len) == 4, "ob_cell_ipc_frame payload_len offset");
+_Static_assert(offsetof(struct ob_cell_ipc_frame, payload) == 8, "ob_cell_ipc_frame payload offset");
+#endif
+
+static inline uint32_t
+ob_cell_ipc_expected_len(uint32_t msg_type)
+{
+	switch (msg_type) {
+	case OB_CELL_SMS_TX:           return (uint32_t)sizeof(struct ob_cell_sms_tx);
+	case OB_CELL_SMS_TX_RESULT:    return (uint32_t)sizeof(struct ob_cell_sms_tx_result);
+	case OB_CELL_SMS_RX:           return (uint32_t)sizeof(struct ob_cell_sms_rx);
+	case OB_CELL_SMS_RX_ACK:       return (uint32_t)sizeof(struct ob_cell_sms_rx_ack);
+	case OB_CELL_VOICE_CMD:        return (uint32_t)sizeof(struct ob_cell_voice_cmd);
+	case OB_CELL_VOICE_EVENT:      return (uint32_t)sizeof(struct ob_cell_voice_event);
+	case OB_CELL_VOICE_IMS_STATUS: return (uint32_t)sizeof(struct ob_cell_voice_ims_status);
+	default:                       return 0u;
+	}
+}
+
+static inline bool
+ob_cell_sms_tx_valid(const struct ob_cell_sms_tx *tx)
+{
+	return tx && tx->addr_len > 0u && tx->addr_len <= OB_CELL_ADDR_MAX &&
+	       tx->body_len <= OB_CELL_SMS_BODY_MAX;
+}
+
+static inline bool
+ob_cell_sms_rx_valid(const struct ob_cell_sms_rx *rx)
+{
+	return rx && rx->addr_len <= OB_CELL_ADDR_MAX && rx->body_len <= OB_CELL_SMS_BODY_MAX;
+}
+
+static inline void
+ob_cell_sms_sanitize_tx(struct ob_cell_sms_tx *tx)
+{
+	if (!tx) {
+		return;
+	}
+	if (tx->addr_len > OB_CELL_ADDR_MAX) {
+		tx->addr_len = OB_CELL_ADDR_MAX;
+	}
+	if (tx->body_len > OB_CELL_SMS_BODY_MAX) {
+		tx->body_len = OB_CELL_SMS_BODY_MAX;
+	}
+	if (tx->slot > 2u) {
+		tx->slot = 0u;
+	}
+	tx->flags &= OB_CELL_SMS_FLAG_PREFER_IMS;
+	tx->reserved = 0u;
+	for (size_t i = tx->addr_len; i < OB_CELL_ADDR_MAX; i++) {
+		tx->addr[i] = '\0';
+	}
+	for (size_t i = tx->body_len; i < OB_CELL_SMS_BODY_MAX; i++) {
+		tx->body[i] = 0u;
+	}
+}
+
+static inline void
+ob_cell_sms_sanitize_rx(struct ob_cell_sms_rx *rx)
+{
+	if (!rx) {
+		return;
+	}
+	rx->pad = 0u;
+	if (rx->addr_len > OB_CELL_ADDR_MAX) {
+		rx->addr_len = OB_CELL_ADDR_MAX;
+	}
+	if (rx->body_len > OB_CELL_SMS_BODY_MAX) {
+		rx->body_len = OB_CELL_SMS_BODY_MAX;
+	}
+	if (rx->slot > 2u) {
+		rx->slot = 0u;
+	}
+	rx->reserved = 0u;
+	for (size_t i = rx->addr_len; i < OB_CELL_ADDR_MAX; i++) {
+		rx->addr[i] = '\0';
+	}
+	for (size_t i = rx->body_len; i < OB_CELL_SMS_BODY_MAX; i++) {
+		rx->body[i] = 0u;
 	}
 }
 

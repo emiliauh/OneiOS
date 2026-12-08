@@ -953,6 +953,7 @@ pub const KEYS: &[Key] = &[
     key("camera-model", Kind::Text { max_len: 16 }),
     flag("bridges"),
     key("keystore-tee-alias", Kind::Text { max_len: 48 }),
+    flag("aks-passcode"),
     // The device-identity profile (identity.rs, docs/userland.md "The device identity"): unset = no property, as before.
     // max_len is exclusive: one more than the longest value identity.rs accepts (serial/MLB 20, IMEI 15, ECID 0x+16).
     key("identity-serial", Kind::Text { max_len: 21 }),
@@ -977,6 +978,8 @@ pub const KEYS: &[Key] = &[
     flag("cpu-pin-core-ctl"),
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
+    flag("cell-sms"),
+    flag("cell-voice"),
     key("cell-apn", Kind::Text { max_len: 65 }),
     flag("display-zero-copy"),
     flag("map-defer"),

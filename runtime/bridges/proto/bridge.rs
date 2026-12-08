@@ -262,6 +262,24 @@ pub const OB_CELL_SIGNAL_UNKNOWN: i16 = -32768;
 pub const OB_CELL_QUERY: u16 = 1;
 pub const OB_CELL_STATE: u16 = 2;
 pub const OB_CELL_SET_DATA: u16 = 3;
+pub const OB_CELL_SMS_TX: u16 = 4;
+pub const OB_CELL_SMS_TX_RESULT: u16 = 5;
+pub const OB_CELL_SMS_RX: u16 = 6;
+pub const OB_CELL_SMS_RX_ACK: u16 = 7;
+pub const OB_CELL_VOICE_CMD: u16 = 8;
+pub const OB_CELL_VOICE_EVENT: u16 = 9;
+pub const OB_CELL_VOICE_IMS_STATUS: u16 = 10;
+
+pub const OB_CELL_ADDR_MAX: usize = 64;
+pub const OB_CELL_SMS_BODY_MAX: usize = 1600;
+pub const OB_CELL_SMS_FLAG_PREFER_IMS: u8 = 1 << 0;
+pub const OB_CELL_SMS_TRANSPORT_NONE: u8 = 0;
+pub const OB_CELL_SMS_TRANSPORT_NAS: u8 = 1;
+pub const OB_CELL_SMS_TRANSPORT_IMS: u8 = 2;
+pub const OB_CELL_SMS_ACK_CAUSE_OK: u8 = 0;
+pub const OB_CELL_SMS_ACK_CAUSE_MEM_FULL: u8 = 0xD3;
+pub const OB_CELL_SMS_ACK_CAUSE_UNSPEC: u8 = 0xFF;
+pub const OB_CELL_IPC_MAX_PAYLOAD: usize = 2048;
 
 pub const OB_CELL_FLAG_SIM_PRESENT: u32 = 1 << 0;
 pub const OB_CELL_FLAG_SIM_READY: u32 = 1 << 1;
@@ -368,4 +386,116 @@ pub fn decode_cell_state_wire(bytes: &[u8]) -> Option<ObCellState> {
     } else {
         None
     }
+}
+
+wire_struct! {
+    /// Guest -> host outgoing SMS request (`OB_CELL_SMS_TX`, 1676 bytes).
+    pub struct ObCellSmsTx {
+        pub seq: u32,
+        pub addr_len: u16,
+        pub body_len: u16,
+        pub slot: u8,
+        pub flags: u8,
+        pub reserved: u16,
+        pub addr: [u8; OB_CELL_ADDR_MAX],
+        pub body: [u8; OB_CELL_SMS_BODY_MAX],
+    }
+}
+
+wire_struct! {
+    /// Host -> guest outgoing SMS submission outcome (`OB_CELL_SMS_TX_RESULT`, 16 bytes).
+    pub struct ObCellSmsTxResult {
+        pub seq: u32,
+        pub error_code: i32,
+        pub message_ref: i32,
+        pub ok: u8,
+        pub transport: u8,
+        pub reserved: u16,
+    }
+}
+
+wire_struct! {
+    /// Host -> guest incoming SMS delivery (`OB_CELL_SMS_RX`, 1688 bytes; `pad` aligns `timestamp_ms`).
+    pub struct ObCellSmsRx {
+        pub msg_id: u32,
+        pub pad: u32,
+        pub timestamp_ms: u64,
+        pub addr_len: u16,
+        pub body_len: u16,
+        pub slot: u8,
+        pub flags: u8,
+        pub reserved: u16,
+        pub addr: [u8; OB_CELL_ADDR_MAX],
+        pub body: [u8; OB_CELL_SMS_BODY_MAX],
+    }
+}
+
+wire_struct! {
+    /// Guest -> host SMS delivery acknowledgment (`OB_CELL_SMS_RX_ACK`, 8 bytes).
+    pub struct ObCellSmsRxAck {
+        pub msg_id: u32,
+        pub ok: u8,
+        pub cause: u8,
+        pub reserved: u16,
+    }
+}
+
+wire_struct! {
+    /// Guest -> host voice call control command (`OB_CELL_VOICE_CMD`, 76 bytes).
+    pub struct ObCellVoiceCmd {
+        pub seq: u32,
+        pub call_id: u32,
+        pub op: u8,
+        pub slot: u8,
+        pub flags: u8,
+        pub dtmf: u8,
+        pub addr: [u8; OB_CELL_ADDR_MAX],
+    }
+}
+
+wire_struct! {
+    /// Host -> guest voice call state notification (`OB_CELL_VOICE_EVENT`, 80 bytes).
+    pub struct ObCellVoiceEvent {
+        pub seq: u32,
+        pub call_id: u32,
+        pub state: u8,
+        pub direction: u8,
+        pub transport: u8,
+        pub cause: u8,
+        pub sip_code: i32,
+        pub addr: [u8; OB_CELL_ADDR_MAX],
+    }
+}
+
+wire_struct! {
+    /// Host -> guest VoLTE/IMS registration status (`OB_CELL_VOICE_IMS_STATUS`, 80 bytes).
+    pub struct ObCellVoiceImsStatus {
+        pub version: u32,
+        pub flags: u32,
+        pub reg_sip_code: i32,
+        pub reg_state: u8,
+        pub slot: u8,
+        pub codec: u8,
+        pub reserved: u8,
+        pub pcscf: [u8; OB_CELL_ADDR_MAX],
+    }
+}
+
+wire_struct! {
+    /// Framed cellular SMS/voice IPC payload (`ob_cell_ipc_frame`, 2056 bytes).
+    pub struct ObCellIpcFrame {
+        pub msg_type: u32,
+        pub payload_len: u32,
+        pub payload: [u8; OB_CELL_IPC_MAX_PAYLOAD],
+    }
+}
+
+/// Returns whether `kind` is a guest -> host SMS/voice IPC message routed through `CellStatus::set_ipc_handler`.
+pub const fn is_cell_guest_ipc_kind(kind: u16) -> bool {
+    matches!(kind, OB_CELL_SMS_TX | OB_CELL_SMS_RX_ACK | OB_CELL_VOICE_CMD)
+}
+
+/// Returns whether `kind` is a host -> guest SMS/voice IPC message emitted through `CellStatus::send_ipc`.
+pub const fn is_cell_host_ipc_kind(kind: u16) -> bool {
+    matches!(kind, OB_CELL_SMS_TX_RESULT | OB_CELL_SMS_RX | OB_CELL_VOICE_EVENT | OB_CELL_VOICE_IMS_STATUS)
 }

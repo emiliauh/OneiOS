@@ -207,6 +207,7 @@ pub enum ResponsePayload {
     DataCallList(Vec<SetupDataCallResult>),
     SetupDataCall(SetupDataCallResult),
     SendSms(SendSmsResult),
+    SmscAddress(String),
 }
 
 impl std::fmt::Debug for ResponsePayload {
@@ -225,6 +226,9 @@ impl std::fmt::Debug for ResponsePayload {
             ResponsePayload::DataCallList(l) => f.debug_tuple("DataCallList").field(l).finish(),
             ResponsePayload::SetupDataCall(dc) => f.debug_tuple("SetupDataCall").field(dc).finish(),
             ResponsePayload::SendSms(s) => f.debug_tuple("SendSms").field(s).finish(),
+            ResponsePayload::SmscAddress(s) => {
+                f.debug_tuple("SmscAddress").field(&format_args!("len={}", s.len())).finish()
+            }
         }
     }
 }
@@ -316,6 +320,7 @@ struct DispatcherInner {
     acks_sent: u64,
     domain_versions: [i32; 6],
     on_change: Option<StateChangeFn>,
+    sms_rx_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
 }
 
 impl RadioDispatcher {
@@ -333,6 +338,7 @@ impl RadioDispatcher {
                 acks_sent: 0,
                 domain_versions: [ver; 6],
                 on_change: None,
+                sms_rx_tx: None,
             }),
             wake: Condvar::new(),
         })
@@ -340,6 +346,18 @@ impl RadioDispatcher {
 
     pub fn on_state_change(&self, cb: Option<StateChangeFn>) {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).on_change = cb;
+    }
+
+    /// Registers a bounded non-blocking channel receiving raw `MSG_IND_NEW_SMS` PDU bytes off the Binder thread.
+    pub fn set_sms_rx_sender(&self, tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).sms_rx_tx = tx;
+    }
+
+    /// Creates and registers a bounded `SyncSender` for incoming `MSG_IND_NEW_SMS` PDUs and returns the receiver.
+    pub fn subscribe_sms_rx(&self, bound: usize) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(bound.max(1));
+        self.set_sms_rx_sender(Some(tx));
+        rx
     }
 
     fn notify_state_change(&self) {
@@ -705,6 +723,16 @@ impl RadioDispatcher {
                     g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::Void });
                     self.wake.notify_all();
                 }
+                MSG_RESP_GET_SMSC_ADDRESS => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let smsc = decode_get_smsc_address_response(r).map_err(|_| aidl::BAD_TYPE)?;
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Messaging);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::SmscAddress(smsc) });
+                    self.wake.notify_all();
+                }
                 MSG_RESP_SEND_SMS => {
                     let info = RadioResponseInfo::decode(r)?;
                     let res = SendSmsResult::decode(r)?;
@@ -729,9 +757,15 @@ impl RadioDispatcher {
                 MSG_IND_NEW_SMS => {
                     let pdu = r.bytes().ok_or(aidl::BAD_TYPE)?;
                     let summary = decode_new_sms_pdu(pdu);
-                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.state.incoming_sms_count += 1;
-                    g.state.last_sms = Some(summary);
+                    let sms_tx = {
+                        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        g.state.incoming_sms_count += 1;
+                        g.state.last_sms = Some(summary);
+                        g.sms_rx_tx.clone()
+                    };
+                    if let Some(tx) = sms_tx {
+                        let _ = tx.try_send(pdu.to_vec());
+                    }
                 }
                 MSG_IND_NEW_SMS_ON_SIM => {
                     let _record_number = r.i32();
@@ -970,6 +1004,14 @@ impl RadioClient {
 
     pub fn on_state_change(&self, cb: Option<StateChangeFn>) {
         self.dispatcher.on_state_change(cb);
+    }
+
+    pub fn set_sms_rx_sender(&self, tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>) {
+        self.dispatcher.set_sms_rx_sender(tx);
+    }
+
+    pub fn subscribe_sms_rx(&self, bound: usize) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        self.dispatcher.subscribe_sms_rx(bound)
     }
 
     pub fn domain_version(&self, domain: RadioDomain) -> i32 {
@@ -1240,6 +1282,15 @@ impl RadioClient {
         }
     }
 
+    pub fn get_smsc_address(&self, timeout: Duration) -> Result<String, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_get_smsc_address(s);
+        match self.request(RadioDomain::Messaging, MSG_GET_SMSC_ADDRESS, &p, s, timeout)? {
+            ResponsePayload::SmscAddress(smsc) => Ok(smsc),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
     pub fn acknowledge_last_incoming_gsm_sms(
         &self,
         success: bool,
@@ -1286,6 +1337,7 @@ impl RadioClient {
             return;
         }
         self.dispatcher.on_state_change(None);
+        self.dispatcher.set_sms_rx_sender(None);
         // 1. Deactivate only data calls opened by this client.
         let cids: Vec<i32> = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
         if let Ok(data_handle) = self.handle(RadioDomain::Data) {

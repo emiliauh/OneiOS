@@ -732,12 +732,13 @@
 # 0127: Opt-in container mapping & MNT_CPROTECT visibility fix (oneios-container-fix=1, oneios-cf=1, or
 # /chosen/xnuhost container-fix=1) + bounded __mac_syscall ENOTSUP diagnostics
 0127-container-map-and-dataprotect.patch
-# 0128: Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection (Stage 4 liboneios-cellui.dylib + S25U UI
+# 0128: Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection (Stage 4 liboneios-cell{ui,sms,voice}.dylib + S25U UI
 # liboneios-s25u-ui.dylib) with zero-bootarg DT/marker gating, missing-dylib guard, and colon-concatenation.
 0128-hosted-dyld-inject-multi.patch
 # 0129: Skip duplicate bindfs mounts in oneios_cryptex_views when native_cryptex_os_view already mounted /private/preboot.
 0129-cryptex-bindfs-dedup.patch
-# 0130: Opt-in host-available statfs clamping on /private/var (oneios-host-storage-statfs=1 or DT
+# 0130: Opt-in host-available statfs projection on /private/var (oneios-host-storage-statfs=1 or DT
 # /chosen/xnuhost host-storage-statfs=1; default 0 preserves S24 Ultra behavior), backing OneiOSHostedDisk
-# VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Not booted.
+# VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Projects f_blocks=used+safe_blocks
+# and f_bfree=f_bavail=safe_blocks so storage UI reflects live Android host capacity above sparse image size.
 0130-host-storage-statfs.patch

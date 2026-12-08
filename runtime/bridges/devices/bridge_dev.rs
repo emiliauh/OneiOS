@@ -1696,6 +1696,7 @@ mod gnss_bridge_tests {
                 .unwrap();
         let ram = GuestRam::new(BUF + 0x20000);
         let mut drv = Driver::up(dev.clone(), 0, 2, QN, ram.pa(0)).unwrap();
+        rx_events.lock().unwrap().clear();
         for slot in 1..=4 {
             drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
         }

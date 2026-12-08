@@ -1,0 +1,317 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Host unit tests for userland/anisette/oneios_anisette_proto.h (C11, ASan + UBSan).
+ */
+#include "oneios_anisette_proto.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void
+test_url_parser_and_format(void)
+{
+	struct oneios_anisette_url u;
+	char buf[ONEIOS_ANISETTE_URL_MAX];
+
+	assert(oneios_anisette_parse_url("http://192.168.77.1:6969", &u));
+	assert(!u.is_tls);
+	assert(!u.is_ipv6);
+	assert(strcmp(u.host, "192.168.77.1") == 0);
+	assert(u.port == 6969u);
+	assert(strcmp(u.base_path, "") == 0);
+
+	assert(oneios_anisette_format_ws_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "ws://192.168.77.1:6969/v3/provisioning_session") == 0);
+	assert(oneios_anisette_format_headers_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "http://192.168.77.1:6969/v3/get_headers") == 0);
+	assert(oneios_anisette_format_v1_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "http://192.168.77.1:6969/") == 0);
+	assert(oneios_anisette_format_host_header(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "192.168.77.1:6969") == 0);
+
+	assert(oneios_anisette_parse_url("http://192.168.77.1/", &u));
+	assert(!u.is_tls);
+	assert(u.port == 80u);
+	assert(strcmp(u.base_path, "") == 0);
+	assert(oneios_anisette_format_host_header(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "192.168.77.1") == 0);
+
+	assert(oneios_anisette_parse_url("https://ani.example.com/v3root/", &u));
+	assert(u.is_tls);
+	assert(u.port == 443u);
+	assert(strcmp(u.host, "ani.example.com") == 0);
+	assert(strcmp(u.base_path, "/v3root") == 0);
+	assert(oneios_anisette_format_ws_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "wss://ani.example.com:443/v3root/v3/provisioning_session") == 0);
+	assert(oneios_anisette_format_headers_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "https://ani.example.com:443/v3root/v3/get_headers") == 0);
+	assert(oneios_anisette_format_v1_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "https://ani.example.com:443/v3root") == 0);
+	assert(oneios_anisette_format_v1_path(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "/v3root") == 0);
+	assert(oneios_anisette_format_host_header(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "ani.example.com") == 0);
+
+	assert(oneios_anisette_parse_url("http://[fe80::1]:8080/sub///", &u));
+	assert(!u.is_tls);
+	assert(u.is_ipv6);
+	assert(strcmp(u.host, "fe80::1") == 0);
+	assert(u.port == 8080u);
+	assert(strcmp(u.base_path, "/sub") == 0);
+	assert(oneios_anisette_format_ws_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "ws://[fe80::1]:8080/sub/v3/provisioning_session") == 0);
+
+	/* Reject malformed/unsafe URLs. */
+	assert(!oneios_anisette_parse_url(NULL, &u));
+	assert(!oneios_anisette_parse_url("", &u));
+	assert(!oneios_anisette_parse_url("ftp://example.com", &u));
+	assert(!oneios_anisette_parse_url("ws://example.com", &u));
+	assert(!oneios_anisette_parse_url("http://", &u));
+	assert(!oneios_anisette_parse_url("https:///path", &u));
+	assert(!oneios_anisette_parse_url("http://host:0", &u));
+	assert(!oneios_anisette_parse_url("http://host:65536", &u));
+	assert(!oneios_anisette_parse_url("http://host:99999999999", &u));
+	assert(!oneios_anisette_parse_url("http://host:abc", &u));
+	assert(!oneios_anisette_parse_url("http://host:", &u));
+	assert(!oneios_anisette_parse_url("http://host\n", &u));
+	assert(!oneios_anisette_parse_url("http://host with space", &u));
+	assert(!oneios_anisette_parse_url("http://user@host", &u));
+	assert(!oneios_anisette_parse_url("http://host?a=1", &u));
+	assert(!oneios_anisette_parse_url("http://host#frag", &u));
+	assert(!oneios_anisette_parse_url("http://[::1", &u));
+	assert(!oneios_anisette_parse_url("http://[]", &u));
+}
+
+static void
+test_conf_line_parser(void)
+{
+	char k[64], v[256];
+
+	assert(oneios_anisette_parse_conf_line("url=http://192.168.77.1:6969\n", k, sizeof(k), v, sizeof(v)));
+	assert(strcmp(k, "url") == 0);
+	assert(strcmp(v, "http://192.168.77.1:6969") == 0);
+
+	assert(oneios_anisette_parse_conf_line("  client-info = auto  \r\n", k, sizeof(k), v, sizeof(v)));
+	assert(strcmp(k, "client-info") == 0);
+	assert(strcmp(v, "auto") == 0);
+
+	assert(!oneios_anisette_parse_conf_line("# comment\n", k, sizeof(k), v, sizeof(v)));
+	assert(!oneios_anisette_parse_conf_line("   \n", k, sizeof(k), v, sizeof(v)));
+	assert(!oneios_anisette_parse_conf_line("no_equals", k, sizeof(k), v, sizeof(v)));
+	assert(!oneios_anisette_parse_conf_line("=missing_key", k, sizeof(k), v, sizeof(v)));
+}
+
+static void
+test_base64_and_crypto(void)
+{
+	char enc[128];
+	uint8_t dec[128];
+	size_t len = 0;
+
+	/* RFC 4648 test vectors. */
+	static const char *const plain[7] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
+	static const char *const b64[7] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
+	for (size_t i = 0; i < 7u; i++) {
+		size_t plen = strlen(plain[i]);
+		assert(oneios_base64_encode((const uint8_t *)plain[i], plen, enc, sizeof(enc), &len));
+		assert(strcmp(enc, b64[i]) == 0);
+		assert(oneios_base64_decode(enc, len, dec, sizeof(dec), &len));
+		assert(len == plen);
+		if (plen > 0) {
+			assert(memcmp(dec, plain[i], plen) == 0);
+		}
+	}
+
+	/* Strict validation failures. */
+	assert(!oneios_base64_decode("abc", 3u, dec, sizeof(dec), &len));
+	assert(!oneios_base64_decode("Zm=v", 4u, dec, sizeof(dec), &len));
+	assert(!oneios_base64_decode("Zm9*", 4u, dec, sizeof(dec), &len));
+	assert(!oneios_base64_decode("Zh==", 4u, dec, sizeof(dec), &len)); /* non-zero pad bit */
+	assert(!oneios_base64_decode("Zm9v", 4u, dec, 2u, &len));        /* out_cap too small */
+
+	/* SHA-256("abc"). */
+	uint8_t digest[32];
+	oneios_sha256((const uint8_t *)"abc", 3u, digest);
+	static const uint8_t abc_sha256[32] = {
+	    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+	    0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+	    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+	    0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+	};
+	assert(memcmp(digest, abc_sha256, 32u) == 0);
+
+	/* mdLu & UUID from 16 zero bytes. */
+	uint8_t zero16[16];
+	memset(zero16, 0, sizeof(zero16));
+	char md_lu[65];
+	oneios_anisette_compute_md_lu(zero16, md_lu);
+	assert(strcmp(md_lu, "374708FFF7719DD5979EC875D56CD2286F6D3CF7EC317A3B25632AAB28EC37BB") == 0);
+
+	char uuid[37];
+	oneios_anisette_format_uuid(zero16, uuid);
+	assert(strcmp(uuid, "00000000-0000-4000-8000-000000000000") == 0);
+
+	/* RFC 6455 Sec-WebSocket-Accept test vector. */
+	char accept[29];
+	assert(oneios_ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==", accept));
+	assert(strcmp(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0);
+}
+
+static void
+test_json_and_anisette_messages(void)
+{
+	uint8_t id[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+	uint8_t pb[4] = {0xde, 0xad, 0xbe, 0xef};
+	char buf[512];
+	char val[128];
+
+	assert(oneios_anisette_build_ws_identifier_json(id, buf, sizeof(buf)));
+	assert(strcmp(buf, "{\"identifier\":\"AAECAwQFBgcICQoLDA0ODw==\"}") == 0);
+
+	assert(oneios_anisette_build_ws_spim_json("QUJD", buf, sizeof(buf)));
+	assert(strcmp(buf, "{\"spim\":\"QUJD\"}") == 0);
+
+	assert(oneios_anisette_build_ws_end_json("UFQN", "VEs=", buf, sizeof(buf)));
+	assert(strcmp(buf, "{\"ptm\":\"UFQN\",\"tk\":\"VEs=\"}") == 0);
+
+	assert(oneios_anisette_build_get_headers_json(id, pb, sizeof(pb), buf, sizeof(buf)));
+	assert(strcmp(buf, "{\"identifier\":\"AAECAwQFBgcICQoLDA0ODw==\",\"adi_pb\":\"3q2+7w==\"}") == 0);
+
+	const char *ws_end = " { \"nested\" : {\"cpim\":\"WRONG\"}, \"result\" : \"GiveEndProvisioningData\" , \"cpim\" : \"Q1BJ\\\\TQ==\" } ";
+	assert(oneios_anisette_parse_ws_result(ws_end, strlen(ws_end), val, sizeof(val)));
+	assert(strcmp(val, "GiveEndProvisioningData") == 0);
+	assert(oneios_anisette_parse_ws_cpim(ws_end, strlen(ws_end), val, sizeof(val)));
+	assert(strcmp(val, "Q1BJ\\TQ==") == 0);
+
+	const char *ws_ok = "{\"result\":\"ProvisioningSuccess\",\"adi_pb\":\"3q2+7w==\"}";
+	assert(oneios_anisette_parse_ws_adi_pb(ws_ok, strlen(ws_ok), val, sizeof(val)));
+	assert(strcmp(val, "3q2+7w==") == 0);
+
+	/* v3 / v1 headers JSON (string and numeric rinfo). */
+	const char *hdr_json =
+	    "{\"X-Apple-I-MD-M\":\"Zm9v\",\"X-Apple-I-MD\":\"YmFy\",\"X-Apple-I-MD-RINFO\":17106176,"
+	    "\"X-Apple-I-MD-LU\":\"ABCD\",\"X-Mme-Device-Id\":\"11111111-2222-4333-8444-555555555555\"}";
+	struct oneios_anisette_headers hdrs;
+	assert(oneios_anisette_parse_headers_json(hdr_json, strlen(hdr_json), &hdrs));
+	assert(strcmp(hdrs.md_m, "Zm9v") == 0);
+	assert(strcmp(hdrs.md, "YmFy") == 0);
+	assert(hdrs.has_rinfo && hdrs.rinfo == 17106176ULL);
+	assert(hdrs.has_md_lu && strcmp(hdrs.md_lu, "ABCD") == 0);
+	assert(hdrs.has_device_id &&
+	       strcmp(hdrs.device_id, "11111111-2222-4333-8444-555555555555") == 0);
+
+	/* Reprovision triggers. */
+	const char *err1 = "{\"result\":\"ProvisioningRequired\",\"code\":-45061}";
+	const char *err2 = "{\"error\":\"InvalidIdentifier (-45052)\"}";
+	assert(oneios_anisette_needs_reprovision(err1, strlen(err1)));
+	assert(oneios_anisette_needs_reprovision(err2, strlen(err2)));
+	assert(!oneios_anisette_needs_reprovision(hdr_json, strlen(hdr_json)));
+}
+
+static void
+test_ws_frames(void)
+{
+	const uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
+	size_t sizes[3] = {19u, 300u, 70000u};
+
+	for (size_t s = 0; s < 3u; s++) {
+		size_t plen = sizes[s];
+		uint8_t *plain = (uint8_t *)malloc(plen);
+		uint8_t *wire = (uint8_t *)malloc(plen + 32u);
+		uint8_t *dec = (uint8_t *)malloc(plen + 32u);
+		assert(plain && wire && dec);
+
+		for (size_t i = 0; i < plen; i++) {
+			plain[i] = (uint8_t)('A' + (i % 26u));
+		}
+
+		size_t wire_len = 0;
+		assert(oneios_ws_encode_frame(ONEIOS_WS_OP_TEXT, plain, plen, mask, wire, plen + 32u, &wire_len));
+		assert((wire[0] & 0x8fu) == 0x81u);
+		assert((wire[1] & 0x80u) == 0x80u);
+
+		struct oneios_ws_frame f;
+		size_t consumed = 0;
+		assert(oneios_ws_decode_frame(wire, 1u, &f, dec, plen + 32u, &consumed) == ONEIOS_WS_NEED_MORE);
+		assert(oneios_ws_decode_frame(wire, wire_len - 1u, &f, dec, plen + 32u, &consumed) == ONEIOS_WS_NEED_MORE);
+		assert(oneios_ws_decode_frame(wire, wire_len, &f, dec, plen + 32u, &consumed) == ONEIOS_WS_OK);
+		assert(consumed == wire_len);
+		assert(f.fin);
+		assert(f.opcode == ONEIOS_WS_OP_TEXT);
+		assert(f.masked);
+		assert(f.payload_len == plen);
+		assert(memcmp(dec, plain, plen) == 0);
+
+		free(plain);
+		free(wire);
+		free(dec);
+	}
+
+	/* Unmasked server frame + RSV rejection. */
+	const uint8_t srv[7] = {0x81, 0x05, 'h', 'e', 'l', 'l', 'o'};
+	struct oneios_ws_frame f;
+	uint8_t out[16];
+	size_t consumed = 0;
+	assert(oneios_ws_decode_frame(srv, sizeof(srv), &f, out, sizeof(out), &consumed) == ONEIOS_WS_OK);
+	assert(!f.masked && f.payload_len == 5u && memcmp(out, "hello", 5u) == 0);
+
+	const uint8_t bad_rsv[2] = {0x91, 0x00};
+	assert(oneios_ws_decode_frame(bad_rsv, sizeof(bad_rsv), &f, out, sizeof(out), &consumed) == ONEIOS_WS_ERR);
+}
+
+static void
+test_http_head_and_chunked(void)
+{
+	const char *resp =
+	    "HTTP/1.1 101 Switching Protocols\r\n"
+	    "Upgrade: websocket\r\n"
+	    "Connection: Upgrade\r\n"
+	    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+	    "\r\nEXTRA";
+	size_t hdr_end = 0;
+	assert(oneios_http_find_header_end((const uint8_t *)resp, strlen(resp), &hdr_end));
+	assert(memcmp(resp + hdr_end, "EXTRA", 5u) == 0);
+
+	struct oneios_http_head head;
+	assert(oneios_http_parse_response_head(resp, hdr_end, &head));
+	assert(head.status_code == 101);
+	assert(strcmp(head.ws_accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0);
+
+	const char *chunked_hdr =
+	    "HTTP/1.1 200 OK\r\n"
+	    "Transfer-Encoding: chunked\r\n"
+	    "\r\n";
+	assert(oneios_http_parse_response_head(chunked_hdr, strlen(chunked_hdr), &head));
+	assert(head.status_code == 200);
+	assert(head.is_chunked);
+
+	const char *chunk_body = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+	uint8_t out[64];
+	size_t out_len = 0;
+	assert(oneios_http_decode_chunked((const uint8_t *)chunk_body, 10u, out, sizeof(out), &out_len) ==
+	       ONEIOS_HTTP_NEED_MORE);
+	assert(oneios_http_decode_chunked((const uint8_t *)chunk_body, strlen(chunk_body), out, sizeof(out), &out_len) ==
+	       ONEIOS_HTTP_OK);
+	assert(out_len == 11u);
+	assert(memcmp(out, "hello world", 11u) == 0);
+
+	const char *bad_chunk = "Z\r\nbad\r\n0\r\n\r\n";
+	assert(oneios_http_decode_chunked((const uint8_t *)bad_chunk, strlen(bad_chunk), out, sizeof(out), &out_len) ==
+	       ONEIOS_HTTP_ERR);
+}
+
+int
+main(void)
+{
+	test_url_parser_and_format();
+	test_conf_line_parser();
+	test_base64_and_crypto();
+	test_json_and_anisette_messages();
+	test_ws_frames();
+	test_http_head_and_chunked();
+	printf("test_anisette: all assertions passed\n");
+	return 0;
+}

@@ -15,7 +15,8 @@
 //! `IRadioConfig`, and appends `infrastructureBitmap` at the end of `DataProfileInfo`.
 //!
 //! Privacy invariant: ICCID, EID, ATR, SIM AID/labels (redacted in `Debug`), raw IMSIs (zeroized immediately after
-//! extracting at most 6 home MCC+MNC prefix digits), `CellIdentity` (MCC/MNC/CI/TAC/PCI/LAC), SMSC numbers, sender
+//! extracting at most 6 home MCC+MNC prefix digits), cell tower identifiers (`ci`/`nci`/`pci`/`tac`/`lac` discarded
+//! during `CellIdentity` decode while retaining only RF `mcc`/`mnc`/`band`/`arfcn`/`bandwidth`), SMSC numbers, sender
 //! phone numbers, and SMS bodies/raw PDUs are never persisted in decoded structs or logged.
 
 use onebridges::hal::aidl::{Parcel, Reader};
@@ -871,15 +872,139 @@ impl RadioTech {
     }
 }
 
-/// Skips an AIDL `CellIdentity` union (`non-null` marker, `tag`, then either `bool noinit` for tag 0 or a nested
-/// `CellIdentity*` parcelable for tags 1..=6) without keeping any cell tower identifier.
-fn skip_cell_identity_union(r: &mut Reader<'_>) -> Result<(), i32> {
+/// Non-identifying RF identity fields extracted from `CellIdentityLte` / `CellIdentityNr` (`RegStateResult`).
+///
+/// Privacy invariant: cell tower IDs (`ci`, `nci`, `pci`, `tac`) are discarded immediately on the wire and never
+/// stored in memory or emitted in `Debug`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CellRfIdentity {
+    pub mcc: String,
+    pub mnc: String,
+    pub band: Option<u16>,
+    pub arfcn: Option<u32>,
+    pub dl_bandwidth_khz: Option<u32>,
+    pub is_nr: bool,
+}
+
+fn sanitize_plmn_part(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 3 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+fn skip_nullable_parcelable_within(r: &mut Reader<'_>, max_end: usize) -> Result<(), i32> {
+    if r.position() + 4 > max_end {
+        return Ok(());
+    }
     let present = r.i32();
     if r.is_bad() {
         return Err(-libc::EPROTO);
     }
     if present == 0 {
         return Ok(());
+    }
+    if present != 1 {
+        r.mark_bad();
+        return Err(-libc::EPROTO);
+    }
+    let start = r.position();
+    let size = r.i32();
+    if r.is_bad() || size < 4 || size as usize > max_end.saturating_sub(start) {
+        r.mark_bad();
+        return Err(-libc::EPROTO);
+    }
+    r.set_position(start + size as usize);
+    Ok(())
+}
+
+fn decode_cell_identity_lte(r: &mut Reader<'_>) -> Result<CellRfIdentity, i32> {
+    let end = r.parcelable().ok_or(-libc::EPROTO)?;
+    let mcc = sanitize_plmn_part(&r.string(8).ok_or(-libc::EPROTO)?);
+    let mnc = sanitize_plmn_part(&r.string(8).ok_or(-libc::EPROTO)?);
+    let _ci = r.i32();
+    let _pci = r.i32();
+    let _tac = r.i32();
+    let earfcn = r.i32();
+    skip_nullable_parcelable_within(r, end)?; // operatorNames
+    let dl_bandwidth_khz = if r.position() + 4 <= end {
+        let bw = r.i32();
+        (bw > 0 && bw != i32::MAX).then_some(bw as u32)
+    } else {
+        None
+    };
+    if r.position() + 4 <= end {
+        let _additional_plmns = read_strings(r, 32, 16)?;
+    }
+    skip_nullable_parcelable_within(r, end)?; // csgInfo
+    let band = if r.position() + 4 <= end {
+        r.i32s(32)
+            .ok_or(-libc::EPROTO)?
+            .into_iter()
+            .find(|&b| b > 0 && b <= i32::from(u16::MAX))
+            .map(|b| b as u16)
+    } else {
+        None
+    };
+    if r.is_bad() || r.position() > end {
+        return Err(-libc::EPROTO);
+    }
+    r.set_position(end);
+    Ok(CellRfIdentity {
+        mcc,
+        mnc,
+        band,
+        arfcn: u32::try_from(earfcn).ok().filter(|&v| v != i32::MAX as u32),
+        dl_bandwidth_khz,
+        is_nr: false,
+    })
+}
+
+fn decode_cell_identity_nr(r: &mut Reader<'_>) -> Result<CellRfIdentity, i32> {
+    let end = r.parcelable().ok_or(-libc::EPROTO)?;
+    let mcc = sanitize_plmn_part(&r.string(8).ok_or(-libc::EPROTO)?);
+    let mnc = sanitize_plmn_part(&r.string(8).ok_or(-libc::EPROTO)?);
+    let _nci = r.i64();
+    let _pci = r.i32();
+    let _tac = r.i32();
+    let nrarfcn = r.i32();
+    skip_nullable_parcelable_within(r, end)?; // operatorNames
+    if r.position() + 4 <= end {
+        let _additional_plmns = read_strings(r, 32, 16)?;
+    }
+    let band = if r.position() + 4 <= end {
+        r.i32s(32)
+            .ok_or(-libc::EPROTO)?
+            .into_iter()
+            .find(|&b| b > 0 && b <= i32::from(u16::MAX))
+            .map(|b| b as u16)
+    } else {
+        None
+    };
+    if r.is_bad() || r.position() > end {
+        return Err(-libc::EPROTO);
+    }
+    r.set_position(end);
+    Ok(CellRfIdentity {
+        mcc,
+        mnc,
+        band,
+        arfcn: u32::try_from(nrarfcn).ok().filter(|&v| v != i32::MAX as u32),
+        dl_bandwidth_khz: None,
+        is_nr: true,
+    })
+}
+
+/// Decodes only non-identifying RF fields (`mcc`, `mnc`, first `band`, `earfcn`/`nrarfcn`, `bandwidth`) from
+/// `CellIdentityLte` (tag 5) and `CellIdentityNr` (tag 6) while discarding all cell tower IDs (`ci`/`nci`/`pci`/`tac`).
+fn decode_cell_identity_union(r: &mut Reader<'_>) -> Result<Option<CellRfIdentity>, i32> {
+    let present = r.i32();
+    if r.is_bad() {
+        return Err(-libc::EPROTO);
+    }
+    if present == 0 {
+        return Ok(None);
     }
     if present != 1 {
         r.mark_bad();
@@ -895,13 +1020,15 @@ fn skip_cell_identity_union(r: &mut Reader<'_>) -> Result<(), i32> {
             if r.is_bad() {
                 return Err(-libc::EPROTO);
             }
-            Ok(())
+            Ok(None)
         }
-        1..=6 => {
+        1..=4 => {
             let end = r.parcelable().ok_or(-libc::EPROTO)?;
             r.set_position(end);
-            Ok(())
+            Ok(None)
         }
+        5 => decode_cell_identity_lte(r).map(Some),
+        6 => decode_cell_identity_nr(r).map(Some),
         _ => {
             r.mark_bad();
             Err(-libc::EPROTO)
@@ -935,18 +1062,91 @@ impl RegStateResult {
         });
     }
 
-    pub fn decode(r: &mut Reader<'_>) -> Result<RegStateResult, i32> {
+    pub fn encode_with_rf_for_test(&self, p: &mut Parcel, rf: Option<&CellRfIdentity>, cell_id: i64, pci: i32, tac: i32) {
+        p.put_parcelable(|p| {
+            p.put_i32(self.reg_state.to_i32());
+            p.put_i32(self.rat.to_i32());
+            p.put_i32(self.reason_for_denial);
+            match rf {
+                None => {
+                    p.put_i32(1);
+                    p.put_i32(0);
+                    p.put_i32(1);
+                }
+                Some(id) if id.is_nr => {
+                    p.put_i32(1);
+                    p.put_i32(6); // CellIdentityNr
+                    p.put_parcelable(|nr| {
+                        nr.put_str(&id.mcc);
+                        nr.put_str(&id.mnc);
+                        nr.put_i64(cell_id);
+                        nr.put_i32(pci);
+                        nr.put_i32(tac);
+                        nr.put_i32(id.arfcn.map_or(i32::MAX, |v| v as i32));
+                        nr.put_parcelable(|op| {
+                            op.put_str("");
+                            op.put_str("");
+                        });
+                        nr.put_i32(0); // additionalPlmns
+                        match id.band {
+                            Some(b) => {
+                                nr.put_i32(1);
+                                nr.put_i32(i32::from(b));
+                            }
+                            None => nr.put_i32(0),
+                        }
+                    });
+                }
+                Some(id) => {
+                    p.put_i32(1);
+                    p.put_i32(5); // CellIdentityLte
+                    p.put_parcelable(|lte| {
+                        lte.put_str(&id.mcc);
+                        lte.put_str(&id.mnc);
+                        lte.put_i32(cell_id as i32);
+                        lte.put_i32(pci);
+                        lte.put_i32(tac);
+                        lte.put_i32(id.arfcn.map_or(i32::MAX, |v| v as i32));
+                        lte.put_parcelable(|op| {
+                            op.put_str("");
+                            op.put_str("");
+                        });
+                        lte.put_i32(id.dl_bandwidth_khz.map_or(i32::MAX, |v| v as i32));
+                        lte.put_i32(0); // additionalPlmns
+                        lte.put_i32(0); // csgInfo = null
+                        match id.band {
+                            Some(b) => {
+                                lte.put_i32(1);
+                                lte.put_i32(i32::from(b));
+                            }
+                            None => lte.put_i32(0),
+                        }
+                    });
+                }
+            }
+            p.put_str(&self.registered_plmn);
+            p.put_i32(1);
+            p.put_i32(0);
+            p.put_i32(1);
+        });
+    }
+
+    pub fn decode_with_rf(r: &mut Reader<'_>) -> Result<(RegStateResult, Option<CellRfIdentity>), i32> {
         let end = r.parcelable().ok_or(-libc::EPROTO)?;
         let reg_state = RegState::from_i32(r.i32());
         let rat = RadioTech::from_i32(r.i32());
         let reason_for_denial = r.i32();
-        skip_cell_identity_union(r)?;
+        let cell_rf = decode_cell_identity_union(r)?;
         let registered_plmn = if r.position() + 4 <= end { r.string(16).ok_or(-libc::EPROTO)? } else { String::new() };
         if r.is_bad() || r.position() > end {
             return Err(-libc::EPROTO);
         }
         r.set_position(end);
-        Ok(RegStateResult { reg_state, rat, reason_for_denial, registered_plmn })
+        Ok((RegStateResult { reg_state, rat, reason_for_denial, registered_plmn }, cell_rf))
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<RegStateResult, i32> {
+        Self::decode_with_rf(r).map(|(reg, _)| reg)
     }
 }
 
@@ -2263,5 +2463,57 @@ mod tests {
         let bad_len =
             PcoDataInfo { cid: 2, bearer_proto: "IPV6".into(), pco_id: PCO_ID_PCSCF_IPV6, contents: vec![1; 15] };
         assert!(bad_len.pcscf_addrs().is_empty());
+    }
+
+    #[test]
+    fn reg_state_decodes_non_identifying_nr_and_lte_rf_identity_and_discards_tower_ids() {
+        // 1. CellIdentityNr: n77, NRARFCN 656736, MCC 310, MNC 410 (nci/pci/tac must be discarded)
+        let reg_nr = RegStateResult {
+            reg_state: RegState::RegHome,
+            rat: RadioTech::Nr,
+            reason_for_denial: 0,
+            registered_plmn: "310410".into(),
+        };
+        let nr_rf = CellRfIdentity {
+            mcc: "310".into(),
+            mnc: "410".into(),
+            band: Some(77),
+            arfcn: Some(656736),
+            dl_bandwidth_khz: None,
+            is_nr: true,
+        };
+        let mut p = Parcel::new();
+        reg_nr.encode_with_rf_for_test(&mut p, Some(&nr_rf), 0x1234_5678_9abc_i64, 777, 44321);
+        let (dec_reg, dec_rf) = RegStateResult::decode_with_rf(&mut p.reader()).unwrap();
+        assert_eq!(dec_reg, reg_nr);
+        let dec_rf = dec_rf.expect("NR RF identity");
+        assert_eq!(dec_rf, nr_rf);
+        let dbg = format!("{dec_rf:?}");
+        assert!(dbg.contains("656736") && dbg.contains("77") && dbg.contains("310") && dbg.contains("410"));
+        assert!(!dbg.contains("777") && !dbg.contains("44321"));
+
+        // 2. CellIdentityLte: band 66, EARFCN 66786, bandwidth 20000 kHz, MCC 310, MNC 260 (ci/pci/tac discarded)
+        let reg_lte = RegStateResult {
+            reg_state: RegState::RegHome,
+            rat: RadioTech::LteCa,
+            reason_for_denial: 0,
+            registered_plmn: "310260".into(),
+        };
+        let lte_rf = CellRfIdentity {
+            mcc: "310".into(),
+            mnc: "260".into(),
+            band: Some(66),
+            arfcn: Some(66786),
+            dl_bandwidth_khz: Some(20_000),
+            is_nr: false,
+        };
+        let mut p_lte = Parcel::new();
+        reg_lte.encode_with_rf_for_test(&mut p_lte, Some(&lte_rf), 98_765_432, 421, 55123);
+        let (dec_lte_reg, dec_lte_rf) = RegStateResult::decode_with_rf(&mut p_lte.reader()).unwrap();
+        assert_eq!(dec_lte_reg, reg_lte);
+        let dec_lte_rf = dec_lte_rf.expect("LTE RF identity");
+        assert_eq!(dec_lte_rf, lte_rf);
+        let dbg_lte = format!("{dec_lte_rf:?}");
+        assert!(!dbg_lte.contains("98765432") && !dbg_lte.contains("421") && !dbg_lte.contains("55123"));
     }
 }

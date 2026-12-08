@@ -22,6 +22,7 @@ xh-core.workspace = true
 xnuhost-abi.workspace = true
 xnuloader.workspace = true
 onebridges.workspace = true
+onebio.workspace = true
 onecamera.workspace = true
 onecell.workspace = true
 onegnss.workspace = true

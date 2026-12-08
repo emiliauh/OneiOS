@@ -58,6 +58,25 @@ pub fn bindable(name: &str) -> Option<&str> {
     IMPORTS.iter().find(|(n, _)| *n == name).map(|(_, why)| *why)
 }
 
+const KNOWN_ADI_EXPORTS: &[&str] = &[
+    "ADIProvisioningStart",
+    "ADIProvisioningEnd",
+    "ADIGetLoginCode",
+    "ADIGetIDMSRouting",
+    "ADISetAndroidID",
+    "ADISynchronize",
+    "ADIErase",
+    "ADIDispose",
+];
+
+pub fn adi_exports(dyn_: &crate::elf::ElfDyn) -> Vec<String> {
+    dyn_.exports
+        .iter()
+        .filter(|s| KNOWN_ADI_EXPORTS.contains(&s.name.as_str()) || s.name.starts_with("ADI"))
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 pub fn main(so: &Path, check: bool) -> i32 {
     let read_ok = read(so);
     let dyn_ = match read_ok {
@@ -72,7 +91,7 @@ pub fn main(so: &Path, check: bool) -> i32 {
     println!(
         "corefp: {}: aarch64 shared object{}: {} NEEDED, {} imports, {} exports; flags {}",
         so.display(),
-        dyn_.soname.map(|s| format!(" \"{s}\"")).unwrap_or_default(),
+        dyn_.soname.as_ref().map(|s| format!(" \"{s}\"")).unwrap_or_default(),
         dyn_.needed.len(),
         dyn_.imports.len(),
         dyn_.exports.len(),
@@ -105,6 +124,10 @@ pub fn main(so: &Path, check: bool) -> i32 {
             s.version.as_ref().map(|v| format!("@{}", v)).unwrap_or_default()
         );
     }
+    let adi = adi_exports(&dyn_);
+    if !adi.is_empty() {
+        println!("corefp:   adi-exports ({}): {}", adi.len(), adi.join(", "));
+    }
     let r = &dyn_.relocs;
     println!(
         "corefp:   relocs: {} rela ({} relative, {} glob_dat, {} abs64) + {} plt ({} jump-slot)",
@@ -131,5 +154,66 @@ pub fn main(so: &Path, check: bool) -> i32 {
             println!("corefp:   warning: {} import(s) with no binding: {}", refusals.len(), refusals.join(", "));
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adi_exports;
+    use crate::elf::{ElfDyn, Relocs, Sym, EM_AARCH64};
+
+    fn export(name: &str) -> Sym {
+        Sym {
+            name: name.to_string(),
+            version: None,
+            defined: true,
+            kind: "func".to_string(),
+            size: 0,
+        }
+    }
+
+    fn empty_dyn(exports: Vec<Sym>) -> ElfDyn {
+        ElfDyn {
+            soname: None,
+            needed: Vec::new(),
+            machine: EM_AARCH64,
+            flags: vec!["none".to_string()],
+            imports: Vec::new(),
+            exports,
+            relocs: Relocs { rela: 0, relative: 0, glob_dat: 0, abs64: 0, plt: 0, jump_slot: 0 },
+        }
+    }
+
+    #[test]
+    fn adi_exports_recognizes_known_and_prefixed_symbols() {
+        let dyn_ = empty_dyn(vec![
+            export("JNI_OnLoad"),
+            export("ADIProvisioningStart"),
+            export("ADIProvisioningEnd"),
+            export("ADIGetLoginCode"),
+            export("ADIGetIDMSRouting"),
+            export("ADISetAndroidID"),
+            export("ADISynchronize"),
+            export("ADIErase"),
+            export("ADIDispose"),
+            export("ADICustomHelper"),
+            export("ADiNotUpper"),
+            export("other_ADI_symbol"),
+        ]);
+        assert_eq!(
+            adi_exports(&dyn_),
+            vec![
+                "ADIProvisioningStart",
+                "ADIProvisioningEnd",
+                "ADIGetLoginCode",
+                "ADIGetIDMSRouting",
+                "ADISetAndroidID",
+                "ADISynchronize",
+                "ADIErase",
+                "ADIDispose",
+                "ADICustomHelper",
+            ]
+        );
+        assert!(adi_exports(&empty_dyn(vec![export("JNI_OnLoad")])).is_empty());
     }
 }

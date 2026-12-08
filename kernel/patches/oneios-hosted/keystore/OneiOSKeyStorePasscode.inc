@@ -98,6 +98,7 @@ void passcodeWipe(void *data, size_t size)
 }
 
 int acmResolveSecretStatus(uint8_t *buf, uint32_t *len, uint32_t cap);
+bool acmContextHasFreshBiometry(const uint8_t *ctxId, uint64_t nowNs);
 
 bool passcodeResolveSecret(uint8_t *buf, uint32_t *len)
 {
@@ -419,9 +420,9 @@ size_t passcodeEncodeDerState(uint8_t *out, size_t cap, uint32_t ss, uint32_t sl
     return n;
 }
 
-bool passcodeReadSecretInput(uint32_t selector, IOExternalMethodArguments *args, uint8_t *secret, uint32_t *secretLen)
+bool passcodeReadRawSecretInput(uint32_t selector, IOExternalMethodArguments *args, uint8_t *secret, uint32_t *secretLen)
 {
-    if (!args || !args->scalarInput) return false;
+    if (!args || !args->scalarInput || !secret || !secretLen) return false;
     const uint32_t ns = args->scalarInputCount;
     if (selector == kAksSelUnlockBag) {
         if (ns < 1 || args->scalarInput[0] != kPasscodeSystemHandle) return false;
@@ -434,9 +435,26 @@ bool passcodeReadSecretInput(uint32_t selector, IOExternalMethodArguments *args,
         const uint32_t len = static_cast<uint32_t>(len64);
         if (len && aksPasscodeCopyIn(args->scalarInput[1], len, secret) != 0) return false;
         *secretLen = len;
-        return passcodeResolveSecret(secret, secretLen);
+        return true;
     }
-    if (!passcodeReadStruct(args, secret, kPasscodeMaxBytes, secretLen)) return false;
+    return passcodeReadStruct(args, secret, kPasscodeMaxBytes, secretLen);
+}
+
+void passcodeCaptureRawSecret16(uint32_t selector, IOExternalMethodArguments *args, uint8_t out16[16], bool *hasOut16)
+{
+    *hasOut16 = false;
+    uint8_t tmp[kPasscodeMaxBytes];
+    uint32_t tmpLen = 0;
+    if (passcodeReadRawSecretInput(selector, args, tmp, &tmpLen) && tmpLen == 16u) {
+        memcpy(out16, tmp, 16u);
+        *hasOut16 = true;
+    }
+    passcodeWipe(tmp, sizeof(tmp));
+}
+
+bool passcodeReadSecretInput(uint32_t selector, IOExternalMethodArguments *args, uint8_t *secret, uint32_t *secretLen)
+{
+    if (!passcodeReadRawSecretInput(selector, args, secret, secretLen)) return false;
     return passcodeResolveSecret(secret, secretLen);
 }
 
@@ -623,10 +641,15 @@ IOReturn passcodeHandleLock(uint32_t selector, IOExternalMethodArguments *args)
 IOReturn passcodeHandleUnlock(uint32_t selector, IOExternalMethodArguments *args)
 {
     if (!args || args->scalarOutputCount != 0) return kIOReturnBadArgument;
+    uint8_t bioCtxId[16] = {};
+    bool hasBioCtx = false;
+    passcodeCaptureRawSecret16(selector, args, bioCtxId, &hasBioCtx);
+
     uint8_t secret[kPasscodeMaxBytes];
     uint32_t secretLen = 0;
     if (!passcodeReadSecretInput(selector, args, secret, &secretLen)) {
         passcodeWipe(secret, sizeof(secret));
+        passcodeWipe(bioCtxId, sizeof(bioCtxId));
         return kIOReturnBadArgument;
     }
 
@@ -638,6 +661,7 @@ IOReturn passcodeHandleUnlock(uint32_t selector, IOExternalMethodArguments *args
         gPasscode.unlocked_since_boot = true;
         IOLockUnlock(gPasscodeLock);
         passcodeWipe(secret, sizeof(secret));
+        passcodeWipe(bioCtxId, sizeof(bioCtxId));
         if (firstUnlock) {
             aksPasscodeNotify();
             aksPasscodeNotifyFirstUnlock();
@@ -646,13 +670,18 @@ IOReturn passcodeHandleUnlock(uint32_t selector, IOExternalMethodArguments *args
     }
 
     IOReturn authErr = kAksBadPassword;
-    if (!passcodeVerifyLocked(secret, secretLen, nowNs, &authErr)) {
+    const bool wasInBackoff = passcodeBackoffSecondsLocked(nowNs) > 0;
+    const bool bioUnlockOk = hasBioCtx && gPasscode.unlocked_since_boot && !wasInBackoff &&
+                             acmContextHasFreshBiometry(bioCtxId, nowNs);
+    if (!bioUnlockOk && !passcodeVerifyLocked(secret, secretLen, nowNs, &authErr)) {
         IOLockUnlock(gPasscodeLock);
         passcodeWipe(secret, sizeof(secret));
+        passcodeWipe(bioCtxId, sizeof(bioCtxId));
         if (authErr == kAksBadPassword) aksPasscodeNotify();
         return authErr;
     }
     passcodeWipe(secret, sizeof(secret));
+    passcodeWipe(bioCtxId, sizeof(bioCtxId));
 
     const bool needTeeOpen = gPasscode.master_sealed_valid && aksPasscodeTeeActive();
     uint8_t sealed[kPasscodeEnvelopeBytes];

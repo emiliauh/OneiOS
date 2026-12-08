@@ -56,7 +56,6 @@ static const char kOneiOSLastRoundedPathKey = 0;
 static const char kOneiOSHidApertureKey = 0;
 
 static UIInterfaceOrientation safe_objc_interface_orientation(id obj, const char *sel_name);
-static CGRect current_screen_bounds(UIWindow *win);
 static BOOL detect_foreground_landscape(UIWindowScene *scene, CGRect bounds, UIWindow *overlayWin);
 static BOOL is_system_aperture_window(UIWindow *w);
 static BOOL is_system_aperture_curtain_window(UIWindow *w);
@@ -172,8 +171,20 @@ static UIEdgeInsets hook_window_safe_area_insets(id self_obj, SEL _cmd) {
 
     // Apply only to full-screen root/app windows so popovers/modals/sheets keep their own margins.
     CGRect wf = win.frame;
-    if (fabs(wf.size.width - layout.screen_w) > 2.0 || fabs(wf.size.height - layout.screen_h) > 2.0) {
+    BOOL sameOrient = fabs(wf.size.width - layout.screen_w) <= 2.0 &&
+                      fabs(wf.size.height - layout.screen_h) <= 2.0;
+    BOOL swappedOrient = fabs(wf.size.width - layout.screen_h) <= 2.0 &&
+                         fabs(wf.size.height - layout.screen_w) <= 2.0;
+    if (!sameOrient && !swappedOrient) {
         return orig;
+    }
+    if (swappedOrient) {
+        double screenScale = (screen && screen.scale > 0.0) ? screen.scale : 3.0;
+        s25u_ui_layout_t winLayout = s25u_ui_compute_layout(wf.size.width, wf.size.height, screenScale, g_bootargs);
+        if (!winLayout.valid) {
+            return orig;
+        }
+        layout = winLayout;
     }
 
     UIEdgeInsets adjusted = orig;
@@ -208,8 +219,9 @@ static CGFloat hook_screen_display_corner_radius(id self_obj, SEL _cmd) {
     if (!layout.valid) {
         return orig;
     }
-    // Replace missing (0) or fallback WatchKit/ProMax corner radii with S25U's measured physical corners.
-    if (orig <= 1.0 || fabs(orig - 44.0) < 0.5 || fabs(orig - 62.0) < 0.5) {
+    // Replace missing (0) or fallback WatchKit/ProMax corner radii (and QHD+ 19 pt when scaled to 440 pt).
+    if (orig <= 1.0 || fabs(orig - 44.0) < 0.5 || fabs(orig - 62.0) < 0.5 ||
+        (layout.corner_radius < 18.0 && fabs(orig - 19.0) < 0.5)) {
         return (CGFloat)layout.corner_radius;
     }
     return orig;
@@ -221,14 +233,17 @@ static BOOL is_identity_or_near(CGAffineTransform t) {
            fabs(t.tx) < 1e-4 && fabs(t.ty) < 1e-4;
 }
 
+static BOOL is_pure_translation(CGAffineTransform t) {
+    return fabs(t.a - 1.0) < 1e-4 && fabs(t.b) < 1e-4 &&
+           fabs(t.c) < 1e-4 && fabs(t.d - 1.0) < 1e-4;
+}
+
 static BOOL should_apply_aperture_portrait_shift(UIWindow *win) {
     if (!g_island_enabled || !win || g_aperture_portrait_dy <= 0.0) {
         return NO;
     }
+    // Shift only while the window's coordinate space keeps the short edge (physical camera bezel) at y = 0.
     if (win.bounds.size.width > win.bounds.size.height) {
-        return NO;
-    }
-    if (g_aperture_landscape && !g_aperture_expanded) {
         return NO;
     }
     return YES;
@@ -266,41 +281,24 @@ static void hook_aperture_set_transform(id self_obj, SEL _cmd, CGAffineTransform
 static void hook_aperture_set_alpha(id self_obj, SEL _cmd, CGFloat alpha) {
     CGFloat target = alpha;
     BOOL clampedToHidden = NO;
-    BOOL restoredExpanded = NO;
     if (!g_applying_aperture_alpha &&
         g_hooked_aperture_class && [self_obj isKindOfClass:g_hooked_aperture_class] &&
         [self_obj isKindOfClass:[UIWindow class]]) {
-        UIWindow *win = (UIWindow *)self_obj;
-        if (!g_island_enabled) {
-            if (alpha > 0.01) {
-                target = 0.0;
-                clampedToHidden = YES;
-            }
-        } else if (g_aperture_landscape && alpha > 0.01 && g_desired_aperture_alpha < 0.05) {
-            CGRect screenBounds = current_screen_bounds(win);
-            if (!any_aperture_window_expanded(screenBounds)) {
-                target = 0.0;
-                clampedToHidden = YES;
-            } else {
-                restoredExpanded = YES;
-            }
+        if (!g_island_enabled && alpha > 0.01) {
+            target = 0.0;
+            clampedToHidden = YES;
         }
     }
     if (clampedToHidden && [self_obj isKindOfClass:[UIWindow class]]) {
         objc_setAssociatedObject(self_obj, &kOneiOSHidApertureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } else if (restoredExpanded && [self_obj isKindOfClass:[UIWindow class]]) {
+    } else if (g_island_enabled && [self_obj isKindOfClass:[UIWindow class]]) {
         objc_setAssociatedObject(self_obj, &kOneiOSHidApertureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        g_aperture_expanded = YES;
-        g_desired_aperture_alpha = 1.0;
     }
     if (g_orig_aperture_set_alpha) {
         BOOL prev = g_applying_aperture_alpha;
         g_applying_aperture_alpha = YES;
         g_orig_aperture_set_alpha(self_obj, _cmd, target);
         g_applying_aperture_alpha = prev;
-    }
-    if (restoredExpanded && g_role == S25U_ROLE_SPRINGBOARD) {
-        [[OneiOSS25UIslandOverlay sharedOverlay] scheduleRefresh];
     }
 }
 
@@ -348,9 +346,12 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
         mainBounds = !CGRectIsEmpty(screenBounds) ? screenBounds : win.bounds;
     }
 
+    CGRect portraitBounds = CGRectMake(0.0, 0.0,
+                                       fmin(mainBounds.size.width, mainBounds.size.height),
+                                       fmax(mainBounds.size.width, mainBounds.size.height));
     s25u_ui_layout_t portraitLayout = s25u_ui_compute_layout(
-        fmin(mainBounds.size.width, mainBounds.size.height),
-        fmax(mainBounds.size.width, mainBounds.size.height),
+        portraitBounds.size.width,
+        portraitBounds.size.height,
         screenScale,
         g_bootargs);
     if (!portraitLayout.valid) {
@@ -368,12 +369,12 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
 
     BOOL prevExpanded = g_aperture_expanded;
     CGFloat prevAlpha = win.alpha;
-    BOOL isExpanded = any_aperture_window_expanded(mainBounds);
+    BOOL isExpanded = any_aperture_window_expanded(portraitBounds);
 
     g_aperture_landscape = isLandscape;
     g_aperture_expanded = isExpanded;
     g_aperture_portrait_dy = portraitLayout.jindo_dy;
-    BOOL shouldHide = (isLandscape && !isExpanded);
+    BOOL shouldHide = !g_island_enabled;
     g_desired_aperture_alpha = shouldHide ? 0.0 : 1.0;
 
     BOOL isCurtain = is_system_aperture_curtain_window(win);
@@ -385,20 +386,25 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
             g_applying_aperture_transform = NO;
         }
     } else {
-        if ((isLandscape && isExpanded) || isCurtain ||
-            [objc_getAssociatedObject(win, &kOneiOSHidApertureKey) boolValue]) {
+        if ([objc_getAssociatedObject(win, &kOneiOSHidApertureKey) boolValue]) {
             set_aperture_window_alpha(win, 1.0, NO);
         }
-        CGAffineTransform desired = should_apply_aperture_portrait_shift(win)
-            ? CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy)
-            : CGAffineTransformIdentity;
-        if (!CGAffineTransformEqualToTransform(win.transform, desired)) {
+        if (should_apply_aperture_portrait_shift(win)) {
+            CGAffineTransform desired = CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy);
+            if (is_pure_translation(win.transform) &&
+                !CGAffineTransformEqualToTransform(win.transform, desired)) {
+                g_applying_aperture_transform = YES;
+                win.transform = desired;
+                g_applying_aperture_transform = NO;
+            }
+        } else if (is_pure_translation(win.transform) &&
+                   !CGAffineTransformEqualToTransform(win.transform, CGAffineTransformIdentity)) {
             g_applying_aperture_transform = YES;
-            win.transform = desired;
+            win.transform = CGAffineTransformIdentity;
             g_applying_aperture_transform = NO;
         }
         if (win.alpha >= 0.05) {
-            scan_system_aperture_window(win, mainBounds, isCurtain, YES, NO, NULL, NULL);
+            scan_system_aperture_window(win, portraitBounds, isCurtain, YES, NO, NULL, NULL);
         }
     }
 
@@ -590,17 +596,6 @@ static void inspect_status_bar_tree(UIView *view, UIView *rootWin, double island
         }
         inspect_status_bar_tree(sub, rootWin, islandLeftX, foundClock, occupiedMaxX, sampledInk, budget);
     }
-}
-
-static CGRect current_screen_bounds(UIWindow *win) {
-    UIScreen *screen = (win && win.windowScene) ? win.windowScene.screen : nil;
-    if (!screen) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        screen = [UIScreen mainScreen];
-#pragma clang diagnostic pop
-    }
-    return screen ? screen.bounds : (win ? win.bounds : CGRectZero);
 }
 
 static BOOL is_system_aperture_scene(UIScene *scene) {
@@ -926,7 +921,8 @@ static void scan_system_aperture_layer(CALayer *layer,
         s25u_ui_is_island_rect((double)rect.origin.x, (double)rect.origin.y,
                                (double)rect.size.width, (double)rect.size.height,
                                (double)coordBounds.size.width, (double)coordBounds.size.height)) {
-        if (foundPillOut) {
+        if (foundPillOut &&
+            ((bgAlpha > 0.01) || (layer.contents != nil) || (layer.cornerRadius > 0.0))) {
             *foundPillOut = YES;
         }
         if (expandedOut && !*expandedOut &&
@@ -1055,7 +1051,7 @@ static void apply_aperture_windows_state(double shiftPt,
     g_aperture_landscape = isLandscape;
     g_aperture_expanded = isExpanded;
     g_aperture_portrait_dy = (g_island_enabled && shiftPt > 0.0) ? shiftPt : 0.0;
-    BOOL shouldHide = (!g_island_enabled || (isLandscape && !isExpanded));
+    BOOL shouldHide = !g_island_enabled;
     g_desired_aperture_alpha = shouldHide ? 0.0 : 1.0;
 
     if (expandedApertureOut) {
@@ -1075,7 +1071,8 @@ static void apply_aperture_windows_state(double shiftPt,
             BOOL isCurtain = is_system_aperture_curtain_window(w);
             if (shouldHide) {
                 set_aperture_window_alpha(w, 0.0, YES);
-                if (!CGAffineTransformEqualToTransform(w.transform, CGAffineTransformIdentity)) {
+                if (is_pure_translation(w.transform) &&
+                    !CGAffineTransformEqualToTransform(w.transform, CGAffineTransformIdentity)) {
                     g_applying_aperture_transform = YES;
                     w.transform = CGAffineTransformIdentity;
                     g_applying_aperture_transform = NO;
@@ -1083,17 +1080,24 @@ static void apply_aperture_windows_state(double shiftPt,
                 continue;
             }
 
-            if ((isLandscape && isExpanded) || isCurtain ||
+            if (isCurtain ||
                 [objc_getAssociatedObject(w, &kOneiOSHidApertureKey) boolValue]) {
                 set_aperture_window_alpha(w, 1.0, NO);
             }
 
-            CGAffineTransform desired = should_apply_aperture_portrait_shift(w)
-                ? CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy)
-                : CGAffineTransformIdentity;
-            if (!CGAffineTransformEqualToTransform(w.transform, desired)) {
+            if (should_apply_aperture_portrait_shift(w)) {
+                CGAffineTransform desired =
+                    CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy);
+                if (is_pure_translation(w.transform) &&
+                    !CGAffineTransformEqualToTransform(w.transform, desired)) {
+                    g_applying_aperture_transform = YES;
+                    w.transform = desired;
+                    g_applying_aperture_transform = NO;
+                }
+            } else if (is_pure_translation(w.transform) &&
+                       !CGAffineTransformEqualToTransform(w.transform, CGAffineTransformIdentity)) {
                 g_applying_aperture_transform = YES;
-                w.transform = desired;
+                w.transform = CGAffineTransformIdentity;
                 g_applying_aperture_transform = NO;
             }
 
@@ -1357,57 +1361,23 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
 #pragma clang diagnostic pop
     }
 
-    UIInterfaceOrientation effectiveOrient =
-        scene ? scene.effectiveGeometry.interfaceOrientation : UIInterfaceOrientationUnknown;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    UIInterfaceOrientation sceneOrient = scene ? scene.interfaceOrientation : UIInterfaceOrientationUnknown;
-#pragma clang diagnostic pop
     UIApplication *app = [UIApplication sharedApplication];
-    UIInterfaceOrientation appActiveOrient = safe_objc_interface_orientation(app, "activeInterfaceOrientation");
     NSSet<UIScene *> *allScenes = app ? app.connectedScenes : nil;
 
-    s25u_ui_layout_t portraitLayout = s25u_ui_compute_layout(
-        fmin(bounds.size.width, bounds.size.height),
-        fmax(bounds.size.width, bounds.size.height),
+    CGRect portraitBounds = CGRectMake(0.0, 0.0,
+                                       fmin(bounds.size.width, bounds.size.height),
+                                       fmax(bounds.size.width, bounds.size.height));
+    s25u_ui_layout_t layout = s25u_ui_compute_layout(
+        portraitBounds.size.width,
+        portraitBounds.size.height,
         scale,
         g_bootargs);
-    double portraitShiftPt = portraitLayout.valid ? portraitLayout.jindo_dy : 0.0;
 
     BOOL foregroundLandscape = detect_foreground_landscape(scene, bounds, self.window);
-    if (foregroundLandscape) {
-        BOOL expandedAperture = NO;
-        apply_aperture_windows_state(portraitShiftPt, YES, bounds, NULL, NULL, &expandedAperture);
-        self.pillView.hidden = YES;
-        self.leftClockLabel.hidden = YES;
-        self.window.hidden = YES;
-        BOOL bIsland = g_island_enabled ? YES : NO;
-        if (!s_last_log_state.initialized || !s_last_log_state.isLandscape ||
-            s_last_log_state.expandedAperture != expandedAperture ||
-            s_last_log_state.islandEnabled != bIsland) {
-            s_last_log_state.initialized = YES;
-            s_last_log_state.isLandscape = YES;
-            s_last_log_state.showPill = NO;
-            s_last_log_state.showClock = NO;
-            s_last_log_state.nativeAperture = NO;
-            s_last_log_state.expandedAperture = expandedAperture;
-            s_last_log_state.nativeClock = NO;
-            s_last_log_state.coverSheet = NO;
-            s_last_log_state.islandEnabled = bIsland;
-            s_last_log_state.jindoDy = 0.0;
-            os_log(OS_LOG_DEFAULT,
-                   "oneios-s25u-ui: hidden in landscape bounds=%.0fx%.0f@%.0fx orient=%ld/%ld app=%ld expanded=%d island=%d",
-                   bounds.size.width, bounds.size.height, scale,
-                   (long)effectiveOrient, (long)sceneOrient, (long)appActiveOrient,
-                   expandedAperture ? 1 : 0, g_island_enabled ? 1 : 0);
-        }
-        return;
-    }
 
-    s25u_ui_layout_t layout =
-        s25u_ui_compute_layout(bounds.size.width, bounds.size.height, scale, g_bootargs);
     if (!layout.valid || !layout.show_island) {
-        apply_aperture_windows_state(portraitShiftPt, (bounds.size.width > bounds.size.height), bounds, NULL, NULL, NULL);
+        double shiftPt = layout.valid ? layout.jindo_dy : 0.0;
+        apply_aperture_windows_state(shiftPt, foregroundLandscape, portraitBounds, NULL, NULL, NULL);
         self.pillView.hidden = YES;
         self.leftClockLabel.hidden = YES;
         self.window.hidden = YES;
@@ -1424,7 +1394,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
     double leftEarOccupiedMaxX = 0.0;
     UIColor *sampledInk = nil;
 
-    apply_aperture_windows_state(layout.jindo_dy, NO, bounds,
+    apply_aperture_windows_state(layout.jindo_dy, foregroundLandscape, portraitBounds,
                                  &nativeApertureActive, &apertureLevel, &expandedAperture);
 
     for (UIScene *s in allScenes) {
@@ -1437,7 +1407,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
                 continue;
             }
             NSString *clsName = NSStringFromClass([w class]);
-            if ([clsName containsString:@"StatusBarWindow"]) {
+            if (!foregroundLandscape && [clsName containsString:@"StatusBarWindow"]) {
                 sawStatusBarWindow = YES;
                 if (!w.hidden && w.alpha >= 0.05) {
                     visibleStatusBarWindow = YES;
@@ -1450,7 +1420,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
                 !is_system_aperture_window(w) && !w.hidden && w.alpha >= 0.05) {
                 BOOL winFound = NO;
                 BOOL winExpanded = NO;
-                scan_system_aperture_window(w, bounds, is_system_aperture_curtain_window(w),
+                scan_system_aperture_window(w, portraitBounds, is_system_aperture_curtain_window(w),
                                             NO, NO, &winFound, &winExpanded);
                 if (winFound) {
                     nativeApertureActive = YES;
@@ -1481,7 +1451,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
     s25u_ui_overlay_visibility(layout.show_island,
                                nativeApertureActive ? true : false,
                                nativeClockFound ? true : false,
-                               statusBarHidden ? true : false,
+                               (statusBarHidden || foregroundLandscape) ? true : false,
                                coverSheetVisible ? true : false,
                                clockFallbackEnabled,
                                g_island_enabled,
@@ -1499,8 +1469,8 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
         self.leftClockLabel.hidden = YES;
         self.window.hidden = YES;
     } else {
-        [self ensureWindowForScene:scene bounds:bounds];
-        self.window.frame = bounds;
+        [self ensureWindowForScene:scene bounds:portraitBounds];
+        self.window.frame = portraitBounds;
 
         // Sit cleanly below native SystemAperture (so Live Activities render on top) while keeping
         // the physical camera punch hole masked; otherwise sit above status bar/app chrome.
@@ -1568,7 +1538,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
     BOOL bShowClock = showClock ? YES : NO;
     BOOL bIsland = g_island_enabled ? YES : NO;
     if (!s_last_log_state.initialized ||
-        s_last_log_state.isLandscape ||
+        s_last_log_state.isLandscape != foregroundLandscape ||
         s_last_log_state.showPill != bShowPill ||
         s_last_log_state.showClock != bShowClock ||
         s_last_log_state.nativeAperture != nativeApertureActive ||
@@ -1578,7 +1548,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
         s_last_log_state.islandEnabled != bIsland ||
         fabs(s_last_log_state.jindoDy - layout.jindo_dy) > 1e-4) {
         s_last_log_state.initialized = YES;
-        s_last_log_state.isLandscape = NO;
+        s_last_log_state.isLandscape = foregroundLandscape;
         s_last_log_state.showPill = bShowPill;
         s_last_log_state.showClock = bShowClock;
         s_last_log_state.nativeAperture = nativeApertureActive;
@@ -1588,8 +1558,9 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
         s_last_log_state.islandEnabled = bIsland;
         s_last_log_state.jindoDy = layout.jindo_dy;
         os_log(OS_LOG_DEFAULT,
-               "oneios-s25u-ui: bounds=%.0fx%.0f@%.0fx showPill=%d showClock=%d nativeAperture=%d expanded=%d island=%d nativeTime=%d coverSheet=%d statusHidden=%d jindoDy=%.1f pill=(%.1f,%.1f %.1fx%.1f) safeTop=%.1f corner=%.1f",
+               "oneios-s25u-ui: bounds=%.0fx%.0f@%.0fx landscape=%d showPill=%d showClock=%d nativeAperture=%d expanded=%d island=%d nativeTime=%d coverSheet=%d statusHidden=%d jindoDy=%.1f pill=(%.1f,%.1f %.1fx%.1f) safeTop=%.1f corner=%.1f",
                bounds.size.width, bounds.size.height, scale,
+               foregroundLandscape ? 1 : 0,
                showPill ? 1 : 0, showClock ? 1 : 0,
                nativeApertureActive ? 1 : 0, expandedAperture ? 1 : 0,
                g_island_enabled ? 1 : 0, nativeClockFound ? 1 : 0,

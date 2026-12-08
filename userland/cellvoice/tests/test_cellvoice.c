@@ -259,6 +259,10 @@ test_event_and_ims_decoding_and_callkit_mapping(void)
 	assert(!cellvoice_unpack_ims_status(NULL, &dec_st));
 	assert(!cellvoice_unpack_ims_status(&w.frame, NULL));
 
+	/* Reject wrong proc / empty addr / CallKit controller vs native disconnect helpers */
+	assert(!cellvoice_should_use_call_controller(CELLVOICE_PROCESS_CALLSERVICESD));
+	assert(cellvoice_should_use_call_controller(CELLVOICE_PROCESS_MOBILEPHONE));
+	assert(cellvoice_should_forward_native_disconnect());
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_FAILED, 503) == 1L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 408) == 3L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 480) == 3L);

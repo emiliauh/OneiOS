@@ -523,11 +523,38 @@ impl NetlinkXfrmClient {
     }
 }
 
+impl NetlinkXfrmClient {
+    fn add_sa_with<F>(&self, sa: &IpsecSaSpec, mut send: F) -> Result<(), i32>
+    where
+        F: FnMut(Vec<u8>) -> Result<(), i32>,
+    {
+        // Linux `XFRM_MSG_UPDSA` invokes `xfrm_state_update()`, which returns `-ESRCH` (-3) when
+        // no SA exists yet. Always create via `XFRM_MSG_NEWSA`, and replace stale SAs on `-EEXIST`.
+        let msg = build_newsa_msg(self.next_seq(), sa);
+        match send(msg) {
+            Err(e) if e == -libc::EEXIST => {
+                let _ = send(build_delsa_msg(self.next_seq(), sa.saddr, sa.daddr, sa.spi));
+                send(build_newsa_msg(self.next_seq(), sa))
+            }
+            res => res,
+        }
+    }
+
+    fn add_policy_with<F>(&self, pol: &IpsecPolicySpec, mut send: F) -> Result<(), i32>
+    where
+        F: FnMut(Vec<u8>) -> Result<(), i32>,
+    {
+        let msg = build_newpolicy_msg(self.next_seq(), pol);
+        match send(msg) {
+            Err(e) if e == -libc::EEXIST => send(build_updpolicy_msg(self.next_seq(), pol)),
+            res => res,
+        }
+    }
+}
+
 impl XfrmBackend for NetlinkXfrmClient {
     fn add_sa(&self, sa: &IpsecSaSpec) -> Result<(), i32> {
-        let _ = self.del_sa(sa.daddr, sa.spi);
-        let msg = build_updsa_msg(self.next_seq(), sa);
-        self.send_and_ack(msg)
+        self.add_sa_with(sa, |msg| self.send_and_ack(msg))
     }
 
     fn del_sa(&self, daddr: IpAddr, spi: u32) -> Result<(), i32> {
@@ -536,9 +563,7 @@ impl XfrmBackend for NetlinkXfrmClient {
     }
 
     fn add_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
-        let _ = self.del_policy(pol);
-        let msg = build_updpolicy_msg(self.next_seq(), pol);
-        self.send_and_ack(msg)
+        self.add_policy_with(pol, |msg| self.send_and_ack(msg))
     }
 
     fn del_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
@@ -778,5 +803,71 @@ mod tests {
         let rollback = mock_fail.ops.lock().unwrap().clone();
         assert_eq!(rollback.len(), 4); // 2 adds + 2 dels
         assert!(rollback[2].starts_with("del_sa:") && rollback[3].starts_with("del_sa:"));
+    }
+
+    #[test]
+    fn client_uses_newsa_and_retries_via_delsa_on_eexist() {
+        let ue: IpAddr = "2600:387:1:2::5".parse().unwrap();
+        let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
+        let bundle = ImsIpsecBundle::from_negotiation(
+            ue,
+            pcscf,
+            6100,
+            6101,
+            10,
+            20,
+            31100,
+            31101,
+            30,
+            40,
+            IpsecIntegrityAlg::HmacSha196,
+            &[0x11; 16],
+            IpsecEncAlg::Null,
+            &[],
+            1,
+        );
+        let client = NetlinkXfrmClient::new();
+
+        // Fresh install emits XFRM_MSG_NEWSA (16) and XFRM_MSG_NEWPOLICY (19), never UPDSA (-ESRCH).
+        let mut fresh_types = Vec::new();
+        client
+            .add_sa_with(&bundle.sas[0], |m| {
+                fresh_types.push(u16::from_ne_bytes(m[4..6].try_into().unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        client
+            .add_policy_with(&bundle.policies[0], |m| {
+                fresh_types.push(u16::from_ne_bytes(m[4..6].try_into().unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fresh_types, vec![XFRM_MSG_NEWSA, XFRM_MSG_NEWPOLICY]);
+
+        // Stale SA/policy (-EEXIST) falls back to DELSA + NEWSA and UPDPOLICY with distinct seq numbers.
+        let mut sa_msgs = Vec::new();
+        client
+            .add_sa_with(&bundle.sas[0], |m| {
+                let kind = u16::from_ne_bytes(m[4..6].try_into().unwrap());
+                let seq = u32::from_ne_bytes(m[8..12].try_into().unwrap());
+                sa_msgs.push((kind, seq));
+                if sa_msgs.len() == 1 { Err(-libc::EEXIST) } else { Ok(()) }
+            })
+            .unwrap();
+        assert_eq!(sa_msgs.len(), 3);
+        assert_eq!(sa_msgs[0].0, XFRM_MSG_NEWSA);
+        assert_eq!(sa_msgs[1].0, XFRM_MSG_DELSA);
+        assert_eq!(sa_msgs[2].0, XFRM_MSG_NEWSA);
+        assert!(sa_msgs[0].1 < sa_msgs[1].1 && sa_msgs[1].1 < sa_msgs[2].1);
+
+        let mut pol_msgs = Vec::new();
+        client
+            .add_policy_with(&bundle.policies[0], |m| {
+                let kind = u16::from_ne_bytes(m[4..6].try_into().unwrap());
+                pol_msgs.push(kind);
+                if pol_msgs.len() == 1 { Err(-libc::EEXIST) } else { Ok(()) }
+            })
+            .unwrap();
+        assert_eq!(pol_msgs, vec![XFRM_MSG_NEWPOLICY, XFRM_MSG_UPDPOLICY]);
     }
 }

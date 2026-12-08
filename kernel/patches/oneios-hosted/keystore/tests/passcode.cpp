@@ -531,14 +531,20 @@ static void testAcmAndAks27(void)
     assert(acmDispatchExternalMethod(0, nullptr, nullptr) == kIOReturnNotPermitted);
     {
         Descriptor badIn;
+        Descriptor badOut;
         IOExternalMethodArguments args;
         args.structureInputDescriptor = &badIn;
         assert(acmDispatchExternalMethod(0, &args, nullptr) == kIOReturnNotPermitted);
         assert(badIn.prepared == 0);
+        uint32_t platLen = 64, platCmd = 99;
+        assert(acmDispatchPlatformCommand("performCommandV3", &badIn, &badOut, &platLen, &platCmd) == kAksNotPermitted);
+        assert(badIn.prepared == 0 && badOut.prepared == 0 && platCmd == 0);
         uint8_t probe[16] = {1};
         uint32_t probeLen = 16;
         assert(!oneios_acm_resolve_secret(probe, &probeLen, sizeof(probe)));
         assert(probeLen == 16);
+        assert(!oneios_acm_arm_biometry(probe));
+        assert(!oneios_acm_arm_biometry(nullptr));
         assert(oneios_keystore_passcode(kAksSelGetBagUuid, &args) == kIOReturnUnsupported);
         assert(oneios_keystore_passcode(kAksSelVerifyPassword, &args) == kIOReturnUnsupported);
     }
@@ -569,17 +575,27 @@ static void testAcmAndAks27(void)
     assert(acmDispatchExternalMethod(2, &selArgs, nullptr) == kIOReturnSuccess && selOut == 0);
     assert(acmDispatchExternalMethod(3, &selArgs, nullptr) == kIOReturnUnsupported);
 
-    uint8_t ctx1[17] = {}, ctx2[17] = {}, ctxOpt[17] = {}, out[600] = {};
+    uint8_t ctx1[21] = {}, ctx2[21] = {}, ctxOpt[21] = {}, ctx17[17] = {}, out[600] = {};
     uint32_t olen = 0;
     assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, out, 16, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, out, 20, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, ctx17, sizeof(ctx17), &olen, false) == kIOReturnSuccess);
+    assert(olen == 17 && (ctx17[0] & 1) == 1);
     assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, ctxOpt, sizeof(ctxOpt), &olen, false) == kIOReturnSuccess);
-    assert(olen == 17 && (ctxOpt[0] & 1) == 1);
+    assert(olen == kAcmHandleWithPayloadBytes && (ctxOpt[0] & 1) == 1 && ctxOpt[16] == 0);
+    assert(acmLe32(ctxOpt + 17) != 0);
     uint8_t createFlags[4] = {1, 0, 0, 0};
-    assert(acmCallCmd(kAcmCmdContextCreate2, createFlags, sizeof(createFlags), out, sizeof(out), &olen, true) == kIOReturnSuccess && olen == 17);
+    assert(acmCallCmd(kAcmCmdContextCreate2, createFlags, sizeof(createFlags), out, sizeof(out), &olen, true) == kIOReturnSuccess);
+    assert(olen == kAcmHandleWithPayloadBytes && out[16] == 0 && acmLe32(out + 17) != acmLe32(ctxOpt + 17));
     assert(memcmp(ctxOpt, out, 16) != 0);
+    assert(acmCallCmd(kAcmCmdContextCreateTracked, createFlags, sizeof(createFlags), out, 20, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdContextCreateTracked, createFlags, sizeof(createFlags), ctx2, sizeof(ctx2), &olen, false) == kIOReturnSuccess);
+    assert(olen == kAcmHandleWithPayloadBytes && ctx2[16] == 0 && acmLe32(ctx2 + 17) != 0);
     assert(acmCallCmd(kAcmCmdContextGetExternalForm, out, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
     assert(acmCallCmd(kAcmCmdContextDelete, out, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
     assert(acmCallCmd(kAcmCmdContextDelete, ctxOpt, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdContextDelete, ctx17, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdContextDelete, ctx2, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
 
     assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctx1, sizeof(ctx1), &olen, true) == kIOReturnSuccess);
     assert(olen == 17 && (ctx1[0] & 1) == 1);
@@ -633,6 +649,7 @@ static void testAcmAndAks27(void)
     // Accepted no-ops & unsupported property cmds.
     assert(strcmp(acmCmdName(kAcmCmdContextCreate), "ContextCreate") == 0);
     assert(strcmp(acmCmdName(kAcmCmdContextCreate2), "ContextCreate2") == 0);
+    assert(strcmp(acmCmdName(kAcmCmdContextCreateTracked), "ContextCreateTracked") == 0);
     assert(strcmp(acmCmdName(kAcmCmdTRMLoadState), "TRMLoadState") == 0);
     assert(strcmp(acmCmdName(kAcmCmdSEPControl), "SEPControl") == 0);
     assert(acmCallCmd(kAcmCmdKernelControl, ctx1, 16, out, 0, &olen, false) == kIOReturnSuccess);
@@ -642,6 +659,56 @@ static void testAcmAndAks27(void)
     assert(acmCallCmd(kAcmCmdContextCredentialGetProperty, ctx1, 16, out, 64, &olen, false) == kAcmErr);
     assert(acmCallCmd(kAcmCmdGlobalContextCredentialGetProperty, ctx1, 16, out, 64, &olen, false) == kAcmErr);
     assert(acmCallCmd(kAcmCmdGetAclAuthMethod, ctx1, 16, out, 64, &olen, false) == kAcmErr);
+
+    // Kernel platform dispatch (AMFI / AppleLockdownMode via ACMKernelTransport).
+    {
+        uint8_t kctrlPkt[12] = {'D', 'R', 'C', 'S', static_cast<uint8_t>(kAcmCmdKernelControl), 0, 0, 0};
+        acmPut32(kctrlPkt + 8, 36u);
+
+        Descriptor mdBadIn;
+        mdBadIn.inData = kctrlPkt;
+        mdBadIn.inLen = sizeof(kctrlPkt);
+        Descriptor mdBadOut;
+        mdBadOut.outData = out;
+        mdBadOut.outCap = sizeof(out);
+        uint32_t pOutLen = 0, pCmd = 0;
+        assert(acmDispatchPlatformCommand("unknownFn", &mdBadIn, &mdBadOut, &pOutLen, &pCmd) == kIOReturnUnsupported);
+        assert(mdBadIn.prepared == 0 && mdBadOut.prepared == 0);
+
+        const char *const kPlatNames[] = {"performCommandV3", "performCommandV2", "performCommand"};
+        for (const char *fn : kPlatNames) {
+            Descriptor mdInK;
+            mdInK.inData = kctrlPkt;
+            mdInK.inLen = sizeof(kctrlPkt);
+            Descriptor mdOutK;
+            mdOutK.outData = out;
+            mdOutK.outCap = sizeof(out);
+            pOutLen = sizeof(out);
+            pCmd = 0;
+            assert(acmDispatchPlatformCommand(fn, &mdInK, &mdOutK, &pOutLen, &pCmd) == kIOReturnSuccess);
+            assert(pCmd == static_cast<uint32_t>(kAcmCmdKernelControl) && pOutLen == 0);
+            assert(mdInK.prepared == 1 && mdInK.completed == 1);
+            assert(mdOutK.prepared == 0 && mdOutK.completed == 0);
+        }
+
+        uint8_t createPkt[8] = {'D', 'R', 'C', 'S', static_cast<uint8_t>(kAcmCmdContextCreate2), 0, 0, 0};
+        uint8_t platHandle[kAcmHandleWithPayloadBytes] = {};
+        Descriptor mdInC;
+        mdInC.inData = createPkt;
+        mdInC.inLen = sizeof(createPkt);
+        Descriptor mdOutC;
+        mdOutC.outData = platHandle;
+        mdOutC.outCap = sizeof(platHandle);
+        pOutLen = sizeof(platHandle);
+        pCmd = 0;
+        assert(acmDispatchPlatformCommand("performCommandV3", &mdInC, &mdOutC, &pOutLen, &pCmd) == kIOReturnSuccess);
+        assert(pCmd == static_cast<uint32_t>(kAcmCmdContextCreate2));
+        assert(pOutLen == kAcmHandleWithPayloadBytes && (platHandle[0] & 1) == 1);
+        assert(platHandle[16] == 0 && acmLe32(platHandle + 17) != 0);
+        assert(mdInC.prepared == 1 && mdInC.completed == 1);
+        assert(mdOutC.prepared == 1 && mdOutC.completed == 1);
+        assert(acmCallCmd(kAcmCmdContextDelete, platHandle, 16, out, 0, &olen, false) == kIOReturnSuccess);
+    }
 
     // 4. Key-13 transport seed + mode-2 wrap under ctx1, delete ctx1 (retaining ID in gGone), store key-7 on ctx2!
     uint8_t getReq[25] = {};
@@ -891,6 +958,111 @@ static void testAcmAndAks27(void)
     assert(lockBag() == kIOReturnSuccess);
     assert(unlockBagStruct(lit16) == kIOReturnSuccess);
     assert(changeSecretStruct(lit16, "") == kIOReturnSuccess);
+
+    // 11. ACM biometry arming (pinned/unpinned, single-consume, wrong ctx, expiry) + AFU/BFU/backoff unlock.
+    {
+        assert(changeSecretStruct("", "2468") == kIOReturnSuccess);
+        assert(lockBag() == kIOReturnSuccess);
+
+        uint8_t ctxA[17] = {}, ctxB[17] = {}, outBio[536] = {};
+        assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctxA, sizeof(ctxA), &olen, false) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctxB, sizeof(ctxB), &olen, false) == kIOReturnSuccess);
+
+        uint8_t bioCred[16 + 32] = {};
+        acmPut32(bioCred + 16, kAcmCredBiometryMatched);
+
+        // Pinned arming for ctxA: ctxB fails without consuming arm, ctxA succeeds once, second consume fails.
+        assert(oneios_acm_arm_biometry(ctxA));
+        memcpy(bioCred, ctxB, 16);
+        assert(acmCallCmd(kAcmCmdAddCredential, bioCred, sizeof(bioCred), outBio, 0, &olen, false) == kAcmErr);
+        memcpy(bioCred, ctxA, 16);
+        assert(acmCallCmd(kAcmCmdAddCredential, bioCred, sizeof(bioCred), outBio, 0, &olen, false) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdAddCredential, bioCred, sizeof(bioCred), outBio, 0, &olen, false) == kAcmErr);
+
+        uint8_t polReq[64] = {};
+        memcpy(polReq, ctxA, 16);
+        memcpy(polReq + 16, "DeviceOwnerAuthentication", 26);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, outBio, 532, &olen, false) == kIOReturnSuccess);
+        assert(acmLe32(outBio) == 1u);
+
+        // Unpinned arming (NULL) allows ctxB once, then double-consume fails; expired arming fails.
+        assert(oneios_acm_arm_biometry(nullptr));
+        memcpy(bioCred, ctxB, 16);
+        assert(acmCallCmd(kAcmCmdAddCredential, bioCred, sizeof(bioCred), outBio, 0, &olen, false) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdAddCredential, bioCred, sizeof(bioCred), outBio, 0, &olen, false) == kAcmErr);
+
+        assert(oneios_acm_arm_biometry(ctxB));
+        gNowNs += (kAcmBioArmSec + 1) * kNsecPerSec;
+        assert(acmCallCmd(kAcmCmdAddCredential, bioCred, sizeof(bioCred), outBio, 0, &olen, false) == kAcmErr);
+
+        // Re-arm & attach fresh biometry to ctxA (no key-7 passcode on ctxA).
+        assert(acmCallCmd(kAcmCmdRemoveCredentialsByType, ctxA, 16, outBio, 0, &olen, false) == kIOReturnSuccess);
+        assert(oneios_acm_arm_biometry(ctxA));
+        memcpy(bioCred, ctxA, 16);
+        assert(acmCallCmd(kAcmCmdAddCredential, bioCred, sizeof(bioCred), outBio, 0, &olen, false) == kIOReturnSuccess);
+
+        auto unlockDeviceWithAcm = [](uint32_t sel, const uint8_t *ctx16, bool useUserPtr) -> IOReturn {
+            IOExternalMethodArguments uArgs;
+            if (useUserPtr) {
+                uint64_t in[3] = {0, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx16)), 16};
+                uArgs.scalarInput = in;
+                uArgs.scalarInputCount = 3;
+                return oneios_keystore_passcode(sel, &uArgs);
+            }
+            uint64_t in = 0;
+            uArgs.scalarInput = &in;
+            uArgs.scalarInputCount = 1;
+            uArgs.structureInput = ctx16;
+            uArgs.structureInputSize = 16;
+            return oneios_keystore_passcode(sel, &uArgs);
+        };
+
+        // BFU: biometric unlock MUST be refused before first passcode unlock.
+        IOLockLock(gPasscodeLock);
+        gPasscode.unlocked_since_boot = false;
+        gPasscode.locked = true;
+        IOLockUnlock(gPasscodeLock);
+        assert(unlockDeviceWithAcm(kAksSelUnlockDevice, ctxA, false) == kAksBadPassword);
+        assert(gPasscode.locked && !gPasscode.unlocked_since_boot);
+        assert(unlockDeviceWithAcm(kAksSelUnlockBag, ctxA, true) == kAksBadPassword);
+        assert(gPasscode.locked && !gPasscode.unlocked_since_boot);
+
+        // First unlock with real passcode transitions to AFU, then re-lock.
+        assert(unlockBagStruct("2468") == kIOReturnSuccess);
+        assert(gPasscode.unlocked_since_boot && !gPasscode.locked);
+        assert(lockBag() == kIOReturnSuccess);
+
+        // AFU with 4 failed attempts (not yet in backoff): biometric unlock MUST still succeed & clear failures!
+        for (int i = 0; i < 4; ++i) assert(unlockBagStruct("0000") == kAksBadPassword);
+        assert(gPasscode.failed_attempts == 4 && gPasscode.backoff_until_ns == 0);
+        const uint32_t beforeBioUnlockNotify = gNotifyCount;
+        assert(unlockDeviceWithAcm(kAksSelUnlockDevice, ctxA, false) == kIOReturnSuccess);
+        assert(!gPasscode.locked && gPasscode.failed_attempts == 0 && gPasscode.backoff_until_ns == 0);
+        assert(gPasscode.master_key[0] != 0 || gPasscode.master_key[1] != 0);
+        assert(gNotifyCount > beforeBioUnlockNotify);
+
+        // AFU during backoff: biometric unlock MUST be refused with kAksBusy.
+        assert(lockBag() == kIOReturnSuccess);
+        for (int i = 0; i < 5; ++i) assert(unlockBagStruct("0000") == kAksBadPassword);
+        assert(unlockDeviceWithAcm(kAksSelUnlockDevice, ctxA, true) == kAksBusy);
+        assert(gPasscode.locked);
+
+        // Advance past backoff: user-pointer ABI AFU biometric unlock via ctxA succeeds.
+        gNowNs += 60ULL * kNsecPerSec;
+        assert(unlockDeviceWithAcm(kAksSelUnlockDevice, ctxA, true) == kIOReturnSuccess);
+        assert(!gPasscode.locked && gPasscode.failed_attempts == 0);
+
+        // Expired biometry TTL (> kAcmTtlSec) is refused even AFU.
+        assert(lockBag() == kIOReturnSuccess);
+        gNowNs += (kAcmTtlSec + 1) * kNsecPerSec;
+        assert(unlockDeviceWithAcm(kAksSelUnlockDevice, ctxA, false) == kAksBadPassword);
+        assert(gPasscode.locked);
+
+        assert(unlockBagStruct("2468") == kIOReturnSuccess);
+        assert(changeSecretStruct("2468", "") == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdContextDelete, ctxA, 16, outBio, 0, &olen, false) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdContextDelete, ctxB, 16, outBio, 0, &olen, false) == kIOReturnSuccess);
+    }
 }
 
 int main()

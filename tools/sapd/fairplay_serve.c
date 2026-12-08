@@ -8,7 +8,7 @@
  *   run unmodified against our software FairPlayIOKit bridge so legitimate Apple ID / Music /
  *   App Store flows are never artificially denied by our stub. If real fairplayd.H2 returns from
  *   main() (which goes through dyld -> libSystem exit(), bypassing __DATA,__interpose on exit/_exit
- *   as observed in S24 Ultra boot12) or calls exit()/_exit() during startup (within 15 s) before
+ *   as observed in S24 Ultra boot12) or calls exit()/_exit() during startup (within 30 s) before
  *   staying resident, an atexit() handler + __attribute__((destructor)) + interposed exit/_exit
  *   catches the premature exit and falls back to the fast-fail MIG serve loop (reusing any live
  *   Mach receive ports fairplayd.H2 already checked in to) so AMS/Music/AppStore/Weather never hang.
@@ -387,7 +387,7 @@ maybe_enter_startup_fallback(const char *trigger, int status)
 		return;
 	}
 	long ms = elapsed_ms_since_start();
-	if (ms >= 15000L) {
+	if (ms >= 30000L) {
 		return;
 	}
 	if (__atomic_exchange_n(&g_fallback_entered, true, __ATOMIC_ACQ_REL)) {
@@ -454,7 +454,7 @@ oneios_fairplay_stub_init(void)
 		__atomic_store_n(&g_bridge_passthrough, true, __ATOMIC_RELEASE);
 		int rc = atexit(oneios_atexit_fallback);
 		say("oneios-fairplay-stub: kernel bridge present (%s%s%s) -- letting real %s run natively "
-		    "(15 s startup exit fallback armed: atexit=%d + destructor + interpose)\n",
+		    "(30 s startup exit fallback armed: atexit=%d + destructor + interpose)\n",
 		    has_main ? "com_apple_driver_FairPlayIOKit" : "",
 		    (has_main && has_avp) ? " + " : "",
 		    has_avp ? "AvpFairPlayDriver" : "",

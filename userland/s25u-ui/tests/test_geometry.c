@@ -67,6 +67,11 @@ static void test_process_roles(void) {
     assert(s25u_ui_process_role("SpringBoard") == S25U_ROLE_SPRINGBOARD);
     assert(s25u_ui_process_role("Preferences") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("WidgetRenderer_Default") == S25U_ROLE_UI_APP);
+    assert(s25u_ui_process_role("MobileSafari") == S25U_ROLE_UI_APP);
+    assert(s25u_ui_process_role("Camera") == S25U_ROLE_UI_APP);
+    assert(s25u_ui_process_role("MobileSMS") == S25U_ROLE_UI_APP);
+    assert(s25u_ui_process_role("Maps") == S25U_ROLE_UI_APP);
+    assert(s25u_ui_process_role("MobilePhone") == S25U_ROLE_UI_APP);
 }
 
 static void test_qhd_portrait_geometry(void) {
@@ -146,10 +151,44 @@ static void test_pill_override_and_clamping(void) {
     assert(clamped.island_pill.w >= clamped.punch_hole.w + 12.0 - 1e-6);
 }
 
+static void test_pm_dpi_geometry(void) {
+    const double ratio = 440.0 / 480.0;
+    const double pts[] = { 2860.0 / 3.0, 953.0, 956.0 };
+    for (size_t i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
+        s25u_ui_layout_t pm = s25u_ui_compute_layout(440.0, pts[i], 3.0, "oneios-s25u-ui=1");
+        assert(pm.valid);
+        assert(pm.show_island);
+        assert(approx(pm.corner_radius, 17.5));
+        assert(approx(pm.punch_hole.x + pm.punch_hole.w * 0.5, 220.0));
+        assert(approx(pm.punch_hole.w, 23.0 * ratio));
+        assert(approx(pm.punch_hole.h, 23.0 * ratio));
+        assert(approx(pm.punch_hole.y, 11.0 * ratio));
+        assert(pm.island_pill.x < pm.punch_hole.x);
+        assert(pm.island_pill.y < pm.punch_hole.y);
+        assert(pm.island_pill.x + pm.island_pill.w > pm.punch_hole.x + pm.punch_hole.w);
+        assert(pm.island_pill.y + pm.island_pill.h > pm.punch_hole.y + pm.punch_hole.h);
+        assert(pm.left_ear.w >= 130.0);
+        assert(approx(pm.left_ear.w, pm.right_ear.w));
+        assert(approx(pm.safe_area.top, 50.0));
+        assert(approx(pm.safe_area.bottom, 24.0));
+        assert(approx(pm.jindo_dy, 5.5));
+    }
+
+    s25u_ui_layout_t land = s25u_ui_compute_layout(2860.0 / 3.0, 440.0, 3.0, "oneios-s25u-ui=1");
+    assert(land.valid);
+    assert(!land.show_island);
+    assert(approx(land.corner_radius, 17.5));
+    assert(approx(land.safe_area.top, 0.0));
+    assert(approx(land.safe_area.left, 42.0));
+    assert(approx(land.safe_area.right, 42.0));
+    assert(approx(land.safe_area.bottom, 21.0));
+    assert(approx(land.jindo_dy, 0.0));
+}
+
 static void test_unrecognized_screen_inert(void) {
-    // Non-S25U screen size (e.g. real iPhone 17 Pro Max 440x956) must yield valid=false so nothing overrides it.
-    s25u_ui_layout_t v54 = s25u_ui_compute_layout(440.0, 956.0, 3.0, "oneios-s25u-ui=1");
-    assert(!v54.valid);
+    // Non-S25U screen size (e.g. 390x844 or 430x932) must yield valid=false so nothing overrides it.
+    assert(!s25u_ui_compute_layout(390.0, 844.0, 3.0, "oneios-s25u-ui=1").valid);
+    assert(!s25u_ui_compute_layout(430.0, 932.0, 3.0, "oneios-s25u-ui=1").valid);
     assert(!s25u_ui_compute_layout(0.0, 1040.0, 3.0, "oneios-s25u-ui=1").valid);
 }
 
@@ -383,6 +422,7 @@ int main(void) {
     test_bootarg_gates();
     test_process_roles();
     test_qhd_portrait_geometry();
+    test_pm_dpi_geometry();
     test_fhd_fallback_and_landscape();
     test_pill_override_and_clamping();
     test_unrecognized_screen_inert();

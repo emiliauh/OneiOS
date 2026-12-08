@@ -16,9 +16,15 @@
  *   guest -> host  OB_CELL_VOICE_CMD (8): struct ob_cell_voice_cmd (76 bytes; /dev/oneios-cell-voice).
  *   host -> guest  OB_CELL_VOICE_EVENT (9): struct ob_cell_voice_event (80 bytes; /dev/oneios-cell-voice).
  *   host -> guest  OB_CELL_VOICE_IMS_STATUS (10): struct ob_cell_voice_ims_status (80 bytes; /dev/oneios-cell-voice).
+ *   host -> guest  OB_CELL_MANAGER_STATE (11): struct ob_cell_manager_state (172 bytes; dual-SIM manager + APN + roaming).
+ *   guest -> host  OB_CELL_SET_APN (12): struct ob_cell_set_apn (72 bytes; custom APN / PDP proto override).
+ *   guest -> host  OB_CELL_SET_DATA_SLOT (13): struct ob_cell_set_data_slot (8 bytes; active SIM data slot 1|2).
+ *   guest -> host  OB_CELL_SET_ROAMING (14): struct ob_cell_set_roaming (8 bytes; data roaming toggle 0|1).
+ *   host -> guest  OB_CELL_RF_STATE (15): struct ob_cell_rf_state (64 bytes; live non-identifying RF telemetry).
  *
- * Privacy invariant: status channel (OB_CELL_STATE) NEVER carries ICCID, IMSI, EID, IMEI, phone numbers,
- * cell tower IDs, or exact locations. SMS/voice nodes are opt-in and never log addresses or message bodies.
+ * Privacy invariant: status channel (OB_CELL_STATE / OB_CELL_MANAGER_STATE / OB_CELL_RF_STATE) NEVER carries
+ * ICCID, IMSI, EID, IMEI, phone numbers, cell tower IDs (CI/NCI/PCI/TAC/LAC), or exact locations.
+ * SMS/voice nodes are opt-in and never log addresses or message bodies.
  */
 #ifndef ONEIOS_CELL_PROTO_H
 #define ONEIOS_CELL_PROTO_H
@@ -49,6 +55,53 @@ enum {
 	OB_CELL_VOICE_CMD        = 8,       /* guest -> host: struct ob_cell_voice_cmd */
 	OB_CELL_VOICE_EVENT      = 9,       /* host -> guest: struct ob_cell_voice_event */
 	OB_CELL_VOICE_IMS_STATUS = 10,      /* host -> guest: struct ob_cell_voice_ims_status */
+	OB_CELL_MANAGER_STATE    = 11,      /* host -> guest: struct ob_cell_manager_state */
+	OB_CELL_SET_APN          = 12,      /* guest -> host: struct ob_cell_set_apn */
+	OB_CELL_SET_DATA_SLOT    = 13,      /* guest -> host: struct ob_cell_set_data_slot */
+	OB_CELL_SET_ROAMING      = 14,      /* guest -> host: struct ob_cell_set_roaming */
+	OB_CELL_RF_STATE         = 15,      /* host -> guest: struct ob_cell_rf_state */
+};
+
+#define OB_CELL_RF_PROTO_VERSION         1u
+#define OB_CELL_RF_INT16_UNAVAIL         ((int16_t)-32768)
+#define OB_CELL_RF_PDP_NONE              0u
+#define OB_CELL_RF_PDP_IPV4              1u
+#define OB_CELL_RF_PDP_IPV6              2u
+#define OB_CELL_RF_PDP_IPV4V6            3u
+
+enum {
+	OB_CELL_RF_FLAG_NR_SA          = 1u << 0,
+	OB_CELL_RF_FLAG_NR_NSA         = 1u << 1,
+	OB_CELL_RF_FLAG_IMS_REGISTERED = 1u << 2,
+	OB_CELL_RF_FLAG_CA_ACTIVE      = 1u << 3,
+	OB_CELL_RF_FLAG_ROAMING        = 1u << 4,
+};
+
+#define OB_CELL_APN_MAX                  64u
+#define OB_CELL_RAT_LABEL_MAX            16u
+#define OB_CELL_MAX_SLOTS                2u
+#define OB_CELL_MGR_PROTO_VERSION        1u
+
+#define OB_CELL_PDP_IP                   0u
+#define OB_CELL_PDP_IPV6                 1u
+#define OB_CELL_PDP_IPV4V6               2u
+
+enum {
+	OB_CELL_SLOT_FLAG_PRESENT      = 1u << 0,
+	OB_CELL_SLOT_FLAG_READY        = 1u << 1,
+	OB_CELL_SLOT_FLAG_ESIM         = 1u << 2,
+	OB_CELL_SLOT_FLAG_ACTIVE_DATA  = 1u << 3,
+	OB_CELL_SLOT_FLAG_ACTIVE_VOICE = 1u << 4,
+	OB_CELL_SLOT_FLAG_ROAMING      = 1u << 5,
+	OB_CELL_SLOT_FLAG_IMS_REG      = 1u << 6,
+	OB_CELL_SLOT_FLAG_DISABLED     = 1u << 7,
+};
+
+enum {
+	OB_CELL_MGR_FLAG_DATA_ROAMING    = 1u << 0,
+	OB_CELL_MGR_FLAG_CUSTOM_APN      = 1u << 1,
+	OB_CELL_MGR_FLAG_DUAL_SIM_CONFIG = 1u << 2,
+	OB_CELL_MGR_FLAG_VOLTE_ENABLED   = 1u << 3,
 };
 
 #define OB_CELL_ADDR_MAX                 64u
@@ -74,9 +127,15 @@ enum {
 	OB_CELL_FLAG_DATA_ENABLED   = 1u << 8,
 };
 
-/* Portable _IOW('C', 1, uint32_t) encoding for /dev/oneios-cell (accepted on read-only fd). */
+/* Portable _IOW('C', 1..4, ...) encodings for /dev/oneios-cell (accepted on read-only fd). */
 #define OB_CELL_IOC_SET_DATA \
 	(0x80000000u | ((uint32_t)sizeof(uint32_t) << 16) | ((uint32_t)'C' << 8) | 1u)
+#define OB_CELL_IOC_SET_DATA_SLOT \
+	(0x80000000u | ((uint32_t)sizeof(uint32_t) << 16) | ((uint32_t)'C' << 8) | 2u)
+#define OB_CELL_IOC_SET_ROAMING \
+	(0x80000000u | ((uint32_t)sizeof(uint32_t) << 16) | ((uint32_t)'C' << 8) | 3u)
+#define OB_CELL_IOC_SET_APN \
+	(0x80000000u | ((uint32_t)72u << 16) | ((uint32_t)'C' << 8) | 4u)
 
 enum {
 	OB_CELL_SIM_ABSENT     = 0,
@@ -420,6 +479,83 @@ struct ob_cell_ipc_frame {
 	uint8_t  payload[OB_CELL_IPC_MAX_PAYLOAD];
 }; /* 2056 bytes */
 
+/* ---- Dual-SIM Manager + Editable APN + Roaming Control Protocol (OB_CELL_MANAGER_STATE / SET_*) ---- */
+
+struct ob_cell_slot_info {
+	uint8_t  slot_id;                              /* 1 or 2 */
+	uint8_t  flags;                                /* OB_CELL_SLOT_FLAG_* */
+	uint8_t  rat;                                  /* OB_CELL_RAT_* */
+	uint8_t  bars;                                 /* 0..4 */
+	char     operator_name[OB_CELL_OPERATOR_MAX];  /* Zero-PII SPN/alpha (no ICCID/IMSI/MSISDN) */
+	uint8_t  reserved[4];
+}; /* 40 bytes */
+
+struct ob_cell_manager_state {
+	uint32_t seq;
+	uint8_t  version;                              /* OB_CELL_MGR_PROTO_VERSION = 1 */
+	uint8_t  slot_count;                           /* 0..2 */
+	uint8_t  active_data_slot;                     /* 1 or 2 */
+	uint8_t  active_voice_slot;                    /* 1 or 2 */
+	uint8_t  data_roaming;                         /* 0 or 1 */
+	uint8_t  pdp_proto;                            /* OB_CELL_PDP_* */
+	uint8_t  ims_reg_state;                        /* OB_CELL_IMS_* */
+	uint8_t  flags;                                /* OB_CELL_MGR_FLAG_* */
+	char     active_apn[OB_CELL_APN_MAX];          /* Active APN string (no user/pass/PII) */
+	char     preferred_rat[OB_CELL_RAT_LABEL_MAX]; /* "5G Auto", "5G On", "LTE", etc. */
+	struct ob_cell_slot_info slots[OB_CELL_MAX_SLOTS];
+}; /* 172 bytes */
+
+struct ob_cell_set_apn {
+	uint8_t  slot_id;                              /* 0 = active data slot, 1, 2 */
+	uint8_t  pdp_proto;                            /* OB_CELL_PDP_* */
+	uint8_t  reset_default;                        /* 1 = clear override and restore carrier auto APN */
+	uint8_t  reserved[5];
+	char     apn[OB_CELL_APN_MAX];
+}; /* 72 bytes */
+
+struct ob_cell_set_data_slot {
+	uint8_t  slot_id;                              /* 1 or 2 */
+	uint8_t  reserved[7];
+}; /* 8 bytes */
+
+struct ob_cell_set_roaming {
+	uint8_t  enabled;                              /* 0 or 1 */
+	uint8_t  slot_id;                              /* 0 = global/active, 1, 2 */
+	uint8_t  reserved[6];
+}; /* 8 bytes */
+
+/* ---- Non-identifying Snapdragon X80 RF Telemetry (OB_CELL_RF_STATE = 15, 64 bytes) ---- */
+
+struct ob_cell_rf_state {
+	uint8_t  version;                              /* OB_CELL_RF_PROTO_VERSION (1) */
+	uint8_t  valid;                                /* 0 or 1 */
+	uint8_t  rat;                                  /* OB_CELL_RAT_* */
+	uint8_t  slot;                                 /* 0 = none, 1 = SIM1, 2 = SIM2 */
+	uint8_t  flags;                                /* OB_CELL_RF_FLAG_* */
+	uint8_t  pdp_proto;                            /* OB_CELL_RF_PDP_* (0=none, 1=IPv4, 2=IPv6, 3=IPv4v6) */
+	uint8_t  ca_count;                             /* active component carriers (0/1+ when CA) */
+	uint8_t  pad0;                                 /* MBZ */
+	uint16_t band;                                 /* e.g. 77 (n77), 2 / 66 (LTE) */
+	uint16_t pad1;                                 /* MBZ */
+	uint32_t dl_bandwidth_khz;                     /* e.g. 100000 for 100 MHz, 20000 for 20 MHz */
+	uint32_t arfcn;                                /* NR-ARFCN or EARFCN, e.g. 656736 */
+	int16_t  nr_ss_rsrp;                           /* dBm, or OB_CELL_RF_INT16_UNAVAIL (INT16_MIN) */
+	int16_t  nr_ss_rsrq;                           /* dB, or OB_CELL_RF_INT16_UNAVAIL */
+	int16_t  nr_ss_sinr;                           /* dB, or OB_CELL_RF_INT16_UNAVAIL */
+	int16_t  nr_csi_rsrp;                          /* dBm, or OB_CELL_RF_INT16_UNAVAIL */
+	int16_t  lte_rsrp;                             /* dBm, or OB_CELL_RF_INT16_UNAVAIL */
+	int16_t  lte_rsrq;                             /* dB, or OB_CELL_RF_INT16_UNAVAIL */
+	int16_t  lte_rssnr;                            /* dB, or OB_CELL_RF_INT16_UNAVAIL */
+	int16_t  lte_cqi;                              /* 0..15, or OB_CELL_RF_INT16_UNAVAIL */
+	int32_t  timing_advance;                       /* -1 = unavailable */
+	int16_t  gsm_rssi;                             /* dBm, or OB_CELL_RF_INT16_UNAVAIL */
+	int16_t  wcdma_rscp;                           /* dBm, or OB_CELL_RF_INT16_UNAVAIL */
+	char     mcc[4];                               /* NUL-terminated 3-digit MCC */
+	char     mnc[4];                               /* NUL-terminated 2-3 digit MNC */
+	uint32_t seq;                                  /* monotonic update counter */
+	uint32_t reserved[2];                          /* MBZ */
+}; /* 64 bytes */
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ob_cell_sms_tx) == 1676, "ob_cell_sms_tx wire layout");
 _Static_assert(offsetof(struct ob_cell_sms_tx, addr_len) == 4, "ob_cell_sms_tx addr_len offset");
@@ -463,6 +599,29 @@ _Static_assert(offsetof(struct ob_cell_voice_ims_status, pcscf) == 16, "ob_cell_
 _Static_assert(sizeof(struct ob_cell_ipc_frame) == 2056, "ob_cell_ipc_frame wire layout");
 _Static_assert(offsetof(struct ob_cell_ipc_frame, payload_len) == 4, "ob_cell_ipc_frame payload_len offset");
 _Static_assert(offsetof(struct ob_cell_ipc_frame, payload) == 8, "ob_cell_ipc_frame payload offset");
+
+_Static_assert(sizeof(struct ob_cell_slot_info) == 40, "ob_cell_slot_info wire layout");
+_Static_assert(offsetof(struct ob_cell_slot_info, operator_name) == 4, "ob_cell_slot_info operator_name offset");
+_Static_assert(sizeof(struct ob_cell_manager_state) == 172, "ob_cell_manager_state wire layout");
+_Static_assert(offsetof(struct ob_cell_manager_state, active_apn) == 12, "ob_cell_manager_state active_apn offset");
+_Static_assert(offsetof(struct ob_cell_manager_state, preferred_rat) == 76, "ob_cell_manager_state preferred_rat offset");
+_Static_assert(offsetof(struct ob_cell_manager_state, slots) == 92, "ob_cell_manager_state slots offset");
+_Static_assert(sizeof(struct ob_cell_set_apn) == 72, "ob_cell_set_apn wire layout");
+_Static_assert(offsetof(struct ob_cell_set_apn, apn) == 8, "ob_cell_set_apn apn offset");
+_Static_assert(sizeof(struct ob_cell_set_data_slot) == 8, "ob_cell_set_data_slot wire layout");
+_Static_assert(sizeof(struct ob_cell_set_roaming) == 8, "ob_cell_set_roaming wire layout");
+_Static_assert(sizeof(struct ob_cell_rf_state) == 64, "ob_cell_rf_state wire layout");
+_Static_assert(offsetof(struct ob_cell_rf_state, band) == 8, "ob_cell_rf_state band offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, dl_bandwidth_khz) == 12, "ob_cell_rf_state dl_bandwidth_khz offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, arfcn) == 16, "ob_cell_rf_state arfcn offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, nr_ss_rsrp) == 20, "ob_cell_rf_state nr_ss_rsrp offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, lte_rsrp) == 28, "ob_cell_rf_state lte_rsrp offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, timing_advance) == 36, "ob_cell_rf_state timing_advance offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, gsm_rssi) == 40, "ob_cell_rf_state gsm_rssi offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, mcc) == 44, "ob_cell_rf_state mcc offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, mnc) == 48, "ob_cell_rf_state mnc offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, seq) == 52, "ob_cell_rf_state seq offset");
+_Static_assert(offsetof(struct ob_cell_rf_state, reserved) == 56, "ob_cell_rf_state reserved offset");
 #endif
 
 static inline uint32_t
@@ -476,7 +635,73 @@ ob_cell_ipc_expected_len(uint32_t msg_type)
 	case OB_CELL_VOICE_CMD:        return (uint32_t)sizeof(struct ob_cell_voice_cmd);
 	case OB_CELL_VOICE_EVENT:      return (uint32_t)sizeof(struct ob_cell_voice_event);
 	case OB_CELL_VOICE_IMS_STATUS: return (uint32_t)sizeof(struct ob_cell_voice_ims_status);
+	case OB_CELL_MANAGER_STATE:    return (uint32_t)sizeof(struct ob_cell_manager_state);
+	case OB_CELL_SET_APN:          return (uint32_t)sizeof(struct ob_cell_set_apn);
+	case OB_CELL_SET_DATA_SLOT:    return (uint32_t)sizeof(struct ob_cell_set_data_slot);
+	case OB_CELL_SET_ROAMING:      return (uint32_t)sizeof(struct ob_cell_set_roaming);
+	case OB_CELL_RF_STATE:         return (uint32_t)sizeof(struct ob_cell_rf_state);
 	default:                       return 0u;
+	}
+}
+
+static inline void
+ob_cell_manager_state_init(struct ob_cell_manager_state *st)
+{
+	if (!st) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+	st->version = OB_CELL_MGR_PROTO_VERSION;
+	st->active_data_slot = 1u;
+	st->active_voice_slot = 1u;
+	st->pdp_proto = OB_CELL_PDP_IPV4V6;
+	st->slots[0].slot_id = 1u;
+	st->slots[1].slot_id = 2u;
+}
+
+static inline bool
+ob_cell_manager_from_payload(const void *payload, uint32_t length, struct ob_cell_manager_state *out)
+{
+	if (!payload || !out || length < sizeof(*out)) {
+		return false;
+	}
+	memcpy(out, payload, sizeof(*out));
+	if (out->version == 0u || out->version > OB_CELL_MGR_PROTO_VERSION) {
+		return false;
+	}
+	if (out->slot_count > OB_CELL_MAX_SLOTS) {
+		out->slot_count = OB_CELL_MAX_SLOTS;
+	}
+	if (out->active_data_slot < 1u || out->active_data_slot > 2u) {
+		out->active_data_slot = 1u;
+	}
+	if (out->active_voice_slot < 1u || out->active_voice_slot > 2u) {
+		out->active_voice_slot = 1u;
+	}
+	out->data_roaming = out->data_roaming ? 1u : 0u;
+	if (out->pdp_proto > OB_CELL_PDP_IPV4V6) {
+		out->pdp_proto = OB_CELL_PDP_IPV4V6;
+	}
+	out->active_apn[OB_CELL_APN_MAX - 1u] = '\0';
+	out->preferred_rat[OB_CELL_RAT_LABEL_MAX - 1u] = '\0';
+	for (size_t i = 0; i < OB_CELL_MAX_SLOTS; i++) {
+		out->slots[i].slot_id = (uint8_t)(i + 1u);
+		if (out->slots[i].bars > 4u) {
+			out->slots[i].bars = 4u;
+		}
+		out->slots[i].operator_name[OB_CELL_OPERATOR_MAX - 1u] = '\0';
+	}
+	return true;
+}
+
+static inline const char *
+ob_cell_pdp_proto_name(uint8_t pdp_proto)
+{
+	switch (pdp_proto) {
+	case OB_CELL_PDP_IP:     return "IPv4";
+	case OB_CELL_PDP_IPV6:   return "IPv6";
+	case OB_CELL_PDP_IPV4V6: return "IPv4/IPv6";
+	default:                 return "IPv4/IPv6";
 	}
 }
 
@@ -541,6 +766,138 @@ ob_cell_sms_sanitize_rx(struct ob_cell_sms_rx *rx)
 	for (size_t i = rx->body_len; i < OB_CELL_SMS_BODY_MAX; i++) {
 		rx->body[i] = 0u;
 	}
+}
+
+static inline void
+ob_cell_rf_state_init(struct ob_cell_rf_state *rf)
+{
+	if (!rf) {
+		return;
+	}
+	memset(rf, 0, sizeof(*rf));
+	rf->version = OB_CELL_RF_PROTO_VERSION;
+	rf->nr_ss_rsrp = OB_CELL_RF_INT16_UNAVAIL;
+	rf->nr_ss_rsrq = OB_CELL_RF_INT16_UNAVAIL;
+	rf->nr_ss_sinr = OB_CELL_RF_INT16_UNAVAIL;
+	rf->nr_csi_rsrp = OB_CELL_RF_INT16_UNAVAIL;
+	rf->lte_rsrp = OB_CELL_RF_INT16_UNAVAIL;
+	rf->lte_rsrq = OB_CELL_RF_INT16_UNAVAIL;
+	rf->lte_rssnr = OB_CELL_RF_INT16_UNAVAIL;
+	rf->lte_cqi = OB_CELL_RF_INT16_UNAVAIL;
+	rf->timing_advance = -1;
+	rf->gsm_rssi = OB_CELL_RF_INT16_UNAVAIL;
+	rf->wcdma_rscp = OB_CELL_RF_INT16_UNAVAIL;
+}
+
+static inline void
+ob_cell_rf_sanitize_plmn(char *buf, size_t max_len)
+{
+	size_t i = 0;
+	if (!buf || max_len == 0u) {
+		return;
+	}
+	for (; i < max_len - 1u && buf[i] != '\0'; i++) {
+		if (buf[i] < '0' || buf[i] > '9') {
+			i = 0;
+			break;
+		}
+	}
+	for (; i < max_len; i++) {
+		buf[i] = '\0';
+	}
+}
+
+static inline void
+ob_cell_rf_sanitize(struct ob_cell_rf_state *rf)
+{
+	if (!rf) {
+		return;
+	}
+	rf->version = OB_CELL_RF_PROTO_VERSION;
+	rf->valid = rf->valid ? 1u : 0u;
+	if (rf->rat > OB_CELL_RAT_IWLAN) {
+		rf->rat = OB_CELL_RAT_NONE;
+	}
+	if (rf->slot > 2u) {
+		rf->slot = 0u;
+	}
+	rf->flags &= 0x1fu;
+	if (rf->pdp_proto > OB_CELL_RF_PDP_IPV4V6) {
+		rf->pdp_proto = OB_CELL_RF_PDP_NONE;
+	}
+	rf->pad0 = 0u;
+	rf->pad1 = 0u;
+	if (rf->nr_ss_rsrp != OB_CELL_RF_INT16_UNAVAIL && (rf->nr_ss_rsrp < -160 || rf->nr_ss_rsrp > -20)) {
+		rf->nr_ss_rsrp = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->nr_ss_rsrq != OB_CELL_RF_INT16_UNAVAIL && (rf->nr_ss_rsrq < -50 || rf->nr_ss_rsrq > 10)) {
+		rf->nr_ss_rsrq = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->nr_ss_sinr != OB_CELL_RF_INT16_UNAVAIL && (rf->nr_ss_sinr < -40 || rf->nr_ss_sinr > 60)) {
+		rf->nr_ss_sinr = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->nr_csi_rsrp != OB_CELL_RF_INT16_UNAVAIL && (rf->nr_csi_rsrp < -160 || rf->nr_csi_rsrp > -20)) {
+		rf->nr_csi_rsrp = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->lte_rsrp != OB_CELL_RF_INT16_UNAVAIL && (rf->lte_rsrp < -160 || rf->lte_rsrp > -20)) {
+		rf->lte_rsrp = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->lte_rsrq != OB_CELL_RF_INT16_UNAVAIL && (rf->lte_rsrq < -50 || rf->lte_rsrq > 10)) {
+		rf->lte_rsrq = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->lte_rssnr != OB_CELL_RF_INT16_UNAVAIL && (rf->lte_rssnr < -40 || rf->lte_rssnr > 60)) {
+		rf->lte_rssnr = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->lte_cqi != OB_CELL_RF_INT16_UNAVAIL && (rf->lte_cqi < 0 || rf->lte_cqi > 15)) {
+		rf->lte_cqi = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->timing_advance < -1) {
+		rf->timing_advance = -1;
+	}
+	if (rf->gsm_rssi != OB_CELL_RF_INT16_UNAVAIL && (rf->gsm_rssi < -140 || rf->gsm_rssi > -20)) {
+		rf->gsm_rssi = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (rf->wcdma_rscp != OB_CELL_RF_INT16_UNAVAIL && (rf->wcdma_rscp < -140 || rf->wcdma_rscp > -20)) {
+		rf->wcdma_rscp = OB_CELL_RF_INT16_UNAVAIL;
+	}
+	ob_cell_rf_sanitize_plmn(rf->mcc, sizeof(rf->mcc));
+	ob_cell_rf_sanitize_plmn(rf->mnc, sizeof(rf->mnc));
+	rf->reserved[0] = 0u;
+	rf->reserved[1] = 0u;
+}
+
+static inline bool
+ob_cell_rf_from_payload(const void *payload, uint32_t length, struct ob_cell_rf_state *out)
+{
+	if (!payload || !out || length < sizeof(*out)) {
+		return false;
+	}
+	memcpy(out, payload, sizeof(*out));
+	if (out->version != OB_CELL_RF_PROTO_VERSION) {
+		return false;
+	}
+	ob_cell_rf_sanitize(out);
+	return true;
+}
+
+static inline bool
+ob_cell_rf_states_equal(const struct ob_cell_rf_state *a, const struct ob_cell_rf_state *b)
+{
+	if (!a || !b) {
+		return false;
+	}
+	return a->version == b->version && a->valid == b->valid && a->rat == b->rat &&
+	       a->slot == b->slot && a->flags == b->flags && a->pdp_proto == b->pdp_proto &&
+	       a->ca_count == b->ca_count && a->band == b->band &&
+	       a->dl_bandwidth_khz == b->dl_bandwidth_khz && a->arfcn == b->arfcn &&
+	       a->nr_ss_rsrp == b->nr_ss_rsrp && a->nr_ss_rsrq == b->nr_ss_rsrq &&
+	       a->nr_ss_sinr == b->nr_ss_sinr && a->nr_csi_rsrp == b->nr_csi_rsrp &&
+	       a->lte_rsrp == b->lte_rsrp && a->lte_rsrq == b->lte_rsrq &&
+	       a->lte_rssnr == b->lte_rssnr && a->lte_cqi == b->lte_cqi &&
+	       a->timing_advance == b->timing_advance && a->gsm_rssi == b->gsm_rssi &&
+	       a->wcdma_rscp == b->wcdma_rscp &&
+	       ob_cell_cstr_equal(a->mcc, b->mcc, sizeof(a->mcc)) &&
+	       ob_cell_cstr_equal(a->mnc, b->mnc, sizeof(a->mnc));
 }
 
 #endif

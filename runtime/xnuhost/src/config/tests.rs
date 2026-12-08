@@ -1467,13 +1467,14 @@ fn host_device() {
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
+    assert_eq!((c.width, c.height, c.scale), (1320, 2860, 3));
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
     assert!(c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Hold);
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 250, 20));
-    assert_eq!(c.ram_session_reserve, 2048 << 20);
+    assert_eq!(c.ram_session_reserve, 1536 << 20);
     assert_eq!(c.ram_view, RAM_VIEW_AUTO);
     assert_eq!(c.memory_class, MemoryClass::Auto);
     assert_eq!(c.task_trim_idle, 30);
@@ -1481,6 +1482,7 @@ fn host_device() {
     assert_eq!(c.data_store_size, DataStoreSize::Auto);
     assert!(c.host_storage_statfs);
     assert_eq!(c.cpufreq_classes, 0x3c8);
+    assert!(!c.bio);
     assert_eq!((c.wifi_cell_if_no_wifi, c.cell_iradio, c.wifi_mac), (Some(true), Some(true), WifiMac::Host));
     assert_eq!(
         (
@@ -1509,7 +1511,7 @@ fn host_device() {
             && c.cell_ui
             && c.container_fix
     );
-    assert_eq!(c.corner_radius, 19);
+    assert_eq!(c.corner_radius, 17);
     assert_eq!(c.artwork_subtype, 2868);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(448), 120_000));
     assert!(
@@ -1522,21 +1524,25 @@ fn host_device() {
     assert!(c.disable_jobs_add.as_deref().is_some_and(|s| s.starts_with(".mediaanalysisd,") && s.contains(".gpsd")));
     assert!(
         c.host_line.contains(
-            "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
+            "; defaults: panel-fallback=1440x3120@120, width=1320, height=2860, scale=3, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
         ) && c.host_line.contains("disable-jobs-add=.mediaanalysisd,")
             && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
-            && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1")
+            && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SKIN=39,42,45,48,51, ONEIOS_THERMAL_SOC_TRIPS=1")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2550")
             && c.host_line.contains("ONEIOS_AUDIO_PROBE_PREFILL=1"),
         "{}",
         c.host_line
     );
+    assert!(std::env::var_os("ONEIOS_THERMAL_SKIN").is_none());
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     assert!(std::env::var_os("ONEIOS_BRIGHT_MAX").is_none());
     assert!(std::env::var_os("ONEIOS_AUDIO_PROBE_PREFILL").is_none());
     let mut c = host_clear(c);
     c.panel_fallback = None;
+    c.width = 0;
+    c.height = 0;
+    c.scale = off.scale;
     c.corner_radius = 0;
     c.artwork_subtype = 0;
     c.pen = Pen::Off;
@@ -2501,7 +2507,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 23] = [
+    const LOOSE: [&str; 25] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2512,6 +2518,8 @@ fn the_catalog() {
         "data-store",
         "keystore-tee-alias",
         "cell-apn",
+        "anisette-url",
+        "anisette-client-info",
         "product-name",
         "product-description",
         "sub-product-type",
@@ -3449,6 +3457,9 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
         "cell-iradio",
         "cell-sms",
         "cell-voice",
+        "bio",
+        "anisette-url",
+        "anisette-client-info",
     ] {
         assert!(device_key(key), "{key} must be accepted by device_key()");
         let mut cli = Config::new();
@@ -3467,10 +3478,13 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
             | "cell-sms"
-            | "cell-voice" => "1",
+            | "cell-voice"
+            | "bio" => "1",
             "cpufreq-classes" => "968",
             "task-trim-idle" => "15",
             "data-store-size" => "manifest",
+            "anisette-url" => "http://127.0.0.1:6969",
+            "anisette-client-info" => "auto",
             _ => "auto",
         };
         cli.set(key, val).unwrap();
@@ -3513,9 +3527,20 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     c.set("aks-passcode", "1").unwrap();
     c.set("cell-sms", "1").unwrap();
     c.set("cell-voice", "1").unwrap();
-    assert!(c.container_fix && c.host_storage_statfs && c.aks_passcode && c.cell_sms && c.cell_voice);
+    c.set("bio", "1").unwrap();
+    c.set("anisette-url", "https://anisette.example.com:6969/v3").unwrap();
+    c.set("anisette-client-info", "auto").unwrap();
+    assert!(c.container_fix && c.host_storage_statfs && c.aks_passcode && c.cell_sms && c.cell_voice && c.bio);
     assert_eq!(c.cpufreq_classes, 0x3c8);
+    assert_eq!(c.anisette_url.as_deref(), Some("https://anisette.example.com:6969/v3"));
+    assert_eq!(c.anisette_client_info.as_deref(), Some("auto"));
+    c.set("anisette-url", "off").unwrap();
+    c.set("anisette-client-info", "").unwrap();
+    assert_eq!(c.anisette_url, None);
+    assert_eq!(c.anisette_client_info, None);
 
+    let too_long_url = format!("https://example.com/{}", "a".repeat(240));
+    let too_long_ci = "a".repeat(256);
     for (k, v) in [
         ("wifi-mac", "real"),
         ("product-name", ""),
@@ -3546,6 +3571,16 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
         ("aks-passcode", "2"),
         ("cell-sms", "2"),
         ("cell-voice", "2"),
+        ("bio", "2"),
+        ("anisette-url", "ftp://127.0.0.1:6969"),
+        ("anisette-url", "http://"),
+        ("anisette-url", "https://"),
+        ("anisette-url", "not-a-url"),
+        ("anisette-url", "http://127.0.0.1:6969/bad space"),
+        ("anisette-url", "http://127.0.0.1:6969/\n"),
+        ("anisette-url", &too_long_url),
+        ("anisette-client-info", "bad\nline"),
+        ("anisette-client-info", &too_long_ci),
     ] {
         assert!(Config::default().set(k, v).is_err(), "{k}={v:?} must be refused");
     }
@@ -3569,6 +3604,8 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     assert_eq!(s24.data_store_size, DataStoreSize::Default);
     assert!(!s24.host_storage_statfs);
     assert_eq!(s24.cpufreq_classes, 0);
+    assert_eq!(s24.anisette_url, None);
+    assert_eq!(s24.anisette_client_info, None);
 
     // Session conf enabling V54 DT + host MAC + manifest storage.
     fs::write(

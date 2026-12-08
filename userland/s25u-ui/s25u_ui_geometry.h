@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Pure-C display cutout, Dynamic Island, status bar, and safe-area geometry for
-// Galaxy S25 Ultra (SM-S938, QHD+ 1440x3120@120 = 480x1040 pt @3x, corner-radius 19 pt).
+// Galaxy S25 Ultra (SM-S938, QHD+ 1440x3120@120 = 480x1040 pt @3x, scaled Pro Max DPI
+// 1320x2860@120 = 440x953.33 pt @3x / 1320x2868 = 440x956 pt @3x, and FHD+ 360x780 pt @3x).
 #ifndef ONEIOS_S25U_UI_GEOMETRY_H
 #define ONEIOS_S25U_UI_GEOMETRY_H
 
@@ -83,10 +84,11 @@ bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *he
 // translation in UIKit points for SBSystemApertureWindow). Returns true when valid.
 bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out);
 
-// Computes the portrait-only upward vertical shift in UIKit points (>= 0.0, applied as -dy)
+// Computes the upward vertical shift in UIKit points (>= 0.0, applied as -dy)
 // for SBSystemApertureWindow so Apple's Dynamic Island pill covers S25U's top camera lens:
-// 0.0 in landscape or invalid bounds, otherwise 5.5 pt for width >= 420 pt (QHD+ 480 pt)
-// or 6.0 pt for width < 420 pt (FHD+ 360 pt), overridable via `oneios-s25u-ui-jindo-dy=<0..12>`.
+// 0.0 when landscape bounds (width > height) or invalid, otherwise 5.5 pt for width >= 420 pt
+// (QHD+ 480 pt and Pro Max DPI 440 pt) or 6.0 pt for width < 420 pt (FHD+ 360 pt),
+// overridable via `oneios-s25u-ui-jindo-dy=<0..12>`.
 double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs);
 
 // Returns true iff all inputs are finite, screen_w >= 300 && screen_h >= 300,
@@ -105,8 +107,8 @@ double s25u_ui_pill_corner_radius(double w, double h);
 
 // Computes S25 Ultra island, ear, corner, and safe-area geometry in @3x UIKit points
 // for the given screen dimensions (`screen_w`, `screen_h`, `scale`). Supports
-// native QHD+ portrait (480x1040 @3x), FHD+ portrait fallback (360x780 @3x),
-// and landscape orientation.
+// native QHD+ portrait (480x1040 @3x), iPhone 17 Pro Max DPI (440x953.33 / 440x956 @3x),
+// FHD+ portrait fallback (360x780 @3x), and landscape orientation.
 s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double scale, const char *bootargs);
 
 // Strips trailing whitespace (ASCII space/tab/CR/LF, UTF-8 NBSP `\xC2\xA0`,

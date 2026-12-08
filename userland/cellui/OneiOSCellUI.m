@@ -67,6 +67,131 @@ read_cell_state(struct ob_cell_state *out)
 	return cellui_decode_state(raw, len, out);
 }
 
+static bool
+read_cell_rf_state(struct ob_cell_rf_state *out)
+{
+	if (!out) {
+		return false;
+	}
+	uint8_t raw[sizeof(struct ob_cell_rf_state)];
+	size_t len = sizeof(raw);
+	if (sysctlbyname("kern.oneios_cell_rf_state", raw, &len, NULL, 0) != 0) {
+		return false;
+	}
+	return cellui_decode_rf_state(raw, len, out);
+}
+
+static bool
+read_cell_manager_state(struct ob_cell_manager_state *out)
+{
+	if (!out) {
+		return false;
+	}
+	uint8_t raw[sizeof(struct ob_cell_manager_state)];
+	size_t len = sizeof(raw);
+	if (sysctlbyname("kern.oneios_cell_manager", raw, &len, NULL, 0) == 0 &&
+	    cellui_decode_manager_state(raw, len, out)) {
+		if (out->slot_count == 0u) {
+			struct ob_cell_state st;
+			if (read_cell_state(&st)) {
+				struct ob_cell_manager_state fb;
+				cellui_manager_fallback_from_state(&st, &fb);
+				if (out->active_apn[0] == '\0') {
+					memcpy(out->active_apn, fb.active_apn, sizeof(out->active_apn));
+				}
+				if (out->slots[0].operator_name[0] == '\0' && fb.slot_count > 0u) {
+					*out = fb;
+				}
+			}
+		}
+		return true;
+	}
+	struct ob_cell_state st;
+	if (!read_cell_state(&st)) {
+		return false;
+	}
+	cellui_manager_fallback_from_state(&st, out);
+	return true;
+}
+
+static bool
+write_cell_data_slot(uint8_t slot_id)
+{
+	if (slot_id < 1u || slot_id > 2u) {
+		return false;
+	}
+	int v = (int)slot_id;
+	if (sysctlbyname("kern.oneios_cell_data_slot", NULL, NULL, &v, sizeof(v)) == 0) {
+		os_log(OS_LOG_DEFAULT, "oneios-cellui: switched data slot=%u via sysctl ok", (unsigned)slot_id);
+		return true;
+	}
+	int fd = open("/dev/oneios-cell", O_RDONLY);
+	if (fd >= 0) {
+		uint32_t u = (uint32_t)slot_id;
+		int rc = ioctl(fd, (unsigned long)OB_CELL_IOC_SET_DATA_SLOT, &u);
+		close(fd);
+		if (rc == 0) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellui: switched data slot=%u via ioctl ok", (unsigned)slot_id);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+write_cell_roaming_enabled(bool enabled)
+{
+	int v = enabled ? 1 : 0;
+	if (sysctlbyname("kern.oneios_cell_roaming", NULL, NULL, &v, sizeof(v)) == 0) {
+		os_log(OS_LOG_DEFAULT, "oneios-cellui: set data roaming=%d via sysctl ok", v);
+		return true;
+	}
+	int fd = open("/dev/oneios-cell", O_RDONLY);
+	if (fd >= 0) {
+		uint32_t u = enabled ? 1u : 0u;
+		int rc = ioctl(fd, (unsigned long)OB_CELL_IOC_SET_ROAMING, &u);
+		close(fd);
+		if (rc == 0) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellui: set data roaming=%d via ioctl ok", v);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+write_cell_apn(const char *apn, uint8_t pdp_proto, bool reset)
+{
+	char encoded[OB_CELL_APN_MAX + 8u];
+	if (!cellui_encode_apn_sysctl(apn, pdp_proto, reset, encoded, sizeof(encoded))) {
+		return false;
+	}
+	if (sysctlbyname("kern.oneios_cell_apn", NULL, NULL, encoded, strlen(encoded) + 1u) == 0) {
+		os_log(OS_LOG_DEFAULT, "oneios-cellui: updated APN reset=%d pdp=%u via sysctl ok",
+		       reset ? 1 : 0, (unsigned)pdp_proto);
+		return true;
+	}
+	int fd = open("/dev/oneios-cell", O_RDONLY);
+	if (fd >= 0) {
+		struct ob_cell_set_apn msg;
+		memset(&msg, 0, sizeof(msg));
+		msg.slot_id = 0u;
+		msg.pdp_proto = (pdp_proto <= OB_CELL_PDP_IPV4V6) ? pdp_proto : OB_CELL_PDP_IPV4V6;
+		msg.reset_default = reset ? 1u : 0u;
+		if (!reset) {
+			(void)cellui_validate_apn_input(apn, msg.apn, sizeof(msg.apn));
+		}
+		int rc = ioctl(fd, (unsigned long)OB_CELL_IOC_SET_APN, &msg);
+		close(fd);
+		if (rc == 0) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellui: updated APN reset=%d pdp=%u via ioctl ok",
+			       reset ? 1 : 0, (unsigned)pdp_proto);
+			return true;
+		}
+	}
+	return false;
+}
+
 static int
 cellui_effective_proc_kind(void)
 {
@@ -1305,12 +1430,42 @@ preferences_cell_value(id self, SEL _cmd, id spec)
 	if (!read_cell_state(&st)) {
 		return @"";
 	}
+	struct ob_cell_manager_state mgr;
+	BOOL hasMgr = read_cell_manager_state(&mgr) ? YES : NO;
+
 	NSString *ident = cellui_specifier_id(spec);
 	if (cellui_specifier_is_carrier(spec)) {
 		return carrier_value_from_state(&st);
 	}
 	if (cellui_specifier_is_modem(spec)) {
 		return modem_value_from_state(&st);
+	}
+	if ([ident isEqualToString:@"ONEIOS_CELL_OPTIONS"]) {
+		char buf[64];
+		cellui_mgr_options_summary(hasMgr ? &mgr : NULL, buf, sizeof(buf));
+		return ns_string_or_empty(buf);
+	}
+	if ([ident isEqualToString:@"ONEIOS_CELL_APN_LINK"]) {
+		char buf[OB_CELL_APN_MAX + 24u];
+		cellui_mgr_apn_display(hasMgr ? &mgr : NULL, buf, sizeof(buf));
+		return ns_string_or_empty(buf);
+	}
+	if ([ident isEqualToString:@"ONEIOS_CELL_IMS"]) {
+		return ns_string_or_empty(cellui_ims_status_display(hasMgr ? &mgr : NULL));
+	}
+	if ([ident isEqualToString:@"ONEIOS_CELL_VOICE_DATA"]) {
+		return (hasMgr && mgr.preferred_rat[0] != '\0')
+		    ? ns_string_or_empty(mgr.preferred_rat)
+		    : ns_string_or_empty(ob_cell_rat_name(st.rat));
+	}
+	if ([ident isEqualToString:@"ONEIOS_CELL_SLOT_1"] || [ident isEqualToString:@"ONEIOS_CELL_SLOT_2"]) {
+		size_t idx = [ident isEqualToString:@"ONEIOS_CELL_SLOT_2"] ? 1u : 0u;
+		char buf[80];
+		if (hasMgr) {
+			cellui_sim_slot_value(&mgr.slots[idx], mgr.active_data_slot, buf, sizeof(buf));
+			return ns_string_or_empty(buf);
+		}
+		return (idx == 0u) ? carrier_value_from_state(&st) : @"No SIM";
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_RAT"]) {
 		return ns_string_or_empty(ob_cell_rat_name(st.rat));
@@ -1329,6 +1484,9 @@ preferences_cell_value(id self, SEL _cmd, id spec)
 		return ns_string_or_empty(cellui_data_link_display(&st));
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_ROAMING"]) {
+		if (hasMgr) {
+			return mgr.data_roaming ? @"On" : @"Off";
+		}
 		return ns_string_or_empty(cellui_roaming_display(&st));
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_ROOT"]) {
@@ -1340,6 +1498,72 @@ preferences_cell_value(id self, SEL _cmd, id spec)
 		return op[0] ? ns_string_or_empty(op) : @"Off";
 	}
 	return @"";
+}
+
+static Class ensure_cell_options_controller_class(void);
+static Class ensure_cell_apn_controller_class(void);
+
+static void
+reload_cell_list_controller(id self)
+{
+	if (!self) {
+		return;
+	}
+	Ivar iv = class_getInstanceVariable([self class], "_specifiers");
+	if (iv) {
+		object_setIvar(self, iv, nil);
+	}
+	SEL reloadSel = NSSelectorFromString(@"reloadSpecifiers");
+	if ([self respondsToSelector:reloadSel]) {
+		@try {
+			((void (*)(id, SEL))objc_msgSend)(self, reloadSel);
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+}
+
+static id
+preferences_get_roaming_enabled(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	struct ob_cell_manager_state mgr;
+	if (read_cell_manager_state(&mgr)) {
+		return mgr.data_roaming ? @YES : @NO;
+	}
+	return @NO;
+}
+
+static void
+preferences_set_roaming_enabled(id self, SEL _cmd, id value, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	BOOL enabled = [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : NO;
+	(void)write_cell_roaming_enabled(enabled ? true : false);
+	reload_cell_list_controller(self);
+}
+
+static void
+preferences_select_sim_slot(id self, SEL _cmd, id spec)
+{
+	(void)_cmd;
+	NSString *ident = cellui_specifier_id(spec);
+	uint8_t slotId = [ident isEqualToString:@"ONEIOS_CELL_SLOT_2"] ? 2u : 1u;
+	struct ob_cell_manager_state mgr;
+	if (!read_cell_manager_state(&mgr)) {
+		return;
+	}
+	size_t idx = (size_t)(slotId - 1u);
+	if ((mgr.slots[idx].flags & OB_CELL_SLOT_FLAG_PRESENT) == 0u) {
+		return;
+	}
+	if (mgr.active_data_slot != slotId) {
+		(void)write_cell_data_slot(slotId);
+	}
+	reload_cell_list_controller(self);
 }
 
 static id
@@ -1402,6 +1626,46 @@ ensure_cellui_target_methods(Class cls)
 	if (!class_getInstanceMethod(cls, setDataSel)) {
 		class_addMethod(cls, setDataSel, (IMP)preferences_set_cellular_data_enabled, "v@:@@");
 	}
+	SEL getRoamSel = NSSelectorFromString(@"oneiosRoamingEnabled:");
+	if (!class_getInstanceMethod(cls, getRoamSel)) {
+		class_addMethod(cls, getRoamSel, (IMP)preferences_get_roaming_enabled, "@@:@");
+	}
+	SEL setRoamSel = NSSelectorFromString(@"setOneiosRoamingEnabled:specifier:");
+	if (!class_getInstanceMethod(cls, setRoamSel)) {
+		class_addMethod(cls, setRoamSel, (IMP)preferences_set_roaming_enabled, "v@:@@");
+	}
+	SEL simTapSel = NSSelectorFromString(@"oneiosSelectSimSlot:");
+	if (!class_getInstanceMethod(cls, simTapSel)) {
+		class_addMethod(cls, simTapSel, (IMP)preferences_select_sim_slot, "v@:@");
+	}
+}
+
+static void
+specifier_set_button_action(id spec, SEL actionSel)
+{
+	if (!spec || !actionSel) {
+		return;
+	}
+	SEL setActionSel = NSSelectorFromString(@"setButtonAction:");
+	if ([spec respondsToSelector:setActionSel]) {
+		((void (*)(id, SEL, SEL))objc_msgSend)(spec, setActionSel, actionSel);
+	}
+}
+
+static void
+specifier_set_prop(id spec, NSString *key, id val)
+{
+	if (!spec || !key || !val) {
+		return;
+	}
+	SEL setPropSel = NSSelectorFromString(@"setProperty:forKey:");
+	if ([spec respondsToSelector:setPropSel]) {
+		@try {
+			((void (*)(id, SEL, id, NSString *))objc_msgSend)(spec, setPropSel, val, key);
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
 }
 
 static void
@@ -1424,6 +1688,10 @@ build_cellular_page_specifiers(id target, const struct ob_cell_state *st)
 	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
 	SEL getDataSel = NSSelectorFromString(@"oneiosCellularDataEnabled:");
 	SEL setDataSel = NSSelectorFromString(@"setOneiosCellularDataEnabled:specifier:");
+	SEL simTapSel = NSSelectorFromString(@"oneiosSelectSimSlot:");
+
+	struct ob_cell_manager_state mgr;
+	BOOL hasMgr = read_cell_manager_state(&mgr) ? YES : NO;
 
 	NSMutableArray *list = [NSMutableArray array];
 	append_group_specifier(list, @"Cellular");
@@ -1438,25 +1706,55 @@ build_cellular_page_specifiers(id target, const struct ob_cell_state *st)
 		[list addObject:switchSp];
 	}
 
-	struct {
-		NSString *title;
-		NSString *ident;
-	} section1Rows[] = {
-		{ @"Data Link", @"ONEIOS_CELL_DATA" },
-		{ @"Roaming",   @"ONEIOS_CELL_ROAMING" },
-	};
-	for (size_t i = 0; i < sizeof(section1Rows) / sizeof(section1Rows[0]); i++) {
-		/* cell = 4 is PSTitleValueCell */
-		id sp = make_cellui_specifier(
-		    section1Rows[i].title, section1Rows[i].ident, target, NULL, valSel, Nil, 4L);
-		if (sp) {
-			[list addObject:sp];
+	/* cell = 2 is PSLinkCell -> pushes Cellular Data Options (Roaming / Voice & Data / VoLTE) */
+	Class optCls = ensure_cell_options_controller_class();
+	id optSp = make_cellui_specifier(
+	    @"Cellular Data Options", @"ONEIOS_CELL_OPTIONS", target, NULL, valSel, optCls, optCls ? 2L : 4L);
+	if (optSp) {
+		[list addObject:optSp];
+	}
+
+	id linkSp = make_cellui_specifier(
+	    @"Data Link", @"ONEIOS_CELL_DATA", target, NULL, valSel, Nil, 4L);
+	if (linkSp) {
+		[list addObject:linkSp];
+	}
+
+	/* Samsung SIM Manager Dual-SIM Section ("SIMs") */
+	append_group_specifier(list, @"SIMs");
+	for (size_t idx = 0; idx < OB_CELL_MAX_SLOTS; idx++) {
+		uint8_t slotNum = (uint8_t)(idx + 1u);
+		BOOL present = hasMgr ? ((mgr.slots[idx].flags & OB_CELL_SLOT_FLAG_PRESENT) != 0u) : (idx == 0u);
+		if (idx == 1u && !present && (!hasMgr || mgr.slot_count < 2u)) {
+			continue;
 		}
+		char titleBuf[48];
+		cellui_sim_slot_title(hasMgr ? &mgr.slots[idx] : NULL, slotNum, titleBuf, sizeof(titleBuf));
+		NSString *ident = (idx == 0u) ? @"ONEIOS_CELL_SLOT_1" : @"ONEIOS_CELL_SLOT_2";
+		/* cell = 4 when single/active or cell = 13 tap-to-switch data SIM */
+		BOOL switchable = present && hasMgr && mgr.slot_count >= 2u && mgr.active_data_slot != slotNum;
+		id slotSp = make_cellui_specifier(
+		    ns_string_or_empty(titleBuf), ident, target, NULL, valSel, Nil, switchable ? 13L : 4L);
+		if (slotSp) {
+			if (switchable) {
+				specifier_set_button_action(slotSp, simTapSel);
+			}
+			[list addObject:slotSp];
+		}
+	}
+
+	/* Editable APN Section ("Cellular Data Network") */
+	append_group_specifier(list, @"Cellular Data Network");
+	Class apnCls = ensure_cell_apn_controller_class();
+	id apnSp = make_cellui_specifier(
+	    @"Cellular Data Network", @"ONEIOS_CELL_APN_LINK", target, NULL, valSel, apnCls, apnCls ? 2L : 4L);
+	if (apnSp) {
+		[list addObject:apnSp];
 	}
 
 	char op[OB_CELL_OPERATOR_MAX + 16];
 	cellui_carrier_display(st, op, sizeof(op));
-	NSString *sec2Header = (op[0] != '\0') ? ns_string_or_empty(op) : @"SIM & Modem";
+	NSString *sec2Header = (op[0] != '\0') ? ns_string_or_empty(op) : @"Modem & Diagnostics";
 	append_group_specifier(list, sec2Header);
 
 	struct {
@@ -1464,9 +1762,9 @@ build_cellular_page_specifiers(id target, const struct ob_cell_state *st)
 		NSString *ident;
 	} section2Rows[] = {
 		{ @"Carrier",        @"ONEIOS_CELL_CARRIER" },
+		{ @"VoLTE / IMS",    @"ONEIOS_CELL_IMS" },
 		{ @"Network",        @"ONEIOS_CELL_RAT" },
 		{ @"Signal",         @"ONEIOS_CELL_SIGNAL" },
-		{ @"Active SIM",     @"ONEIOS_CELL_SIM" },
 		{ @"Modem Firmware", @"ONEIOS_CELL_MODEM_FW" },
 	};
 	for (size_t i = 0; i < sizeof(section2Rows) / sizeof(section2Rows[0]); i++) {
@@ -1505,6 +1803,288 @@ build_and_cache_cellular_specifiers(id self)
 	return list;
 }
 
+static NSMutableString *g_apn_draft = nil;
+static uint8_t g_apn_proto_draft = OB_CELL_PDP_IPV4V6;
+static BOOL g_apn_draft_initialized = NO;
+
+static void
+sync_apn_draft_from_kernel(BOOL force)
+{
+	if (!g_apn_draft) {
+		g_apn_draft = [NSMutableString string];
+	}
+	if (g_apn_draft_initialized && !force) {
+		return;
+	}
+	struct ob_cell_manager_state mgr;
+	if (read_cell_manager_state(&mgr)) {
+		[g_apn_draft setString:ns_string_or_empty(mgr.active_apn)];
+		g_apn_proto_draft = mgr.pdp_proto;
+	} else {
+		[g_apn_draft setString:@""];
+		g_apn_proto_draft = OB_CELL_PDP_IPV4V6;
+	}
+	g_apn_draft_initialized = YES;
+}
+
+static id
+apn_get_draft_value(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	sync_apn_draft_from_kernel(NO);
+	return [g_apn_draft copy];
+}
+
+static void
+apn_set_draft_value(id self, SEL _cmd, id value, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	sync_apn_draft_from_kernel(NO);
+	NSString *str = [value isKindOfClass:[NSString class]] ? (NSString *)value : @"";
+	char clean[OB_CELL_APN_MAX];
+	(void)cellui_validate_apn_input(str.UTF8String, clean, sizeof(clean));
+	[g_apn_draft setString:ns_string_or_empty(clean)];
+}
+
+static id
+apn_proto_row_value(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	sync_apn_draft_from_kernel(NO);
+	NSString *ident = cellui_specifier_id(spec);
+	uint8_t rowProto = OB_CELL_PDP_IPV4V6;
+	if ([ident isEqualToString:@"ONEIOS_PDP_IP"]) {
+		rowProto = OB_CELL_PDP_IP;
+	} else if ([ident isEqualToString:@"ONEIOS_PDP_IPV6"]) {
+		rowProto = OB_CELL_PDP_IPV6;
+	}
+	return (g_apn_proto_draft == rowProto) ? @"Selected" : @"";
+}
+
+static void
+apn_select_proto(id self, SEL _cmd, id spec)
+{
+	(void)_cmd;
+	sync_apn_draft_from_kernel(NO);
+	NSString *ident = cellui_specifier_id(spec);
+	if ([ident isEqualToString:@"ONEIOS_PDP_IP"]) {
+		g_apn_proto_draft = OB_CELL_PDP_IP;
+	} else if ([ident isEqualToString:@"ONEIOS_PDP_IPV6"]) {
+		g_apn_proto_draft = OB_CELL_PDP_IPV6;
+	} else {
+		g_apn_proto_draft = OB_CELL_PDP_IPV4V6;
+	}
+	reload_cell_list_controller(self);
+}
+
+static void
+apn_apply_action(id self, SEL _cmd, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	sync_apn_draft_from_kernel(NO);
+	/* Flush any in-progress UITextField first-responder edit before saving. */
+	if ([self respondsToSelector:NSSelectorFromString(@"view")]) {
+		@try {
+			id v = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"view"));
+			if (v && [v respondsToSelector:NSSelectorFromString(@"endEditing:")]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(v, NSSelectorFromString(@"endEditing:"), YES);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+	const char *apn = g_apn_draft ? g_apn_draft.UTF8String : "";
+	BOOL ok = write_cell_apn(apn, g_apn_proto_draft, apn[0] == '\0' ? true : false) ? YES : NO;
+	os_log(OS_LOG_DEFAULT, "oneios-cellui: APN apply ok=%d pdp=%u", ok ? 1 : 0, (unsigned)g_apn_proto_draft);
+	sync_apn_draft_from_kernel(YES);
+	reload_cell_list_controller(self);
+}
+
+static void
+apn_reset_action(id self, SEL _cmd, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	BOOL ok = write_cell_apn("", OB_CELL_PDP_IPV4V6, true) ? YES : NO;
+	os_log(OS_LOG_DEFAULT, "oneios-cellui: APN reset ok=%d", ok ? 1 : 0);
+	sync_apn_draft_from_kernel(YES);
+	reload_cell_list_controller(self);
+}
+
+static NSMutableArray *
+build_options_page_specifiers(id target)
+{
+	ensure_cellui_target_methods([target class]);
+	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
+	SEL getRoamSel = NSSelectorFromString(@"oneiosRoamingEnabled:");
+	SEL setRoamSel = NSSelectorFromString(@"setOneiosRoamingEnabled:specifier:");
+
+	NSMutableArray *list = [NSMutableArray array];
+	append_group_specifier(list, @"Cellular Data Options");
+
+	id roamSp = make_cellui_specifier(
+	    @"Data Roaming", @"ONEIOS_CELL_ROAMING_SWITCH", target, setRoamSel, getRoamSel, Nil, 6L);
+	if (roamSp) {
+		[list addObject:roamSp];
+	}
+	id voiceDataSp = make_cellui_specifier(
+	    @"Voice & Data", @"ONEIOS_CELL_VOICE_DATA", target, NULL, valSel, Nil, 4L);
+	if (voiceDataSp) {
+		[list addObject:voiceDataSp];
+	}
+	id imsSp = make_cellui_specifier(
+	    @"VoLTE & IMS", @"ONEIOS_CELL_IMS", target, NULL, valSel, Nil, 4L);
+	if (imsSp) {
+		[list addObject:imsSp];
+	}
+	id linkSp = make_cellui_specifier(
+	    @"Data Link", @"ONEIOS_CELL_DATA", target, NULL, valSel, Nil, 4L);
+	if (linkSp) {
+		[list addObject:linkSp];
+	}
+	return list;
+}
+
+static NSMutableArray *
+build_apn_page_specifiers(id target)
+{
+	sync_apn_draft_from_kernel(NO);
+	NSMutableArray *list = [NSMutableArray array];
+
+	append_group_specifier(list, @"Cellular Data");
+	/* cell = 8 is PSEditTextCell (PSTextFieldSpecifier) */
+	SEL getApnSel = NSSelectorFromString(@"oneiosApnDraft:");
+	SEL setApnSel = NSSelectorFromString(@"setOneiosApnDraft:specifier:");
+	id apnField = make_cellui_specifier(
+	    @"APN", @"ONEIOS_CELL_APN_FIELD", target, setApnSel, getApnSel, Nil, 8L);
+	if (apnField) {
+		specifier_set_prop(apnField, @"placeholder", @"Carrier APN (e.g. nrphone)");
+		specifier_set_prop(apnField, @"noAutoCorrect", @YES);
+		specifier_set_prop(apnField, @"autocapitalization", @"none");
+		[list addObject:apnField];
+	}
+
+	append_group_specifier(list, @"PDP Protocol");
+	SEL protoValSel = NSSelectorFromString(@"oneiosApnProtoValue:");
+	SEL protoSel = NSSelectorFromString(@"oneiosSelectApnProto:");
+	struct {
+		NSString *title;
+		NSString *ident;
+	} protos[] = {
+		{ @"IPv4",        @"ONEIOS_PDP_IP" },
+		{ @"IPv6",        @"ONEIOS_PDP_IPV6" },
+		{ @"IPv4 / IPv6", @"ONEIOS_PDP_IPV4V6" },
+	};
+	for (size_t i = 0; i < sizeof(protos) / sizeof(protos[0]); i++) {
+		id sp = make_cellui_specifier(
+		    protos[i].title, protos[i].ident, target, NULL, protoValSel, Nil, 13L);
+		if (sp) {
+			specifier_set_button_action(sp, protoSel);
+			[list addObject:sp];
+		}
+	}
+
+	append_group_specifier(list, @"");
+	id applySp = make_cellui_specifier(
+	    @"Apply APN", @"ONEIOS_CELL_APN_APPLY", target, NULL, NULL, Nil, 13L);
+	if (applySp) {
+		specifier_set_button_action(applySp, NSSelectorFromString(@"oneiosApplyApn:"));
+		[list addObject:applySp];
+	}
+	id resetSp = make_cellui_specifier(
+	    @"Reset Settings", @"ONEIOS_CELL_APN_RESET", target, NULL, NULL, Nil, 13L);
+	if (resetSp) {
+		specifier_set_button_action(resetSp, NSSelectorFromString(@"oneiosResetApn:"));
+		[list addObject:resetSp];
+	}
+	return list;
+}
+
+static Class
+ensure_cell_options_controller_class(void)
+{
+	static Class cls = Nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		Class base = NSClassFromString(@"PSListController");
+		if (!base) {
+			return;
+		}
+		Class c = objc_allocateClassPair(base, "OneiOSCellOptionsController", 0);
+		if (!c) {
+			cls = NSClassFromString(@"OneiOSCellOptionsController");
+			return;
+		}
+		ensure_cellui_target_methods(c);
+		IMP specImp = imp_implementationWithBlock(^id(id self) {
+			Ivar iv = class_getInstanceVariable([self class], "_specifiers");
+			if (iv) {
+				id cached = object_getIvar(self, iv);
+				if ([cached isKindOfClass:[NSArray class]] && [(NSArray *)cached count] > 0) {
+					return (NSArray *)cached;
+				}
+			}
+			NSMutableArray *list = build_options_page_specifiers(self);
+			if (iv) {
+				object_setIvar(self, iv, list);
+			}
+			return list;
+		});
+		class_addMethod(c, NSSelectorFromString(@"specifiers"), specImp, "@@:");
+		objc_registerClassPair(c);
+		cls = c;
+	});
+	return cls;
+}
+
+static Class
+ensure_cell_apn_controller_class(void)
+{
+	static Class cls = Nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		Class base = NSClassFromString(@"PSListController");
+		if (!base) {
+			return;
+		}
+		Class c = objc_allocateClassPair(base, "OneiOSCellApnController", 0);
+		if (!c) {
+			cls = NSClassFromString(@"OneiOSCellApnController");
+			return;
+		}
+		class_addMethod(c, NSSelectorFromString(@"oneiosApnDraft:"), (IMP)apn_get_draft_value, "@@:@");
+		class_addMethod(c, NSSelectorFromString(@"setOneiosApnDraft:specifier:"), (IMP)apn_set_draft_value, "v@:@@");
+		class_addMethod(c, NSSelectorFromString(@"oneiosApnProtoValue:"), (IMP)apn_proto_row_value, "@@:@");
+		class_addMethod(c, NSSelectorFromString(@"oneiosSelectApnProto:"), (IMP)apn_select_proto, "v@:@");
+		class_addMethod(c, NSSelectorFromString(@"oneiosApplyApn:"), (IMP)apn_apply_action, "v@:@");
+		class_addMethod(c, NSSelectorFromString(@"oneiosResetApn:"), (IMP)apn_reset_action, "v@:@");
+		IMP specImp = imp_implementationWithBlock(^id(id self) {
+			Ivar iv = class_getInstanceVariable([self class], "_specifiers");
+			if (iv) {
+				id cached = object_getIvar(self, iv);
+				if ([cached isKindOfClass:[NSArray class]] && [(NSArray *)cached count] > 0) {
+					return (NSArray *)cached;
+				}
+			}
+			NSMutableArray *list = build_apn_page_specifiers(self);
+			if (iv) {
+				object_setIvar(self, iv, list);
+			}
+			return list;
+		});
+		class_addMethod(c, NSSelectorFromString(@"specifiers"), specImp, "@@:");
+		objc_registerClassPair(c);
+		cls = c;
+	});
+	return cls;
+}
+
 static Class
 ensure_cell_detail_controller_class(void)
 {
@@ -1525,6 +2105,13 @@ ensure_cell_detail_controller_class(void)
 			return build_and_cache_cellular_specifiers(self);
 		});
 		class_addMethod(c, NSSelectorFromString(@"specifiers"), specImp, "@@:");
+		IMP viewWillAppearImp = imp_implementationWithBlock(^void(id self, BOOL animated) {
+			struct objc_super sup = { self, base };
+			((void (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(
+			    &sup, NSSelectorFromString(@"viewWillAppear:"), animated);
+			reload_cell_list_controller(self);
+		});
+		class_addMethod(c, NSSelectorFromString(@"viewWillAppear:"), viewWillAppearImp, "v@:B");
 		objc_registerClassPair(c);
 		detailCls = c;
 	});
@@ -2052,6 +2639,869 @@ start_preferences_hooks(void)
 	            }];
 }
 
+/* ---- FTMInternal (Field Test Mode): CoreTelephonyClient + live Snapdragon X80 RF telemetry ---- */
+
+typedef struct {
+	double x;
+	double y;
+	double width;
+	double height;
+} CellUIRect;
+
+static NSString *
+ct_const_str(const char *sym_name, NSString *fallback)
+{
+	if (sym_name) {
+		void *sym = dlsym(RTLD_DEFAULT, sym_name);
+		if (sym) {
+			CFTypeRef val = *(CFTypeRef const *)sym;
+			if (val) {
+				return (__bridge NSString *)val;
+			}
+		}
+	}
+	return fallback;
+}
+
+static void
+cellui_kvc_set(id obj, NSString *key, id value)
+{
+	if (!obj || !key) {
+		return;
+	}
+	@try {
+		[obj setValue:value forKey:key];
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+}
+
+static void
+ftm_read_snapshot(struct ob_cell_rf_state *rfOut, struct ob_cell_state *stOut, struct ob_cell_manager_state *mgrOut)
+{
+	if (rfOut) {
+		ob_cell_rf_state_init(rfOut);
+		(void)read_cell_rf_state(rfOut);
+	}
+	if (stOut) {
+		ob_cell_state_init(stOut);
+		(void)read_cell_state(stOut);
+	}
+	if (mgrOut) {
+		ob_cell_manager_state_init(mgrOut);
+		(void)read_cell_manager_state(mgrOut);
+	}
+}
+
+static id
+build_ftm_cell_info(void)
+{
+	Class infoCls = NSClassFromString(@"CTCellInfo");
+	if (!infoCls) {
+		return nil;
+	}
+	struct ob_cell_rf_state rf;
+	struct ob_cell_state st;
+	ftm_read_snapshot(&rf, &st, NULL);
+
+	id info = [[infoCls alloc] init];
+	if (!info) {
+		return nil;
+	}
+
+	NSMutableArray *cells = [NSMutableArray array];
+	if (rf.valid || cellui_is_registered(&st)) {
+		if (!rf.valid) {
+			rf.valid = 1u;
+			rf.rat = st.rat;
+			rf.slot = st.active_slot;
+			if (st.rat == OB_CELL_RAT_5G_NR) {
+				rf.flags |= OB_CELL_RF_FLAG_NR_SA;
+			}
+			if (st.signal_dbm != OB_CELL_SIGNAL_UNKNOWN) {
+				if (st.rat == OB_CELL_RAT_5G_NR) {
+					rf.nr_ss_rsrp = st.signal_dbm;
+				} else {
+					rf.lte_rsrp = st.signal_dbm;
+				}
+			}
+		}
+		NSMutableDictionary *cell = [NSMutableDictionary dictionary];
+		NSString *kCellType = ct_const_str("kCTCellMonitorCellType", @"kCTCellMonitorCellType");
+		NSString *vServing = ct_const_str("kCTCellMonitorCellTypeServing", @"kCTCellMonitorCellTypeServing");
+		cell[kCellType] = vServing;
+
+		NSString *kRat = ct_const_str(
+		    "kCTCellMonitorCellRadioAccessTechnology", @"kCTCellMonitorCellRadioAccessTechnology");
+		const char *ratSym = cellui_rf_rat_symbol_name(&rf);
+		cell[kRat] = ct_const_str(ratSym, [NSString stringWithUTF8String:ratSym]);
+
+		if (rf.mcc[0] != '\0') {
+			cell[ct_const_str("kCTCellMonitorMCC", @"kCTCellMonitorMCC")] = ns_string_or_empty(rf.mcc);
+		}
+		if (rf.mnc[0] != '\0') {
+			cell[ct_const_str("kCTCellMonitorMNC", @"kCTCellMonitorMNC")] = ns_string_or_empty(rf.mnc);
+		}
+		if (rf.band > 0u) {
+			cell[ct_const_str("kCTCellMonitorBandInfo", @"kCTCellMonitorBandInfo")] = @(rf.band);
+		}
+		uint32_t bwMhz = cellui_rf_bandwidth_mhz(&rf);
+		if (bwMhz > 0u) {
+			cell[ct_const_str("kCTCellMonitorBandwidth", @"kCTCellMonitorBandwidth")] = @(bwMhz);
+		}
+		if (rf.arfcn > 0u) {
+			const char *arfcnSym = cellui_rf_arfcn_symbol_name(&rf);
+			cell[ct_const_str(arfcnSym, [NSString stringWithUTF8String:arfcnSym])] = @(rf.arfcn);
+		}
+		int16_t rsrp = cellui_rf_primary_rsrp(&rf);
+		if (rsrp != OB_CELL_RF_INT16_UNAVAIL) {
+			cell[ct_const_str("kCTCellMonitorRSRP", @"kCTCellMonitorRSRP")] = @(rsrp);
+		}
+		int16_t rsrq = cellui_rf_primary_rsrq(&rf);
+		if (rsrq != OB_CELL_RF_INT16_UNAVAIL) {
+			cell[ct_const_str("kCTCellMonitorRSRQ", @"kCTCellMonitorRSRQ")] = @(rsrq);
+		}
+		int16_t snr = cellui_rf_primary_snr(&rf);
+		if (snr != OB_CELL_RF_INT16_UNAVAIL) {
+			cell[ct_const_str("kCTCellMonitorSNR", @"kCTCellMonitorSNR")] = @(snr);
+		}
+		if (rf.gsm_rssi != OB_CELL_RF_INT16_UNAVAIL) {
+			cell[ct_const_str("kCTCellMonitorRSSI", @"kCTCellMonitorRSSI")] = @(rf.gsm_rssi);
+		}
+		if (rf.wcdma_rscp != OB_CELL_RF_INT16_UNAVAIL) {
+			cell[ct_const_str("kCTCellMonitorRSCP", @"kCTCellMonitorRSCP")] = @(rf.wcdma_rscp);
+		}
+		cell[ct_const_str("kCTCellMonitorDeploymentType", @"kCTCellMonitorDeploymentType")] =
+		    @(cellui_rf_deployment_type(&rf));
+		if (cellui_rf_is_nr(&rf)) {
+			cell[ct_const_str("kCTCellMonitorIsSA", @"kCTCellMonitorIsSA")] =
+			    @((rf.flags & OB_CELL_RF_FLAG_NR_SA) != 0u);
+		}
+		[cells addObject:cell];
+	}
+	cellui_kvc_set(info, @"cells", cells);
+	return info;
+}
+
+static id
+build_ftm_signal_measurements(void)
+{
+	Class measCls = NSClassFromString(@"CTSignalStrengthMeasurements");
+	if (!measCls) {
+		return nil;
+	}
+	struct ob_cell_rf_state rf;
+	struct ob_cell_state st;
+	ftm_read_snapshot(&rf, &st, NULL);
+
+	id meas = [[measCls alloc] init];
+	if (!meas) {
+		return nil;
+	}
+	int16_t rsrp = cellui_rf_primary_rsrp(&rf);
+	if (rsrp == OB_CELL_RF_INT16_UNAVAIL && st.signal_dbm != OB_CELL_SIGNAL_UNKNOWN) {
+		rsrp = st.signal_dbm;
+	}
+	int16_t rsrq = cellui_rf_primary_rsrq(&rf);
+	int16_t snr = cellui_rf_primary_snr(&rf);
+	if (rsrp != OB_CELL_RF_INT16_UNAVAIL) {
+		cellui_kvc_set(meas, @"rsrp", @(rsrp));
+	}
+	if (rsrq != OB_CELL_RF_INT16_UNAVAIL) {
+		cellui_kvc_set(meas, @"rsrq", @(rsrq));
+	}
+	if (snr != OB_CELL_RF_INT16_UNAVAIL) {
+		cellui_kvc_set(meas, @"snr", @(snr));
+	}
+	if (rf.gsm_rssi != OB_CELL_RF_INT16_UNAVAIL) {
+		cellui_kvc_set(meas, @"rssi", @(rf.gsm_rssi));
+	}
+	if (rf.wcdma_rscp != OB_CELL_RF_INT16_UNAVAIL) {
+		cellui_kvc_set(meas, @"rscp", @(rf.wcdma_rscp));
+	}
+	return meas;
+}
+
+static id
+build_ftm_signal_info(void)
+{
+	Class sigCls = NSClassFromString(@"CTSignalStrengthInfo");
+	if (!sigCls) {
+		return nil;
+	}
+	struct ob_cell_rf_state rf;
+	struct ob_cell_state st;
+	ftm_read_snapshot(&rf, &st, NULL);
+	long bars = cellui_rf_bars(&rf, &st);
+
+	id info = [[sigCls alloc] init];
+	if (!info) {
+		return nil;
+	}
+	cellui_kvc_set(info, @"bars", @(bars));
+	cellui_kvc_set(info, @"displayBars", @(bars));
+	cellui_kvc_set(info, @"maxDisplayBars", @4);
+	return info;
+}
+
+static id
+build_ftm_subscription_info(void)
+{
+	Class infoCls = NSClassFromString(@"CTXPCServiceSubscriptionInfo");
+	Class ctxCls = NSClassFromString(@"CTXPCServiceSubscriptionContext");
+	if (!infoCls || !ctxCls) {
+		return nil;
+	}
+	struct ob_cell_state st;
+	struct ob_cell_manager_state mgr;
+	ftm_read_snapshot(NULL, &st, &mgr);
+
+	NSMutableArray *subs = [NSMutableArray array];
+	for (uint8_t idx = 0u; idx < OB_CELL_MAX_SLOTS; idx++) {
+		BOOL present = (mgr.slots[idx].flags & OB_CELL_SLOT_FLAG_PRESENT) != 0u ||
+		               (idx == 0u && (st.flags & OB_CELL_FLAG_SIM_PRESENT) != 0u);
+		if (!present) {
+			continue;
+		}
+		uint8_t slotNum = (uint8_t)(idx + 1u);
+		id ctx = nil;
+		SEL slotInitSel = NSSelectorFromString(@"initWithSlot:");
+		if ([ctxCls instancesRespondToSelector:slotInitSel]) {
+			ctx = ((id(*)(id, SEL, long))objc_msgSend)([ctxCls alloc], slotInitSel, (long)slotNum);
+		}
+		if (!ctx) {
+			ctx = [[ctxCls alloc] init];
+		}
+		if (!ctx) {
+			continue;
+		}
+		const char *opName = mgr.slots[idx].operator_name[0] != '\0'
+		    ? mgr.slots[idx].operator_name
+		    : (st.operator_name[0] != '\0' ? st.operator_name : "Cellular");
+		BOOL isData = (slotNum == mgr.active_data_slot);
+		BOOL isVoice = (slotNum == mgr.active_voice_slot);
+		cellui_kvc_set(ctx, @"slotID", @(slotNum));
+		cellui_kvc_set(ctx, @"label", ns_string_or_empty(opName));
+		cellui_kvc_set(ctx, @"userDataPreferred", @(isData));
+		cellui_kvc_set(ctx, @"userDefaultVoice", @(isVoice));
+		cellui_kvc_set(ctx, @"isSimPresent", @YES);
+		cellui_kvc_set(ctx, @"isSimGood", @YES);
+		[subs addObject:ctx];
+	}
+	id subInfo = [[infoCls alloc] init];
+	if (!subInfo) {
+		return nil;
+	}
+	cellui_kvc_set(subInfo, @"subscriptions", subs);
+	cellui_kvc_set(subInfo, @"subscriptionsInUse", subs);
+	cellui_kvc_set(subInfo, @"subscriptionsValid", subs);
+	return subInfo;
+}
+
+static NSString *
+ftm_operator_name(void)
+{
+	struct ob_cell_state st;
+	ob_cell_state_init(&st);
+	if (!read_cell_state(&st)) {
+		return @"Cellular";
+	}
+	char buf[OB_CELL_OPERATOR_MAX + 16];
+	cellui_carrier_display(&st, buf, sizeof(buf));
+	return buf[0] ? ns_string_or_empty(buf) : @"Cellular";
+}
+
+static id
+build_ftm_connection_status(void)
+{
+	Class cls = NSClassFromString(@"CTDataConnectionStatus");
+	if (!cls) {
+		return nil;
+	}
+	struct ob_cell_rf_state rf;
+	struct ob_cell_state st;
+	ftm_read_snapshot(&rf, &st, NULL);
+	BOOL active = ((st.flags & OB_CELL_FLAG_DATA_CONNECTED) != 0u) ||
+	              ((rf.flags & OB_CELL_RF_FLAG_IMS_REGISTERED) != 0u);
+
+	id status = [[cls alloc] init];
+	if (!status) {
+		return nil;
+	}
+	cellui_kvc_set(status, @"state", active ? @2 : @0);
+	cellui_kvc_set(status, @"interfaceName", @"en1");
+	cellui_kvc_set(status, @"pdp", @(rf.pdp_proto > 0u ? rf.pdp_proto : 3u));
+	cellui_kvc_set(status, @"publicNetAllowed", @YES);
+	return status;
+}
+
+static id
+build_ftm_ims_status(void)
+{
+	Class cls = NSClassFromString(@"CTIMSRegistrationStatus");
+	if (!cls) {
+		return nil;
+	}
+	struct ob_cell_rf_state rf;
+	struct ob_cell_manager_state mgr;
+	ftm_read_snapshot(&rf, NULL, &mgr);
+	BOOL imsReg = ((rf.flags & OB_CELL_RF_FLAG_IMS_REGISTERED) != 0u) || (mgr.ims_reg_state == 1u);
+
+	id ims = [[cls alloc] init];
+	if (!ims) {
+		return nil;
+	}
+	cellui_kvc_set(ims, @"isRegisteredForVoice", @(imsReg));
+	cellui_kvc_set(ims, @"isRegisteredForSMS", @(imsReg));
+	cellui_kvc_set(ims, @"isRegisteredForData", @(imsReg));
+	return ims;
+}
+
+static id
+build_ftm_roaming_status(void)
+{
+	Class cls = NSClassFromString(@"CTRoamingStatus");
+	if (!cls) {
+		return nil;
+	}
+	struct ob_cell_rf_state rf;
+	struct ob_cell_state st;
+	ftm_read_snapshot(&rf, &st, NULL);
+	BOOL roaming = ((rf.flags & OB_CELL_RF_FLAG_ROAMING) != 0u) ||
+	               ((st.flags & OB_CELL_FLAG_ROAMING) != 0u) ||
+	               (st.reg_state == OB_CELL_REG_ROAMING);
+
+	id rs = [[cls alloc] init];
+	if (!rs) {
+		return nil;
+	}
+	cellui_kvc_set(rs, @"isVoiceRoaming", @(roaming));
+	cellui_kvc_set(rs, @"isDataRoaming", @(roaming));
+	return rs;
+}
+
+static IMP orig_ct_get_cell_info_sync = NULL;
+static IMP orig_ct_get_cell_info_comp = NULL;
+static IMP orig_ct_copy_cell_info_sync = NULL;
+static IMP orig_ct_copy_cell_info_comp = NULL;
+static IMP orig_ct_sig_meas_comp = NULL;
+static IMP orig_ct_sig_info_err = NULL;
+static IMP orig_ct_sig_info_comp = NULL;
+static IMP orig_ct_sub_info_err = NULL;
+static IMP orig_ct_sub_info = NULL;
+static IMP orig_ct_sub_info_comp = NULL;
+static IMP orig_ct_copy_op_comp = NULL;
+static IMP orig_ct_copy_cb_val = NULL;
+static IMP orig_ct_conn_state_comp = NULL;
+static IMP orig_ct_roam_comp = NULL;
+static IMP orig_ct_ims_err = NULL;
+static IMP orig_ct_ims_copy_comp = NULL;
+static IMP orig_ct_ims_get_comp = NULL;
+static IMP orig_ftm_vc_viewDidAppear = NULL;
+
+static id
+hook_ct_get_cell_info_sync(id self, SEL _cmd, NSError *__autoreleasing *err)
+{
+	id info = build_ftm_cell_info();
+	if (info) {
+		if (err) {
+			*err = nil;
+		}
+		return info;
+	}
+	return orig_ct_get_cell_info_sync
+	    ? ((id(*)(id, SEL, NSError * __autoreleasing *))orig_ct_get_cell_info_sync)(self, _cmd, err)
+	    : nil;
+}
+
+static void
+hook_ct_get_cell_info_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id info = build_ftm_cell_info();
+	if (info && completion) {
+		((void (^)(id, NSError *))completion)(info, nil);
+		return;
+	}
+	if (orig_ct_get_cell_info_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_get_cell_info_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static id
+hook_ct_copy_cell_info_sync(id self, SEL _cmd, NSError *__autoreleasing *err)
+{
+	id info = build_ftm_cell_info();
+	if (info) {
+		if (err) {
+			*err = nil;
+		}
+		return info;
+	}
+	return orig_ct_copy_cell_info_sync
+	    ? ((id(*)(id, SEL, NSError * __autoreleasing *))orig_ct_copy_cell_info_sync)(self, _cmd, err)
+	    : nil;
+}
+
+static void
+hook_ct_copy_cell_info_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id info = build_ftm_cell_info();
+	if (info && completion) {
+		((void (^)(id, NSError *))completion)(info, nil);
+		return;
+	}
+	if (orig_ct_copy_cell_info_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_copy_cell_info_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static void
+hook_ct_sig_meas_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id meas = build_ftm_signal_measurements();
+	if (meas && completion) {
+		((void (^)(id, NSError *))completion)(meas, nil);
+		return;
+	}
+	if (orig_ct_sig_meas_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_sig_meas_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static id
+hook_ct_sig_info_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	id info = build_ftm_signal_info();
+	if (info) {
+		if (err) {
+			*err = nil;
+		}
+		return info;
+	}
+	return orig_ct_sig_info_err
+	    ? ((id(*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_sig_info_err)(self, _cmd, ctx, err)
+	    : nil;
+}
+
+static void
+hook_ct_sig_info_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id info = build_ftm_signal_info();
+	if (info && completion) {
+		((void (^)(id, NSError *))completion)(info, nil);
+		return;
+	}
+	if (orig_ct_sig_info_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_sig_info_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static id
+hook_ct_sub_info_err(id self, SEL _cmd, NSError *__autoreleasing *err)
+{
+	id orig = orig_ct_sub_info_err
+	    ? ((id(*)(id, SEL, NSError * __autoreleasing *))orig_ct_sub_info_err)(self, _cmd, err)
+	    : nil;
+	if (orig) {
+		SEL subsSel = NSSelectorFromString(@"subscriptions");
+		if ([orig respondsToSelector:subsSel]) {
+			NSArray *arr = ((id(*)(id, SEL))objc_msgSend)(orig, subsSel);
+			if ([arr isKindOfClass:[NSArray class]] && arr.count > 0) {
+				return orig;
+			}
+		}
+	}
+	id built = build_ftm_subscription_info();
+	if (built) {
+		if (err) {
+			*err = nil;
+		}
+		return built;
+	}
+	return orig;
+}
+
+static id
+hook_ct_sub_info(id self, SEL _cmd)
+{
+	id orig = orig_ct_sub_info ? ((id(*)(id, SEL))orig_ct_sub_info)(self, _cmd) : nil;
+	if (orig) {
+		SEL subsSel = NSSelectorFromString(@"subscriptions");
+		if ([orig respondsToSelector:subsSel]) {
+			NSArray *arr = ((id(*)(id, SEL))objc_msgSend)(orig, subsSel);
+			if ([arr isKindOfClass:[NSArray class]] && arr.count > 0) {
+				return orig;
+			}
+		}
+	}
+	id built = build_ftm_subscription_info();
+	return built ? built : orig;
+}
+
+static void
+hook_ct_sub_info_comp(id self, SEL _cmd, id completion)
+{
+	id built = build_ftm_subscription_info();
+	if (built && completion) {
+		((void (^)(id, NSError *))completion)(built, nil);
+		return;
+	}
+	if (orig_ct_sub_info_comp) {
+		((void (*)(id, SEL, id))orig_ct_sub_info_comp)(self, _cmd, completion);
+	}
+}
+
+static void
+hook_ct_copy_op_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (completion) {
+		((void (^)(NSString *, NSError *))completion)(ftm_operator_name(), nil);
+		return;
+	}
+	if (orig_ct_copy_op_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_copy_op_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static id
+hook_ct_copy_cb_val(
+    id self, SEL _cmd, id ctx, id key, id bundleType, NSError *__autoreleasing *err)
+{
+	id orig = orig_ct_copy_cb_val
+	    ? ((id(*)(id, SEL, id, id, id, NSError * __autoreleasing *))orig_ct_copy_cb_val)(
+	          self, _cmd, ctx, key, bundleType, err)
+	    : nil;
+	if (!orig && [key isKindOfClass:[NSString class]] &&
+	    ([(NSString *)key isEqualToString:@"CarrierName"] ||
+	     [(NSString *)key isEqualToString:@"MVNOIdentifier"])) {
+		if (err) {
+			*err = nil;
+		}
+		return ftm_operator_name();
+	}
+	return orig;
+}
+
+static void
+hook_ct_conn_state_comp(id self, SEL _cmd, id ctx, int connType, id completion)
+{
+	id status = build_ftm_connection_status();
+	if (status && completion) {
+		((void (^)(id, NSError *))completion)(status, nil);
+		return;
+	}
+	if (orig_ct_conn_state_comp) {
+		((void (*)(id, SEL, id, int, id))orig_ct_conn_state_comp)(self, _cmd, ctx, connType, completion);
+	}
+}
+
+static void
+hook_ct_roam_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id status = build_ftm_roaming_status();
+	if (status && completion) {
+		((void (^)(id, NSError *))completion)(status, nil);
+		return;
+	}
+	if (orig_ct_roam_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_roam_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static id
+hook_ct_ims_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	id ims = build_ftm_ims_status();
+	if (ims) {
+		if (err) {
+			*err = nil;
+		}
+		return ims;
+	}
+	return orig_ct_ims_err
+	    ? ((id(*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_ims_err)(self, _cmd, ctx, err)
+	    : nil;
+}
+
+static void
+hook_ct_ims_copy_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id ims = build_ftm_ims_status();
+	if (ims && completion) {
+		((void (^)(id, NSError *))completion)(ims, nil);
+		return;
+	}
+	if (orig_ct_ims_copy_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_ims_copy_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static void
+hook_ct_ims_get_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id ims = build_ftm_ims_status();
+	if (ims && completion) {
+		((void (^)(id, NSError *))completion)(ims, nil);
+		return;
+	}
+	if (orig_ct_ims_get_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_ims_get_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static BOOL
+cellui_hook_matching_sig(
+    Class cls, SEL sel, unsigned int expectedArgs, char expectedRet, IMP hookImp, IMP *origOut)
+{
+	if (!cls || !sel || !hookImp || !origOut) {
+		return NO;
+	}
+	Method m = class_getInstanceMethod(cls, sel);
+	if (!m || method_getNumberOfArguments(m) != expectedArgs) {
+		return NO;
+	}
+	char retType[16] = { 0 };
+	method_getReturnType(m, retType, sizeof(retType));
+	if (retType[0] != expectedRet) {
+		return NO;
+	}
+	return cellui_hook_method_own(cls, sel, hookImp, origOut);
+}
+
+static const NSInteger kOneiOSFtmBannerTag = 0x4f495246;
+static __weak id g_ftm_banner_label = nil;
+static atomic_bool g_ftm_banner_timer_started = false;
+
+static BOOL
+ftm_abm_wrapper_missing(void)
+{
+	Class abmCls = NSClassFromString(@"ABMWrapper");
+	if (!abmCls) {
+		return YES;
+	}
+	SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+	if (![abmCls respondsToSelector:sharedSel]) {
+		return YES;
+	}
+	@try {
+		id inst = ((id(*)(id, SEL))objc_msgSend)(abmCls, sharedSel);
+		return inst == nil;
+	} @catch (NSException *ex) {
+		(void)ex;
+		return YES;
+	}
+}
+
+static void
+update_ftm_banner_text(id label)
+{
+	if (!label) {
+		return;
+	}
+	struct ob_cell_rf_state rf;
+	struct ob_cell_state st;
+	ftm_read_snapshot(&rf, &st, NULL);
+	char line[256];
+	cellui_rf_summary_line(&rf, &st, line, sizeof(line));
+	NSString *text = ns_string_or_empty(line);
+	SEL setTextSel = NSSelectorFromString(@"setText:");
+	if ([label respondsToSelector:setTextSel]) {
+		((void (*)(id, SEL, NSString *))objc_msgSend)(label, setTextSel, text);
+	}
+}
+
+static void
+ensure_ftm_fallback_banner_for_vc(id vc)
+{
+	if (!vc || !ftm_abm_wrapper_missing()) {
+		return;
+	}
+	@try {
+		SEL viewSel = NSSelectorFromString(@"view");
+		if (![vc respondsToSelector:viewSel]) {
+			return;
+		}
+		id view = ((id(*)(id, SEL))objc_msgSend)(vc, viewSel);
+		if (!view) {
+			return;
+		}
+		SEL winSel = NSSelectorFromString(@"window");
+		id win = [view respondsToSelector:winSel] ? ((id(*)(id, SEL))objc_msgSend)(view, winSel) : nil;
+		id hostView = win ? win : view;
+		SEL viewWithTagSel = NSSelectorFromString(@"viewWithTag:");
+		if ([hostView respondsToSelector:viewWithTagSel]) {
+			id existing = ((id(*)(id, SEL, NSInteger))objc_msgSend)(hostView, viewWithTagSel, kOneiOSFtmBannerTag);
+			if (existing) {
+				g_ftm_banner_label = existing;
+				update_ftm_banner_text(existing);
+				return;
+			}
+		}
+		Class labelCls = NSClassFromString(@"UILabel");
+		Class colorCls = NSClassFromString(@"UIColor");
+		Class fontCls = NSClassFromString(@"UIFont");
+		if (!labelCls || !colorCls || !fontCls) {
+			return;
+		}
+		CellUIRect b = ((CellUIRect(*)(id, SEL))objc_msgSend)(hostView, NSSelectorFromString(@"bounds"));
+		if (b.width < 120.0 || b.height < 120.0) {
+			return;
+		}
+		CellUIRect frame = { 12.0, b.height - 64.0, b.width - 24.0, 28.0 };
+		id label = ((id(*)(id, SEL, CellUIRect))objc_msgSend)([labelCls alloc], NSSelectorFromString(@"initWithFrame:"), frame);
+		if (!label) {
+			return;
+		}
+		cellui_kvc_set(label, @"tag", @(kOneiOSFtmBannerTag));
+		cellui_kvc_set(label, @"userInteractionEnabled", @NO);
+		cellui_kvc_set(label, @"textAlignment", @1);
+		cellui_kvc_set(label, @"adjustsFontSizeToFitWidth", @YES);
+		SEL fontSel = NSSelectorFromString(@"monospacedSystemFontOfSize:weight:");
+		id font = [fontCls respondsToSelector:fontSel]
+		    ? ((id(*)(Class, SEL, double, double))objc_msgSend)(fontCls, fontSel, 11.0, 0.2)
+		    : ((id(*)(Class, SEL, double))objc_msgSend)(fontCls, NSSelectorFromString(@"systemFontOfSize:"), 11.0);
+		if (font) {
+			cellui_kvc_set(label, @"font", font);
+		}
+		id fg = ((id(*)(Class, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor"));
+		id bg = ((id(*)(Class, SEL, double, double))objc_msgSend)(
+		    colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.08, 0.85);
+		if (fg) {
+			cellui_kvc_set(label, @"textColor", fg);
+		}
+		if (bg) {
+			cellui_kvc_set(label, @"backgroundColor", bg);
+		}
+		id layer = [label respondsToSelector:NSSelectorFromString(@"layer")]
+		    ? ((id(*)(id, SEL))objc_msgSend)(label, NSSelectorFromString(@"layer"))
+		    : nil;
+		if (layer) {
+			cellui_kvc_set(layer, @"cornerRadius", @8.0);
+			cellui_kvc_set(layer, @"masksToBounds", @YES);
+		}
+		cellui_kvc_set(label, @"autoresizingMask", @(2 | 8)); /* FlexibleWidth | FlexibleTopMargin */
+		update_ftm_banner_text(label);
+		((void (*)(id, SEL, id))objc_msgSend)(hostView, NSSelectorFromString(@"addSubview:"), label);
+		g_ftm_banner_label = label;
+
+		if (!atomic_exchange(&g_ftm_banner_timer_started, true)) {
+			dispatch_queue_t q = dispatch_queue_create("com.oneios.cellui.ftm", DISPATCH_QUEUE_SERIAL);
+			dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+			if (timer) {
+				dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+				dispatch_source_set_event_handler(timer, ^{
+					dispatch_async(dispatch_get_main_queue(), ^{
+						update_ftm_banner_text(g_ftm_banner_label);
+					});
+				});
+				dispatch_resume(timer);
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+}
+
+static void
+hook_ftm_vc_viewDidAppear(id self, SEL _cmd, BOOL animated)
+{
+	if (orig_ftm_vc_viewDidAppear) {
+		((void (*)(id, SEL, BOOL))orig_ftm_vc_viewDidAppear)(self, _cmd, animated);
+	}
+	ensure_ftm_fallback_banner_for_vc(self);
+}
+
+static void
+install_ftminternal_dynamic_hooks(void)
+{
+	if (cellui_effective_proc_kind() != CELLUI_PROCESS_FTMINTERNAL) {
+		return;
+	}
+	static atomic_uint hooked_mask = 0;
+	Class ctCls = NSClassFromString(@"CoreTelephonyClient");
+	if (ctCls) {
+		unsigned int before = atomic_load(&hooked_mask);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getCurrentCellInfo:"), 3u, '@', (IMP)hook_ct_get_cell_info_sync, &orig_ct_get_cell_info_sync);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getCurrentCellInfo:completion:"), 4u, 'v', (IMP)hook_ct_get_cell_info_comp, &orig_ct_get_cell_info_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"copyCellInfo:"), 3u, '@', (IMP)hook_ct_copy_cell_info_sync, &orig_ct_copy_cell_info_sync);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"copyCellInfo:completion:"), 4u, 'v', (IMP)hook_ct_copy_cell_info_comp, &orig_ct_copy_cell_info_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getSignalStrengthMeasurements:completion:"), 4u, 'v', (IMP)hook_ct_sig_meas_comp, &orig_ct_sig_meas_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getSignalStrengthInfo:error:"), 4u, '@', (IMP)hook_ct_sig_info_err, &orig_ct_sig_info_err);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getSignalStrengthInfo:completion:"), 4u, 'v', (IMP)hook_ct_sig_info_comp, &orig_ct_sig_info_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getSubscriptionInfoWithError:"), 3u, '@', (IMP)hook_ct_sub_info_err, &orig_ct_sub_info_err);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getSubscriptionInfo"), 2u, '@', (IMP)hook_ct_sub_info, &orig_ct_sub_info);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getSubscriptionInfo:"), 3u, 'v', (IMP)hook_ct_sub_info_comp, &orig_ct_sub_info_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"copyOperatorName:completion:"), 4u, 'v', (IMP)hook_ct_copy_op_comp, &orig_ct_copy_op_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"copyCarrierBundleValue:key:bundleType:error:"), 6u, '@', (IMP)hook_ct_copy_cb_val, &orig_ct_copy_cb_val);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getConnectionState:connectionType:completion:"), 5u, 'v', (IMP)hook_ct_conn_state_comp, &orig_ct_conn_state_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getRoamingStatus:completion:"), 4u, 'v', (IMP)hook_ct_roam_comp, &orig_ct_roam_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getIMSRegistrationStatus:error:"), 4u, '@', (IMP)hook_ct_ims_err, &orig_ct_ims_err);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"copyIMSRegistrationStatus:completion:"), 4u, 'v', (IMP)hook_ct_ims_copy_comp, &orig_ct_ims_copy_comp);
+		(void)cellui_hook_matching_sig(
+		    ctCls, NSSelectorFromString(@"getIMSRegistrationStatus:completion:"), 4u, 'v', (IMP)hook_ct_ims_get_comp, &orig_ct_ims_get_comp);
+		if (before == 0u && atomic_exchange(&hooked_mask, 1u) == 0u) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellui: FTMInternal CoreTelephonyClient hooks installed");
+		}
+	}
+	Class vcCls = NSClassFromString(@"UIViewController");
+	if (vcCls && !orig_ftm_vc_viewDidAppear) {
+		(void)cellui_hook_method_own(
+		    vcCls, NSSelectorFromString(@"viewDidAppear:"), (IMP)hook_ftm_vc_viewDidAppear, &orig_ftm_vc_viewDidAppear);
+	}
+}
+
+static void
+ftminternal_dyld_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (orig_ct_get_cell_info_comp != NULL && orig_ftm_vc_viewDidAppear != NULL) {
+		return;
+	}
+	if (pthread_main_np() != 0) {
+		install_ftminternal_dynamic_hooks();
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			install_ftminternal_dynamic_hooks();
+		});
+	}
+}
+
+static void
+start_ftminternal_hooks(void)
+{
+	install_ftminternal_dynamic_hooks();
+	_dyld_register_func_for_add_image(ftminternal_dyld_add_image);
+	(void)[[NSNotificationCenter defaultCenter]
+	    addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+	                object:nil
+	                 queue:[NSOperationQueue mainQueue]
+	            usingBlock:^(NSNotification *note) {
+		            (void)note;
+		            install_ftminternal_dynamic_hooks();
+		            update_ftm_banner_text(g_ftm_banner_label);
+	            }];
+}
+
 __attribute__((constructor))
 static void
 oneios_cellui_init(void)
@@ -2064,7 +3514,9 @@ oneios_cellui_init(void)
 	if (!read_cell_state(&probe)) {
 		return;
 	}
-	const char *role = (procKind == CELLUI_PROCESS_SPRINGBOARD) ? "SpringBoard" : "Preferences";
+	const char *role = (procKind == CELLUI_PROCESS_SPRINGBOARD)
+	    ? "SpringBoard"
+	    : ((procKind == CELLUI_PROCESS_FTMINTERNAL) ? "FTMInternal" : "Preferences");
 	char carrier[OB_CELL_OPERATOR_MAX + 16];
 	cellui_carrier_display(&probe, carrier, sizeof(carrier));
 	os_log(OS_LOG_DEFAULT,
@@ -2079,5 +3531,7 @@ oneios_cellui_init(void)
 		start_springboard_hooks();
 	} else if (procKind == CELLUI_PROCESS_PREFERENCES) {
 		start_preferences_hooks();
+	} else if (procKind == CELLUI_PROCESS_FTMINTERNAL) {
+		start_ftminternal_hooks();
 	}
 }

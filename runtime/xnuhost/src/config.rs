@@ -645,6 +645,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cell-sms",
     "cell-voice",
     "gnss",
+    "bio",
     "cell-apn",
     "map-defer",
     "wifi-ring-wait",
@@ -705,6 +706,8 @@ const GIVEN_KEYS: &[&str] = &[
     "cpufreq-classes",
     "aks-passcode",
     "disable-jobs-add",
+    "anisette-url",
+    "anisette-client-info",
 ];
 
 /// xnuhost's settings. Before [`Config::finish`] they are what was set; after it, what the session uses.
@@ -996,7 +999,11 @@ pub struct Config {
     pub cell_sms: bool,
     pub cell_voice: bool,
     pub gnss: bool,
+    /// Opt-in biometric bridge (S25U QFS4008 ultrasonic fingerprint + front-camera Vision Face ID in takeover mode).
+    pub bio: bool,
     pub disable_jobs_add: Option<String>,
+    pub anisette_url: Option<String>,
+    pub anisette_client_info: Option<String>,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1273,6 +1280,28 @@ fn parse_dt_text(value: &str) -> Result<DtText, BadSetting> {
     }
 }
 
+fn parse_anisette_url(value: &str) -> Result<Option<String>, BadSetting> {
+    if value == "off" || value.is_empty() {
+        return Ok(None);
+    }
+    let has_scheme = (value.starts_with("http://") && value.len() > 7)
+        || (value.starts_with("https://") && value.len() > 8);
+    if !has_scheme || value.len() > 255 || !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(BadSetting);
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn parse_anisette_client_info(value: &str) -> Result<Option<String>, BadSetting> {
+    if value == "off" || value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > 255 || !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(BadSetting);
+    }
+    Ok(Some(value.to_owned()))
+}
+
 /// Optional device-tree u32 property: `off`, `auto`, or an integer in `[lo, hi]`.
 fn parse_dt_u32(value: &str, lo: i64, hi: i64) -> Result<DtU32, BadSetting> {
     match value {
@@ -1533,7 +1562,10 @@ impl Config {
             cell_sms: false,
             cell_voice: false,
             gnss: false,
+            bio: false,
             disable_jobs_add: None,
+            anisette_url: None,
+            anisette_client_info: None,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1829,6 +1861,7 @@ impl Config {
             "cell-sms" => self.cell_sms = flag(value)?,
             "cell-voice" => self.cell_voice = flag(value)?,
             "gnss" => self.gnss = flag(value)?,
+            "bio" => self.bio = flag(value)?,
             "s25u-ui" => self.s25u_ui = flag(value)?,
             "cell-ui" => self.cell_ui = flag(value)?,
             "container-fix" => self.container_fix = flag(value)?,
@@ -1836,6 +1869,12 @@ impl Config {
             "cpufreq-classes" => self.cpufreq_classes = number(value, 0, 1023)?,
             "disable-jobs-add" => {
                 self.disable_jobs_add = if value == "off" || value.is_empty() { None } else { Some(text(value, 512)?) };
+            }
+            "anisette-url" => {
+                self.anisette_url = parse_anisette_url(value)?;
+            }
+            "anisette-client-info" => {
+                self.anisette_client_info = parse_anisette_client_info(value)?;
             }
             "astc" => self.astc = flag(value)?,
             "display-post" => {
@@ -2288,6 +2327,7 @@ impl Config {
         take_device!(self, image, device, "cell-sms", cell_sms);
         take_device!(self, image, device, "cell-voice", cell_voice);
         take_device!(self, image, device, "gnss", gnss);
+        take_device!(self, image, device, "bio", bio);
         take_device!(self, image, device, "cell-apn", cell_apn);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
@@ -2395,6 +2435,8 @@ impl Config {
         take_device!(self, image, device, "host-storage-statfs", host_storage_statfs);
         take_device!(self, image, device, "cpufreq-classes", cpufreq_classes);
         take_device!(self, image, device, "disable-jobs-add", disable_jobs_add);
+        take_device!(self, image, device, "anisette-url", anisette_url);
+        take_device!(self, image, device, "anisette-client-info", anisette_client_info);
         take_device!(self, image, device, "aks-passcode", aks_passcode);
         take!(self, image, "ios16-fixup", ios16_fixup);
         if self.text_fixups.is_empty() {
@@ -2890,8 +2932,11 @@ impl Config {
             | "cell-sms"
             | "cell-voice"
             | "gnss"
+            | "bio"
             | "cell-apn"
             | "disable-jobs-add"
+            | "anisette-url"
+            | "anisette-client-info"
             | "sensors-hz" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
@@ -3047,8 +3092,11 @@ fn device_key(key: &str) -> bool {
             | "cell-sms"
             | "cell-voice"
             | "gnss"
+            | "bio"
             | "cell-apn"
             | "disable-jobs-add"
+            | "anisette-url"
+            | "anisette-client-info"
             | "sensors-hz"
     ) || key.starts_with("hw-backend")
 }

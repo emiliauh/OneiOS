@@ -40,7 +40,8 @@ pub const OB_CH_KEYSTORE: u16 = 7; // advertised only for a ready, opted-in help
 pub const OB_CH_OSLOG: u16 = 8; // guest -> host: live iOS os_log text chunks
 pub const OB_CH_CELL: u16 = 9; // host -> guest: sanitized cellular status
 pub const OB_CH_GNSS: u16 = 10; // bidirectional: GNSS / GPS state, fixes, start/stop demand
-pub const OB_CH_COUNT: u16 = 11;
+pub const OB_CH_BIOMETRIC: u16 = 11; // bidirectional: Android biometric (fingerprint / face) bridge
+pub const OB_CH_COUNT: u16 = 12;
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels } where bit n of
@@ -270,6 +271,46 @@ pub const OB_CELL_SMS_RX_ACK: u16 = 7;
 pub const OB_CELL_VOICE_CMD: u16 = 8;
 pub const OB_CELL_VOICE_EVENT: u16 = 9;
 pub const OB_CELL_VOICE_IMS_STATUS: u16 = 10;
+pub const OB_CELL_MANAGER_STATE: u16 = 11;
+pub const OB_CELL_SET_APN: u16 = 12;
+pub const OB_CELL_SET_DATA_SLOT: u16 = 13;
+pub const OB_CELL_SET_ROAMING: u16 = 14;
+pub const OB_CELL_RF_STATE: u16 = 15;
+
+pub const OB_CELL_RF_PROTO_VERSION: u8 = 1;
+pub const OB_CELL_RF_STATE_SIZE: usize = 64;
+pub const OB_CELL_MANAGER_STATE_SIZE: usize = 172;
+pub const OB_CELL_RF_PDP_NONE: u8 = 0;
+pub const OB_CELL_RF_PDP_IPV4: u8 = 1;
+pub const OB_CELL_RF_PDP_IPV6: u8 = 2;
+pub const OB_CELL_RF_PDP_IPV4V6: u8 = 3;
+pub const OB_CELL_RF_FLAG_NR_SA: u8 = 1 << 0;
+pub const OB_CELL_RF_FLAG_NR_NSA: u8 = 1 << 1;
+pub const OB_CELL_RF_FLAG_IMS_REGISTERED: u8 = 1 << 2;
+pub const OB_CELL_RF_FLAG_CA_ACTIVE: u8 = 1 << 3;
+pub const OB_CELL_RF_FLAG_ROAMING: u8 = 1 << 4;
+
+pub const OB_CELL_APN_MAX: usize = 64;
+pub const OB_CELL_RAT_LABEL_MAX: usize = 16;
+pub const OB_CELL_MAX_SLOTS: usize = 2;
+pub const OB_CELL_MGR_PROTO_VERSION: u8 = 1;
+pub const OB_CELL_PDP_IP: u8 = 0;
+pub const OB_CELL_PDP_IPV6: u8 = 1;
+pub const OB_CELL_PDP_IPV4V6: u8 = 2;
+
+pub const OB_CELL_SLOT_FLAG_PRESENT: u8 = 1 << 0;
+pub const OB_CELL_SLOT_FLAG_READY: u8 = 1 << 1;
+pub const OB_CELL_SLOT_FLAG_ESIM: u8 = 1 << 2;
+pub const OB_CELL_SLOT_FLAG_ACTIVE_DATA: u8 = 1 << 3;
+pub const OB_CELL_SLOT_FLAG_ACTIVE_VOICE: u8 = 1 << 4;
+pub const OB_CELL_SLOT_FLAG_ROAMING: u8 = 1 << 5;
+pub const OB_CELL_SLOT_FLAG_IMS_REG: u8 = 1 << 6;
+pub const OB_CELL_SLOT_FLAG_DISABLED: u8 = 1 << 7;
+
+pub const OB_CELL_MGR_FLAG_DATA_ROAMING: u8 = 1 << 0;
+pub const OB_CELL_MGR_FLAG_CUSTOM_APN: u8 = 1 << 1;
+pub const OB_CELL_MGR_FLAG_DUAL_SIM_CONFIG: u8 = 1 << 2;
+pub const OB_CELL_MGR_FLAG_VOLTE_ENABLED: u8 = 1 << 3;
 
 pub const OB_CELL_ADDR_MAX: usize = 64;
 pub const OB_CELL_SMS_BODY_MAX: usize = 1600;
@@ -491,14 +532,32 @@ wire_struct! {
     }
 }
 
-/// Returns whether `kind` is a guest -> host SMS/voice IPC message routed through `CellStatus::set_ipc_handler`.
+/// Returns whether `kind` is a guest -> host SMS/voice/SIM-manager IPC message routed through
+/// `CellStatus::set_ipc_handler`.
 pub const fn is_cell_guest_ipc_kind(kind: u16) -> bool {
-    matches!(kind, OB_CELL_SMS_TX | OB_CELL_SMS_RX_ACK | OB_CELL_VOICE_CMD)
+    matches!(
+        kind,
+        OB_CELL_SMS_TX
+            | OB_CELL_SMS_RX_ACK
+            | OB_CELL_VOICE_CMD
+            | OB_CELL_SET_APN
+            | OB_CELL_SET_DATA_SLOT
+            | OB_CELL_SET_ROAMING
+    )
 }
 
-/// Returns whether `kind` is a host -> guest SMS/voice IPC message emitted through `CellStatus::send_ipc`.
+/// Returns whether `kind` is a host -> guest SMS/voice/SIM-manager/RF IPC message emitted through
+/// `CellStatus::send_ipc`.
 pub const fn is_cell_host_ipc_kind(kind: u16) -> bool {
-    matches!(kind, OB_CELL_SMS_TX_RESULT | OB_CELL_SMS_RX | OB_CELL_VOICE_EVENT | OB_CELL_VOICE_IMS_STATUS)
+    matches!(
+        kind,
+        OB_CELL_SMS_TX_RESULT
+            | OB_CELL_SMS_RX
+            | OB_CELL_VOICE_EVENT
+            | OB_CELL_VOICE_IMS_STATUS
+            | OB_CELL_MANAGER_STATE
+            | OB_CELL_RF_STATE
+    )
 }
 
 // ---- GNSS / GPS (OB_CH_GNSS = 10, drivers/gnss/oneios_gnss_proto.h) -----------------------------
@@ -523,6 +582,22 @@ pub const OB_GNSS_FIX_HAS_V_ACC: u32 = 1 << 5;
 pub const OB_GNSS_FIX_HAS_SPEED_ACC: u32 = 1 << 6;
 pub const OB_GNSS_FIX_HAS_BEARING_ACC: u32 = 1 << 7;
 pub const OB_GNSS_FIX_HAS_ELAPSED_NS: u32 = 1 << 8;
+
+// ---- Biometric (OB_CH_BIOMETRIC = 11, drivers/biometric/oneios_bio_proto.h) ------------------
+pub const ONEIOS_CH_BIOMETRIC: u16 = OB_CH_BIOMETRIC;
+pub const OB_BIO_PROTO_VERSION: u8 = 1;
+
+pub const OB_BIO_QUERY: u16 = 1;
+pub const OB_BIO_AUTH_START: u16 = 2;
+pub const OB_BIO_AUTH_CANCEL: u16 = 3;
+pub const OB_BIO_ENUMERATE: u16 = 4;
+
+pub const OB_BIO_STATE: u16 = 16;
+pub const OB_BIO_ACQUIRED: u16 = 17;
+pub const OB_BIO_MATCH_OK: u16 = 18;
+pub const OB_BIO_MATCH_FAIL: u16 = 19;
+pub const OB_BIO_LOCKOUT: u16 = 20;
+pub const OB_BIO_ERROR: u16 = 21;
 
 wire_struct! {
     /// Guest -> host GNSS start request (`OB_GNSS_START`, 8 bytes little-endian).
@@ -658,7 +733,8 @@ mod gnss_codec_tests {
     #[test]
     fn gnss_channel_and_wire_codecs_roundtrip() {
         assert_eq!(OB_CH_GNSS, 10);
-        assert_eq!(OB_CH_COUNT, 11);
+        assert_eq!(OB_CH_BIOMETRIC, 11);
+        assert_eq!(OB_CH_COUNT, 12);
         assert_eq!(ObGnssStart::SIZE, 8);
         assert_eq!(ObGnssState::SIZE, 16);
         assert_eq!(ObGnssFix::SIZE, 80);

@@ -260,6 +260,7 @@ pub struct RadioSlotState {
     pub card: Option<CardStatus>,
     pub operator: Option<OperatorInfo>,
     pub data_reg: Option<RegStateResult>,
+    pub rf_identity: Option<CellRfIdentity>,
     pub signal: Option<SignalStrength>,
     pub data_calls: Vec<SetupDataCallResult>,
     pub sim_status_changes: u32,
@@ -312,6 +313,16 @@ impl RadioSlotState {
             "cell: iradio {slot_label}: radio {}; card {card_part}; data {reg_part}{op_part}{sig_part}{data_part}{sms_part}{bb_part}",
             self.radio_state.word()
         )
+    }
+
+    /// Builds a zero-PII RF telemetry snapshot from decoded `SignalStrength`, `CellRfIdentity`, and `data_reg`.
+    pub fn rf_snapshot(&self, ims_registered: bool) -> crate::state::CellRfSnapshot {
+        crate::state::CellRfSnapshot::from_radio_slot_state(self, ims_registered)
+    }
+
+    /// Encodes the 64-byte `ob_cell_rf_state` wire payload for `OB_CELL_RF_STATE`.
+    pub fn rf_state_wire(&self, ims_registered: bool, seq: u32) -> crate::state::RfStateWire {
+        self.rf_snapshot(ims_registered).to_wire(seq)
     }
 }
 
@@ -644,12 +655,17 @@ impl RadioDispatcher {
                 }
                 NET_RESP_GET_DATA_REG_STATE => {
                     let info = RadioResponseInfo::decode(r)?;
-                    let reg = RegStateResult::decode(r)?;
+                    let (reg, rf_id) = RegStateResult::decode_with_rf(r)?;
                     if info.response_type.needs_ack() {
                         ack_domain = Some(RadioDomain::Network);
                     }
                     let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     if info.error == 0 {
+                        if rf_id.is_some() {
+                            g.state.rf_identity = rf_id;
+                        } else if !reg.reg_state.is_registered() {
+                            g.state.rf_identity = None;
+                        }
                         g.state.data_reg = Some(reg.clone());
                     }
                     g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::DataRegState(reg) });
@@ -1612,5 +1628,54 @@ mod tests {
             }
             other => panic!("unexpected payload: {other:?}"),
         }
+    }
+
+    #[test]
+    fn dispatcher_retains_rf_identity_without_tower_ids_and_builds_wire() {
+        let disp = RadioDispatcher::new_with_version(RadioSlot::Slot1, RADIO_AIDL_VERSION_V3);
+        let obj_net_resp = slot_obj(RadioSlot::Slot1, OBJ_NET_RESP);
+
+        let reg = RegStateResult {
+            reg_state: RegState::RegHome,
+            rat: RadioTech::Nr,
+            reason_for_denial: 0,
+            registered_plmn: "310410".into(),
+        };
+        let rf_id = CellRfIdentity {
+            mcc: "310".into(),
+            mnc: "410".into(),
+            band: Some(77),
+            arfcn: Some(656736),
+            dl_bandwidth_khz: None,
+            is_nr: true,
+        };
+        let mut p = Parcel::with_token(RADIO_NETWORK_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 21, error: 0 }.encode(&mut p);
+        reg.encode_with_rf_for_test(&mut p, Some(&rf_id), 99887766, 512, 33221);
+        disp.dispatch(obj_net_resp, NET_RESP_GET_DATA_REG_STATE, &mut p.reader()).unwrap();
+        let _ = disp.wait_reply(21, Duration::from_millis(50)).unwrap();
+
+        let mut sig_p = Parcel::with_token(RADIO_NETWORK_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 22, error: 0 }.encode(&mut sig_p);
+        SignalStrength {
+            nr: NrSignalStrength { ss_rsrp: 84, ss_rsrq: 9, ss_sinr: 21, csi_rsrp: 86, ..Default::default() },
+            ..Default::default()
+        }
+        .encode(&mut sig_p);
+        disp.dispatch(obj_net_resp, NET_RESP_GET_SIGNAL_STRENGTH, &mut sig_p.reader()).unwrap();
+        let _ = disp.wait_reply(22, Duration::from_millis(50)).unwrap();
+
+        let st = disp.snapshot();
+        assert_eq!(st.rf_identity, Some(rf_id));
+        let wire = st.rf_state_wire(true, 1);
+        let bytes = wire.to_wire_bytes();
+        assert_eq!(bytes.len(), crate::state::OB_CELL_RF_STATE_SIZE);
+        assert_eq!(wire.band, 77);
+        assert_eq!(wire.arfcn, 656736);
+        assert_eq!(wire.nr_ss_rsrp, -84);
+        assert_eq!(&wire.mcc, b"310\0");
+        assert_eq!(&wire.mnc, b"410\0");
+        let dbg = format!("{st:?}");
+        assert!(!dbg.contains("99887766") && !dbg.contains("512") && !dbg.contains("33221"));
     }
 }

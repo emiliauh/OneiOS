@@ -352,7 +352,7 @@ impl ImsEngine {
         tp.send_to(&init_msg.encode(), current_remote).map_err(ImsEngineError::Io)?;
 
         let mut buf = [0u8; 8192];
-        for _step in 0..4 {
+        for _step in 0..8 {
             let Some((n, _src)) = tp.recv_from(&mut buf, timeout).map_err(ImsEngineError::Io)? else {
                 return Err(ImsEngineError::Timeout);
             };
@@ -360,6 +360,7 @@ impl ImsEngine {
                 continue;
             };
             match ua.handle_register_response(&resp, sim_aka, timeout).map_err(ImsEngineError::Sip)? {
+                RegisterStep::Provisional { .. } => {}
                 RegisterStep::SendAuthRetry { register_msg } => {
                     tp.send_to(&register_msg.encode(), current_remote).map_err(ImsEngineError::Io)?;
                 }

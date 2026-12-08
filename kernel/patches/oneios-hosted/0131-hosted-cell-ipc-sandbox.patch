@@ -1,29 +1,35 @@
-# Opt-in Sandbox allowlist for Stage 4 cellular IPC & GNSS bridge IPC (imagent/MobileSMS for
-# /dev/oneios-cell-sms, callservicesd/MobilePhone for /dev/oneios-cell-voice, read-only sysctl
-# kern.oneios_cell_state for those four processes, and locationd for /dev/oneios-gnss).
-# Gated on oneios_cell_ipc_sandbox_mask() (oneios-cell-sms=1 / DT cell-sms=1,
-# oneios-cell-voice=1 / DT cell-voice=1, disabled by oneios-cell=0 or per-lane =0;
-# oneios-gnss=1 / DT gnss=1, disabled by oneios-gnss=0; default 0 leaves S24 Ultra and
-# default boots completely unchanged).
+# Opt-in Sandbox allowlist for Stage 4 cellular IPC, cellular UI sysctls, GNSS bridge IPC, and
+# biometric bridge IPC:
+# - imagent/MobileSMS for /dev/oneios-cell-sms
+# - callservicesd/MobilePhone for /dev/oneios-cell-voice
+# - locationd for /dev/oneios-gnss
+# - biometrickitd only for /dev/oneios-bio
+# - read-only sysctls: kern.oneios_cell_state (SMS/voice/UI procs), kern.oneios_cell_manager &
+#   kern.oneios_cell_rf_state (UI procs: SpringBoard, Preferences, FTMInternal),
+#   kern.oneios_bio_mode & kern.oneios_bio_state (biometrickitd, SpringBoard, Preferences, coreauthd)
+# - write sysctls: kern.oneios_cell_data_enabled / kern.oneios_cell_data, kern.oneios_cell_data_slot,
+#   kern.oneios_cell_roaming, kern.oneios_cell_apn (Preferences and SpringBoard only)
+# Gated on oneios_cell_ipc_sandbox_mask() (default 0 leaves S24 Ultra and default boots untouched).
 # Gate is checked before dereferencing vnode, vnode_getname, proc, or namestring.
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -848,6 +848,141 @@
+@@ -848,6 +848,218 @@
  #define HOSTED_MAC_WRAP(m, v, e) (e)
  #endif /* XNU_HOSTED */
  
 +#if XNU_HOSTED
 +/*
-+ * OneiOS hosted (0131): Opt-in Sandbox allowlist for Stage 4 cellular & GNSS IPC
-+ * (/dev/oneios-cell-sms, /dev/oneios-cell-voice, read-only sysctl kern.oneios_cell_state,
-+ * and /dev/oneios-gnss for locationd). Default 0 preserves S24 Ultra and default boots
-+ * completely unchanged.
++ * OneiOS hosted (0131): Opt-in Sandbox allowlist for Stage 4 cellular, GNSS, and biometric IPC
++ * (/dev/oneios-cell-sms, /dev/oneios-cell-voice, /dev/oneios-gnss, /dev/oneios-bio, and scoped
++ * kern.oneios_{cell,bio}_* sysctls). Default 0 preserves S24 Ultra and default boots completely unchanged.
 + */
 +enum {
 +	ONEIOS_CELL_IPC_SMS_BIT   = 1u << 0,
 +	ONEIOS_CELL_IPC_VOICE_BIT = 1u << 1,
 +	ONEIOS_CELL_IPC_GNSS_BIT  = 1u << 2,
++	ONEIOS_CELL_IPC_BIO_BIT   = 1u << 3,
++	ONEIOS_CELL_IPC_UI_BIT    = 1u << 4,
 +};
 +
 +struct proc;
@@ -48,11 +54,15 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	} else {
 +		uint32_t sms = 0;
 +		uint32_t voice = 0;
++		uint32_t ui = 0;
 +		if (!PE_parse_boot_argn("oneios-cell-sms", &sms, sizeof(sms))) {
 +			sms = oneios_dt_xnuhost_flag("cell-sms") ? 1u : 0u;
 +		}
 +		if (!PE_parse_boot_argn("oneios-cell-voice", &voice, sizeof(voice))) {
 +			voice = oneios_dt_xnuhost_flag("cell-voice") ? 1u : 0u;
++		}
++		if (!PE_parse_boot_argn("oneios-cell-ui", &ui, sizeof(ui))) {
++			ui = oneios_dt_xnuhost_flag("cell-ui") ? 1u : 0u;
 +		}
 +		mask = 0;
 +		if (sms == 1u) {
@@ -61,6 +71,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		if (voice == 1u) {
 +			mask |= (int)ONEIOS_CELL_IPC_VOICE_BIT;
 +		}
++		if (ui == 1u) {
++			mask |= (int)ONEIOS_CELL_IPC_UI_BIT;
++		}
 +	}
 +	uint32_t gnss = 0;
 +	if (!PE_parse_boot_argn("oneios-gnss", &gnss, sizeof(gnss))) {
@@ -68,6 +81,13 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	}
 +	if (gnss == 1u) {
 +		mask |= (int)ONEIOS_CELL_IPC_GNSS_BIT;
++	}
++	uint32_t bio = 0;
++	if (!PE_parse_boot_argn("oneios-bio", &bio, sizeof(bio))) {
++		bio = oneios_dt_xnuhost_flag("bio") ? 1u : 0u;
++	}
++	if (bio != 0u) {
++		mask |= (int)ONEIOS_CELL_IPC_BIO_BIT;
 +	}
 +	__atomic_store_n(&cached_mask, mask, __ATOMIC_RELAXED);
 +	return mask;
@@ -91,6 +111,15 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	    strcmp(pname, "locationd") == 0) {
 +		return true;
 +	}
++	if ((mask & lane_bits & ONEIOS_CELL_IPC_BIO_BIT) != 0 &&
++	    strcmp(pname, "biometrickitd") == 0) {
++		return true;
++	}
++	if ((mask & lane_bits & ONEIOS_CELL_IPC_UI_BIT) != 0 &&
++	    (strcmp(pname, "SpringBoard") == 0 || strcmp(pname, "Preferences") == 0 ||
++	     strcmp(pname, "FTMInternal") == 0)) {
++		return true;
++	}
 +	return false;
 +}
 +
@@ -107,7 +136,8 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	}
 +	const char *pname = proc_best_name(p);
 +	if (!oneios_cell_ipc_proc_allowed(pname, mask,
-+	    ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT | ONEIOS_CELL_IPC_GNSS_BIT)) {
++	    ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT |
++	    ONEIOS_CELL_IPC_GNSS_BIT | ONEIOS_CELL_IPC_BIO_BIT)) {
 +		return false;
 +	}
 +	const char *name = vnode_getname(vp);
@@ -124,6 +154,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	} else if ((strcmp(name, "oneios-gnss") == 0 || strcmp(name, "/dev/oneios-gnss") == 0) &&
 +	    oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_GNSS_BIT)) {
 +		allow = true;
++	} else if ((strcmp(name, "oneios-bio") == 0 || strcmp(name, "/dev/oneios-bio") == 0) &&
++	    oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_BIO_BIT)) {
++		allow = true;
 +	}
 +	vnode_putname(name);
 +	return allow;
@@ -133,25 +166,74 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +oneios_cell_ipc_allow_sysctl_read(const char *namestring, int is_write)
 +{
 +	unsigned mask = (unsigned)oneios_cell_ipc_sandbox_mask();
-+	if (mask == 0 || is_write != 0 || namestring == NULL) {
++	if (mask == 0 || namestring == NULL) {
 +		return 0;
 +	}
-+	if (strcmp(namestring, "kern.oneios_cell_state") != 0) {
-+		return 0;
++	if (is_write != 0) {
++		if ((mask & ONEIOS_CELL_IPC_UI_BIT) == 0) {
++			return 0;
++		}
++		if (strcmp(namestring, "kern.oneios_cell_data_enabled") != 0 &&
++		    strcmp(namestring, "kern.oneios_cell_data") != 0 &&
++		    strcmp(namestring, "kern.oneios_cell_data_slot") != 0 &&
++		    strcmp(namestring, "kern.oneios_cell_roaming") != 0 &&
++		    strcmp(namestring, "kern.oneios_cell_apn") != 0) {
++			return 0;
++		}
++		struct proc *p = current_proc();
++		if (p == NULL) {
++			return 0;
++		}
++		const char *pname = proc_best_name(p);
++		return (pname != NULL &&
++		    (strcmp(pname, "Preferences") == 0 || strcmp(pname, "SpringBoard") == 0)) ? 1 : 0;
 +	}
-+	struct proc *p = current_proc();
-+	if (p == NULL) {
-+		return 0;
++	if (strcmp(namestring, "kern.oneios_bio_mode") == 0 ||
++	    strcmp(namestring, "kern.oneios_bio_state") == 0) {
++		if ((mask & ONEIOS_CELL_IPC_BIO_BIT) == 0) {
++			return 0;
++		}
++		struct proc *p = current_proc();
++		if (p == NULL) {
++			return 0;
++		}
++		const char *pname = proc_best_name(p);
++		return (pname != NULL &&
++		    (strcmp(pname, "biometrickitd") == 0 || strcmp(pname, "SpringBoard") == 0 ||
++		     strcmp(pname, "Preferences") == 0 || strcmp(pname, "coreauthd") == 0)) ? 1 : 0;
 +	}
-+	const char *pname = proc_best_name(p);
-+	return oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT) ? 1 : 0;
++	if (strcmp(namestring, "kern.oneios_cell_state") == 0) {
++		if ((mask & (ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT | ONEIOS_CELL_IPC_UI_BIT)) == 0) {
++			return 0;
++		}
++		struct proc *p = current_proc();
++		if (p == NULL) {
++			return 0;
++		}
++		const char *pname = proc_best_name(p);
++		return oneios_cell_ipc_proc_allowed(pname, mask,
++		    ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT | ONEIOS_CELL_IPC_UI_BIT) ? 1 : 0;
++	}
++	if (strcmp(namestring, "kern.oneios_cell_manager") == 0 ||
++	    strcmp(namestring, "kern.oneios_cell_rf_state") == 0) {
++		if ((mask & ONEIOS_CELL_IPC_UI_BIT) == 0) {
++			return 0;
++		}
++		struct proc *p = current_proc();
++		if (p == NULL) {
++			return 0;
++		}
++		const char *pname = proc_best_name(p);
++		return oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_UI_BIT) ? 1 : 0;
++	}
++	return 0;
 +}
 +#endif /* XNU_HOSTED */
 +
  void
  mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp, off_t offset,
      struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl, u_int *csflags,
-@@ -1766,6 +1901,12 @@
+@@ -1766,7 +1978,13 @@
  	if ((acc_mode & FWRITE) == 0 && droidvm_owner_debug_vnode_read()) {
  		return 0;
  	}

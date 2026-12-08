@@ -155,6 +155,8 @@ write_ipc_frame(int fd, const struct ob_cell_ipc_frame *frame)
 @property(nonatomic, strong) NSUUID *uuid;
 @property(nonatomic, assign) uint8_t lastState;
 @property(nonatomic, assign) BOOL outgoing;
+@property(nonatomic, assign) BOOL hasProviderCall;
+@property(nonatomic, assign) BOOL audioRouted;
 @property(nonatomic, assign) BOOL reportedConnecting;
 @property(nonatomic, assign) BOOL reportedConnected;
 @end
@@ -164,7 +166,6 @@ write_ipc_frame(int fd, const struct ob_cell_ipc_frame *frame)
 
 @interface OneiOSCallVoiceBridge : NSObject <CXProviderDelegate>
 @property(nonatomic, strong) CXProvider *provider;
-@property(nonatomic, strong) CXCallController *callController;
 @property(nonatomic, strong) dispatch_queue_t queue;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, OneiOSCallRecord *> *callsById;
 @property(nonatomic, strong) NSMutableDictionary<NSUUID *, OneiOSCallRecord *> *callsByUUID;
@@ -183,6 +184,7 @@ write_ipc_frame(int fd, const struct ob_cell_ipc_frame *frame)
 @end
 
 static void *voice_reader_entry(void *ctx);
+static void csd_dismiss_native_calls_on_remote_end(void);
 
 @implementation OneiOSCallVoiceBridge {
 	pthread_mutex_t _fdLock;
@@ -408,7 +410,9 @@ static void *voice_reader_entry(void *ctx);
 
 		self.provider = [[CXProvider alloc] initWithConfiguration:cfg];
 		[self.provider setDelegate:self queue:self.queue];
-		self.callController = [[CXCallController alloc] initWithQueue:self.queue];
+		/* Never allocate/invoke CXCallController inside callservicesd (Seatbelt denies
+		 * com.apple.callkit.callcontrollerhost mach-lookup, error 159). All daemon-side
+		 * call actions go directly to /dev/oneios-cell-voice on self.queue. */
 
 		pthread_mutex_lock(&self->_fdLock);
 		int fd = [self ensureDeviceOpenLocked];
@@ -471,6 +475,7 @@ static void *voice_reader_entry(void *ctx);
 		rec.uuid = [NSUUID UUID];
 		rec.lastState = OB_CELL_CALL_INCOMING;
 		rec.outgoing = NO;
+		rec.hasProviderCall = YES;
 		_callsById[key] = rec;
 		_callsByUUID[rec.uuid] = rec;
 
@@ -500,20 +505,37 @@ static void *voice_reader_entry(void *ctx);
 	}
 	rec.lastState = ev->state;
 
-	if (ev->state == OB_CELL_CALL_ALERTING && rec.outgoing && !rec.reportedConnecting) {
-		rec.reportedConnecting = YES;
-		[_provider reportOutgoingCallWithUUID:rec.uuid startedConnectingAtDate:[NSDate date]];
-	} else if (ev->state == OB_CELL_CALL_ACTIVE) {
-		if (rec.outgoing && !rec.reportedConnected) {
+	if (ev->state == OB_CELL_CALL_ALERTING || ev->state == OB_CELL_CALL_ACTIVE) {
+		if (!g_silent_test_flag && !rec.audioRouted) {
+			rec.audioRouted = YES;
+			struct ob_cell_voice_cmd routeCmd;
+			cellvoice_cmd_init_op(
+			    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, _activeSlot, 0u, 0u);
+			(void)[self sendWireCommand:&routeCmd];
+		}
+		if (ev->state == OB_CELL_CALL_ALERTING && rec.outgoing && rec.hasProviderCall && !rec.reportedConnecting) {
+			rec.reportedConnecting = YES;
+			[_provider reportOutgoingCallWithUUID:rec.uuid startedConnectingAtDate:[NSDate date]];
+		} else if (ev->state == OB_CELL_CALL_ACTIVE && rec.outgoing && rec.hasProviderCall && !rec.reportedConnected) {
 			rec.reportedConnected = YES;
 			[_provider reportOutgoingCallWithUUID:rec.uuid connectedAtDate:[NSDate date]];
 		}
 	} else if (ev->state == OB_CELL_CALL_ENDED || ev->state == OB_CELL_CALL_FAILED) {
-		CXCallEndedReason reason = (CXCallEndedReason)cellvoice_cx_ended_reason(ev->state, ev->sip_code);
-		[_provider reportCallWithUUID:rec.uuid endedAtDate:[NSDate date] reason:reason];
+		if (rec.hasProviderCall) {
+			CXCallEndedReason reason = (CXCallEndedReason)cellvoice_cx_ended_reason(ev->state, ev->sip_code);
+			[_provider reportCallWithUUID:rec.uuid endedAtDate:[NSDate date] reason:reason];
+		}
 		[_callsById removeObjectForKey:key];
 		[_callsByUUID removeObjectForKey:rec.uuid];
+		if (_callsById.count == 0) {
+			[self dismissNativeCallsOnRemoteEnd];
+		}
 	}
+}
+
+- (void)dismissNativeCallsOnRemoteEnd
+{
+	csd_dismiss_native_calls_on_remote_end();
 }
 
 - (BOOL)requestDialNumber:(NSString *)number
@@ -533,19 +555,43 @@ static void *voice_reader_entry(void *ctx);
 	}
 	[self start];
 	dispatch_async(_queue, ^{
-		NSUUID *uuid = [NSUUID UUID];
-		CXHandle *handle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:cleanStr];
-		CXStartCallAction *action = [[CXStartCallAction alloc] initWithCallUUID:uuid handle:handle];
-		action.video = NO;
-		CXTransaction *tx = [[CXTransaction alloc] initWithAction:action];
-		[self.callController requestTransaction:tx
-		                             completion:^(NSError * _Nullable error) {
-			                             if (error) {
-				                             os_log(OS_LOG_DEFAULT,
-				                                    "oneios-cellvoice: CXStartCallAction request failed: %{public}s",
-				                                    error.localizedDescription.UTF8String);
-			                             }
-		                             }];
+		uint32_t callId = self.nextLocalCallId++;
+		OneiOSCallRecord *rec = [[OneiOSCallRecord alloc] init];
+		rec.callId = callId;
+		rec.uuid = [NSUUID UUID];
+		rec.lastState = OB_CELL_CALL_DIALING;
+		rec.outgoing = YES;
+		rec.hasProviderCall = NO;
+		rec.audioRouted = NO;
+		self.callsById[@(callId)] = rec;
+		self.callsByUUID[rec.uuid] = rec;
+
+		struct ob_cell_voice_cmd cmd;
+		cellvoice_cmd_init_dial(
+		    &cmd, [self nextCmdSeq], callId, self.activeSlot, g_silent_test_flag, cleanStr.UTF8String);
+		BOOL sent = [self sendWireCommand:&cmd];
+		memset(&cmd, 0, sizeof(cmd));
+
+		if (!sent) {
+			os_log(OS_LOG_DEFAULT,
+			       "oneios-cellvoice: direct dial cmd failed call=%u (clearing state)",
+			       callId);
+			[self.callsById removeObjectForKey:@(callId)];
+			[self.callsByUUID removeObjectForKey:rec.uuid];
+			return;
+		}
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellvoice: direct dial sent call=%u slot=%u silent=%d",
+		       callId,
+		       (unsigned)self.activeSlot,
+		       g_silent_test_flag ? 1 : 0);
+		if (!g_silent_test_flag && !rec.audioRouted) {
+			rec.audioRouted = YES;
+			struct ob_cell_voice_cmd routeCmd;
+			cellvoice_cmd_init_op(
+			    &routeCmd, [self nextCmdSeq], callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, self.activeSlot, 0u, 0u);
+			(void)[self sendWireCommand:&routeCmd];
+		}
 	});
 	return YES;
 }
@@ -556,11 +602,32 @@ static void *voice_reader_entry(void *ctx);
 		return NO;
 	}
 	dispatch_async(_queue, ^{
-		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
-			CXEndCallAction *act = [[CXEndCallAction alloc] initWithCallUUID:uuid];
-			CXTransaction *tx = [[CXTransaction alloc] initWithAction:act];
-			[self.callController requestTransaction:tx completion:^(__unused NSError * _Nullable err) {}];
+		NSArray<OneiOSCallRecord *> *recs = [self.callsById allValues];
+		if (recs.count == 0) {
+			pthread_mutex_lock(&self->_fdLock);
+			bool hasFd = (self->_devFd >= 0);
+			pthread_mutex_unlock(&self->_fdLock);
+			if (hasFd) {
+				struct ob_cell_voice_cmd cmd;
+				cellvoice_cmd_init_op(
+				    &cmd, [self nextCmdSeq], 0, OB_CELL_VOICE_OP_HANGUP, self.activeSlot, [self defaultCmdFlags], 0);
+				(void)[self sendWireCommand:&cmd];
+			}
+			return;
 		}
+		for (OneiOSCallRecord *rec in recs) {
+			struct ob_cell_voice_cmd cmd;
+			cellvoice_cmd_init_op(
+			    &cmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_HANGUP, self.activeSlot, [self defaultCmdFlags], 0);
+			(void)[self sendWireCommand:&cmd];
+			if (rec.hasProviderCall && rec.uuid) {
+				[self.provider reportCallWithUUID:rec.uuid
+				                      endedAtDate:[NSDate date]
+				                           reason:CXCallEndedReasonRemoteEnded];
+			}
+		}
+		[self.callsById removeAllObjects];
+		[self.callsByUUID removeAllObjects];
 	});
 	return YES;
 }
@@ -571,10 +638,12 @@ static void *voice_reader_entry(void *ctx);
 		return NO;
 	}
 	dispatch_async(_queue, ^{
-		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
-			CXSetHeldCallAction *act = [[CXSetHeldCallAction alloc] initWithCallUUID:uuid onHold:hold];
-			CXTransaction *tx = [[CXTransaction alloc] initWithAction:act];
-			[self.callController requestTransaction:tx completion:^(__unused NSError * _Nullable err) {}];
+		uint8_t op = hold ? OB_CELL_VOICE_OP_HOLD : OB_CELL_VOICE_OP_RESUME;
+		for (OneiOSCallRecord *rec in [self.callsById allValues]) {
+			struct ob_cell_voice_cmd cmd;
+			cellvoice_cmd_init_op(
+			    &cmd, [self nextCmdSeq], rec.callId, op, self.activeSlot, [self defaultCmdFlags], 0);
+			(void)[self sendWireCommand:&cmd];
 		}
 	});
 	return YES;
@@ -586,10 +655,12 @@ static void *voice_reader_entry(void *ctx);
 		return NO;
 	}
 	dispatch_async(_queue, ^{
-		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
-			CXSetMutedCallAction *act = [[CXSetMutedCallAction alloc] initWithCallUUID:uuid muted:muted];
-			CXTransaction *tx = [[CXTransaction alloc] initWithAction:act];
-			[self.callController requestTransaction:tx completion:^(__unused NSError * _Nullable err) {}];
+		uint8_t flags = [self defaultCmdFlags] | (muted ? OB_CELL_VOICE_FLAG_MUTED : 0u);
+		for (OneiOSCallRecord *rec in [self.callsById allValues]) {
+			struct ob_cell_voice_cmd cmd;
+			cellvoice_cmd_init_op(
+			    &cmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_MUTE, self.activeSlot, flags, muted ? 1u : 0u);
+			(void)[self sendWireCommand:&cmd];
 		}
 	});
 	return YES;
@@ -600,15 +671,12 @@ static void *voice_reader_entry(void *ctx);
 	if (!cellvoice_is_daemon()) {
 		return NO;
 	}
-	NSString *d = [NSString stringWithFormat:@"%c", digit];
 	dispatch_async(_queue, ^{
-		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
-			CXPlayDTMFCallAction *act =
-			    [[CXPlayDTMFCallAction alloc] initWithCallUUID:uuid
-			                                            digits:d
-			                                              type:CXPlayDTMFCallActionTypeSingleTone];
-			CXTransaction *tx = [[CXTransaction alloc] initWithAction:act];
-			[self.callController requestTransaction:tx completion:^(__unused NSError * _Nullable err) {}];
+		for (OneiOSCallRecord *rec in [self.callsById allValues]) {
+			struct ob_cell_voice_cmd cmd;
+			cellvoice_cmd_init_op(
+			    &cmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_DTMF, self.activeSlot, [self defaultCmdFlags], (uint8_t)digit);
+			(void)[self sendWireCommand:&cmd];
 		}
 	});
 	return YES;
@@ -769,21 +837,56 @@ typedef void (*DialReqVoidReplyIMP)(id, SEL, id, id);
 typedef void (*DisconnectCallIMP)(id, SEL, id);
 typedef void (*VoidNoArgIMP)(id, SEL);
 typedef void (*VoidObjIMP)(id, SEL, id);
+typedef void (*VoidObjReasonIMP)(id, SEL, id, NSInteger);
 typedef void (*OpenURLIMP)(id, SEL, id, id, id);
+typedef void (*FBSOpenAppIMP)(id, SEL, id, id, id);
+typedef void (*FBSOpenAppPortIMP)(id, SEL, id, id, uint32_t, id);
+typedef void (*FBSOpenAppHandleIMP)(id, SEL, id, id, id, id);
+typedef BOOL (*FBSCanOpenAppIMP)(id, SEL, id, NSInteger *);
+
+static __weak id g_csd_controller = nil;
 
 static DialReqWithCompIMP orig_tu_dial_comp = NULL;
 static DialReqWithCompIMP orig_tu_dial_reply = NULL;
 static DisconnectCallIMP orig_tu_disconnect = NULL;
+static VoidObjReasonIMP orig_tu_disconnect_reason = NULL;
+static VoidNoArgIMP orig_tu_disconnect_cur_held = NULL;
+static VoidNoArgIMP orig_tu_disconnect_all = NULL;
 static VoidObjIMP orig_tu_hold = NULL;
 static VoidObjIMP orig_tu_unhold = NULL;
 static OpenURLIMP orig_uiapp_open_url = NULL;
+static FBSOpenAppIMP orig_fbs_open_app = NULL;
+static FBSOpenAppPortIMP orig_fbs_open_app_port = NULL;
+static FBSOpenAppHandleIMP orig_fbs_open_app_handle = NULL;
+static FBSCanOpenAppIMP orig_fbs_can_open_app = NULL;
 static DialReqVoidReplyIMP orig_csd_dial_reply = NULL;
 static DialReqWithCompIMP orig_csd_dial_display = NULL;
 static VoidObjIMP orig_csd_disconnect = NULL;
+static VoidObjReasonIMP orig_csd_disconnect_reason = NULL;
 static VoidNoArgIMP orig_csd_disconnect_cur = NULL;
+static VoidNoArgIMP orig_csd_disconnect_cur_held = NULL;
 static VoidNoArgIMP orig_csd_disconnect_all = NULL;
 static VoidObjIMP orig_csd_hold = NULL;
 static VoidObjIMP orig_csd_unhold = NULL;
+
+static void
+csd_dismiss_native_calls_on_remote_end(void)
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		id ctrl = g_csd_controller;
+		if (ctrl) {
+			if (orig_csd_disconnect_all) {
+				orig_csd_disconnect_all(ctrl, NSSelectorFromString(@"disconnectAllCalls"));
+			} else if (orig_csd_disconnect_cur_held) {
+				orig_csd_disconnect_cur_held(
+				    ctrl, NSSelectorFromString(@"disconnectCurrentCallAndActivateHeld"));
+			} else if (orig_csd_disconnect_cur) {
+				orig_csd_disconnect_cur(ctrl, NSSelectorFromString(@"disconnectCurrentCall"));
+			}
+		}
+		[[NSNotificationCenter defaultCenter] postNotificationName:@"OneiOSCallEndedNotification" object:nil];
+	});
+}
 
 static id
 build_tu_dial_request_from_number(NSString *number, NSURL *url)
@@ -995,20 +1098,43 @@ hook_tu_dial_with_reply(id self_obj, SEL _cmd, id req, id reply)
 static void
 hook_tu_disconnect(id self_obj, SEL _cmd, id call)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
-		return;
-	}
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
 	if (orig_tu_disconnect) {
 		orig_tu_disconnect(self_obj, _cmd, call);
 	}
 }
 
 static void
+hook_tu_disconnect_reason(id self_obj, SEL _cmd, id call, NSInteger reason)
+{
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
+	if (orig_tu_disconnect_reason) {
+		orig_tu_disconnect_reason(self_obj, _cmd, call, reason);
+	}
+}
+
+static void
+hook_tu_disconnect_cur_held(id self_obj, SEL _cmd)
+{
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
+	if (orig_tu_disconnect_cur_held) {
+		orig_tu_disconnect_cur_held(self_obj, _cmd);
+	}
+}
+
+static void
+hook_tu_disconnect_all(id self_obj, SEL _cmd)
+{
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
+	if (orig_tu_disconnect_all) {
+		orig_tu_disconnect_all(self_obj, _cmd);
+	}
+}
+
+static void
 hook_tu_hold(id self_obj, SEL _cmd, id call)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:YES]) {
-		return;
-	}
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHold:YES];
 	if (orig_tu_hold) {
 		orig_tu_hold(self_obj, _cmd, call);
 	}
@@ -1017,9 +1143,7 @@ hook_tu_hold(id self_obj, SEL _cmd, id call)
 static void
 hook_tu_unhold(id self_obj, SEL _cmd, id call)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:NO]) {
-		return;
-	}
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHold:NO];
 	if (orig_tu_unhold) {
 		orig_tu_unhold(self_obj, _cmd, call);
 	}
@@ -1028,6 +1152,7 @@ hook_tu_unhold(id self_obj, SEL _cmd, id call)
 static void
 hook_csd_dial_with_reply(id self_obj, SEL _cmd, id req, id reply)
 {
+	g_csd_controller = self_obj;
 	NSString *num = extract_handle_from_dial_request(req);
 	if (num && num.length > 0) {
 		os_log(OS_LOG_DEFAULT,
@@ -1046,6 +1171,7 @@ hook_csd_dial_with_reply(id self_obj, SEL _cmd, id req, id reply)
 static id
 hook_csd_dial_display(id self_obj, SEL _cmd, id req, id ctx)
 {
+	g_csd_controller = self_obj;
 	NSString *num = extract_handle_from_dial_request(req);
 	if (num && num.length > 0) {
 		os_log(OS_LOG_DEFAULT,
@@ -1064,31 +1190,53 @@ hook_csd_dial_display(id self_obj, SEL _cmd, id req, id ctx)
 static void
 hook_csd_disconnect(id self_obj, SEL _cmd, id upi)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
-		return;
-	}
+	g_csd_controller = self_obj;
+	os_log(OS_LOG_DEFAULT, "oneios-cellvoice: csd disconnectCallWithUniqueProxyIdentifier:");
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
 	if (orig_csd_disconnect) {
 		orig_csd_disconnect(self_obj, _cmd, upi);
 	}
 }
 
 static void
+hook_csd_disconnect_reason(id self_obj, SEL _cmd, id upi, NSInteger reason)
+{
+	g_csd_controller = self_obj;
+	os_log(OS_LOG_DEFAULT, "oneios-cellvoice: csd disconnectCallWithUniqueProxyIdentifier:forReason:");
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
+	if (orig_csd_disconnect_reason) {
+		orig_csd_disconnect_reason(self_obj, _cmd, upi, reason);
+	}
+}
+
+static void
 hook_csd_disconnect_cur(id self_obj, SEL _cmd)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
-		return;
-	}
+	g_csd_controller = self_obj;
+	os_log(OS_LOG_DEFAULT, "oneios-cellvoice: csd disconnectCurrentCall");
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
 	if (orig_csd_disconnect_cur) {
 		orig_csd_disconnect_cur(self_obj, _cmd);
 	}
 }
 
 static void
+hook_csd_disconnect_cur_held(id self_obj, SEL _cmd)
+{
+	g_csd_controller = self_obj;
+	os_log(OS_LOG_DEFAULT, "oneios-cellvoice: csd disconnectCurrentCallAndActivateHeld");
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
+	if (orig_csd_disconnect_cur_held) {
+		orig_csd_disconnect_cur_held(self_obj, _cmd);
+	}
+}
+
+static void
 hook_csd_disconnect_all(id self_obj, SEL _cmd)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
-		return;
-	}
+	g_csd_controller = self_obj;
+	os_log(OS_LOG_DEFAULT, "oneios-cellvoice: csd disconnectAllCalls");
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
 	if (orig_csd_disconnect_all) {
 		orig_csd_disconnect_all(self_obj, _cmd);
 	}
@@ -1097,9 +1245,8 @@ hook_csd_disconnect_all(id self_obj, SEL _cmd)
 static void
 hook_csd_hold(id self_obj, SEL _cmd, id upi)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:YES]) {
-		return;
-	}
+	g_csd_controller = self_obj;
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHold:YES];
 	if (orig_csd_hold) {
 		orig_csd_hold(self_obj, _cmd, upi);
 	}
@@ -1108,9 +1255,8 @@ hook_csd_hold(id self_obj, SEL _cmd, id upi)
 static void
 hook_csd_unhold(id self_obj, SEL _cmd, id upi)
 {
-	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:NO]) {
-		return;
-	}
+	g_csd_controller = self_obj;
+	(void)[[OneiOSCallVoiceBridge sharedBridge] requestHold:NO];
 	if (orig_csd_unhold) {
 		orig_csd_unhold(self_obj, _cmd, upi);
 	}
@@ -1148,6 +1294,57 @@ hook_uiapp_open_url(id self_obj, SEL _cmd, id url, id opts, id comp)
 	}
 }
 
+static id
+rewrite_fieldtest_bundle_id(id bundleId)
+{
+	if ([bundleId isKindOfClass:[NSString class]] &&
+	    [(NSString *)bundleId isEqualToString:@"com.apple.fieldtest"]) {
+		static atomic_bool logged = false;
+		if (!atomic_exchange(&logged, true)) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellvoice: redirected com.apple.fieldtest -> com.apple.FTMInternal");
+		}
+		return @"com.apple.FTMInternal";
+	}
+	return bundleId;
+}
+
+static void
+hook_fbs_open_app(id self_obj, SEL _cmd, id bundleId, id options, id resultBlock)
+{
+	id targetBundle = rewrite_fieldtest_bundle_id(bundleId);
+	if (orig_fbs_open_app) {
+		orig_fbs_open_app(self_obj, _cmd, targetBundle, options, resultBlock);
+	}
+}
+
+static void
+hook_fbs_open_app_port(id self_obj, SEL _cmd, id bundleId, id options, uint32_t clientPort, id resultBlock)
+{
+	id targetBundle = rewrite_fieldtest_bundle_id(bundleId);
+	if (orig_fbs_open_app_port) {
+		orig_fbs_open_app_port(self_obj, _cmd, targetBundle, options, clientPort, resultBlock);
+	}
+}
+
+static void
+hook_fbs_open_app_handle(id self_obj, SEL _cmd, id bundleId, id options, id clientHandle, id completion)
+{
+	id targetBundle = rewrite_fieldtest_bundle_id(bundleId);
+	if (orig_fbs_open_app_handle) {
+		orig_fbs_open_app_handle(self_obj, _cmd, targetBundle, options, clientHandle, completion);
+	}
+}
+
+static BOOL
+hook_fbs_can_open_app(id self_obj, SEL _cmd, id bundleId, NSInteger *reason)
+{
+	id targetBundle = rewrite_fieldtest_bundle_id(bundleId);
+	if (orig_fbs_can_open_app) {
+		return orig_fbs_can_open_app(self_obj, _cmd, targetBundle, reason);
+	}
+	return NO;
+}
+
 static BOOL
 swizzle_if_present(Class cls, SEL sel, IMP newImp, IMP *origOut)
 {
@@ -1173,6 +1370,16 @@ install_telephony_hooks(void)
 		    tuCenter, NSSelectorFromString(@"dialWithRequest:reply:"), (IMP)hook_tu_dial_with_reply, (IMP *)&orig_tu_dial_reply);
 		(void)swizzle_if_present(
 		    tuCenter, NSSelectorFromString(@"disconnectCall:"), (IMP)hook_tu_disconnect, (IMP *)&orig_tu_disconnect);
+		(void)swizzle_if_present(tuCenter,
+		                         NSSelectorFromString(@"disconnectCall:withReason:"),
+		                         (IMP)hook_tu_disconnect_reason,
+		                         (IMP *)&orig_tu_disconnect_reason);
+		(void)swizzle_if_present(tuCenter,
+		                         NSSelectorFromString(@"disconnectCurrentCallAndActivateHeld"),
+		                         (IMP)hook_tu_disconnect_cur_held,
+		                         (IMP *)&orig_tu_disconnect_cur_held);
+		(void)swizzle_if_present(
+		    tuCenter, NSSelectorFromString(@"disconnectAllCalls"), (IMP)hook_tu_disconnect_all, (IMP *)&orig_tu_disconnect_all);
 		(void)swizzle_if_present(
 		    tuCenter, NSSelectorFromString(@"holdCall:"), (IMP)hook_tu_hold, (IMP *)&orig_tu_hold);
 		(void)swizzle_if_present(
@@ -1191,7 +1398,17 @@ install_telephony_hooks(void)
 			    (IMP)hook_csd_disconnect,
 			    (IMP *)&orig_csd_disconnect);
 			(void)swizzle_if_present(
+			    csdCtrl,
+			    NSSelectorFromString(@"disconnectCallWithUniqueProxyIdentifier:forReason:"),
+			    (IMP)hook_csd_disconnect_reason,
+			    (IMP *)&orig_csd_disconnect_reason);
+			(void)swizzle_if_present(
 			    csdCtrl, NSSelectorFromString(@"disconnectCurrentCall"), (IMP)hook_csd_disconnect_cur, (IMP *)&orig_csd_disconnect_cur);
+			(void)swizzle_if_present(
+			    csdCtrl,
+			    NSSelectorFromString(@"disconnectCurrentCallAndActivateHeld"),
+			    (IMP)hook_csd_disconnect_cur_held,
+			    (IMP *)&orig_csd_disconnect_cur_held);
 			(void)swizzle_if_present(
 			    csdCtrl, NSSelectorFromString(@"disconnectAllCalls"), (IMP)hook_csd_disconnect_all, (IMP *)&orig_csd_disconnect_all);
 			(void)swizzle_if_present(
@@ -1208,6 +1425,34 @@ install_telephony_hooks(void)
 			    NSSelectorFromString(@"openURL:options:completionHandler:"),
 			    (IMP)hook_uiapp_open_url,
 			    (IMP *)&orig_uiapp_open_url);
+		}
+		Class fbsSvc = NSClassFromString(@"FBSSystemService");
+		if (!fbsSvc) {
+			(void)dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",
+			             RTLD_LAZY | RTLD_LOCAL);
+			fbsSvc = NSClassFromString(@"FBSSystemService");
+		}
+		if (fbsSvc) {
+			(void)swizzle_if_present(
+			    fbsSvc,
+			    NSSelectorFromString(@"openApplication:options:withResult:"),
+			    (IMP)hook_fbs_open_app,
+			    (IMP *)&orig_fbs_open_app);
+			(void)swizzle_if_present(
+			    fbsSvc,
+			    NSSelectorFromString(@"openApplication:options:clientPort:withResult:"),
+			    (IMP)hook_fbs_open_app_port,
+			    (IMP *)&orig_fbs_open_app_port);
+			(void)swizzle_if_present(
+			    fbsSvc,
+			    NSSelectorFromString(@"openApplication:withOptions:clientHandle:completion:"),
+			    (IMP)hook_fbs_open_app_handle,
+			    (IMP *)&orig_fbs_open_app_handle);
+			(void)swizzle_if_present(
+			    fbsSvc,
+			    NSSelectorFromString(@"canOpenApplication:reason:"),
+			    (IMP)hook_fbs_can_open_app,
+			    (IMP *)&orig_fbs_can_open_app);
 		}
 	}
 }

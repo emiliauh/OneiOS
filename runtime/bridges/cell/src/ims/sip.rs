@@ -597,6 +597,7 @@ pub enum SipError {
 
 #[derive(Clone, Debug)]
 pub enum RegisterStep {
+    Provisional { sip_code: i32 },
     NeedIpsecAndAuth { bundle: Box<ImsIpsecBundle>, pcscf_port_s: u16, register_msg: SipMessage },
     SendAuthRetry { register_msg: SipMessage },
     Registered { sip_code: i32 },
@@ -837,6 +838,10 @@ impl SipUa {
         };
         self.last_reg_code = *code;
 
+        if (100..200).contains(code) {
+            return Ok(RegisterStep::Provisional { sip_code: *code });
+        }
+
         if *code == 200 {
             self.service_routes.clear();
             for sr in resp.headers_all("Service-Route") {
@@ -861,8 +866,12 @@ impl SipUa {
             let www_auth =
                 resp.header("WWW-Authenticate").ok_or(SipError::Aka(AkaError::MissingField("WWW-Authenticate")))?;
             let ch = parse_www_authenticate(www_auth).map_err(SipError::Aka)?;
-            let sec_srv_hdr = resp.header("Security-Server").ok_or(SipError::NoSecurityServer)?;
-            let sec_offers = parse_security_server(sec_srv_hdr);
+            let sec_srv_vals = resp.headers_all("Security-Server");
+            if sec_srv_vals.is_empty() {
+                return Err(SipError::NoSecurityServer);
+            }
+            let sec_srv_hdr = sec_srv_vals.join(", ");
+            let sec_offers = parse_security_server(&sec_srv_hdr);
             let sec = sec_offers.into_iter().next().ok_or(SipError::NoSecurityServer)?;
             let sec_verify = format_security_verify(&sec);
             self.security_verify = Some(sec_verify.clone());
@@ -1507,6 +1516,12 @@ mod tests {
         );
 
         let sim = MockSimAka { autn_calls: Mutex::new(0), force_auts_first: true };
+        let resp100 = SipMessage::response(100, "Trying");
+        match ua.handle_register_response(&resp100, &sim, Duration::from_secs(1)).unwrap() {
+            RegisterStep::Provisional { sip_code: 100 } => {}
+            other => panic!("expected Provisional(100), got {other:?}"),
+        }
+
         let nonce_b64 = base64_encode(&[0x5au8; 32]);
         let mut resp401 = SipMessage::response(401, "Unauthorized");
         resp401.push_header("CSeq", "1 REGISTER");
@@ -1514,6 +1529,8 @@ mod tests {
             "WWW-Authenticate",
             format!("Digest realm=\"ims.mnc280.mcc310.3gppnetwork.org\", nonce=\"{nonce_b64}\", algorithm=AKAv1-MD5, qop=\"auth\""),
         );
+        // Exercise multiple Security-Server header lines (first unsupported, second valid).
+        resp401.push_header("Security-Server", "tls;q=0.1");
         resp401.push_header(
             "Security-Server",
             "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=9001;spi-s=9002;port-c=6100;port-s=6101",

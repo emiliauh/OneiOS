@@ -982,6 +982,8 @@ pub const KEYS: &[Key] = &[
     flag("cell-sms"),
     flag("cell-voice"),
     flag("gnss"),
+    // Opt-in biometric bridge (S25U QFS4008 ultrasonic fingerprint + front-camera Vision Face ID in takeover mode).
+    flag("bio"),
     key("cell-apn", Kind::Text { max_len: 65 }),
     flag("display-zero-copy"),
     flag("map-defer"),
@@ -1015,6 +1017,8 @@ pub const KEYS: &[Key] = &[
     flag("host-storage-statfs"),
     int("cpufreq-classes", 0, 1023),
     key("disable-jobs-add", Kind::Text { max_len: 512 }),
+    key("anisette-url", Kind::Text { max_len: 256 }),
+    key("anisette-client-info", Kind::Text { max_len: 256 }),
     atoi("log-level"),
     Key { many: true, ..key("disk", Kind::Text { max_len: 0 }) },
     Key { many: true, ..key("disk-rw", Kind::Text { max_len: 0 }) },

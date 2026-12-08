@@ -74,6 +74,9 @@ void oneios_cell_start(void);
 // drivers/gnss
 void oneios_gnss_start(void);
 
+// drivers/biometric
+void oneios_bio_start(void);
+
 // drivers/camera (its own virtio device, "oneios,camera"; camera/oneios_camera.h)
 void oneios_camera_start(void);
 // The host's last ambient light reading. False until one has come.

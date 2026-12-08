@@ -22,6 +22,8 @@ pub mod client;
 pub mod ims;
 pub mod iradio;
 pub mod iradio_voice;
+pub mod sim_manager;
 pub mod sms_bridge;
 pub mod sms_pdu;
+pub mod state;
 pub mod voice_bridge;

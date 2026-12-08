@@ -1,0 +1,20 @@
+# onebio: Project Treble Stable AIDL android.hardware.biometrics.fingerprint.IFingerprint (v3) host client.
+[package]
+name = "onebio"
+description = "Android Stable AIDL android.hardware.biometrics.fingerprint.IFingerprint v3 host client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+libc.workspace = true
+onebridges.workspace = true
+xh-core.workspace = true
+
+[lints]
+workspace = true

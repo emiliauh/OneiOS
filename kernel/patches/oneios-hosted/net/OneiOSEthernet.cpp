@@ -87,7 +87,10 @@ public:
         char name[16];
         snprintf(name, sizeof name, "%s%u", params->name, params->unit);
         setProperty("IOInterfaceName", name);
-        IOLog("ONEIOS ETH: named %s (+%u ms)\n", name, since_start_ms());
+        // Mark as non-built-in Ethernet so configd PreferencesMonitor auto-creates a DHCP
+        // service for en1 even when preferences.plist has no pre-seeded Ethernet entry.
+        setProperty("IOBuiltin", kOSBooleanFalse);
+        IOLog("ONEIOS ETH: named %s builtin=false (+%u ms)\n", name, since_start_ms());
         return true;
     }
 
@@ -286,7 +289,8 @@ static int eth_if_attach(const uint8_t mac[6], bool link_up) {
         return -1;
     }
     nub->setName("oneios-eth");
-    nub->setProperty("built-in", kOSBooleanTrue);
+    nub->setProperty("built-in", kOSBooleanFalse);
+    nub->setProperty("IOModel", "OneiOS Cellular Data");
     static const uint32_t kUnitEn1 = 1;
     nub->setProperty("network-interface-unit-en", const_cast<uint32_t *>(&kUnitEn1), sizeof kUnitEn1);
     if (!nub->attach(resources)) {

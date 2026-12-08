@@ -570,7 +570,8 @@ int main(void) {
     assert(OB_CH_OSLOG == 8);
     assert(OB_CH_CELL == 9);
     assert(OB_CH_GNSS == 10);
-    assert(OB_CH_COUNT == 11);
+    assert(OB_CH_BIOMETRIC == 11);
+    assert(OB_CH_COUNT == 12);
     assert(OB_OSLOG_DATA == 1);
     assert(OB_OSLOG_MAX_CHUNK == 3840);
     assert(OB_OSLOG_MAX_CHUNK + sizeof(struct ob_header) <= OB_MAX_MESSAGE);
@@ -709,8 +710,13 @@ grep -qF 'DYLD_INSERT_LIBRARIES=' "$p0128" &&
   grep -qF '/System/Library/Extensions/liboneios-cellui.dylib' "$p0128" &&
   grep -qF '/System/Library/Extensions/liboneios-s25u-ui.dylib' "$p0128" &&
   grep -qF '/System/Library/Extensions/liboneios-cellsms.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-cellvoice.dylib' "$p0128" ||
-  fail "0128: missing cellui/s25u-ui/cellsms/cellvoice Extension paths"
+  grep -qF '/System/Library/Extensions/liboneios-cellvoice.dylib' "$p0128" &&
+  grep -qF '/System/Library/Extensions/liboneios-gnss.dylib' "$p0128" &&
+  grep -qF '/System/Library/Extensions/liboneios-fairplay.dylib' "$p0128" &&
+  grep -qF '/System/Library/Extensions/liboneios-bio.dylib' "$p0128" &&
+  grep -qF 'com.apple.biometrickitd.pearl' "$p0128" &&
+  grep -qF '"FTMInternal"' "$p0128" ||
+  fail "0128: missing cellui/s25u-ui/cellsms/cellvoice/gnss/fairplay/bio Extension paths or targets"
 # Guard rule: kill switches must be evaluated before imgp->ip_strings / oneios_exec_leaf(imgp).
 awk '
   /^\+oneios_extra_inject_mask\(struct image_params \*imgp\)$/ { infn = 1 }
@@ -756,11 +762,21 @@ p0131=kernel/patches/oneios-hosted/0131-hosted-cell-ipc-sandbox.patch
 grep -qFx '0131-hosted-cell-ipc-sandbox.patch' kernel/patches/oneios-hosted/series || fail "0131: missing from series"
 grep -qF 'oneios-cell-sms' "$p0131" &&
   grep -qF 'oneios-cell-voice' "$p0131" &&
+  grep -qF 'oneios-cell-ui' "$p0131" &&
   grep -qF 'oneios-gnss' "$p0131" &&
+  grep -qF 'oneios-bio' "$p0131" &&
   grep -qF 'kern.oneios_cell_state' "$p0131" &&
+  grep -qF 'kern.oneios_cell_manager' "$p0131" &&
+  grep -qF 'kern.oneios_cell_rf_state' "$p0131" &&
+  grep -qF 'kern.oneios_cell_data_enabled' "$p0131" &&
+  grep -qF 'kern.oneios_cell_data_slot' "$p0131" &&
+  grep -qF 'kern.oneios_cell_roaming' "$p0131" &&
+  grep -qF 'kern.oneios_cell_apn' "$p0131" &&
+  grep -qF 'kern.oneios_bio_mode' "$p0131" &&
+  grep -qF 'kern.oneios_bio_state' "$p0131" &&
   grep -qF 'vnode_putname(name);' "$p0131" ||
   fail "0131: missing device/sysctl names or vnode_putname cleanup"
-for proc_name in '"imagent"' '"MobileSMS"' '"callservicesd"' '"MobilePhone"' '"locationd"'; do
+for proc_name in '"imagent"' '"MobileSMS"' '"callservicesd"' '"MobilePhone"' '"locationd"' '"biometrickitd"' '"SpringBoard"' '"Preferences"' '"FTMInternal"' '"coreauthd"'; do
   grep -qF "$proc_name" "$p0131" || fail "0131: missing allowlisted process $proc_name"
 done
 awk '
@@ -819,10 +835,14 @@ typedef struct vfs_context *vfs_context_t;
 static int g_has_cell = 0; static uint32_t g_cell = 1;
 static int g_has_sms = 0; static uint32_t g_sms = 0;
 static int g_has_voice = 0; static uint32_t g_voice = 0;
+static int g_has_ui = 0; static uint32_t g_ui = 0;
 static int g_has_gnss = 0; static uint32_t g_gnss = 0;
+static int g_has_bio = 0; static uint32_t g_bio = 0;
 static bool g_dt_sms = false;
 static bool g_dt_voice = false;
+static bool g_dt_ui = false;
 static bool g_dt_gnss = false;
+static bool g_dt_bio = false;
 static struct proc *g_cur_proc = NULL;
 static int g_getname_calls = 0;
 static int g_putname_calls = 0;
@@ -832,7 +852,9 @@ bool oneios_dt_xnuhost_flag(const char *prop) {
     if (prop == NULL) return false;
     if (strcmp(prop, "cell-sms") == 0) return g_dt_sms;
     if (strcmp(prop, "cell-voice") == 0) return g_dt_voice;
+    if (strcmp(prop, "cell-ui") == 0) return g_dt_ui;
     if (strcmp(prop, "gnss") == 0) return g_dt_gnss;
+    if (strcmp(prop, "bio") == 0) return g_dt_bio;
     return false;
 }
 static int PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
@@ -841,7 +863,9 @@ static int PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
     if (strcmp(arg, "oneios-cell") == 0 && g_has_cell) { *out = g_cell; return 1; }
     if (strcmp(arg, "oneios-cell-sms") == 0 && g_has_sms) { *out = g_sms; return 1; }
     if (strcmp(arg, "oneios-cell-voice") == 0 && g_has_voice) { *out = g_voice; return 1; }
+    if (strcmp(arg, "oneios-cell-ui") == 0 && g_has_ui) { *out = g_ui; return 1; }
     if (strcmp(arg, "oneios-gnss") == 0 && g_has_gnss) { *out = g_gnss; return 1; }
+    if (strcmp(arg, "oneios-bio") == 0 && g_has_bio) { *out = g_bio; return 1; }
     return 0;
 }
 struct proc *current_proc(void) { return g_cur_proc; }
@@ -910,16 +934,20 @@ static void case_voice_dt_and_kill(void) {
 }
 
 static void case_cell_zero_overrides_dt(void) {
-    g_dt_sms = true; g_dt_voice = true; g_dt_gnss = true;
+    g_dt_sms = true; g_dt_voice = true; g_dt_ui = true; g_dt_gnss = true; g_dt_bio = true;
     g_has_cell = 1; g_cell = 0;
-    assert(oneios_cell_ipc_sandbox_mask() == (int)ONEIOS_CELL_IPC_GNSS_BIT);
-    struct proc imagent = { "imagent" }, loc = { "locationd" };
-    struct vnode sms = { VCHR, "oneios-cell-sms" }, gnss = { VCHR, "oneios-gnss" };
-    struct vfs_context ctx = { &imagent }, ctx_loc = { &loc };
+    assert(oneios_cell_ipc_sandbox_mask() == (int)(ONEIOS_CELL_IPC_GNSS_BIT | ONEIOS_CELL_IPC_BIO_BIT));
+    struct proc imagent = { "imagent" }, loc = { "locationd" }, bio = { "biometrickitd" }, pref = { "Preferences" };
+    struct vnode sms = { VCHR, "oneios-cell-sms" }, gnss = { VCHR, "oneios-gnss" }, biov = { VCHR, "oneios-bio" };
+    struct vfs_context ctx = { &imagent }, ctx_loc = { &loc }, ctx_bio = { &bio };
     g_cur_proc = &imagent;
     assert(!oneios_cell_ipc_allow_vnode_open(&ctx, &sms));
     assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+    g_cur_proc = &pref;
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_manager", 0) == 0);
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_data_enabled", 1) == 0);
     assert(oneios_cell_ipc_allow_vnode_open(&ctx_loc, &gnss));
+    assert(oneios_cell_ipc_allow_vnode_open(&ctx_bio, &biov));
     g_cur_proc = &loc;
     assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
 }
@@ -941,12 +969,85 @@ static void case_gnss_only(void) {
     g_cur_proc = &loc; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
 }
 
+static void case_bio_only(void) {
+    g_has_bio = 1; g_bio = 3; /* mode 1/2/3 must all enable BIO_BIT */
+    struct proc bkd = { "biometrickitd" }, sb = { "SpringBoard" }, pref = { "Preferences" }, ca = { "coreauthd" }, loc = { "locationd" };
+    struct vnode b1 = { VCHR, "oneios-bio" }, b2 = { VCHR, "/dev/oneios-bio" }, breg = { VREG, "oneios-bio" }, vsms = { VCHR, "oneios-cell-sms" };
+    struct vfs_context c_bkd = { &bkd }, c_sb = { &sb }, c_pref = { &pref }, c_ca = { &ca }, c_loc = { &loc };
+    assert(oneios_cell_ipc_sandbox_mask() == (int)ONEIOS_CELL_IPC_BIO_BIT);
+    assert(oneios_cell_ipc_allow_vnode_open(&c_bkd, &b1));
+    assert(oneios_cell_ipc_allow_vnode_open(&c_bkd, &b2));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_bkd, &breg));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_bkd, &vsms));
+    /* /dev/oneios-bio is strictly biometrickitd only */
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_sb, &b1));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_pref, &b1));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_ca, &b1));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_loc, &b1));
+    assert(g_getname_calls == g_putname_calls);
+    /* Read-only kern.oneios_bio_{mode,state} allowed for biometrickitd, SpringBoard, Preferences, coreauthd */
+    struct proc *bio_readers[] = { &bkd, &sb, &pref, &ca };
+    for (size_t i = 0; i < 4; ++i) {
+        g_cur_proc = bio_readers[i];
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_bio_mode", 0) == 1);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_bio_state", 0) == 1);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_bio_mode", 1) == 0);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_bio_state", 1) == 0);
+    }
+    g_cur_proc = &loc;
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_bio_mode", 0) == 0);
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_bio_state", 0) == 0);
+}
+
+static void case_ui_only(void) {
+    g_dt_ui = true;
+    struct proc sb = { "SpringBoard" }, pref = { "Preferences" }, ftm = { "FTMInternal" }, imagent = { "imagent" }, bkd = { "biometrickitd" };
+    struct vnode vsms = { VCHR, "oneios-cell-sms" }, vbio = { VCHR, "oneios-bio" };
+    struct vfs_context c_sb = { &sb }, c_pref = { &pref }, c_ftm = { &ftm };
+    assert(oneios_cell_ipc_sandbox_mask() == (int)ONEIOS_CELL_IPC_UI_BIT);
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_sb, &vsms));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_pref, &vbio));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_ftm, &vsms));
+    /* Read-only cell_state, cell_manager, cell_rf_state for SpringBoard, Preferences, FTMInternal */
+    struct proc *ui_readers[] = { &sb, &pref, &ftm };
+    for (size_t i = 0; i < 3; ++i) {
+        g_cur_proc = ui_readers[i];
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 1);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_manager", 0) == 1);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_rf_state", 0) == 1);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 1) == 0);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_manager", 1) == 0);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_rf_state", 1) == 0);
+        assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_bio_mode", 0) == 0);
+    }
+    g_cur_proc = &imagent;
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_manager", 0) == 0);
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_rf_state", 0) == 0);
+    g_cur_proc = &bkd;
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+    /* Write sysctls allowed ONLY for Preferences & SpringBoard (never FTMInternal!) */
+    const char *rw_sysctls[] = {
+        "kern.oneios_cell_data_enabled", "kern.oneios_cell_data",
+        "kern.oneios_cell_data_slot", "kern.oneios_cell_roaming", "kern.oneios_cell_apn"
+    };
+    for (size_t i = 0; i < sizeof(rw_sysctls) / sizeof(rw_sysctls[0]); ++i) {
+        g_cur_proc = &pref; assert(oneios_cell_ipc_allow_sysctl_read(rw_sysctls[i], 1) == 1);
+        g_cur_proc = &sb; assert(oneios_cell_ipc_allow_sysctl_read(rw_sysctls[i], 1) == 1);
+        g_cur_proc = &ftm; assert(oneios_cell_ipc_allow_sysctl_read(rw_sysctls[i], 1) == 0);
+        g_cur_proc = &imagent; assert(oneios_cell_ipc_allow_sysctl_read(rw_sysctls[i], 1) == 0);
+        g_cur_proc = &bkd; assert(oneios_cell_ipc_allow_sysctl_read(rw_sysctls[i], 1) == 0);
+        g_cur_proc = &pref; assert(oneios_cell_ipc_allow_sysctl_read(rw_sysctls[i], 0) == 0);
+    }
+}
+
 int main(void) {
     run_case(case_default_off);
     run_case(case_sms_only);
     run_case(case_voice_dt_and_kill);
     run_case(case_cell_zero_overrides_dt);
     run_case(case_gnss_only);
+    run_case(case_bio_only);
+    run_case(case_ui_only);
     return 0;
 }
 EOF

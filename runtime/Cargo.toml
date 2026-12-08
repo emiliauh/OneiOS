@@ -4,7 +4,7 @@
 # The task stub and the test kernel are bare-metal programs (aarch64-unknown-none): their own workspaces, excluded here.
 [workspace]
 resolver = "2"
-members = ["core", "abi", "loader", "bridges", "bridges/camera", "bridges/cell", "bridges/cell/parse", "bridges/encoder", "bridges/gnss", "display", "gunyah", "switches", "xnuhost", "xnuhost/drm2kgsl", "package"]
+members = ["core", "abi", "loader", "bridges", "bridges/biometric", "bridges/camera", "bridges/cell", "bridges/cell/parse", "bridges/encoder", "bridges/gnss", "display", "gunyah", "switches", "xnuhost", "xnuhost/drm2kgsl", "package"]
 exclude = ["xnuhost/stub", "xnuhost/testkernel"]
 
 [workspace.package]
@@ -19,6 +19,7 @@ xh-core = { path = "core" }
 xnuhost-abi = { path = "abi" }
 xnuloader = { path = "loader" }
 onebridges = { path = "bridges" }
+onebio = { path = "bridges/biometric" }
 onecamera = { path = "bridges/camera" }
 onecell = { path = "bridges/cell" }
 onegnss = { path = "bridges/gnss" }

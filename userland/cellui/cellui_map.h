@@ -4,8 +4,8 @@
  * OneiOS Stage 4 pure cellular UI mapping helpers shared by userland/cellui/OneiOSCellUI.m
  * (arm64e guest dylib) and userland/cellui/tests/test_cellui.c (host tests).
  *
- * Privacy invariant: reads ONLY sanitized fields in struct ob_cell_state (never ICCID, IMSI,
- * EID, IMEI, MSISDN, PLMN, or cell IDs).
+ * Privacy invariant: reads ONLY sanitized fields in struct ob_cell_state / ob_cell_manager_state /
+ * ob_cell_rf_state (never ICCID, IMSI, EID, IMEI, MSISDN, or cell tower IDs CI/NCI/PCI/TAC/LAC).
  */
 #ifndef ONEIOS_CELLUI_MAP_H
 #define ONEIOS_CELLUI_MAP_H
@@ -27,9 +27,10 @@
 #endif
 
 enum {
-	CELLUI_PROCESS_IGNORE = 0,
+	CELLUI_PROCESS_IGNORE      = 0,
 	CELLUI_PROCESS_SPRINGBOARD = 1,
 	CELLUI_PROCESS_PREFERENCES = 2,
+	CELLUI_PROCESS_FTMINTERNAL = 3,
 };
 
 static inline int
@@ -43,6 +44,9 @@ cellui_classify_process(const char *prog)
 	}
 	if (strcmp(prog, "Preferences") == 0) {
 		return CELLUI_PROCESS_PREFERENCES;
+	}
+	if (strcmp(prog, "FTMInternal") == 0) {
+		return CELLUI_PROCESS_FTMINTERNAL;
 	}
 	return CELLUI_PROCESS_IGNORE;
 }
@@ -515,6 +519,440 @@ cellui_plan_about_injection(const char *const *idents, const char *const *names,
 		    &plan, i, idents ? idents[i] : NULL, names ? names[i] : NULL);
 	}
 	return plan;
+}
+
+static inline bool
+cellui_decode_manager_state(const void *raw, size_t len, struct ob_cell_manager_state *out)
+{
+	return ob_cell_manager_from_payload(raw, (uint32_t)len, out);
+}
+
+static inline void
+cellui_manager_fallback_from_state(const struct ob_cell_state *st, struct ob_cell_manager_state *out)
+{
+	ob_cell_manager_state_init(out);
+	if (!st || !out) {
+		return;
+	}
+	uint8_t slot = (st->active_slot >= 1u && st->active_slot <= 2u) ? st->active_slot : 1u;
+	out->slot_count = (st->flags & OB_CELL_FLAG_DUAL_SIM) ? 2u :
+	                  ((st->flags & OB_CELL_FLAG_SIM_PRESENT) ? 1u : 0u);
+	out->active_data_slot = slot;
+	out->active_voice_slot = slot;
+	out->data_roaming = (st->flags & OB_CELL_FLAG_ROAMING) ? 1u : 0u;
+	if (st->flags & OB_CELL_FLAG_XLAT464) {
+		out->pdp_proto = OB_CELL_PDP_IPV6;
+	} else {
+		out->pdp_proto = OB_CELL_PDP_IPV4V6;
+	}
+	snprintf(out->preferred_rat, sizeof(out->preferred_rat), "%s",
+	         (st->rat == OB_CELL_RAT_5G_NR) ? "5G Auto" : ob_cell_rat_name(st->rat));
+	size_t idx = (size_t)(slot - 1u);
+	out->slots[idx].slot_id = slot;
+	out->slots[idx].rat = st->rat;
+	out->slots[idx].bars = st->bars;
+	if (st->flags & OB_CELL_FLAG_SIM_PRESENT) {
+		out->slots[idx].flags |= OB_CELL_SLOT_FLAG_PRESENT;
+	}
+	if (st->flags & OB_CELL_FLAG_SIM_READY) {
+		out->slots[idx].flags |= OB_CELL_SLOT_FLAG_READY;
+	}
+	if (st->flags & OB_CELL_FLAG_ESIM) {
+		out->slots[idx].flags |= OB_CELL_SLOT_FLAG_ESIM;
+	}
+	out->slots[idx].flags |= OB_CELL_SLOT_FLAG_ACTIVE_DATA | OB_CELL_SLOT_FLAG_ACTIVE_VOICE;
+	memcpy(out->slots[idx].operator_name, st->operator_name, OB_CELL_OPERATOR_MAX);
+	out->slots[idx].operator_name[OB_CELL_OPERATOR_MAX - 1u] = '\0';
+}
+
+static inline void
+cellui_sim_slot_title(const struct ob_cell_slot_info *slot, uint8_t fallback_id, char *buf, size_t cap)
+{
+	if (!buf || cap == 0u) {
+		return;
+	}
+	uint8_t id = (slot && slot->slot_id >= 1u && slot->slot_id <= 2u) ? slot->slot_id : fallback_id;
+	if (slot && (slot->flags & OB_CELL_SLOT_FLAG_PRESENT) != 0u) {
+		const char *kind = (slot->flags & OB_CELL_SLOT_FLAG_ESIM) ? "eSIM" : "Physical";
+		snprintf(buf, cap, "SIM %u (%s)", (unsigned)id, kind);
+	} else {
+		snprintf(buf, cap, "SIM %u", (unsigned)id);
+	}
+}
+
+static inline void
+cellui_sim_slot_value(const struct ob_cell_slot_info *slot, uint8_t active_data_slot, char *buf, size_t cap)
+{
+	if (!buf || cap == 0u) {
+		return;
+	}
+	if (!slot || (slot->flags & OB_CELL_SLOT_FLAG_PRESENT) == 0u) {
+		snprintf(buf, cap, "No SIM");
+		return;
+	}
+	const char *op = (slot->operator_name[0] != '\0') ? slot->operator_name : "Ready";
+	bool is_data = (slot->slot_id == active_data_slot) || ((slot->flags & OB_CELL_SLOT_FLAG_ACTIVE_DATA) != 0u);
+	if (is_data) {
+		const char *rat = (slot->rat != OB_CELL_RAT_NONE) ? ob_cell_rat_name(slot->rat) : "";
+		if (rat[0] != '\0') {
+			snprintf(buf, cap, "%s - Primary (%s)", op, rat);
+		} else {
+			snprintf(buf, cap, "%s - Primary", op);
+		}
+	} else if (slot->flags & OB_CELL_SLOT_FLAG_DISABLED) {
+		snprintf(buf, cap, "%s - Off", op);
+	} else {
+		snprintf(buf, cap, "%s - Standby", op);
+	}
+}
+
+static inline void
+cellui_mgr_options_summary(const struct ob_cell_manager_state *mgr, char *buf, size_t cap)
+{
+	if (!buf || cap == 0u) {
+		return;
+	}
+	const char *roam = (mgr && mgr->data_roaming) ? "Roaming On" : "Roaming Off";
+	const char *rat = (mgr && mgr->preferred_rat[0] != '\0') ? mgr->preferred_rat : "5G Auto";
+	snprintf(buf, cap, "%s, %s", roam, rat);
+}
+
+static inline void
+cellui_mgr_apn_display(const struct ob_cell_manager_state *mgr, char *buf, size_t cap)
+{
+	if (!buf || cap == 0u) {
+		return;
+	}
+	if (!mgr) {
+		snprintf(buf, cap, "Automatic");
+		return;
+	}
+	const char *proto = ob_cell_pdp_proto_name(mgr->pdp_proto);
+	if (mgr->active_apn[0] != '\0') {
+		snprintf(buf, cap, "%s (%s)", mgr->active_apn, proto);
+	} else {
+		snprintf(buf, cap, "Automatic (%s)", proto);
+	}
+}
+
+static inline const char *
+cellui_ims_status_display(const struct ob_cell_manager_state *mgr)
+{
+	if (!mgr) {
+		return "Off";
+	}
+	switch (mgr->ims_reg_state) {
+	case 1u:  return "VoLTE / IMS Registered";
+	case 2u:  return "Registering";
+	case 3u:  return "Unavailable";
+	default:  return (mgr->flags & OB_CELL_MGR_FLAG_VOLTE_ENABLED) ? "VoLTE Enabled" : "Off";
+	}
+}
+
+static inline size_t
+cellui_validate_apn_input(const char *raw, char *out, size_t cap)
+{
+	if (!out || cap == 0u) {
+		return 0u;
+	}
+	out[0] = '\0';
+	if (!raw) {
+		return 0u;
+	}
+	size_t n = 0u;
+	for (const char *p = raw; *p != '\0' && n + 1u < cap && n + 1u < OB_CELL_APN_MAX; p++) {
+		unsigned char ch = (unsigned char)*p;
+		if (ch <= 0x20u || ch >= 0x7fu) {
+			continue;
+		}
+		out[n++] = (char)ch;
+	}
+	out[n] = '\0';
+	return n;
+}
+
+static inline bool
+cellui_encode_apn_sysctl(const char *apn, uint8_t pdp_proto, bool reset, char *buf, size_t cap)
+{
+	if (!buf || cap == 0u) {
+		return false;
+	}
+	uint8_t proto = (pdp_proto <= OB_CELL_PDP_IPV4V6) ? pdp_proto : OB_CELL_PDP_IPV4V6;
+	if (reset) {
+		snprintf(buf, cap, "%u:auto", (unsigned)proto);
+		return true;
+	}
+	char clean[OB_CELL_APN_MAX];
+	if (cellui_validate_apn_input(apn, clean, sizeof(clean)) == 0u) {
+		return false;
+	}
+	snprintf(buf, cap, "%u:%s", (unsigned)proto, clean);
+	return true;
+}
+
+/* ---- FTMInternal (Field Test Mode) non-identifying RF telemetry helpers ---- */
+
+static inline bool
+cellui_decode_rf_state(const uint8_t *buf, size_t len, struct ob_cell_rf_state *out)
+{
+	if (!buf || !out || len > UINT32_MAX) {
+		return false;
+	}
+	return ob_cell_rf_from_payload(buf, (uint32_t)len, out);
+}
+
+static inline bool
+cellui_rf_is_nr(const struct ob_cell_rf_state *rf)
+{
+	return rf && rf->valid &&
+	       (rf->rat == OB_CELL_RAT_5G_NR ||
+	        (rf->flags & (OB_CELL_RF_FLAG_NR_SA | OB_CELL_RF_FLAG_NR_NSA)) != 0u ||
+	        rf->nr_ss_rsrp != OB_CELL_RF_INT16_UNAVAIL);
+}
+
+static inline const char *
+cellui_rf_rat_symbol_name(const struct ob_cell_rf_state *rf)
+{
+	if (!rf || !rf->valid) {
+		return "kCTCellMonitorRadioAccessTechnologyUnknown";
+	}
+	if (rf->rat == OB_CELL_RAT_5G_NR || (rf->flags & OB_CELL_RF_FLAG_NR_SA) != 0u) {
+		return "kCTCellMonitorRadioAccessTechnologyNR";
+	}
+	switch (rf->rat) {
+	case OB_CELL_RAT_LTE:
+	case OB_CELL_RAT_LTE_CA: return "kCTCellMonitorRadioAccessTechnologyLTE";
+	case OB_CELL_RAT_3G:     return "kCTCellMonitorRadioAccessTechnologyUMTS";
+	case OB_CELL_RAT_GSM:
+	case OB_CELL_RAT_EDGE:   return "kCTCellMonitorRadioAccessTechnologyGSM";
+	default:                 return "kCTCellMonitorRadioAccessTechnologyUnknown";
+	}
+}
+
+static inline const char *
+cellui_rf_arfcn_symbol_name(const struct ob_cell_rf_state *rf)
+{
+	if (rf && rf->valid) {
+		if (rf->rat == OB_CELL_RAT_5G_NR || (rf->flags & OB_CELL_RF_FLAG_NR_SA) != 0u) {
+			return "kCTCellMonitorNRARFCN";
+		}
+		if (rf->rat == OB_CELL_RAT_3G) {
+			return "kCTCellMonitorUARFCN";
+		}
+	}
+	return "kCTCellMonitorARFCN";
+}
+
+static inline int16_t
+cellui_rf_primary_rsrp(const struct ob_cell_rf_state *rf)
+{
+	if (!rf || !rf->valid) {
+		return OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (cellui_rf_is_nr(rf) && rf->nr_ss_rsrp != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->nr_ss_rsrp;
+	}
+	if (rf->lte_rsrp != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->lte_rsrp;
+	}
+	if (rf->wcdma_rscp != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->wcdma_rscp;
+	}
+	if (rf->gsm_rssi != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->gsm_rssi;
+	}
+	return OB_CELL_RF_INT16_UNAVAIL;
+}
+
+static inline int16_t
+cellui_rf_primary_rsrq(const struct ob_cell_rf_state *rf)
+{
+	if (!rf || !rf->valid) {
+		return OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (cellui_rf_is_nr(rf) && rf->nr_ss_rsrq != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->nr_ss_rsrq;
+	}
+	if (rf->lte_rsrq != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->lte_rsrq;
+	}
+	return OB_CELL_RF_INT16_UNAVAIL;
+}
+
+static inline int16_t
+cellui_rf_primary_snr(const struct ob_cell_rf_state *rf)
+{
+	if (!rf || !rf->valid) {
+		return OB_CELL_RF_INT16_UNAVAIL;
+	}
+	if (cellui_rf_is_nr(rf) && rf->nr_ss_sinr != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->nr_ss_sinr;
+	}
+	if (rf->lte_rssnr != OB_CELL_RF_INT16_UNAVAIL) {
+		return rf->lte_rssnr;
+	}
+	return OB_CELL_RF_INT16_UNAVAIL;
+}
+
+static inline uint32_t
+cellui_rf_bandwidth_mhz(const struct ob_cell_rf_state *rf)
+{
+	if (!rf || !rf->valid || rf->dl_bandwidth_khz < 1000u) {
+		return 0u;
+	}
+	return rf->dl_bandwidth_khz / 1000u;
+}
+
+static inline int
+cellui_rf_deployment_type(const struct ob_cell_rf_state *rf)
+{
+	if (!rf || !rf->valid) {
+		return 0;
+	}
+	if ((rf->flags & OB_CELL_RF_FLAG_NR_SA) != 0u) {
+		return 2;
+	}
+	if ((rf->flags & OB_CELL_RF_FLAG_NR_NSA) != 0u) {
+		return 1;
+	}
+	return 0;
+}
+
+static inline const char *
+cellui_rf_deployment_label(const struct ob_cell_rf_state *rf)
+{
+	if (!rf || !rf->valid) {
+		return "No Service";
+	}
+	if ((rf->flags & OB_CELL_RF_FLAG_NR_SA) != 0u) {
+		return "5G SA";
+	}
+	if ((rf->flags & OB_CELL_RF_FLAG_NR_NSA) != 0u) {
+		return "5G NSA";
+	}
+	return ob_cell_rat_name(rf->rat);
+}
+
+static inline long
+cellui_rf_bars(const struct ob_cell_rf_state *rf, const struct ob_cell_state *st)
+{
+	long st_bars = cellui_effective_bars(st);
+	if (st_bars > 0L) {
+		return st_bars;
+	}
+	int16_t rsrp = cellui_rf_primary_rsrp(rf);
+	if (rsrp == OB_CELL_RF_INT16_UNAVAIL) {
+		return 0L;
+	}
+	if (rsrp >= -85) {
+		return 4L;
+	}
+	if (rsrp >= -95) {
+		return 3L;
+	}
+	if (rsrp >= -105) {
+		return 2L;
+	}
+	if (rsrp >= -115) {
+		return 1L;
+	}
+	return 0L;
+}
+
+static inline void
+cellui_rf_band_label(const struct ob_cell_rf_state *rf, char *out, size_t out_cap)
+{
+	if (!out || out_cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (!rf || !rf->valid || rf->band == 0u) {
+		snprintf(out, out_cap, "-");
+		return;
+	}
+	if (rf->rat == OB_CELL_RAT_5G_NR || (rf->flags & OB_CELL_RF_FLAG_NR_SA) != 0u) {
+		snprintf(out, out_cap, "n%u", (unsigned)rf->band);
+	} else if (rf->rat == OB_CELL_RAT_LTE || rf->rat == OB_CELL_RAT_LTE_CA) {
+		snprintf(out, out_cap, "B%u", (unsigned)rf->band);
+	} else {
+		snprintf(out, out_cap, "Band %u", (unsigned)rf->band);
+	}
+}
+
+static inline void
+cellui_rf_summary_line(
+    const struct ob_cell_rf_state *rf, const struct ob_cell_state *st, char *out, size_t out_cap)
+{
+	if (!out || out_cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (!rf || !rf->valid) {
+		snprintf(out, out_cap, "X80 RF: waiting for modem telemetry");
+		return;
+	}
+	char band[16];
+	cellui_rf_band_label(rf, band, sizeof(band));
+	uint32_t bw_mhz = cellui_rf_bandwidth_mhz(rf);
+	int16_t rsrp = cellui_rf_primary_rsrp(rf);
+	int16_t rsrq = cellui_rf_primary_rsrq(rf);
+	int16_t snr = cellui_rf_primary_snr(rf);
+	char carrier[OB_CELL_OPERATOR_MAX + 16];
+	cellui_carrier_display(st, carrier, sizeof(carrier));
+
+	size_t off = 0u;
+	int n = snprintf(out, out_cap, "%s %s", cellui_rf_deployment_label(rf), band);
+	if (n > 0) {
+		off = ((size_t)n < out_cap) ? (size_t)n : out_cap - 1u;
+	}
+	if (bw_mhz > 0u && off + 1u < out_cap) {
+		n = snprintf(out + off, out_cap - off, " (%u MHz)", (unsigned)bw_mhz);
+		if (n > 0) {
+			off = (off + (size_t)n < out_cap) ? off + (size_t)n : out_cap - 1u;
+		}
+	}
+	if (rf->arfcn > 0u && off + 1u < out_cap) {
+		n = snprintf(out + off, out_cap - off, " | ARFCN %u", (unsigned)rf->arfcn);
+		if (n > 0) {
+			off = (off + (size_t)n < out_cap) ? off + (size_t)n : out_cap - 1u;
+		}
+	}
+	if (rsrp != OB_CELL_RF_INT16_UNAVAIL && off + 1u < out_cap) {
+		n = snprintf(out + off, out_cap - off, " | RSRP %d", (int)rsrp);
+		if (n > 0) {
+			off = (off + (size_t)n < out_cap) ? off + (size_t)n : out_cap - 1u;
+		}
+	}
+	if (rsrq != OB_CELL_RF_INT16_UNAVAIL && off + 1u < out_cap) {
+		n = snprintf(out + off, out_cap - off, " | RSRQ %d", (int)rsrq);
+		if (n > 0) {
+			off = (off + (size_t)n < out_cap) ? off + (size_t)n : out_cap - 1u;
+		}
+	}
+	if (snr != OB_CELL_RF_INT16_UNAVAIL && off + 1u < out_cap) {
+		n = snprintf(out + off, out_cap - off, " | SINR %d", (int)snr);
+		if (n > 0) {
+			off = (off + (size_t)n < out_cap) ? off + (size_t)n : out_cap - 1u;
+		}
+	}
+	if (rf->mcc[0] != '\0' && rf->mnc[0] != '\0' && off + 1u < out_cap) {
+		n = snprintf(out + off, out_cap - off, " | PLMN %s-%s", rf->mcc, rf->mnc);
+		if (n > 0) {
+			off = (off + (size_t)n < out_cap) ? off + (size_t)n : out_cap - 1u;
+		}
+	}
+	if (carrier[0] != '\0' && off + 1u < out_cap) {
+		(void)snprintf(out + off, out_cap - off, " | %s", carrier);
+	}
+}
+
+static inline const char *
+cellui_ftm_redirect_bundle_id(const char *bundle_id)
+{
+	if (bundle_id && strcmp(bundle_id, "com.apple.fieldtest") == 0) {
+		return "com.apple.FTMInternal";
+	}
+	return bundle_id;
 }
 
 #endif

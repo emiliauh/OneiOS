@@ -18,6 +18,7 @@ constexpr uint32_t kAcmHdrBytes = 8;
 constexpr uint32_t kAcmIoMax = 16384;
 constexpr uint32_t kAcmCtxMax = 64;
 constexpr uint32_t kAcmIdBytes = 16;
+constexpr uint32_t kAcmHandleWithPayloadBytes = kAcmIdBytes + 5; // 16B handle + 1B flag + 4B LE payload
 constexpr uint32_t kAcmCredHdrBytes = 32;
 constexpr uint32_t kAcmCtxDataSlots = 8;
 constexpr uint32_t kAcmDataMaxBytes = kPasscodeMaxBytes + 64; // fits 256B mode-2 wrapped secret (33 + 256)
@@ -64,6 +65,7 @@ enum : uint32_t {
     kAcmCmdContextLoadFromImage = 48,
     kAcmCmdContextUnloadToImage = 49,
     kAcmCmdSEPControl = 51,
+    kAcmCmdContextCreateTracked = 52,
 };
 
 uint32_t acmLe32(const uint8_t *p)
@@ -108,6 +110,7 @@ const char *acmCmdName(uint32_t cmd)
     case kAcmCmdContextLoadFromImage: return "ContextLoadFromImage";
     case kAcmCmdContextUnloadToImage: return "ContextUnloadToImage";
     case kAcmCmdSEPControl: return "SEPControl";
+    case kAcmCmdContextCreateTracked: return "ContextCreateTracked";
     default: return "?";
     }
 }
@@ -476,6 +479,8 @@ AcmCtx gAcmGlobal = {};
 AcmEnvSlot gAcmEnv[kAcmEnvSlots] = {};
 uint64_t gAcmSerial = 0;
 uint64_t gAcmBioArmedAtNs = 0;
+uint8_t gAcmBioArmedCtxId[kAcmIdBytes] = {};
+bool gAcmBioArmedCtxPinned = false;
 uint8_t gAcmKey13[32] = {};
 bool gAcmKey13Made = false;
 uint8_t gAcmGone[kAcmGoneMax][kAcmIdBytes] = {};
@@ -593,16 +598,28 @@ IOReturn acmHandleCommand(uint32_t cmd, uint32_t arg, const uint8_t *p, uint32_t
         *olen = kAcmIdBytes + 1;
         return kIOReturnSuccess;
     }
-    case kAcmCmdContextCreate2: {
-        if ((n > 0 && !p) || ocap < kAcmIdBytes + 1) return kAcmErr;
+    case kAcmCmdContextCreate2:
+    case kAcmCmdContextCreateTracked: {
+        // iOS 27 LibCall_ACMContextCreate V2 passes cmd 36 (or 52 when flags&1) expecting 21B
+        // ACMHandleWithPayload: [0..15]=handle, [16]=flagByte, [17..20]=u32 payload; keep 17B compat
+        // only if a legacy caller on cmd 36 asks for exactly 17 bytes.
+        const uint32_t minOut = (cmd == kAcmCmdContextCreateTracked) ? kAcmHandleWithPayloadBytes : (kAcmIdBytes + 1);
+        if ((n > 0 && !p) || ocap < minOut) return kAcmErr;
+        if (ocap > kAcmIdBytes + 1 && ocap < kAcmHandleWithPayloadBytes) return kAcmErr;
         const uint32_t flags = (n >= 4) ? acmLe32(p) : (n >= 1 ? p[0] : 0u);
+        const uint32_t rspLen = (ocap >= kAcmHandleWithPayloadBytes)
+            ? kAcmHandleWithPayloadBytes
+            : (kAcmIdBytes + 1);
         IOLockLock(gAcmLock);
         AcmCtx *c = acmCtxNew();
         c->flags = flags;
         memcpy(o, c->id, kAcmIdBytes);
         o[kAcmIdBytes] = 0;
+        if (rspLen == kAcmHandleWithPayloadBytes) {
+            acmPut32(o + kAcmIdBytes + 1, static_cast<uint32_t>(c->serial));
+        }
         IOLockUnlock(gAcmLock);
-        *olen = kAcmIdBytes + 1;
+        *olen = rspLen;
         return kIOReturnSuccess;
     }
     case kAcmCmdContextCreateWithExternalForm:
@@ -690,10 +707,15 @@ IOReturn acmHandleCommand(uint32_t cmd, uint32_t arg, const uint8_t *p, uint32_t
         if (type == kAcmCredBiometryMatched) {
             IOLockLock(gAcmLock);
             AcmCtx *c = acmCtxFind(p);
+            const bool ctxMatch = !gAcmBioArmedCtxPinned ||
+                                  (memcmp(gAcmBioArmedCtxId, p, kAcmIdBytes) == 0);
             const bool armed = acmFresh(gAcmBioArmedAtNs, nowNs) &&
-                               (nowNs - gAcmBioArmedAtNs) <= kAcmBioArmSec * kNsecPerSec;
+                               (nowNs - gAcmBioArmedAtNs) <= kAcmBioArmSec * kNsecPerSec &&
+                               ctxMatch;
             if (armed && c) {
                 gAcmBioArmedAtNs = 0;
+                passcodeWipe(gAcmBioArmedCtxId, sizeof(gAcmBioArmedCtxId));
+                gAcmBioArmedCtxPinned = false;
                 c->bioAtNs = nowNs;
                 c->creds |= (1u << kAcmCredBiometryMatched);
             }
@@ -940,36 +962,100 @@ IOReturn acmHandleCommand(uint32_t cmd, uint32_t arg, const uint8_t *p, uint32_t
     }
 }
 
-bool acmReadDescriptor(IOExternalMethodArguments *args, uint8_t *dst, uint32_t len)
+#if defined(ONEIOS_HOST_TEST)
+using AcmMemoryDescriptor = Descriptor;
+#else
+using AcmMemoryDescriptor = IOMemoryDescriptor;
+#endif
+
+bool acmReadDescOrBuf(AcmMemoryDescriptor *desc, const void *ptr, uint32_t len, uint8_t *dst)
 {
-    if (args->structureInputDescriptor) {
+    if (desc) {
         if (len == 0) return true;
-        if (args->structureInputDescriptor->prepare() != kIOReturnSuccess) return false;
-        const IOByteCount k = args->structureInputDescriptor->readBytes(0, dst, len);
-        args->structureInputDescriptor->complete();
+        if (desc->prepare() != kIOReturnSuccess) return false;
+        const IOByteCount k = desc->readBytes(0, dst, len);
+        desc->complete();
         return k == len;
     }
-    if (len && !args->structureInput) return false;
-    if (len) memcpy(dst, args->structureInput, len);
+    if (len && !ptr) return false;
+    if (len) memcpy(dst, ptr, len);
     return true;
 }
 
-bool acmWriteDescriptor(IOExternalMethodArguments *args, const uint8_t *src, uint32_t len)
+bool acmWriteDescOrBuf(AcmMemoryDescriptor *desc, void *ptr, uint32_t *sizeOut, const uint8_t *src, uint32_t len)
 {
-    if (args->structureOutputDescriptor) {
+    if (desc) {
         if (len) {
-            if (args->structureOutputDescriptor->prepare() != kIOReturnSuccess) return false;
-            const IOByteCount k = args->structureOutputDescriptor->writeBytes(0, src, len);
-            args->structureOutputDescriptor->complete();
+            if (desc->prepare() != kIOReturnSuccess) return false;
+            const IOByteCount k = desc->writeBytes(0, src, len);
+            desc->complete();
             if (k != len) return false;
         }
-        args->structureOutputDescriptorSize = len;
+        if (sizeOut) *sizeOut = len;
         return true;
     }
-    if (len && !args->structureOutput) return false;
-    if (len) memcpy(args->structureOutput, src, len);
-    args->structureOutputSize = len;
+    if (len && !ptr) return false;
+    if (len) memcpy(ptr, src, len);
+    if (sizeOut) *sizeOut = len;
     return true;
+}
+
+IOReturn acmRunPacket(AcmMemoryDescriptor *inDesc, const void *inPtr, IOByteCount inLen64,
+                      AcmMemoryDescriptor *outDesc, void *outPtr, IOByteCount outCap64,
+                      uint32_t *outSizeSlot, uint32_t *outCmd)
+{
+    if (inLen64 < kAcmHdrBytes || inLen64 > kAcmIoMax || outCap64 > kAcmIoMax) return kAcmErr;
+
+    const uint32_t inLen = static_cast<uint32_t>(inLen64);
+    const uint32_t outCap = static_cast<uint32_t>(outCap64);
+    if (outCap && !outDesc && !outPtr) return kAcmErr;
+
+#if defined(ONEIOS_HOST_TEST)
+    uint8_t *inBuf = new uint8_t[inLen];
+    uint8_t *outBuf = outCap ? new uint8_t[outCap]() : nullptr;
+#else
+    uint8_t *inBuf = static_cast<uint8_t *>(IOMallocData(inLen));
+    uint8_t *outBuf = outCap ? static_cast<uint8_t *>(IOMallocZeroData(outCap)) : nullptr;
+    if (!inBuf || (outCap && !outBuf)) {
+        if (inBuf) IOFreeData(inBuf, inLen);
+        if (outBuf) IOFreeData(outBuf, outCap);
+        return kIOReturnNoMemory;
+    }
+#endif
+
+    IOReturn rc = kAcmErr;
+    uint32_t olen = 0;
+    if (!acmReadDescOrBuf(inDesc, inPtr, inLen, inBuf)) {
+        rc = kAcmErr;
+    } else if (acmLe32(inBuf) != kAcmMagic) {
+        rc = kAcmErr;
+    } else {
+        const uint32_t cmd = inBuf[4];
+        const uint32_t arg = inBuf[6];
+        if (outCmd) *outCmd = cmd;
+        rc = acmHandleCommand(cmd, arg, inBuf + kAcmHdrBytes, inLen - kAcmHdrBytes, outBuf, outCap, &olen);
+        if (olen > outCap || !acmWriteDescOrBuf(outDesc, outPtr, outSizeSlot, outBuf, olen)) {
+            rc = kAcmErr;
+        }
+    }
+
+    passcodeWipe(inBuf, inLen);
+    if (outBuf) passcodeWipe(outBuf, outCap);
+#if defined(ONEIOS_HOST_TEST)
+    delete[] inBuf;
+    delete[] outBuf;
+#else
+    IOFreeData(inBuf, inLen);
+    if (outBuf) IOFreeData(outBuf, outCap);
+#endif
+    return rc;
+}
+
+bool acmIsPlatformPerformCmd(const char *fn)
+{
+    return fn && (strcmp(fn, "performCommandV3") == 0 ||
+                  strcmp(fn, "performCommandV2") == 0 ||
+                  strcmp(fn, "performCommand") == 0);
 }
 
 // Shared externalMethod entry point (gated BEFORE evaluating/dereferencing caller args or descriptors).
@@ -995,51 +1081,32 @@ IOReturn acmDispatchExternalMethod(uint32_t selector, IOExternalMethodArguments 
     const IOByteCount outCap64 = args->structureOutputDescriptor
         ? args->structureOutputDescriptor->getLength()
         : args->structureOutputSize;
-    if (inLen64 < kAcmHdrBytes || inLen64 > kAcmIoMax || outCap64 > kAcmIoMax) return kAcmErr;
+    uint32_t *outSizeSlot = args->structureOutputDescriptor
+        ? &args->structureOutputDescriptorSize
+        : &args->structureOutputSize;
 
-    const uint32_t inLen = static_cast<uint32_t>(inLen64);
-    const uint32_t outCap = static_cast<uint32_t>(outCap64);
-    if (outCap && !args->structureOutputDescriptor && !args->structureOutput) return kAcmErr;
+    return acmRunPacket(args->structureInputDescriptor, args->structureInput, inLen64,
+                        args->structureOutputDescriptor, args->structureOutput, outCap64,
+                        outSizeSlot, outCmd);
+}
 
-#if defined(ONEIOS_HOST_TEST)
-    uint8_t *inBuf = new uint8_t[inLen];
-    uint8_t *outBuf = outCap ? new uint8_t[outCap]() : nullptr;
-#else
-    uint8_t *inBuf = static_cast<uint8_t *>(IOMallocData(inLen));
-    uint8_t *outBuf = outCap ? static_cast<uint8_t *>(IOMallocZeroData(outCap)) : nullptr;
-    if (!inBuf || (outCap && !outBuf)) {
-        if (inBuf) IOFreeData(inBuf, inLen);
-        if (outBuf) IOFreeData(outBuf, outCap);
-        return kIOReturnNoMemory;
+// Shared IOService::callPlatformFunction entry for in-kernel ACMKernelLib callers (AMFI, AppleLockdownMode).
+// Gated BEFORE evaluating or dereferencing caller descriptors or lengths.
+IOReturn acmDispatchPlatformCommand(const char *fnName, AcmMemoryDescriptor *mdIn,
+                                    AcmMemoryDescriptor *mdOut, uint32_t *outLenPtr, uint32_t *outCmd)
+{
+    if (outCmd) *outCmd = 0;
+    if (!oneios_aks_passcode_enabled()) return kAksNotPermitted;
+    if (!gAcmLock) return kIOReturnNotReady;
+    if (!acmIsPlatformPerformCmd(fnName)) return kIOReturnUnsupported;
+    if (!mdIn) return kIOReturnBadArgument;
+
+    const IOByteCount inLen64 = mdIn->getLength();
+    IOByteCount outCap64 = mdOut ? mdOut->getLength() : 0;
+    if (mdOut && outLenPtr && *outLenPtr < outCap64) {
+        outCap64 = *outLenPtr;
     }
-#endif
-
-    IOReturn rc = kAcmErr;
-    uint32_t olen = 0;
-    if (!acmReadDescriptor(args, inBuf, inLen)) {
-        rc = kAcmErr;
-    } else if (acmLe32(inBuf) != kAcmMagic) {
-        rc = kAcmErr;
-    } else {
-        const uint32_t cmd = inBuf[4];
-        const uint32_t arg = inBuf[6];
-        if (outCmd) *outCmd = cmd;
-        rc = acmHandleCommand(cmd, arg, inBuf + kAcmHdrBytes, inLen - kAcmHdrBytes, outBuf, outCap, &olen);
-        if (olen > outCap || !acmWriteDescriptor(args, outBuf, olen)) {
-            rc = kAcmErr;
-        }
-    }
-
-    passcodeWipe(inBuf, inLen);
-    if (outBuf) passcodeWipe(outBuf, outCap);
-#if defined(ONEIOS_HOST_TEST)
-    delete[] inBuf;
-    delete[] outBuf;
-#else
-    IOFreeData(inBuf, inLen);
-    if (outBuf) IOFreeData(outBuf, outCap);
-#endif
-    return rc;
+    return acmRunPacket(mdIn, nullptr, inLen64, mdOut, nullptr, outCap64, outLenPtr, outCmd);
 }
 
 // Returns 1 when resolved into buf/len, 0 when buf is not an active ACM context ID,
@@ -1082,6 +1149,20 @@ int acmResolveSecretStatus(uint8_t *buf, uint32_t *len, uint32_t cap)
     return status;
 }
 
+bool acmContextHasFreshBiometry(const uint8_t *ctxId, uint64_t nowNs)
+{
+    static const uint8_t kZeroId[kAcmIdBytes] = {};
+    if (!oneios_aks_passcode_enabled() || !gAcmLock || !ctxId) return false;
+    if (memcmp(ctxId, kZeroId, kAcmIdBytes) == 0) return false;
+    IOLockLock(gAcmLock);
+    AcmCtx *c = acmCtxFind(ctxId);
+    const bool ok = c && c != &gAcmGlobal &&
+                    (c->creds & (1u << kAcmCredBiometryMatched)) != 0 &&
+                    acmFresh(c->bioAtNs, nowNs);
+    IOLockUnlock(gAcmLock);
+    return ok;
+}
+
 bool acmInitState(void)
 {
     if (!oneios_aks_passcode_enabled()) return false;
@@ -1096,8 +1177,10 @@ bool acmInitState(void)
     passcodeWipe(gAcmEnv, sizeof(gAcmEnv));
     passcodeWipe(gAcmGone, sizeof(gAcmGone));
     passcodeWipe(gAcmKey13, sizeof(gAcmKey13));
+    passcodeWipe(gAcmBioArmedCtxId, sizeof(gAcmBioArmedCtxId));
     gAcmSerial = 0;
     gAcmBioArmedAtNs = 0;
+    gAcmBioArmedCtxPinned = false;
     gAcmKey13Made = false;
     gAcmGoneNext = 0;
     IOLockUnlock(gAcmLock);
@@ -1111,17 +1194,50 @@ extern "C" bool oneios_acm_resolve_secret(uint8_t *buf, uint32_t *len, uint32_t 
     return acmResolveSecretStatus(buf, len, cap) == 1;
 }
 
+extern "C" bool oneios_acm_arm_biometry(const uint8_t *ctx_id)
+{
+    if (!oneios_aks_passcode_enabled() || !gAcmLock) return false;
+    const uint64_t nowNs = aksPasscodeNowNs();
+    IOLockLock(gAcmLock);
+    passcodeWipe(gAcmBioArmedCtxId, sizeof(gAcmBioArmedCtxId));
+    if (ctx_id) {
+        memcpy(gAcmBioArmedCtxId, ctx_id, kAcmIdBytes);
+        gAcmBioArmedCtxPinned = true;
+    } else {
+        gAcmBioArmedCtxPinned = false;
+    }
+    gAcmBioArmedAtNs = nowNs ? nowNs : 1ULL;
+    IOLockUnlock(gAcmLock);
+    return true;
+}
+
 #if !defined(ONEIOS_HOST_TEST)
 class AppleCredentialManager : public IOService {
     OSDeclareDefaultStructors(AppleCredentialManager);
 public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
+    IOReturn callPlatformFunction(const char *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(AppleCredentialManager, IOService);
+
+static void acmLogCmdFailure(const char *tag, uint32_t cmd, IOReturn rc)
+{
+    if (rc == kIOReturnSuccess || cmd == kAcmCmdAddCredential) return;
+    static uint32_t gAcmErrLogged[64];
+    const uint32_t n = (cmd < 64) ? __atomic_fetch_add(&gAcmErrLogged[cmd], 1, __ATOMIC_RELAXED) : 0;
+    if (cmd >= 64 || n < 8 || (n % 256) == 0) {
+        char name[32] = "";
+        proc_selfname(name, sizeof(name));
+        IOLog("oneios-acm: %s %s cmd %u(%s) -> 0x%x\n", name, tag, cmd, acmCmdName(cmd), static_cast<uint32_t>(rc));
+    }
+}
 
 class AppleCredentialManagerUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleCredentialManagerUserClient);
@@ -1140,6 +1256,41 @@ bool AppleCredentialManager::start(IOService *provider)
     setProperty("IOUserClientClass", "AppleCredentialManagerUserClient");
     setProperty("OneiOSCredentialManager", true);
     return true;
+}
+
+IOReturn AppleCredentialManager::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                                      void *param1, void *param2, void *param3, void *param4)
+{
+    if (!oneios_aks_passcode_enabled()) {
+        return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+    }
+    const char *fn = functionName ? functionName->getCStringNoCopy() : nullptr;
+    if (acmIsPlatformPerformCmd(fn)) {
+        return callPlatformFunction(fn, waitForFunction, param1, param2, param3, param4);
+    }
+    return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
+IOReturn AppleCredentialManager::callPlatformFunction(const char *functionName, bool waitForFunction,
+                                                      void *param1, void *param2, void *param3, void *param4)
+{
+    if (!oneios_aks_passcode_enabled()) {
+        return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+    }
+    if (!acmIsPlatformPerformCmd(functionName)) {
+        return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+    }
+    (void)waitForFunction;
+    (void)param4;
+    uint32_t cmd = 0;
+    const IOReturn rc = acmDispatchPlatformCommand(
+        functionName,
+        static_cast<IOMemoryDescriptor *>(param1),
+        static_cast<IOMemoryDescriptor *>(param2),
+        static_cast<uint32_t *>(param3),
+        &cmd);
+    acmLogCmdFailure("kern", cmd, rc);
+    return rc;
 }
 
 IOReturn AppleCredentialManager::newUserClient(task_t owningTask, void *securityID, UInt32 type,
@@ -1181,14 +1332,8 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOE
     if (!oneios_aks_passcode_enabled()) return kAksNotPermitted;
     uint32_t cmd = 0;
     const IOReturn rc = acmDispatchExternalMethod(selector, args, &cmd);
-    if (rc != kIOReturnSuccess && selector == 0 && cmd != kAcmCmdAddCredential) {
-        static uint32_t gAcmErrLogged[64];
-        const uint32_t n = (cmd < 64) ? __atomic_fetch_add(&gAcmErrLogged[cmd], 1, __ATOMIC_RELAXED) : 0;
-        if (cmd >= 64 || n < 8 || (n % 256) == 0) {
-            char name[32] = "";
-            proc_selfname(name, sizeof(name));
-            IOLog("oneios-acm: %s sel 0 cmd %u(%s) -> 0x%x\n", name, cmd, acmCmdName(cmd), static_cast<uint32_t>(rc));
-        }
+    if (selector == 0) {
+        acmLogCmdFailure("sel 0", cmd, rc);
     }
     return rc;
 }

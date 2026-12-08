@@ -42,9 +42,19 @@
 void oneios_cell_start(void);
 void oneios_cell_rx(void *context, uint16_t type, const uint8_t *payload, uint32_t length);
 bool oneios_cell_copy_state(struct ob_cell_state *out);
+bool oneios_cell_copy_manager_state(struct ob_cell_manager_state *out);
+bool oneios_cell_copy_rf_state(struct ob_cell_rf_state *out);
 int oneios_cell_set_data_enabled(bool enabled);
+int oneios_cell_set_data_slot(uint8_t slot_id);
+int oneios_cell_set_roaming(bool enabled);
+int oneios_cell_set_apn(const struct ob_cell_set_apn *in);
 extern int (*oneios_test_sysctl_oneios_cell_state)(struct sysctl_oid *, void *, int, struct sysctl_req *);
 extern int (*oneios_test_sysctl_oneios_cell_data_enabled)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+extern int (*oneios_test_sysctl_oneios_cell_manager)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+extern int (*oneios_test_sysctl_oneios_cell_rf_state)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+extern int (*oneios_test_sysctl_oneios_cell_data_slot)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+extern int (*oneios_test_sysctl_oneios_cell_roaming)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+extern int (*oneios_test_sysctl_oneios_cell_apn)(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
 /* Mock kernel/bridge environment controlled per forked test case. */
 static uint32_t mock_boot_enabled = 1;
@@ -111,7 +121,8 @@ oneios_bridge_send(uint16_t channel, uint16_t type, const void *payload, uint32_
 		return 0;
 	}
 	if (channel == ONEIOS_CH_CELL && payload != NULL && length <= sizeof(mock_last_ipc_payload) &&
-	    (type == OB_CELL_SMS_TX || type == OB_CELL_SMS_RX_ACK || type == OB_CELL_VOICE_CMD)) {
+	    (type == OB_CELL_SMS_TX || type == OB_CELL_SMS_RX_ACK || type == OB_CELL_VOICE_CMD ||
+	     type == OB_CELL_SET_APN || type == OB_CELL_SET_DATA_SLOT || type == OB_CELL_SET_ROAMING)) {
 		mock_ipc_sent++;
 		mock_last_ipc_type = type;
 		mock_last_ipc_len = length;
@@ -685,6 +696,164 @@ case_sms_and_voice_ipc_nodes(void)
 	assert(mock_cdev->d_close(voice_dev, 0, 0, NULL) == 0);
 }
 
+static void
+case_manager_sim_slot_roaming_and_apn(void)
+{
+	oneios_cell_start();
+
+	struct ob_cell_manager_state mgr;
+	ob_cell_manager_state_init(&mgr);
+	mgr.slot_count = 2u;
+	mgr.active_data_slot = 1u;
+	mgr.active_voice_slot = 1u;
+	mgr.data_roaming = 1u;
+	mgr.pdp_proto = OB_CELL_PDP_IPV4V6;
+	mgr.ims_reg_state = 1u; /* OB_CELL_IMS_REGISTERED */
+	mgr.flags = OB_CELL_MGR_FLAG_DATA_ROAMING | OB_CELL_MGR_FLAG_DUAL_SIM_CONFIG | OB_CELL_MGR_FLAG_VOLTE_ENABLED;
+	snprintf(mgr.active_apn, sizeof(mgr.active_apn), "nrphone");
+	snprintf(mgr.preferred_rat, sizeof(mgr.preferred_rat), "5G Auto");
+	mgr.slots[0].slot_id = 1u;
+	mgr.slots[0].flags = OB_CELL_SLOT_FLAG_PRESENT | OB_CELL_SLOT_FLAG_READY |
+	    OB_CELL_SLOT_FLAG_ESIM | OB_CELL_SLOT_FLAG_ACTIVE_DATA | OB_CELL_SLOT_FLAG_ACTIVE_VOICE |
+	    OB_CELL_SLOT_FLAG_IMS_REG;
+	mgr.slots[0].rat = OB_CELL_RAT_5G_NR;
+	mgr.slots[0].bars = 4u;
+	snprintf(mgr.slots[0].operator_name, sizeof(mgr.slots[0].operator_name), "CarrierA");
+	mgr.slots[1].slot_id = 2u;
+	mgr.slots[1].flags = OB_CELL_SLOT_FLAG_PRESENT | OB_CELL_SLOT_FLAG_READY;
+	mgr.slots[1].rat = OB_CELL_RAT_LTE;
+	mgr.slots[1].bars = 2u;
+	snprintf(mgr.slots[1].operator_name, sizeof(mgr.slots[1].operator_name), "CarrierB");
+
+	oneios_cell_rx(NULL, OB_CELL_MANAGER_STATE, (const uint8_t *)&mgr, (uint32_t)sizeof(mgr));
+
+	struct ob_cell_manager_state got;
+	memset(&got, 0, sizeof(got));
+	struct sysctl_req req = { &got, sizeof(got), 0 };
+	assert(oneios_test_sysctl_oneios_cell_manager(NULL, NULL, 0, &req) == 0);
+	assert(req.written == sizeof(got));
+	assert(got.slot_count == 2u && got.active_data_slot == 1u);
+	assert(strcmp(got.active_apn, "nrphone") == 0);
+	assert(strcmp(got.slots[0].operator_name, "CarrierA") == 0);
+	assert((got.slots[0].flags & OB_CELL_SLOT_FLAG_ESIM) != 0u);
+	assert(strcmp(got.slots[1].operator_name, "CarrierB") == 0);
+
+	/* Invalid slot rejected; slot 2 update updates local manager + forwards OB_CELL_SET_DATA_SLOT */
+	assert(oneios_cell_set_data_slot(3u) == EINVAL);
+	int slot_val = 0;
+	struct sysctl_req slot_req = { &slot_val, sizeof(slot_val), 0 };
+	assert(oneios_test_sysctl_oneios_cell_data_slot(NULL, (void *)(uintptr_t)1, 2, &slot_req) == 0);
+	assert(mock_last_ipc_type == OB_CELL_SET_DATA_SLOT && mock_last_ipc_len == sizeof(struct ob_cell_set_data_slot));
+	assert(oneios_cell_copy_manager_state(&got) && got.active_data_slot == 2u);
+	assert((got.slots[1].flags & OB_CELL_SLOT_FLAG_ACTIVE_DATA) != 0u);
+
+	/* Roaming toggle forwards OB_CELL_SET_ROAMING */
+	int roam_val = 0;
+	struct sysctl_req roam_req = { &roam_val, sizeof(roam_val), 0 };
+	assert(oneios_test_sysctl_oneios_cell_roaming(NULL, (void *)(uintptr_t)1, 0, &roam_req) == 0);
+	assert(mock_last_ipc_type == OB_CELL_SET_ROAMING && mock_last_ipc_len == sizeof(struct ob_cell_set_roaming));
+	assert(oneios_cell_copy_manager_state(&got) && got.data_roaming == 0u);
+
+	/* APN sysctl read/write + reset ("1:ims.custom" then "auto") */
+	char apn_buf[80];
+	memset(apn_buf, 0, sizeof(apn_buf));
+	struct sysctl_req apn_req = { apn_buf, sizeof(apn_buf), 0 };
+	assert(oneios_test_sysctl_oneios_cell_apn(NULL, (void *)"1:fast.carrier", 0, &apn_req) == 0);
+	assert(mock_last_ipc_type == OB_CELL_SET_APN && mock_last_ipc_len == sizeof(struct ob_cell_set_apn));
+	const struct ob_cell_set_apn *apn_wire = (const struct ob_cell_set_apn *)mock_last_ipc_payload;
+	assert(apn_wire->pdp_proto == OB_CELL_PDP_IPV6 && apn_wire->reset_default == 0u);
+	assert(strcmp(apn_wire->apn, "fast.carrier") == 0);
+	assert(oneios_cell_copy_manager_state(&got) && strcmp(got.active_apn, "fast.carrier") == 0 && got.pdp_proto == OB_CELL_PDP_IPV6);
+
+	memset(apn_buf, 0, sizeof(apn_buf));
+	apn_req = (struct sysctl_req){ apn_buf, sizeof(apn_buf), 0 };
+	assert(oneios_test_sysctl_oneios_cell_apn(NULL, (void *)"auto", 0, &apn_req) == 0);
+	assert(apn_wire->reset_default == 1u);
+	assert(oneios_cell_copy_manager_state(&got) && got.active_apn[0] == '\0' && (got.flags & OB_CELL_MGR_FLAG_CUSTOM_APN) == 0u);
+}
+
+static void
+case_rf_state_rx_and_sysctl(void)
+{
+	struct ob_cell_rf_state rf, got;
+	struct sysctl_req req = { &got, sizeof(got), 0 };
+
+	assert(sizeof(struct ob_cell_rf_state) == 64);
+	assert(ob_cell_ipc_expected_len(OB_CELL_RF_STATE) == 64);
+
+	/* Disabled driver returns ENOENT on kern.oneios_cell_rf_state. */
+	assert(!oneios_cell_copy_rf_state(&got));
+	assert(oneios_test_sysctl_oneios_cell_rf_state(NULL, NULL, 0, &req) == ENOENT);
+
+	mock_boot_enabled = 1;
+	mock_bridge_up = true;
+	mock_channels = (1u << ONEIOS_CH_CELL);
+	oneios_cell_start();
+
+	/* Initialized default state is readable (valid=0, unavail sentinels). */
+	memset(&got, 0xaa, sizeof(got));
+	req = (struct sysctl_req){ &got, sizeof(got), 0 };
+	assert(oneios_test_sysctl_oneios_cell_rf_state(NULL, NULL, 0, &req) == 0);
+	assert(req.written == sizeof(got));
+	assert(got.version == OB_CELL_RF_PROTO_VERSION && got.valid == 0u);
+	assert(got.nr_ss_rsrp == OB_CELL_RF_INT16_UNAVAIL && got.timing_advance == -1);
+
+	/* Wrong version or short payload is rejected without changing seq. */
+	ob_cell_rf_state_init(&rf);
+	rf.version = 99;
+	oneios_cell_rx(NULL, OB_CELL_RF_STATE, (const uint8_t *)&rf, sizeof(rf));
+	oneios_cell_rx(NULL, OB_CELL_RF_STATE, (const uint8_t *)&rf, sizeof(rf) - 1);
+	assert(oneios_cell_copy_rf_state(&got) && got.seq == 0 && got.valid == 0);
+
+	/* Deliver Snapdragon X80 5G SA n77 telemetry (100 MHz, NRARFCN 656736, PLMN 310-410). */
+	ob_cell_rf_state_init(&rf);
+	rf.valid = 1u;
+	rf.rat = OB_CELL_RAT_5G_NR;
+	rf.slot = 1u;
+	rf.flags = OB_CELL_RF_FLAG_NR_SA | OB_CELL_RF_FLAG_IMS_REGISTERED | OB_CELL_RF_FLAG_CA_ACTIVE;
+	rf.pdp_proto = OB_CELL_RF_PDP_IPV4V6;
+	rf.ca_count = 2u;
+	rf.band = 77u;
+	rf.dl_bandwidth_khz = 100000u;
+	rf.arfcn = 656736u;
+	rf.nr_ss_rsrp = -84;
+	rf.nr_ss_rsrq = -9;
+	rf.nr_ss_sinr = 21;
+	rf.nr_csi_rsrp = -86;
+	rf.lte_rsrp = -95;
+	rf.lte_rsrq = -11;
+	rf.lte_rssnr = 14;
+	rf.lte_cqi = 12;
+	rf.timing_advance = 18;
+	memcpy(rf.mcc, "310", 4);
+	memcpy(rf.mnc, "410", 4);
+
+	oneios_cell_rx(NULL, OB_CELL_RF_STATE, (const uint8_t *)&rf, sizeof(rf));
+	memset(&got, 0, sizeof(got));
+	req = (struct sysctl_req){ &got, sizeof(got), 0 };
+	assert(oneios_test_sysctl_oneios_cell_rf_state(NULL, NULL, 0, &req) == 0);
+	assert(req.written == 64);
+	assert(got.seq == 1u && got.valid == 1u && got.rat == OB_CELL_RAT_5G_NR);
+	assert(got.band == 77u && got.dl_bandwidth_khz == 100000u && got.arfcn == 656736u);
+	assert(got.nr_ss_rsrp == -84 && got.nr_ss_rsrq == -9 && got.nr_ss_sinr == 21 && got.nr_csi_rsrp == -86);
+	assert(got.lte_rsrp == -95 && got.lte_rsrq == -11 && got.lte_rssnr == 14 && got.lte_cqi == 12);
+	assert(got.timing_advance == 18);
+	assert(strcmp(got.mcc, "310") == 0 && strcmp(got.mnc, "410") == 0);
+
+	/* Identical payload does not bump seq. */
+	oneios_cell_rx(NULL, OB_CELL_RF_STATE, (const uint8_t *)&rf, sizeof(rf));
+	assert(oneios_cell_copy_rf_state(&got) && got.seq == 1u);
+
+	/* Sanitizer scrubs non-digit PLMN and out-of-range signal metrics, while bumping seq. */
+	rf.nr_ss_rsrp = 50; /* invalid positive dBm -> INT16_MIN */
+	rf.lte_cqi = 99;    /* out of 0..15 -> INT16_MIN */
+	memcpy(rf.mcc, "31X", 4);
+	oneios_cell_rx(NULL, OB_CELL_RF_STATE, (const uint8_t *)&rf, sizeof(rf));
+	assert(oneios_cell_copy_rf_state(&got) && got.seq == 2u);
+	assert(got.nr_ss_rsrp == OB_CELL_RF_INT16_UNAVAIL && got.lte_cqi == OB_CELL_RF_INT16_UNAVAIL);
+	assert(got.mcc[0] == '\0');
+}
+
 int
 main(void)
 {
@@ -694,6 +863,8 @@ main(void)
 	run_forked(case_no_host_channel);
 	run_forked(case_active_channel_updates_and_readers);
 	run_forked(case_sms_and_voice_ipc_nodes);
+	run_forked(case_manager_sim_slot_roaming_and_apn);
+	run_forked(case_rf_state_rx_and_sysctl);
 	printf("drivers/cell: proto layout, sanitizer, boot-arg gate, sysctl, and /dev/oneios-cell{,-sms,-voice} ok\n");
 	return 0;
 }

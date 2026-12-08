@@ -22,7 +22,8 @@ use crate::gen::{self, Compile, Ctx};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-pub const REQUIRED: [&str; 11] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_passcode",
+pub const REQUIRED: [&str; 12] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_passcode",
+                                  "_oneios_acm_arm_biometry",
                                   "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", "__GLOBAL__sub_I_OneiOSKeyStore.cpp",
                                   "_native_keyevents_allocate", "_native_aks_encode_state",
                                   "__ZN13AppleKeyStore10gMetaClassE", "__ZN22AppleCredentialManager10gMetaClassE",

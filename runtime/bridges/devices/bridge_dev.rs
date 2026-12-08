@@ -145,6 +145,8 @@ type CellIpcCallback = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
 
 struct CellStatusInner {
     state: Option<ObCellState>,
+    manager_state: Option<[u8; OB_CELL_MANAGER_STATE_SIZE]>,
+    rf_state: Option<[u8; OB_CELL_RF_STATE_SIZE]>,
     listener: Option<CellListener>,
     on_set_data: Option<CellDataToggleFn>,
     ipc_handler: Option<CellIpcCallback>,
@@ -281,6 +283,8 @@ impl CellStatus {
         Self {
             inner: Mutex::new(CellStatusInner {
                 state,
+                manager_state: None,
+                rf_state: None,
                 listener: None,
                 on_set_data: None,
                 ipc_handler: None,
@@ -404,8 +408,7 @@ impl CellStatus {
         true
     }
 
-    /// Dispatches an incoming guest -> host SMS/voice IPC frame (`OB_CELL_SMS_TX`, `OB_CELL_SMS_RX_ACK`, or
-    /// `OB_CELL_VOICE_CMD`) outside the lock.
+    /// Dispatches an incoming guest -> host SMS/voice/SIM-manager IPC frame outside the lock.
     pub fn handle_guest_ipc(&self, msg_type: u16, payload: &[u8]) {
         if !is_cell_guest_ipc_kind(msg_type) || payload.len() > OB_CELL_IPC_MAX_PAYLOAD {
             return;
@@ -414,6 +417,46 @@ impl CellStatus {
         if let Some(h) = handler {
             h(msg_type, payload);
         }
+    }
+
+    /// Caches the 172-byte `OB_CELL_MANAGER_STATE` snapshot and emits it via `ipc_sender` if attached.
+    pub fn publish_manager_state(&self, wire: [u8; OB_CELL_MANAGER_STATE_SIZE]) -> bool {
+        let sender = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.manager_state = Some(wire);
+            inner.ipc_sender.clone()
+        };
+        let Some(tx) = sender else {
+            return false;
+        };
+        tx(OB_CELL_MANAGER_STATE, &wire);
+        true
+    }
+
+    /// Returns the latest cached `OB_CELL_MANAGER_STATE` wire snapshot, if any.
+    pub fn manager_state(&self) -> Option<[u8; OB_CELL_MANAGER_STATE_SIZE]> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).manager_state
+    }
+
+    /// Caches the 64-byte `OB_CELL_RF_STATE` wire snapshot and pushes it when bytes `[0..52]` change.
+    pub fn update_rf_state(&self, wire: [u8; OB_CELL_RF_STATE_SIZE]) -> bool {
+        let sender = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.rf_state.as_ref().is_some_and(|cur| cur[..52] == wire[..52]) {
+                return false;
+            }
+            inner.rf_state = Some(wire);
+            inner.ipc_sender.clone()
+        };
+        if let Some(tx) = sender {
+            tx(OB_CELL_RF_STATE, &wire);
+        }
+        true
+    }
+
+    /// Returns the latest cached `OB_CELL_RF_STATE` wire snapshot, if any.
+    pub fn rf_state(&self) -> Option<[u8; OB_CELL_RF_STATE_SIZE]> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).rf_state
     }
 }
 
@@ -639,6 +682,75 @@ impl GnssBridge {
 
 const OB_CH_GNSS_STATE_MSG_KIND: u16 = OB_GNSS_STATE;
 
+pub type BioSenderFn = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
+pub type BioMsgHandlerFn = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
+
+struct BioBridgeInner {
+    active: bool,
+    handler: Option<BioMsgHandlerFn>,
+    sender: Option<BioSenderFn>,
+}
+
+/// Host <-> guest biometric bridge transport (`OB_CH_BIOMETRIC = 11`).
+pub struct BioBridge {
+    inner: Mutex<BioBridgeInner>,
+}
+
+impl BioBridge {
+    pub fn new(active: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(BioBridgeInner { active, handler: None, sender: None }),
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).active
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).active = active;
+    }
+
+    pub fn set_handler(&self, handler: Option<BioMsgHandlerFn>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).handler = handler;
+    }
+
+    pub fn set_sender(&self, sender: Option<BioSenderFn>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).sender = sender;
+    }
+
+    pub fn push(&self, kind: u16, payload: &[u8]) -> bool {
+        if payload.len() > OB_MAX_PAYLOAD as usize {
+            return false;
+        }
+        let sender = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !inner.active {
+                return false;
+            }
+            inner.sender.clone()
+        };
+        let Some(tx) = sender else {
+            return false;
+        };
+        tx(kind, payload);
+        true
+    }
+
+    pub fn handle_guest(&self, kind: u16, payload: &[u8]) {
+        let handler = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !inner.active {
+                return;
+            }
+            inner.handler.clone()
+        };
+        if let Some(h) = handler {
+            h(kind, payload);
+        }
+    }
+}
+
 /// What makes the HCI controller when the guest first opens it (bt::hci_hidl::open_hidl on the phone).
 pub type HciFactory = Box<dyn Fn(RxFn, StateFn) -> Option<Arc<Hci>> + Send + Sync>;
 
@@ -656,6 +768,7 @@ pub struct BridgeConfig {
     pub oslog: Option<Arc<OsLogSink>>,
     pub cell: Option<Arc<CellStatus>>,
     pub gnss: Option<Arc<GnssBridge>>,
+    pub bio: Option<Arc<BioBridge>>,
 }
 
 /// The device's state.
@@ -727,6 +840,13 @@ fn attach_gnss_sender(dev: &Virtio<BridgeDevice>, gnss: &GnssBridge) {
     let send = sender(dev);
     gnss.set_sender(Some(Arc::new(move |kind, payload| {
         send(OB_CH_GNSS, kind, payload);
+    })));
+}
+
+fn attach_bio_sender(dev: &Virtio<BridgeDevice>, bio: &BioBridge) {
+    let send = sender(dev);
+    bio.set_sender(Some(Arc::new(move |kind, payload| {
+        send(OB_CH_BIOMETRIC, kind, payload);
     })));
 }
 
@@ -812,7 +932,8 @@ impl BridgeDevice {
             | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE)
             | bit(c.oslog.is_some(), OB_CH_OSLOG)
             | bit(c.cell.as_ref().is_some_and(|cell| cell.is_active()), OB_CH_CELL)
-            | bit(c.gnss.as_ref().is_some_and(|gnss| gnss.is_active()), OB_CH_GNSS);
+            | bit(c.gnss.as_ref().is_some_and(|gnss| gnss.is_active()), OB_CH_GNSS)
+            | bit(c.bio.as_ref().is_some_and(|bio| bio.is_active()), OB_CH_BIOMETRIC);
         if let Some(cell) = &c.cell {
             if cell.is_active() {
                 attach_cell_ipc_sender(dev, cell);
@@ -821,6 +942,11 @@ impl BridgeDevice {
         if let Some(gnss) = &c.gnss {
             if gnss.is_active() {
                 attach_gnss_sender(dev, gnss);
+            }
+        }
+        if let Some(bio) = &c.bio {
+            if bio.is_active() {
+                attach_bio_sender(dev, bio);
             }
         }
         let reply = if c.haptic.as_ref().is_some_and(|h| h.impacts_available()) {
@@ -1012,6 +1138,12 @@ impl BridgeDevice {
                             send(OB_CH_CELL, OB_CELL_STATE, &st.to_bytes());
                         })));
                         to_guest(dev, OB_CH_CELL, OB_CELL_STATE, &state.to_bytes());
+                        if let Some(mgr) = cell.manager_state() {
+                            to_guest(dev, OB_CH_CELL, OB_CELL_MANAGER_STATE, &mgr);
+                        }
+                        if let Some(rf) = cell.rf_state() {
+                            to_guest(dev, OB_CH_CELL, OB_CELL_RF_STATE, &rf);
+                        }
                     }
                 }
             }
@@ -1051,6 +1183,14 @@ impl BridgeDevice {
                 if let Some(gnss) = &self.config.gnss {
                     if gnss.is_active() {
                         gnss.handle_guest_stop();
+                    }
+                }
+            }
+            OB_CH_BIOMETRIC => {
+                if let Some(bio) = &self.config.bio {
+                    if bio.is_active() {
+                        attach_bio_sender(dev, bio);
+                        bio.handle_guest(h.kind, payload);
                     }
                 }
             }
@@ -1114,6 +1254,10 @@ impl Device for BridgeDevice {
             gnss.set_sender(None);
             gnss.stop_if_running();
         }
+        if let Some(bio) = &self.config.bio {
+            bio.set_sender(None);
+            bio.handle_guest(OB_BIO_AUTH_CANCEL, &[]);
+        }
     }
 
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, _size: u32) -> u32 {
@@ -1154,6 +1298,11 @@ fn create_in(
     if let Some(gnss) = dev.lock().config.gnss.clone() {
         if gnss.is_active() {
             attach_gnss_sender(&dev, &gnss);
+        }
+    }
+    if let Some(bio) = dev.lock().config.bio.clone() {
+        if bio.is_active() {
+            attach_bio_sender(&dev, &bio);
         }
     }
     if register_active {
@@ -1452,6 +1601,138 @@ mod gnss_bridge_tests {
         assert_eq!(
             *events.lock().unwrap(),
             vec![("start", 1000, 2), ("stop", 0, 0), ("start", 500, 1), ("stop", 0, 0)]
+        );
+    }
+
+    #[test]
+    fn cell_manager_and_rf_state_cache_dedup_and_query_replay() {
+        let cell = Arc::new(CellStatus::new(Some(ObCellState {
+            version: OB_CELL_PROTO_VERSION,
+            flags: OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY,
+            active_slot: 1,
+            slot_count: 1,
+            sim_state: OB_CELL_SIM_READY,
+            reg_state: OB_CELL_REG_HOME,
+            rat: OB_CELL_RAT_5G_NR,
+            bars: 4,
+            signal_dbm: -82,
+            seq: 1,
+            operator_name: encode_cell_operator("Carrier"),
+            baseband_version: encode_cell_baseband("S938U"),
+        })));
+        let pushed: Arc<Mutex<Vec<(u16, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let pushed_cb = Arc::clone(&pushed);
+        cell.set_ipc_sender(Some(Arc::new(move |kind, payload| {
+            pushed_cb.lock().unwrap().push((kind, payload.len()));
+        })));
+
+        let mut mgr = [0u8; OB_CELL_MANAGER_STATE_SIZE];
+        mgr[0] = 1;
+        assert!(cell.publish_manager_state(mgr));
+        assert_eq!(cell.manager_state(), Some(mgr));
+
+        let mut rf1 = [0u8; OB_CELL_RF_STATE_SIZE];
+        rf1[0] = OB_CELL_RF_PROTO_VERSION;
+        rf1[1] = 1;
+        rf1[52..56].copy_from_slice(&1u32.to_le_bytes());
+        assert!(cell.update_rf_state(rf1));
+
+        // Changing only bytes >= 52 (seq/reserved) must be deduped.
+        let mut rf2 = rf1;
+        rf2[52..56].copy_from_slice(&99u32.to_le_bytes());
+        assert!(!cell.update_rf_state(rf2));
+
+        // Changing byte < 52 pushes again.
+        let mut rf3 = rf1;
+        rf3[2] = 2;
+        assert!(cell.update_rf_state(rf3));
+        assert_eq!(cell.rf_state(), Some(rf3));
+        assert_eq!(
+            *pushed.lock().unwrap(),
+            vec![
+                (OB_CELL_MANAGER_STATE, OB_CELL_MANAGER_STATE_SIZE),
+                (OB_CELL_RF_STATE, OB_CELL_RF_STATE_SIZE),
+                (OB_CELL_RF_STATE, OB_CELL_RF_STATE_SIZE),
+            ]
+        );
+
+        // OB_CELL_QUERY replays OB_CELL_STATE + OB_CELL_MANAGER_STATE + OB_CELL_RF_STATE.
+        let reg = virtio::Registry::new();
+        let dev = create_in(
+            &reg,
+            0,
+            52,
+            BridgeConfig { cell: Some(Arc::clone(&cell)), ..BridgeConfig::default() },
+            false,
+        )
+        .unwrap();
+        let ram = GuestRam::new(BUF + 0x1_0000);
+        let mut drv = Driver::up(dev, 0, 2, QN, ram.pa(0)).unwrap();
+        for slot in 1..=4 {
+            drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
+        }
+        let q = frame(OB_CH_CELL, OB_CELL_QUERY, &[]);
+        ram.write(BUF, &q);
+        drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), q.len() as u32, false)]);
+        assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObCellState::SIZE) as u32));
+        assert_eq!(
+            drv.reap(OB_QUEUE_RX).map(|(_, l)| l),
+            Some((ObHeader::SIZE + OB_CELL_MANAGER_STATE_SIZE) as u32)
+        );
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_RF_STATE_SIZE) as u32));
+        let h_mgr = ObHeader::read_from(&ram.read(BUF + 2 * 0x2000, ObHeader::SIZE));
+        let h_rf = ObHeader::read_from(&ram.read(BUF + 3 * 0x2000, ObHeader::SIZE));
+        assert_eq!((h_mgr.channel, h_mgr.kind), (OB_CH_CELL, OB_CELL_MANAGER_STATE));
+        assert_eq!((h_rf.channel, h_rf.kind), (OB_CH_CELL, OB_CELL_RF_STATE));
+    }
+
+    #[test]
+    fn biometric_bridge_hello_dispatch_and_reset() {
+        let bio = BioBridge::new(true);
+        let rx_events: Arc<Mutex<Vec<(u16, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rx_cb = Arc::clone(&rx_events);
+        bio.set_handler(Some(Arc::new(move |kind, payload| {
+            rx_cb.lock().unwrap().push((kind, payload.to_vec()));
+        })));
+
+        let reg = virtio::Registry::new();
+        let dev = create_in(
+            &reg,
+            0,
+            53,
+            BridgeConfig { bio: Some(Arc::clone(&bio)), ..BridgeConfig::default() },
+            false,
+        )
+        .unwrap();
+        let ram = GuestRam::new(BUF + 0x1_0000);
+        let mut drv = Driver::up(dev.clone(), 0, 2, QN, ram.pa(0)).unwrap();
+        for slot in 1..=4 {
+            drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
+        }
+
+        let hello_req =
+            frame(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());
+        ram.write(BUF, &hello_req);
+        drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), hello_req.len() as u32, false)]);
+        assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObCtlHello::SIZE) as u32));
+        let hello = ObCtlHello::read_from(&ram.read(BUF + 0x2000 + ObHeader::SIZE, ObCtlHello::SIZE));
+        assert_ne!(hello.channels & (1 << OB_CH_BIOMETRIC), 0);
+
+        let q = frame(OB_CH_BIOMETRIC, OB_BIO_QUERY, &[]);
+        ram.write(BUF, &q);
+        drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), q.len() as u32, false)]);
+        assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert!(bio.push(OB_BIO_STATE, &[1u8; 20]));
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + 20) as u32));
+
+        dev.lock().reset(&dev);
+        assert!(!bio.push(OB_BIO_STATE, &[1u8; 20]));
+        assert_eq!(
+            *rx_events.lock().unwrap(),
+            vec![(OB_BIO_QUERY, vec![]), (OB_BIO_AUTH_CANCEL, vec![])]
         );
     }
 }

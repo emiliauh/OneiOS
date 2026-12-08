@@ -111,6 +111,7 @@ fn host_device() {
                     | "cpufreq-classes"
                     | "disable-jobs-add"
                     | "gnss"
+                    | "bio"
                     | "sensors-hz"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
@@ -120,6 +121,7 @@ fn host_device() {
                 v.starts_with("ONEIOS_BRIGHT_MAX=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_TRIPS=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
+                    || v.starts_with("ONEIOS_THERMAL_SKIN=")
                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")

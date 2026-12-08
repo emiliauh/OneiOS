@@ -370,6 +370,23 @@ cellvoice_unpack_ims_status(const struct ob_cell_ipc_frame *frame, struct ob_cel
 	return cellvoice_decode_ims_status(frame->payload, frame->payload_len, out);
 }
 
+/* Seatbelt denies com.apple.callkit.callcontrollerhost lookups inside callservicesd itself
+ * (errno 159), so callservicesd must dispatch OB_CELL_VOICE_OP_* commands directly over
+ * /dev/oneios-cell-voice rather than wrapping them in CXCallController transactions. */
+static inline bool
+cellvoice_should_use_call_controller(int proc_kind)
+{
+	return proc_kind != CELLVOICE_PROCESS_CALLSERVICESD;
+}
+
+/* Always let TelephonyUtilities/CSD disconnect run natively after sending OB_CELL_VOICE_OP_HANGUP
+ * so InCallService never deadlocks on "Call ending..." waiting for an unbacked TUProxyCall. */
+static inline bool
+cellvoice_should_forward_native_disconnect(void)
+{
+	return true;
+}
+
 /* Maps OB_CELL_CALL_* / sip_code to CallKit CXCallEndedReason (1=Failed, 2=RemoteEnded, 3=Unanswered). */
 static inline long
 cellvoice_cx_ended_reason(uint8_t call_state, int32_t sip_code)

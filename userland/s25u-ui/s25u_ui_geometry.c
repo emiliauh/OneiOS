@@ -112,7 +112,10 @@ s25u_process_role_t s25u_ui_process_role(const char *progname) {
     if (strcmp(progname, "Preferences") == 0 ||
         strcmp(progname, "WidgetRenderer_Default") == 0 ||
         strcmp(progname, "MobileSafari") == 0 ||
-        strcmp(progname, "Camera") == 0) {
+        strcmp(progname, "Camera") == 0 ||
+        strcmp(progname, "MobileSMS") == 0 ||
+        strcmp(progname, "Maps") == 0 ||
+        strcmp(progname, "MobilePhone") == 0) {
         return S25U_ROLE_UI_APP;
     }
     return S25U_ROLE_NONE;
@@ -238,20 +241,23 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     double short_pt = portrait ? screen_w : screen_h;
     double long_pt = portrait ? screen_h : screen_w;
 
-    // Recognize S25 Ultra QHD+ (480x1040 @3x) or FHD+ fallback (360x780 @3x) within tiny rounding slack.
+    // Recognize S25 Ultra QHD+ (480x1040 @3x), iPhone 17 Pro Max DPI (1320x2860 -> 440x953.33
+    // or 1320x2868 -> 440x956 @3x), or FHD+ fallback (360x780 @3x) within tiny rounding slack.
     bool is_qhd = fabs(short_pt - 480.0) <= 2.0 && fabs(long_pt - 1040.0) <= 2.0;
+    bool is_pm = fabs(short_pt - 440.0) <= 2.0 &&
+                 (fabs(long_pt - 953.333333) <= 2.5 || fabs(long_pt - 956.0) <= 2.0);
     bool is_fhd = fabs(short_pt - 360.0) <= 2.0 && fabs(long_pt - 780.0) <= 2.0;
-    if (!is_qhd && !is_fhd) {
+    if (!is_qhd && !is_pm && !is_fhd) {
         return out;
     }
 
     out.valid = true;
-    // Physical corner radii from dumpsys-display.txt: 56 px @ QHD+ (18.67 pt -> 19 pt), 42 px @ FHD+ (14 pt).
-    out.corner_radius = is_qhd ? 19.0 : 14.0;
+    // Physical corner radii: 56 px @ QHD+ (19 pt), 11/12 scaled @ 440 pt (17.5 pt), 42 px @ FHD+ (14 pt).
+    out.corner_radius = is_qhd ? 19.0 : (is_pm ? 17.5 : 14.0);
 
     if (!portrait) {
         // Landscape: punch hole sits on the horizontal bezel edge rather than top status bar.
-        double cutout_side = is_qhd ? 46.0 : 34.0;
+        double cutout_side = is_qhd ? 46.0 : (is_pm ? 42.0 : 34.0);
         out.show_island = false;
         out.status_bar_height = 24.0;
         out.ear_center_y = 12.0;
@@ -264,8 +270,9 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
 
     // Physical S25U front camera punch-hole + black ring geometry:
     // QHD+ (480x1040 pt): dia ~23 pt, centered at x = 240.0 pt, y = 11..34 pt (DisplayCutout bottom = 32 pt).
+    // 1320x2860/2868 @3x (440 pt wide): exact 11/12x ratio -> dia ~21.08 pt, x = 220.0 pt, y = 10.08..31.17 pt.
     // FHD+ (360x780 pt): proportional 0.75x ratio -> dia ~17.25 pt, x = 180.0 pt, y = 8.25..25.5 pt.
-    double ratio = is_qhd ? 1.0 : 0.75;
+    double ratio = is_qhd ? 1.0 : (is_pm ? (440.0 / 480.0) : 0.75);
     double hole_dia = 23.0 * ratio;
     double hole_top = 11.0 * ratio;
     out.punch_hole.x = (screen_w - hole_dia) * 0.5;
@@ -275,10 +282,11 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
 
     // Default compact iPhone Dynamic Island enclosing the punch-hole cleanly:
     // QHD+: 120x34 pt at y = 8..42 pt (3 pt margin above 11 pt hole, 8 pt margin below 34 pt ring).
+    // 440 pt: 120x34 pt at y = 7.5..41.5 pt (2.58 pt margin above 10.08 pt hole, 10.33 pt below 31.17 pt ring).
     // FHD+: 112x32 pt at y = 6..38 pt (2.25 pt above, 12.5 pt below).
-    double pill_w = is_qhd ? 120.0 : 112.0;
-    double pill_h = is_qhd ? 34.0 : 32.0;
-    double pill_y = is_qhd ? 8.0 : 6.0;
+    double pill_w = is_qhd ? 120.0 : (is_pm ? 120.0 : 112.0);
+    double pill_h = is_qhd ? 34.0 : (is_pm ? 34.0 : 32.0);
+    double pill_y = is_qhd ? 8.0 : (is_pm ? 7.5 : 6.0);
 
     double ov_w = 0.0, ov_h = 0.0, ov_y = 0.0;
     if (s25u_ui_parse_pill_override(bootargs, &ov_w, &ov_h, &ov_y)) {
@@ -310,10 +318,10 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     out.island_corner_radius = pill_h * 0.5;
 
     out.ear_center_y = pill_y + pill_h * 0.5;
-    out.status_bar_height = pill_y + pill_h + (is_qhd ? 9.0 : 8.0);
+    out.status_bar_height = pill_y + pill_h + (is_qhd ? 9.0 : (is_pm ? 8.5 : 8.0));
 
-    double side_margin = is_qhd ? 16.0 : 12.0;
-    double island_gap = is_qhd ? 8.0 : 6.0;
+    double side_margin = is_qhd ? 16.0 : (is_pm ? 15.0 : 12.0);
+    double island_gap = is_qhd ? 8.0 : (is_pm ? 7.0 : 6.0);
     double ear_h = pill_h;
 
     out.left_ear.x = side_margin;
@@ -327,7 +335,7 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     out.right_ear.h = ear_h;
 
     out.safe_area.top = out.status_bar_height;
-    out.safe_area.bottom = is_qhd ? 26.0 : 22.0;
+    out.safe_area.bottom = is_qhd ? 26.0 : (is_pm ? 24.0 : 22.0);
     out.safe_area.left = 0.0;
     out.safe_area.right = 0.0;
     out.jindo_dy = s25u_ui_jindo_portrait_dy(screen_w, screen_h, bootargs);

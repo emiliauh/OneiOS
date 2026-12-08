@@ -185,7 +185,7 @@ static void run_case(void (*fn)(void))
 static void case_wire_layout(void)
 {
 	assert(OB_CH_GNSS == 10);
-	assert(OB_CH_COUNT == 11);
+	assert(OB_CH_COUNT == 12);
 	assert(sizeof(struct ob_gnss_start) == 8);
 	assert(sizeof(struct ob_gnss_state) == 16);
 	assert(sizeof(struct ob_gnss_fix) == 80);

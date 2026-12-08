@@ -1,15 +1,17 @@
 # Galaxy S25 Ultra UI & Dynamic Island Hook (`liboneios-s25u-ui.dylib`)
 
-Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS 27 on QHD+ `1440x3120@120`
-(`480x1040 pt @3x`, `corner-radius = 19 pt`) or FHD+ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
+Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS 27 on native iPhone 17 Pro Max DPI
+`1320x2860@120` (`440x953.33 pt @3x`, `corner-radius = 17.5 pt`, hardware-scaled cleanly to the `1440x3120` panel),
+`1320x2868@120` (`440x956 pt @3x`), native QHD+ `1440x3120@120` (`480x1040 pt @3x`, `corner-radius = 19 pt`), or FHD+
+fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
 
 ## Purpose
 
 - **Zero-bootarg gate & S24 Ultra safety:** Active only inside `SpringBoard` and selected UIKit processes (`Preferences`,
-  `WidgetRenderer_Default`, `MobileSafari`, `Camera`) when enabled via `/chosen/xnuhost` `s25u-ui` (`u32 == 1` via
+  `WidgetRenderer_Default`, `MobileSafari`, `Camera`, `MobileSMS`, `Maps`, `MobilePhone`) when enabled via `/chosen/xnuhost` `s25u-ui` (`u32 == 1` via
   `0124`/loader), `DYLD_INSERT_LIBRARIES` containing `liboneios-s25u-ui.dylib`, `ONEIOS_S25U_UI=1`, or `kern.bootargs`
-  `oneios-s25u-ui=1` (and always disabled by `oneios-s25u-ui=0`). Unrecognized screen geometries (`440x956` iPhone 17
-  Pro Max, S24 Ultra without opt-in) remain untouched.
+  `oneios-s25u-ui=1` (and always disabled by `oneios-s25u-ui=0`). Unrecognized screen geometries (`390x844`, `430x932`,
+  S24 Ultra without opt-in) remain untouched.
   - **Dynamic Island DT auto-detect & kill switch (`s25u_ui_island_enabled`):** Reads `IODeviceTree:/product`
     `island-notch-location` (`dt_has_island`), overridable via `oneios-s25u-ui-island=0|1`. When
     `island-notch-location=off` (property omitted from `/product`) or `oneios-s25u-ui-island=0`, no fallback black pill
@@ -18,30 +20,28 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
 - **Physical punch-hole & Dynamic Island alignment:** Measured from S25 Ultra `dumpsys display` (`insets.top = 96 px` =
   `32.0 pt @3x`, `boundingRect = Rect(695, 0 - 747, 96)` at QHD+) and physical camera ring captures (`~21-23 pt` dia
   centered at `(240.0, ~22.0) pt`, `y ≈ 11..34 pt`):
-  - Portrait-locked (`OneiOSS25URootViewController` returns `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`);
-    `installOrUpdate` immediately hides the fallback overlay pill, clock, and window whenever `scene.effectiveGeometry.interfaceOrientation`,
-    `scene.interfaceOrientation`, `[UIApplication sharedApplication]` `activeInterfaceOrientation`, any active/visible
-    foreground non-aperture scene or window (`bounds.size.width > bounds.size.height` / landscape interface orientation),
-    or `bounds.size.width > bounds.size.height` indicates landscape, and observes
-    `UIApplicationWillChangeStatusBarOrientationNotification` / `UIApplicationDidChangeStatusBarOrientationNotification`
-    in addition to scene/window/device notifications so landscape apps react immediately.
+  - Portrait-locked at the physical top-center camera punch hole (`OneiOSS25URootViewController` returns
+    `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`); `installOrUpdate` detects foreground landscape via
+    `scene.effectiveGeometry.interfaceOrientation`, `scene.interfaceOrientation`, `[UIApplication sharedApplication]`
+    `activeInterfaceOrientation`, any active/visible foreground non-aperture scene or window, or
+    `bounds.size.width > bounds.size.height`, and keeps `OneiOSS25UIslandOverlay` (`portraitBounds`) and native
+    `SBSystemApertureWindow` visible **in all orientations** (suppressing only the portrait left-ear fallback clock in
+    landscape while rotating apps). Observes `UIApplicationWillChangeStatusBarOrientationNotification` /
+    `UIApplicationDidChangeStatusBarOrientationNotification` in addition to scene/window/device notifications so
+    orientation changes react immediately.
   - Multi-scene aware: `activeMainWindowScene` iterates `connectedScenes`, skipping `SystemAperture`/`systemAperture`
     scenes and preferring the scene owning `SBStatusBarWindow`, while `installOrUpdate` inspects windows across all
     `connectedScenes` (`SBStatusBarWindow`, `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`).
-  - Covers the top physical punch hole under Apple's native Dynamic Island: in portrait (`jindo_dy`: `5.5 pt` at QHD+
-    `width >= 420 pt` placing the `125.3 x 36.7 pt` idle pill at `y = 8.5..45.2 pt`, center `26.8 pt` inline with the
-    status-bar ears; `6.0 pt` at FHD+ `< 420 pt`; overridable via `oneios-s25u-ui-jindo-dy=<0..12>`, `0.0` in
-    landscape via `s25u_ui_jindo_portrait_dy`), `apply_aperture_windows_state` translates `SBSystemApertureWindow`
-    upward by `-jindo_dy` and hooks `-[SBSystemApertureWindow setTransform:]`, `-[SBSystemApertureWindow setAlpha:]`
-    (with `g_applying_aperture_alpha` re-entrancy guard + `g_desired_aperture_alpha` so SpringBoard cannot silently
-    restore `alpha = 1.0` when hidden), and `-[SBSystemApertureWindow layoutSubviews]` (all installed strictly on
-    concrete `SBSystemApertureWindow`, never `UIWindow`).
-  - Rounds native Jindo / SystemAperture rectangles and hides BOTH aperture windows when landscape idle or disabled:
-    `apply_aperture_windows_state` and `hook_aperture_layout_subviews` hide **both** `Jindo Super High Level Window`
-    (`is_system_aperture_curtain_window == YES`) **and** `Jindo Window` (`isCurtain == NO`) with `w.alpha = 0.0` whenever
-    `!g_island_enabled || (isLandscape && !isExpanded)`. If an active Live Activity or alert expands in landscape
-    (`isLandscape && isExpanded`), both windows stay visible (`w.alpha = 1.0`) and preserve
-    `CGAffineTransformMakeTranslation(0.0, -shiftPt)` while `w.bounds.size.width <= w.bounds.size.height`.
+  - Covers the top physical punch hole under Apple's native Dynamic Island in **both portrait and landscape**: whenever
+    `jindo_dy` is positive (`5.5 pt` at `1320x2860`/`440x953` or QHD+ `width >= 420 pt`; `6.0 pt` at FHD+ `< 420 pt`;
+    overridable via `oneios-s25u-ui-jindo-dy=<0..12>`), `apply_aperture_windows_state` translates portrait-coordinate
+    `SBSystemApertureWindow`s (`win.bounds.size.width <= win.bounds.size.height`) upward by `-jindo_dy` and hooks
+    `-[SBSystemApertureWindow setTransform:]`, `-[SBSystemApertureWindow setAlpha:]` (with `g_applying_aperture_alpha`
+    re-entrancy guard + `g_desired_aperture_alpha`), and `-[SBSystemApertureWindow layoutSubviews]` (all installed
+    strictly on concrete `SBSystemApertureWindow`, never `UIWindow`).
+  - Rounds native Jindo / SystemAperture rectangles and keeps BOTH `Jindo Super High Level Window`
+    (`is_system_aperture_curtain_window == YES`) **and** `Jindo Window` (`isCurtain == NO`) visible (`w.alpha = 1.0`) in
+    both portrait and landscape whenever `g_island_enabled` is true (hiding only when `!g_island_enabled`).
     `scan_system_aperture_window` walks up to depth `12` (`budget = 2048`) across visible `UIView`s, `CALayer`
     sublayers, `layer.mask`, and `CAShapeLayer` paths, matching centered pill bounds via `s25u_ui_is_island_rect`,
     applying `s25u_ui_pill_corner_radius` (`kCACornerCurveCircular` + `masksToBounds`/`clipsToBounds` or rounded-rect
@@ -68,9 +68,10 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
     `s25u_ui_strip_ampm` strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F narrow no-break space
     (`\xE2\x80\xAF`), and AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
   - Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and whenever `(isLandscape, showPill, showClock, nativeAperture, expandedAperture, nativeTime, coverSheet, islandEnabled, jindoDy)` transitions.
-  - Defensively clamps full-screen `UIWindow.safeAreaInsets` (`top >= 51.0 pt`, `bottom >= 26.0 pt` in QHD+ portrait;
-    `left/right >= 46.0 pt`, `bottom >= 21.0 pt` in landscape) and `UIScreen._displayCornerRadius` (`19.0 pt` QHD+ /
-    `14.0 pt` FHD+ when missing/44/62 fallback) after verifying method type encodings.
+  - Defensively clamps full-screen `UIWindow.safeAreaInsets` (`top >= 50.0 pt`, `bottom >= 24.0 pt` at `1320x2860`/`440x953`;
+    `top >= 51.0 pt`, `bottom >= 26.0 pt` at QHD+ `480x1040`; `left/right >= 42.0 pt` / `46.0 pt` and `bottom >= 21.0 pt`
+    in landscape) and `UIScreen._displayCornerRadius` (`17.5 pt` at `440x953` / `19.0 pt` at QHD+ / `14.0 pt` at FHD+
+    when missing/19/44/62 fallback) after verifying method type encodings.
   - `oneios-s25u-ui-island=0|1`, `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-ui-jindo-dy=<0..12>`, and
     `oneios-s25u-ui-clock=1` allow runtime tuning.
 

@@ -15,6 +15,7 @@ test_process_and_bootarg_gates(void)
 {
 	assert(cellui_classify_process("SpringBoard") == CELLUI_PROCESS_SPRINGBOARD);
 	assert(cellui_classify_process("Preferences") == CELLUI_PROCESS_PREFERENCES);
+	assert(cellui_classify_process("FTMInternal") == CELLUI_PROCESS_FTMINTERNAL);
 	assert(cellui_classify_process("backboardd") == CELLUI_PROCESS_IGNORE);
 	assert(cellui_classify_process(NULL) == CELLUI_PROCESS_IGNORE);
 
@@ -416,6 +417,154 @@ test_about_carrier_inplace_override(void)
 	assert(cellui_about_carrier_action(NULL, true, false, 3) == CELLUI_CARRIER_ACTION_NONE);
 }
 
+static void
+test_manager_sim_and_apn_helpers(void)
+{
+	struct ob_cell_state st;
+	ob_cell_state_init(&st);
+	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_ESIM |
+	    OB_CELL_FLAG_DUAL_SIM | OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_XLAT464;
+	st.active_slot = 2u;
+	st.rat = OB_CELL_RAT_5G_NR;
+	st.bars = 4u;
+	snprintf(st.operator_name, sizeof(st.operator_name), "CarrierX");
+
+	struct ob_cell_manager_state fb;
+	cellui_manager_fallback_from_state(&st, &fb);
+	assert(fb.slot_count == 2u && fb.active_data_slot == 2u);
+	assert(fb.pdp_proto == OB_CELL_PDP_IPV6);
+	assert(strcmp(fb.preferred_rat, "5G Auto") == 0);
+	assert((fb.slots[1].flags & OB_CELL_SLOT_FLAG_ESIM) != 0u);
+	assert(strcmp(fb.slots[1].operator_name, "CarrierX") == 0);
+
+	char title[48], val[80], opt[64], apn_disp[96], clean[64], sys_buf[96];
+	cellui_sim_slot_title(&fb.slots[1], 2u, title, sizeof(title));
+	assert(strcmp(title, "SIM 2 (eSIM)") == 0);
+	cellui_sim_slot_value(&fb.slots[1], 2u, val, sizeof(val));
+	assert(strcmp(val, "CarrierX - Primary (5G NR)") == 0);
+	cellui_sim_slot_value(&fb.slots[0], 2u, val, sizeof(val));
+	assert(strcmp(val, "No SIM") == 0);
+
+	fb.slots[0].slot_id = 1u;
+	fb.slots[0].flags = OB_CELL_SLOT_FLAG_PRESENT | OB_CELL_SLOT_FLAG_READY;
+	snprintf(fb.slots[0].operator_name, sizeof(fb.slots[0].operator_name), "CarrierA");
+	cellui_sim_slot_value(&fb.slots[0], 2u, val, sizeof(val));
+	assert(strcmp(val, "CarrierA - Standby") == 0);
+
+	fb.data_roaming = 1u;
+	fb.ims_reg_state = 1u;
+	snprintf(fb.active_apn, sizeof(fb.active_apn), "nrphone");
+	cellui_mgr_options_summary(&fb, opt, sizeof(opt));
+	assert(strcmp(opt, "Roaming On, 5G Auto") == 0);
+	cellui_mgr_apn_display(&fb, apn_disp, sizeof(apn_disp));
+	assert(strcmp(apn_disp, "nrphone (IPv6)") == 0);
+	assert(strcmp(cellui_ims_status_display(&fb), "VoLTE / IMS Registered") == 0);
+
+	assert(cellui_validate_apn_input("  fast.carrier\t\n ", clean, sizeof(clean)) == 12u);
+	assert(strcmp(clean, "fast.carrier") == 0);
+	assert(cellui_validate_apn_input("   ", clean, sizeof(clean)) == 0u);
+
+	assert(!cellui_encode_apn_sysctl("  ", OB_CELL_PDP_IP, false, sys_buf, sizeof(sys_buf)));
+	assert(cellui_encode_apn_sysctl("nrphone", OB_CELL_PDP_IPV4V6, false, sys_buf, sizeof(sys_buf)));
+	assert(strcmp(sys_buf, "2:nrphone") == 0);
+	assert(cellui_encode_apn_sysctl("", OB_CELL_PDP_IP, true, sys_buf, sizeof(sys_buf)));
+	assert(strcmp(sys_buf, "0:auto") == 0);
+}
+
+static void
+test_ftminternal_rf_telemetry_and_redirect_helpers(void)
+{
+	struct ob_cell_rf_state raw, rf;
+	struct ob_cell_state st;
+	char band[16], summary[256];
+
+	assert(sizeof(struct ob_cell_rf_state) == 64);
+
+	/* Redirect helper rewrites legacy com.apple.fieldtest -> com.apple.FTMInternal only. */
+	assert(strcmp(cellui_ftm_redirect_bundle_id("com.apple.fieldtest"), "com.apple.FTMInternal") == 0);
+	assert(strcmp(cellui_ftm_redirect_bundle_id("com.apple.Preferences"), "com.apple.Preferences") == 0);
+	assert(cellui_ftm_redirect_bundle_id(NULL) == NULL);
+
+	/* Short / bad-version RF payload rejected cleanly. */
+	ob_cell_rf_state_init(&raw);
+	assert(!cellui_decode_rf_state((const uint8_t *)&raw, sizeof(raw) - 1u, &rf));
+	raw.version = 99u;
+	assert(!cellui_decode_rf_state((const uint8_t *)&raw, sizeof(raw), &rf));
+
+	/* 5G SA n77 (100 MHz, NRARFCN 656736, 310-410). */
+	ob_cell_rf_state_init(&raw);
+	raw.valid = 1u;
+	raw.rat = OB_CELL_RAT_5G_NR;
+	raw.slot = 1u;
+	raw.flags = OB_CELL_RF_FLAG_NR_SA | OB_CELL_RF_FLAG_IMS_REGISTERED;
+	raw.pdp_proto = OB_CELL_RF_PDP_IPV4V6;
+	raw.ca_count = 1u;
+	raw.band = 77u;
+	raw.dl_bandwidth_khz = 100000u;
+	raw.arfcn = 656736u;
+	raw.nr_ss_rsrp = -84;
+	raw.nr_ss_rsrq = -9;
+	raw.nr_ss_sinr = 21;
+	memcpy(raw.mcc, "310", 4);
+	memcpy(raw.mnc, "410", 4);
+	assert(cellui_decode_rf_state((const uint8_t *)&raw, sizeof(raw), &rf));
+	assert(cellui_rf_is_nr(&rf));
+	assert(strcmp(cellui_rf_rat_symbol_name(&rf), "kCTCellMonitorRadioAccessTechnologyNR") == 0);
+	assert(strcmp(cellui_rf_arfcn_symbol_name(&rf), "kCTCellMonitorNRARFCN") == 0);
+	assert(cellui_rf_primary_rsrp(&rf) == -84);
+	assert(cellui_rf_primary_rsrq(&rf) == -9);
+	assert(cellui_rf_primary_snr(&rf) == 21);
+	assert(cellui_rf_bandwidth_mhz(&rf) == 100u);
+	assert(cellui_rf_deployment_type(&rf) == 2);
+	assert(strcmp(cellui_rf_deployment_label(&rf), "5G SA") == 0);
+	cellui_rf_band_label(&rf, band, sizeof(band));
+	assert(strcmp(band, "n77") == 0);
+
+	ob_cell_state_init(&st);
+	st.flags = OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY;
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	st.rat = OB_CELL_RAT_5G_NR;
+	st.bars = 0; /* test RF RSRP fallback -> -84 dBm => 4 bars */
+	snprintf(st.operator_name, sizeof(st.operator_name), "AT&T");
+	assert(cellui_rf_bars(&rf, &st) == 4L);
+
+	cellui_rf_summary_line(&rf, &st, summary, sizeof(summary));
+	assert(strstr(summary, "5G SA n77 (100 MHz)") != NULL);
+	assert(strstr(summary, "ARFCN 656736") != NULL);
+	assert(strstr(summary, "RSRP -84") != NULL);
+	assert(strstr(summary, "RSRQ -9") != NULL);
+	assert(strstr(summary, "SINR 21") != NULL);
+	assert(strstr(summary, "PLMN 310-410") != NULL);
+	assert(strstr(summary, "AT&T") != NULL);
+
+	/* LTE-CA B66 (20 MHz, EARFCN 66786) with NSA flag. */
+	ob_cell_rf_state_init(&raw);
+	raw.valid = 1u;
+	raw.rat = OB_CELL_RAT_LTE_CA;
+	raw.flags = OB_CELL_RF_FLAG_NR_NSA | OB_CELL_RF_FLAG_CA_ACTIVE;
+	raw.band = 66u;
+	raw.dl_bandwidth_khz = 20000u;
+	raw.arfcn = 66786u;
+	raw.lte_rsrp = -98;
+	raw.lte_rsrq = -10;
+	raw.lte_rssnr = 15;
+	memcpy(raw.mcc, "310", 4);
+	memcpy(raw.mnc, "260", 4);
+	assert(cellui_decode_rf_state((const uint8_t *)&raw, sizeof(raw), &rf));
+	assert(strcmp(cellui_rf_rat_symbol_name(&rf), "kCTCellMonitorRadioAccessTechnologyLTE") == 0);
+	assert(strcmp(cellui_rf_arfcn_symbol_name(&rf), "kCTCellMonitorARFCN") == 0);
+	assert(cellui_rf_primary_rsrp(&rf) == -98);
+	assert(cellui_rf_primary_rsrq(&rf) == -10);
+	assert(cellui_rf_primary_snr(&rf) == 15);
+	assert(cellui_rf_bandwidth_mhz(&rf) == 20u);
+	assert(cellui_rf_deployment_type(&rf) == 1);
+	assert(strcmp(cellui_rf_deployment_label(&rf), "5G NSA") == 0);
+	cellui_rf_band_label(&rf, band, sizeof(band));
+	assert(strcmp(band, "B66") == 0);
+	assert(cellui_rf_bars(&rf, &st) == 2L);
+}
+
 int
 main(void)
 {
@@ -427,6 +576,8 @@ main(void)
 	test_about_anchor_selection_and_idempotency();
 	test_should_override_carrier_text();
 	test_about_carrier_inplace_override();
+	test_manager_sim_and_apn_helpers();
+	test_ftminternal_rf_telemetry_and_redirect_helpers();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

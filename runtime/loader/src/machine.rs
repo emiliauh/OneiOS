@@ -270,7 +270,10 @@ pub struct Machine {
     pub cell_sms: bool,
     pub cell_voice: bool,
     pub gnss: bool,
+    pub bio: bool,
     pub disable_jobs_add: Option<String>,
+    pub anisette_url: Option<String>,
+    pub anisette_client_info: Option<String>,
     /// The root's model-number (the part number, e.g. `MX9K4` or legacy `MXYZ3HN/A`): MobileGestalt answers
     /// ModelNumber from it (paired with `region-info` when split), and Settings > General > About shows it as
     /// "Model Number". None: no property, as before. (xnuhost's identity-model=.)
@@ -379,7 +382,10 @@ impl Default for Machine {
             cell_sms: false,
             cell_voice: false,
             gnss: false,
+            bio: false,
             disable_jobs_add: None,
+            anisette_url: None,
+            anisette_client_info: None,
             model_number: None,
             region_info: None,
             regulatory_model_number: None,
@@ -737,6 +743,20 @@ impl Machine {
         if self.disable_jobs_add.as_deref().is_some_and(|s| s.is_empty() || s.len() > 512 || s.contains('\0')) {
             return Err(Error("disable-jobs-add must be a non-empty NUL-free string of at most 512 bytes"));
         }
+        if self.anisette_url.as_deref().is_some_and(|u| {
+            let has_scheme =
+                (u.starts_with("http://") && u.len() > 7) || (u.starts_with("https://") && u.len() > 8);
+            !has_scheme || u.len() > 255 || !u.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        }) {
+            return Err(Error("anisette-url must be an http:// or https:// ASCII URL of at most 255 bytes"));
+        }
+        if self
+            .anisette_client_info
+            .as_deref()
+            .is_some_and(|s| s.is_empty() || s.len() > 255 || !s.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+        {
+            return Err(Error("anisette-client-info must be a non-empty printable ASCII string of at most 255 bytes"));
+        }
         for field in [
             self.product_name.as_deref(),
             self.product_description.as_deref(),
@@ -1016,8 +1036,18 @@ impl Machine {
             if self.gnss {
                 host.put_u32("gnss", 1);
             }
+            if self.bio {
+                host.put_u32("bio", 1);
+            }
             if let Some(jobs) = self.disable_jobs_add.as_deref().filter(|s| !s.is_empty()) {
                 host.put_str("disable-jobs-add", jobs);
+            }
+            if let Some(url) = self.anisette_url.as_deref().filter(|s| !s.is_empty()) {
+                host.put_u32("anisette", 1);
+                host.put_str("anisette-url", url);
+                if let Some(ci) = self.anisette_client_info.as_deref().filter(|s| !s.is_empty()) {
+                    host.put_str("anisette-client-info", ci);
+                }
             }
         }
         Ok(())
@@ -1211,10 +1241,16 @@ impl Machine {
         // AVGestalt answers as with no name, and the hosted kernel (0088) shows CMCapture.framework/OneiOS as a link to
         // the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity tree's
         // /product keeps its own.
+        if self.bio && product.get("supports-pearl-motion-detection").is_none() {
+            product.put("supports-pearl-motion-detection", &[]);
+        }
         if cameras != 0 {
             let cam = product.add("camera");
             if cameras & CAMERA_REAR != 0 {
                 cam.put_u32("flash", 1);
+            }
+            if self.bio {
+                cam.put_u32("pearl-camera", 1);
             }
             if self.unique_model.is_some() || product.get("unique-model").is_none() {
                 product.put_str("unique-model", self.unique_model.as_deref().unwrap_or(CAMERA_MODEL));
@@ -1245,6 +1281,11 @@ impl Machine {
         intc.put_u64("redistributor-stride", self.gic_redist_stride);
         // launchd loads wifid only where the tree has a node named wlan; no driver matches it.
         io.add("wlan").put_str("device_type", "wlan");
+        if self.bio {
+            let pearl = io.add("pearl-sep");
+            pearl.put_str("compatible", "biosensor,pearl");
+            pearl.put_str("device_type", "pearl-sep");
+        }
         // MobileGestalt answers rear-facing-camera from IODeviceTree:/arm-io/isp camera-rear, front-facing-camera from
         // its camera-front, and still-camera (Camera.app's SBAppTags: SpringBoard shows the app only with it) from
         // either. The iPhone18,2's values are 1 (u32). No compatible and no device_type: no driver matches the node
@@ -1571,5 +1612,65 @@ mod memory_class_tests {
         let xh = tree.child("chosen").unwrap().child("xnuhost").unwrap();
         assert_eq!(u32_prop(xh, "host-storage-statfs"), Some(1));
         assert_eq!(u32_prop(xh, "cpufreq-classes"), Some(0x3c8));
+    }
+
+    #[test]
+    fn bio_emits_chosen_and_pearl_nodes_when_enabled_only() {
+        let mut off = machine(MemoryClass::Off, 6144);
+        let cam_base = off.armio_base + 0x1000;
+        off.devices.push(Device { kind: DeviceKind::Camera, base: cam_base, size: 0x1000 });
+        off.cameras = CAMERA_FRONT;
+        let off_tree = off.tree().unwrap();
+        assert!(off_tree.child("chosen").unwrap().child("xnuhost").unwrap().get("bio").is_none());
+        assert!(off_tree.child("arm-io").unwrap().child("pearl-sep").is_none());
+        let off_prod = off_tree.child("product").unwrap();
+        assert!(off_prod.get("supports-pearl-motion-detection").is_none());
+        assert!(off_prod.child("camera").unwrap().get("pearl-camera").is_none());
+
+        let mut on = off;
+        on.bio = true;
+        let on_tree = on.tree().unwrap();
+        assert_eq!(u32_prop(on_tree.child("chosen").unwrap().child("xnuhost").unwrap(), "bio"), Some(1));
+        let pearl = on_tree.child("arm-io").unwrap().child("pearl-sep").unwrap();
+        assert_eq!(pearl.get("compatible").unwrap().value, b"biosensor,pearl\0");
+        assert_eq!(pearl.get("device_type").unwrap().value, b"pearl-sep\0");
+        let on_prod = on_tree.child("product").unwrap();
+        assert_eq!(on_prod.get("supports-pearl-motion-detection").unwrap().value, &[] as &[u8]);
+        assert_eq!(u32_prop(on_prod.child("camera").unwrap(), "pearl-camera"), Some(1));
+    }
+
+    #[test]
+    fn anisette_emits_chosen_xnuhost_props_only_when_url_is_set() {
+        let mut off = machine(MemoryClass::Off, 6144);
+        off.anisette_client_info = Some("auto".into());
+        let off_tree = off.tree().unwrap();
+        let off_xh = off_tree.child("chosen").unwrap().child("xnuhost").unwrap();
+        assert!(off_xh.get("anisette").is_none());
+        assert!(off_xh.get("anisette-url").is_none());
+        assert!(off_xh.get("anisette-client-info").is_none());
+
+        let mut url_only = machine(MemoryClass::Off, 6144);
+        url_only.anisette_url = Some("http://127.0.0.1:6969".into());
+        let url_only_tree = url_only.tree().unwrap();
+        let url_only_xh = url_only_tree.child("chosen").unwrap().child("xnuhost").unwrap();
+        assert_eq!(u32_prop(url_only_xh, "anisette"), Some(1));
+        assert_eq!(url_only_xh.get("anisette-url").unwrap().value, b"http://127.0.0.1:6969\0");
+        assert!(url_only_xh.get("anisette-client-info").is_none());
+
+        let mut both = url_only;
+        both.anisette_client_info = Some("auto".into());
+        let both_tree = both.tree().unwrap();
+        let both_xh = both_tree.child("chosen").unwrap().child("xnuhost").unwrap();
+        assert_eq!(u32_prop(both_xh, "anisette"), Some(1));
+        assert_eq!(both_xh.get("anisette-url").unwrap().value, b"http://127.0.0.1:6969\0");
+        assert_eq!(both_xh.get("anisette-client-info").unwrap().value, b"auto\0");
+
+        let mut bad_url = machine(MemoryClass::Off, 6144);
+        bad_url.anisette_url = Some("ftp://127.0.0.1:6969".into());
+        assert!(bad_url.tree().is_err());
+
+        let mut bad_ci = machine(MemoryClass::Off, 6144);
+        bad_ci.anisette_client_info = Some("bad\nval".into());
+        assert!(bad_ci.tree().is_err());
     }
 }

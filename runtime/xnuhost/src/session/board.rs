@@ -971,7 +971,10 @@ impl Session {
         machine.cell_sms = config.cell_sms;
         machine.cell_voice = config.cell_voice;
         machine.gnss = config.gnss;
+        machine.bio = config.bio;
         machine.disable_jobs_add = config.disable_jobs_add.clone();
+        machine.anisette_url = config.anisette_url.clone();
+        machine.anisette_client_info = config.anisette_client_info.clone();
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;

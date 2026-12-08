@@ -663,9 +663,11 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
             if rt_webgpu_caps() {
                 u64::from(
                     d.device
-                        .properties()
-                        .description
-                        .has(metal2vulkan::device::VkFeature::SamplerFilterMinmax),
+                        .translator()
+                        .profile()
+                        .enabled()
+                        .features
+                        .contains(&metal2vulkan::device::VkFeature::SamplerFilterMinmax),
                 )
             } else {
                 0

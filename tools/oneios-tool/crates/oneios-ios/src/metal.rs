@@ -2066,7 +2066,8 @@ mod tests {
         edit(&dir, "d/F.mm", &frontend_camera_edits()).unwrap();
         edit(&dir, "d/F.mm", &frontend_webgpu_edits()).unwrap();
         check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
-        let plugin_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/Droid-VM-UniXNU/scripts/build-adreno-metal-plugin.py");
+        let plugin_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../external/Droid-VM-UniXNU/scripts/build-adreno-metal-plugin.py");
         if let Ok(stext) = std::fs::read_to_string(&plugin_script) {
             std::fs::write(dir.join("d/build-adreno-metal-plugin.py"), &stext).unwrap();
             edit(&dir, "d/build-adreno-metal-plugin.py", &plugin_webgpu_edits()).unwrap();
@@ -2240,7 +2241,8 @@ mod tests {
                 signature.extend_from_slice(&value.to_be_bytes());
             }
             signature.extend_from_slice(&directory);
-            let build: Vec<u8> = [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            let build: Vec<u8> =
+                [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
             let commands_size = build.len() as u32 + 16;
             let signature_offset = 32 + commands_size + payload.len() as u32;
             let mut data = Vec::new();
@@ -2293,7 +2295,8 @@ mod tests {
         std::fs::write(&cellui_v2, fake_signed_macho(0x8000_0002, b"com.oneios.cellui")).unwrap();
         let replaced = dir.join("replaced.gpuaddon");
         addon_with_ext(&replaced, None, None, None, Some(&merged), true, None, &[cellui_v2]).unwrap();
-        let rnames: Vec<String> = read_gpuaddon(&std::fs::read(&replaced).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
+        let rnames: Vec<String> =
+            read_gpuaddon(&std::fs::read(&replaced).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(
             rnames,
             [
@@ -2321,10 +2324,7 @@ mod tests {
         push_unique(&mut list, "patches/mesa/b.patch");
         assert_eq!(
             list,
-            vec![
-                Value::String("patches/mesa/a.patch".into()),
-                Value::String("patches/mesa/b.patch".into()),
-            ]
+            vec![Value::String("patches/mesa/a.patch".into()), Value::String("patches/mesa/b.patch".into()),]
         );
 
         let dir = std::env::temp_dir().join(format!("oneios-ios-mesa-pins-{}", std::process::id()));
@@ -2348,12 +2348,7 @@ mod tests {
         record_mesa_patches(&pins).unwrap();
 
         let edited: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pins).unwrap()).unwrap();
-        let recorded: Vec<&str> = edited["patches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
+        let recorded: Vec<&str> = edited["patches"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         let unique: std::collections::BTreeSet<&str> = recorded.iter().copied().collect();
         assert_eq!(unique.len(), recorded.len(), "duplicate patches recorded: {recorded:?}");
         assert_eq!(
@@ -2365,15 +2360,18 @@ mod tests {
         }
         assert_eq!(recorded.len(), 7 + ONEIOS_MESA_PATCHES.len());
 
-        let upstream = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/Droid-VM-UniXNU/scripts/data/adreno-compiler-inputs.json");
+        let upstream = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../external/Droid-VM-UniXNU/scripts/data/adreno-compiler-inputs.json");
         if let Ok(upstream_text) = std::fs::read_to_string(&upstream) {
             let upstream_pins = dir.join("upstream-adreno-compiler-inputs.json");
             std::fs::write(&upstream_pins, &upstream_text).unwrap();
             let before: serde_json::Value = serde_json::from_str(&upstream_text).unwrap();
             let before_len = before["patches"].as_array().unwrap().len();
             record_mesa_patches(&upstream_pins).unwrap();
-            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&upstream_pins).unwrap()).unwrap();
-            let after_list: Vec<&str> = after["patches"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let after: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&upstream_pins).unwrap()).unwrap();
+            let after_list: Vec<&str> =
+                after["patches"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
             let after_unique: std::collections::BTreeSet<&str> = after_list.iter().copied().collect();
             assert_eq!(after_unique.len(), after_list.len());
             assert_eq!(after_list.len(), before_len + ONEIOS_MESA_PATCHES.len());
@@ -2405,7 +2403,9 @@ mod tests {
         assert!(p_text.contains("if((family>=1003 && family<2000) || family==3003 || family==5001)"));
         assert!(p_text.contains("if(kind==FamilyCallerRenderBox && family>=1003 && family<2000)return NO;"));
         assert!(p_text.contains("if(kind==FamilyCallerANGLE && family==1004)return YES;"));
-        assert!(p_text.contains("if(kind==FamilyCallerWebGPU && (family==1004 || family==1005 || family==3003 || family==5001))return YES;"));
+        assert!(p_text.contains(
+            "if(kind==FamilyCallerWebGPU && (family==1004 || family==1005 || family==3003 || family==5001))return YES;"
+        ));
         assert!(p_text.contains("nbSupportsFamilyFromCaller("));
         assert!(p_text.contains("nbCallerIsWebGPU("));
 

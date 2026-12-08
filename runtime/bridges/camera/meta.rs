@@ -316,20 +316,6 @@ impl CamInfo {
         self.finish();
     }
 
-    /// Physical camera IDs backing a logical multi-camera (`ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS`, NUL-separated bytes).
-    pub fn physical_ids(meta: &(impl Characteristics + ?Sized)) -> Vec<String> {
-        let Some(entry) = meta.entry(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS).and_then(|e| e.of(CAM_META_BYTE, 0))
-        else {
-            return Vec::new();
-        };
-        entry
-            .data
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
-            .collect()
-    }
-
     /// The 35 mm equivalent from the focal length and the sensor's size (`cam_info_finish`): the full frame's
     /// diagonal (43.27 mm) over the sensor's.
     pub fn finish(&mut self) {

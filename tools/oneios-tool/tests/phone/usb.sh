@@ -173,6 +173,6 @@ SH
   d=$(line "$RT" 'step "[4/5]'); local e; e=$(line "$RT" 'setprop ctl.start zygote')
   [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ -n "$e" ] && [ "$a" -lt "$b" ] && [ "$d" -lt "$c" ] && [ "$c" -lt "$e" ] &&
     ok "usb: the return ends the watcher in its first step and restores USB before One UI's zygote ($a < $b; $d < $c < $e)" || bad "usb: the return's order" "$a $b $c $d $e"
-  if grep -nE '(ls|find|du)[[:space:]][^#]*(udc|usb_gadget|power_supply)|/sys/class/udc/?\*|usb_gadget/g1/?\*|class/udc"?$' "$SW" "$RT"; then bad "usb: a listing of the UDCs or the gadget in the fork's scripts"
+  if grep -nE '^[[:space:]]*([^#]*[^[:alnum:]_])?(ls|find|du)[[:space:]][^#]*(udc|usb_gadget|power_supply)|^[^#]*(/sys/class/udc/?\*|usb_gadget/g1/?\*|class/udc"?$)' "$SW" "$RT"; then bad "usb: a listing of the UDCs or the gadget in the fork's scripts"
   else ok "usb: the fork's scripts read the UDC by name only (no listing of /sys/class/udc or the gadget)"; fi
 }

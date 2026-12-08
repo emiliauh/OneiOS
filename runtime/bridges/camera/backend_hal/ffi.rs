@@ -825,7 +825,6 @@ impl HalBackend {
             let st = stream();
             (st.width as i32, st.height as i32)
         };
-        let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
         let reply =
             call(session, SESSION_CONFIGURE_STREAMS, step, |p| write_configuration_for(p, width, height, physical_id))
                 .ok_or(step)?;

@@ -55,6 +55,13 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > clickable links to the corresponding commits and PRs whenever possible (and an explicit note on what was phone-booted
 > vs host-tested only).
 
+> **Inspect every screenshot and scope visual defects with live research subagents (2026-12-08).** Actively inspect
+> every boot screenshot and video clip (WebGL/Safari rendering, Liquid Glass blur, Dynamic Island, keyboard/emoji icon
+> placement, status bar, safe areas, overlays) as soon as captures land — never skim past visual artifacts. Whenever a
+> visual or functional defect appears during live diagnostics, immediately launch focused read-only research subagents
+> in parallel to trace the root cause in code/binaries while the live session continues, so pivoting directly into
+> targeted fixes is fast and evidence-backed.
+
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside

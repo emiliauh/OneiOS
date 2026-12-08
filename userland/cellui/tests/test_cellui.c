@@ -278,34 +278,40 @@ test_about_anchor_selection_and_idempotency(void)
 	struct cellui_about_plan p = cellui_plan_about_injection(
 	    full_idents, NULL, sizeof(full_idents) / sizeof(full_idents[0]));
 	assert(!p.has_carrier && !p.has_modem);
+	assert(p.carrier_index == SIZE_MAX);
 	assert(p.insert_index == 7);
 
 	/* Network anchor without BLUETOOTH_ADDRESS lands right after WIFI_ADDRESS. */
 	const char *wifi_only[] = { "NAME", "MODEL_NUMBER", "SERIAL_NUMBER", "WIFI_ADDRESS", "COREREPAIR_PARTS" };
 	p = cellui_plan_about_injection(wifi_only, NULL, sizeof(wifi_only) / sizeof(wifi_only[0]));
 	assert(!p.has_carrier && !p.has_modem);
+	assert(p.carrier_index == SIZE_MAX);
 	assert(p.insert_index == 4);
 
 	/* Without WIFI_ADDRESS / BLUETOOTH_ADDRESS, falls back to SERIAL_NUMBER. */
 	const char *serial_only[] = { "NAME", "MODEL_NUMBER", "SERIAL_NUMBER", "COREREPAIR_PARTS" };
 	p = cellui_plan_about_injection(serial_only, NULL, sizeof(serial_only) / sizeof(serial_only[0]));
+	assert(p.carrier_index == SIZE_MAX);
 	assert(p.insert_index == 3);
 
 	/* Without network IDs or SERIAL_NUMBER, falls back to NAME / MODEL_NUMBER. */
 	const char *model_only[] = { "NAME", "MODEL_NUMBER", "COREREPAIR_PARTS" };
 	p = cellui_plan_about_injection(model_only, NULL, sizeof(model_only) / sizeof(model_only[0]));
+	assert(p.carrier_index == SIZE_MAX);
 	assert(p.insert_index == 2);
 
 	const char *name_only[] = { "NAME", "OTHER" };
 	p = cellui_plan_about_injection(name_only, NULL, sizeof(name_only) / sizeof(name_only[0]));
+	assert(p.carrier_index == SIZE_MAX);
 	assert(p.insert_index == 1);
 
 	/* No known anchors falls back to end of list; empty list inserts at 0. */
 	const char *unknown_idents[] = { "FOO", "BAR" };
 	p = cellui_plan_about_injection(unknown_idents, NULL, 2);
+	assert(p.carrier_index == SIZE_MAX);
 	assert(p.insert_index == 2);
 	p = cellui_plan_about_injection(NULL, NULL, 0);
-	assert(!p.has_carrier && !p.has_modem && p.insert_index == 0);
+	assert(!p.has_carrier && !p.has_modem && p.carrier_index == SIZE_MAX && p.insert_index == 0);
 
 	/* Idempotency across injected and native specifiers (by identifier or display name). */
 	const char *already_injected[] = {
@@ -314,16 +320,61 @@ test_about_anchor_selection_and_idempotency(void)
 	};
 	p = cellui_plan_about_injection(
 	    already_injected, NULL, sizeof(already_injected) / sizeof(already_injected[0]));
-	assert(p.has_carrier && p.has_modem && p.insert_index == 3);
+	assert(p.has_carrier && p.has_modem && p.carrier_index == 3 && p.insert_index == 3);
 
 	const char *native_by_id[] = { "NAME", "CARRIER", "WIFI_ADDRESS", "MODEM_FIRMWARE" };
 	p = cellui_plan_about_injection(native_by_id, NULL, sizeof(native_by_id) / sizeof(native_by_id[0]));
-	assert(p.has_carrier && p.has_modem);
+	assert(p.has_carrier && p.has_modem && p.carrier_index == 1);
 
 	const char *null_idents[] = { NULL, NULL, NULL };
 	const char *native_by_name[] = { "Name", "Carrier", "Modem Firmware" };
 	p = cellui_plan_about_injection(null_idents, native_by_name, 3);
+	assert(p.has_carrier && p.has_modem && p.carrier_index == 1);
+}
+
+static void
+test_about_carrier_inplace_replacement(void)
+{
+	/* Stock About list with CARRIER + MODEM_FIRMWARE already present: replaces CARRIER in place. */
+	const char *stock_idents[5] = {
+		"NAME", "SERIAL_NUMBER", "CARRIER", "MODEM_FIRMWARE", "COREREPAIR_PARTS"
+	};
+	const char *stock_names[5] = {
+		"Name", "Serial Number", "Carrier", "Modem Firmware", "Parts and Service History"
+	};
+	bool managed[5] = { false, false, false, false, false };
+
+	struct cellui_about_plan p = cellui_plan_about_injection(stock_idents, stock_names, 5);
 	assert(p.has_carrier && p.has_modem);
+	assert(p.carrier_index == 2);
+
+	/* No SIM / radio off: do not modify stock CARRIER row. */
+	assert(cellui_about_carrier_action(&p, false, managed[p.carrier_index], 5) == CELLUI_CARRIER_ACTION_NONE);
+
+	/* SIM/radio present and stock row not yet managed: replace in place at carrier_index. */
+	assert(cellui_about_carrier_action(&p, true, managed[p.carrier_index], 5) == CELLUI_CARRIER_ACTION_REPLACE);
+	stock_idents[p.carrier_index] = "CARRIER";
+	managed[p.carrier_index] = true;
+
+	/* Subsequent passes see managed CARRIER and become a no-op (idempotent). */
+	p = cellui_plan_about_injection(stock_idents, stock_names, 5);
+	assert(p.has_carrier && p.carrier_index == 2);
+	assert(cellui_about_carrier_action(&p, true, managed[p.carrier_index], 5) == CELLUI_CARRIER_ACTION_NONE);
+
+	/* First matched carrier index wins when multiple carrier-like rows exist. */
+	const char *dup_idents[] = { "NAME", "Carrier", "CARRIER" };
+	p = cellui_plan_about_injection(dup_idents, NULL, 3);
+	assert(p.has_carrier && p.carrier_index == 1);
+
+	/* Out-of-bounds count guards against invalid replacement indexing. */
+	assert(cellui_about_carrier_action(&p, true, false, 1) == CELLUI_CARRIER_ACTION_NONE);
+
+	/* Missing CARRIER row still inserts rather than replaces. */
+	const char *no_carrier[] = { "NAME", "WIFI_ADDRESS", "MODEM_FIRMWARE" };
+	p = cellui_plan_about_injection(no_carrier, NULL, 3);
+	assert(!p.has_carrier && p.carrier_index == SIZE_MAX && p.insert_index == 2);
+	assert(cellui_about_carrier_action(&p, true, false, 3) == CELLUI_CARRIER_ACTION_INSERT);
+	assert(cellui_about_carrier_action(NULL, true, false, 3) == CELLUI_CARRIER_ACTION_NONE);
 }
 
 int
@@ -335,6 +386,7 @@ main(void)
 	test_cc_settings_and_ui_formatters();
 	test_mobilegestalt_override_policy();
 	test_about_anchor_selection_and_idempotency();
+	test_about_carrier_inplace_replacement();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

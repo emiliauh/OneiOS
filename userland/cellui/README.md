@@ -13,9 +13,11 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
    - `inject_about_specifiers` mutates `NSMutableArray` instances in place (preserving `PSGAboutDataSource` internal
      `_specifiers` identity across asynchronous `CoreRepair` `performUpdates:` refreshes without throwing
      `NSInternalInconsistencyException`) and copies/syncs `_specifiers` only for immutable `NSArray` callers.
-   - Never triggers `[sp performGetter]` prematurely or replaces existing native specifiers; inserts missing rows
-     idempotently via `cellui_plan_about_injection()` after `WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` (falling
-     back to `NAME`/`MODEL_NUMBER`, or end only if none exist) ahead of late-loading bottom sections.
+   - Never triggers `[sp performGetter]` prematurely; when a stock `"Not Available"` `CARRIER` specifier is already
+     present (`plan.carrier_index`) and cellular SIM/radio state is active, replaces it in place with a `CARRIER`
+     row wired to `oneiosCellSpecifierValue:`, and inserts missing rows idempotently via
+     `cellui_plan_about_injection()` after `WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` (falling back to
+     `NAME`/`MODEL_NUMBER`, or end only if none exist) ahead of late-loading bottom sections.
 
 ## Safety & Zero-PII Guarantees
 

@@ -108,6 +108,24 @@ cellsms_cell_state_allows_sms(const struct ob_cell_state *st)
 	       (st->flags & OB_CELL_FLAG_RADIO_ON) != 0u;
 }
 
+static inline bool
+cellsms_ct_class_is_contexts(const char *cls_name)
+{
+	return cls_name && strcmp(cls_name, "CTXPCContexts") == 0;
+}
+
+static inline bool
+cellsms_active_contexts_valid(bool is_contexts_class, size_t subs_count, size_t existing_user_subs_count)
+{
+	return is_contexts_class && subs_count > 0u && existing_user_subs_count > 0u;
+}
+
+static inline bool
+cellsms_subscription_info_valid(bool is_subinfo_class, size_t subs_count)
+{
+	return is_subinfo_class && subs_count > 0u;
+}
+
 static inline size_t
 cellsms_utf8_trunc_len(const char *s, size_t max_bytes)
 {

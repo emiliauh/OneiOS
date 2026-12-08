@@ -147,6 +147,27 @@ test_cell_state_allows_sms(void)
 	assert(cellsms_cell_state_allows_sms(&st));
 }
 
+static void
+test_ct_container_validation(void)
+{
+	/* getActiveContexts: must receive CTXPCContexts, never CTXPCServiceSubscriptionInfo. */
+	assert(cellsms_ct_class_is_contexts("CTXPCContexts"));
+	assert(!cellsms_ct_class_is_contexts("CTXPCServiceSubscriptionInfo"));
+	assert(!cellsms_ct_class_is_contexts(NULL));
+
+	assert(!cellsms_active_contexts_valid(false, 1u, 1u));
+	assert(!cellsms_active_contexts_valid(cellsms_ct_class_is_contexts("CTXPCServiceSubscriptionInfo"), 1u, 1u));
+	assert(!cellsms_active_contexts_valid(true, 0u, 1u));
+	assert(!cellsms_active_contexts_valid(true, 1u, 0u));
+	assert(!cellsms_active_contexts_valid(true, 0u, 0u));
+	assert(cellsms_active_contexts_valid(cellsms_ct_class_is_contexts("CTXPCContexts"), 1u, 1u));
+
+	/* getSubscriptionInfoWithError: validates CTXPCServiceSubscriptionInfo with >= 1 sub. */
+	assert(!cellsms_subscription_info_valid(false, 1u));
+	assert(!cellsms_subscription_info_valid(true, 0u));
+	assert(cellsms_subscription_info_valid(true, 1u));
+}
+
 int
 main(void)
 {
@@ -154,6 +175,7 @@ main(void)
 	test_handle_extraction();
 	test_ipc_frame_pack_and_unpack();
 	test_cell_state_allows_sms();
-	printf("userland/cellsms: process/activation gates, handle normalization, and IPC framing ok\n");
+	test_ct_container_validation();
+	printf("userland/cellsms: process/activation gates, handle normalization, CT containers, and IPC framing ok\n");
 	return 0;
 }

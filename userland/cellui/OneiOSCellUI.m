@@ -1151,6 +1151,83 @@ cellui_specifier_id(id spec)
 	return nil;
 }
 
+static NSString *
+cellui_specifier_name(id spec)
+{
+	@try {
+		SEL nameSel = NSSelectorFromString(@"name");
+		if ([spec respondsToSelector:nameSel]) {
+			id v = ((id(*)(id, SEL))objc_msgSend)(spec, nameSel);
+			if ([v isKindOfClass:[NSString class]]) {
+				return (NSString *)v;
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return nil;
+}
+
+static BOOL
+is_managed_cellui_specifier(id spec)
+{
+	if (!spec) {
+		return NO;
+	}
+	NSString *ident = cellui_specifier_id(spec);
+	if ([ident isEqualToString:@"ONEIOS_CELL_CARRIER"]) {
+		return YES;
+	}
+	SEL propSel = NSSelectorFromString(@"propertyForKey:");
+	if ([spec respondsToSelector:propSel]) {
+		@try {
+			id mark = ((id (*)(id, SEL, NSString *))objc_msgSend)(spec, propSel, @"oneiosCellManaged");
+			if ([mark respondsToSelector:@selector(boolValue)] && [mark boolValue]) {
+				return YES;
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+	return NO;
+}
+
+static void
+mark_managed_cellui_specifier(id spec)
+{
+	if (!spec) {
+		return;
+	}
+	SEL setPropSel = NSSelectorFromString(@"setProperty:forKey:");
+	if ([spec respondsToSelector:setPropSel]) {
+		@try {
+			((void (*)(id, SEL, id, NSString *))objc_msgSend)(
+			    spec, setPropSel, @YES, @"oneiosCellManaged");
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+}
+
+static NSString *
+carrier_value_from_state(const struct ob_cell_state *st)
+{
+	char buf[OB_CELL_OPERATOR_MAX + 16];
+	cellui_carrier_display(st, buf, sizeof(buf));
+	if (buf[0] == '\0') {
+		return @"No SIM";
+	}
+	return ns_string_or_empty(buf);
+}
+
+static NSString *
+modem_value_from_state(const struct ob_cell_state *st)
+{
+	char buf[OB_CELL_BASEBAND_MAX + 8];
+	cellui_modem_firmware_display(st, buf, sizeof(buf));
+	return buf[0] ? ns_string_or_empty(buf) : @"—";
+}
+
 static id
 make_cellui_specifier(
     NSString *title, NSString *identifier, id target, SEL setter, SEL getter, Class detailCls, long cellType)
@@ -1201,19 +1278,18 @@ preferences_cell_value(id self, SEL _cmd, id spec)
 		return @"";
 	}
 	NSString *ident = cellui_specifier_id(spec);
-	if ([ident isEqualToString:@"ONEIOS_CELL_CARRIER"] || [ident isEqualToString:@"CARRIER"]) {
-		char buf[OB_CELL_OPERATOR_MAX + 16];
-		cellui_carrier_display(&st, buf, sizeof(buf));
-		if (buf[0] == '\0') {
-			return @"No SIM";
-		}
-		return ns_string_or_empty(buf);
+	NSString *name = cellui_specifier_name(spec);
+	if ([ident isEqualToString:@"ONEIOS_CELL_CARRIER"] || [ident isEqualToString:@"CARRIER"] ||
+	    [ident isEqualToString:@"CARRIER_VERSION"] || [ident isEqualToString:@"Carrier"] ||
+	    [name isEqualToString:@"Carrier"]) {
+		return carrier_value_from_state(&st);
 	}
-	if ([ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] || [ident isEqualToString:@"MODEM_FIRMWARE"] ||
-	    [ident isEqualToString:@"ModemVersion"]) {
-		char buf[OB_CELL_BASEBAND_MAX + 8];
-		cellui_modem_firmware_display(&st, buf, sizeof(buf));
-		return buf[0] ? ns_string_or_empty(buf) : @"—";
+	if ([ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] ||
+	    [ident isEqualToString:@"ONEIOS_CELL_MODEM_FIRMWARE"] ||
+	    [ident isEqualToString:@"MODEM_FIRMWARE"] ||
+	    [ident isEqualToString:@"ModemVersion"] ||
+	    [name isEqualToString:@"Modem Firmware"]) {
+		return modem_value_from_state(&st);
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_RAT"]) {
 		return ns_string_or_empty(ob_cell_rat_name(st.rat));
@@ -1452,13 +1528,7 @@ inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 	for (NSUInteger i = 0; i < specs.count; i++) {
 		id sp = specs[i];
 		NSString *ident = cellui_specifier_id(sp);
-		NSString *name = nil;
-		if ([sp respondsToSelector:@selector(name)]) {
-			id rawName = ((id(*)(id, SEL))objc_msgSend)(sp, @selector(name));
-			if ([rawName isKindOfClass:[NSString class]]) {
-				name = (NSString *)rawName;
-			}
-		}
+		NSString *name = cellui_specifier_name(sp);
 		cellui_about_plan_step(
 		    &plan,
 		    (size_t)i,
@@ -1471,9 +1541,13 @@ inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 	cellui_modem_firmware_display(&st, fw, sizeof(fw));
 	BOOL wantModem = (fw[0] != '\0');
 
-	BOOL needCarrier = (!plan.has_carrier && wantCarrier);
+	BOOL existingCarrierManaged = (plan.has_carrier && plan.carrier_index < (size_t)specs.count)
+	    ? is_managed_cellui_specifier(specs[(NSUInteger)plan.carrier_index])
+	    : NO;
+	int carrierAction = cellui_about_carrier_action(
+	    &plan, wantCarrier ? true : false, existingCarrierManaged ? true : false, (size_t)specs.count);
 	BOOL needModem = (!plan.has_modem && wantModem);
-	if (!needCarrier && !needModem) {
+	if (carrierAction == CELLUI_CARRIER_ACTION_NONE && !needModem) {
 		return specs;
 	}
 
@@ -1486,10 +1560,19 @@ inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 	}
 	BOOL modified = NO;
 
-	if (needCarrier) {
+	if (carrierAction == CELLUI_CARRIER_ACTION_REPLACE && plan.carrier_index < (size_t)arr.count) {
+		id carrierSp = make_cellui_specifier(
+		    @"Carrier", @"CARRIER", target, NULL, valSel, Nil, 4L);
+		if (carrierSp) {
+			mark_managed_cellui_specifier(carrierSp);
+			arr[(NSUInteger)plan.carrier_index] = carrierSp;
+			modified = YES;
+		}
+	} else if (carrierAction == CELLUI_CARRIER_ACTION_INSERT) {
 		id carrierSp = make_cellui_specifier(
 		    @"Carrier", @"ONEIOS_CELL_CARRIER", target, NULL, valSel, Nil, 4L);
 		if (carrierSp) {
+			mark_managed_cellui_specifier(carrierSp);
 			[arr insertObject:carrierSp atIndex:insertAt];
 			insertAt++;
 			modified = YES;

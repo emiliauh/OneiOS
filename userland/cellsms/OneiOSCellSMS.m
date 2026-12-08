@@ -690,6 +690,14 @@ synthetic_subscription_context(void)
 		if ([ctx respondsToSelector:NSSelectorFromString(@"setIsSimDataOnly:")]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, NSSelectorFromString(@"setIsSimDataOnly:"), NO);
 		}
+		SEL setUserDataPref = NSSelectorFromString(@"setUserDataPreferred:");
+		if ([ctx respondsToSelector:setUserDataPref]) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctx, setUserDataPref, @(YES));
+		}
+		SEL setUserDefVoice = NSSelectorFromString(@"setUserDefaultVoice:");
+		if ([ctx respondsToSelector:setUserDefVoice]) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctx, setUserDefVoice, @(YES));
+		}
 		struct ob_cell_state st;
 		if (read_cell_state(&st) && st.operator_name[0] != '\0') {
 			NSString *op = [NSString stringWithUTF8String:st.operator_name];
@@ -732,27 +740,129 @@ synthetic_subscription_info(void)
 	return info;
 }
 
+static id
+synthetic_active_contexts(void)
+{
+	Class ctxsCls = NSClassFromString(@"CTXPCContexts");
+	id ctx = synthetic_subscription_context();
+	if (!ctxsCls || !ctx) {
+		return nil;
+	}
+	id ctxs = [[ctxsCls alloc] init];
+	if (!ctxs) {
+		return nil;
+	}
+	NSArray *subs = @[ ctx ];
+	@try {
+		SEL setSubs = NSSelectorFromString(@"setSubscriptions:");
+		if ([ctxs respondsToSelector:setSubs]) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctxs, setSubs, subs);
+		}
+		SEL setExisting = NSSelectorFromString(@"setExistingUserSubscriptions:");
+		if ([ctxs respondsToSelector:setExisting]) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctxs, setExisting, subs);
+		}
+		id ctxUuid = [ctx respondsToSelector:NSSelectorFromString(@"uuid")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(ctx, NSSelectorFromString(@"uuid"))
+		    : nil;
+		if ([ctxUuid isKindOfClass:[NSUUID class]]) {
+			SEL setVoice = NSSelectorFromString(@"setVoicePreferred:");
+			if ([ctxs respondsToSelector:setVoice]) {
+				((void (*)(id, SEL, id))objc_msgSend)(ctxs, setVoice, ctxUuid);
+			}
+			SEL setData = NSSelectorFromString(@"setDataPreferred:");
+			if ([ctxs respondsToSelector:setData]) {
+				((void (*)(id, SEL, id))objc_msgSend)(ctxs, setData, ctxUuid);
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return ctxs;
+}
+
 static BOOL
 subscription_info_has_subs(id info)
 {
-	if (!info) {
+	Class infoCls = NSClassFromString(@"CTXPCServiceSubscriptionInfo");
+	BOOL isInfo = (info && infoCls && [info isKindOfClass:infoCls]) ? YES : NO;
+	if (!isInfo) {
 		return NO;
 	}
-	if ([info respondsToSelector:NSSelectorFromString(@"subscriptions")]) {
-		NSArray *subs = ((id (*)(id, SEL))objc_msgSend)(info, NSSelectorFromString(@"subscriptions"));
-		return subs.count > 0;
+	size_t subsCount = 0;
+	@try {
+		SEL subsSel = NSSelectorFromString(@"subscriptions");
+		if ([info respondsToSelector:subsSel]) {
+			id subs = ((id (*)(id, SEL))objc_msgSend)(info, subsSel);
+			if ([subs isKindOfClass:[NSArray class]]) {
+				subsCount = (size_t)[(NSArray *)subs count];
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+		return NO;
 	}
-	return NO;
+	return cellsms_subscription_info_valid(true, subsCount) ? YES : NO;
+}
+
+static BOOL
+active_contexts_has_subs(id ctxs)
+{
+	Class ctxsCls = NSClassFromString(@"CTXPCContexts");
+	BOOL isCtxs = (ctxs && ctxsCls && [ctxs isKindOfClass:ctxsCls]) ? YES : NO;
+	if (!isCtxs) {
+		return NO;
+	}
+	size_t subsCount = 0;
+	size_t existingCount = 0;
+	@try {
+		SEL subsSel = NSSelectorFromString(@"subscriptions");
+		if ([ctxs respondsToSelector:subsSel]) {
+			id subs = ((id (*)(id, SEL))objc_msgSend)(ctxs, subsSel);
+			if ([subs isKindOfClass:[NSArray class]]) {
+				subsCount = (size_t)[(NSArray *)subs count];
+			}
+		}
+		SEL existingSel = NSSelectorFromString(@"existingUserSubscriptions");
+		if ([ctxs respondsToSelector:existingSel]) {
+			id existing = ((id (*)(id, SEL))objc_msgSend)(ctxs, existingSel);
+			if ([existing isKindOfClass:[NSArray class]]) {
+				existingCount = (size_t)[(NSArray *)existing count];
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+		return NO;
+	}
+	return cellsms_active_contexts_valid(true, subsCount, existingCount) ? YES : NO;
 }
 
 /* ---- Hooked CoreTelephonyClient selectors ---- */
 
 static IMP orig_ct_getSubInfo = NULL;
+static IMP orig_ct_getSubInfoCallback = NULL;
 static IMP orig_ct_getActiveContexts = NULL;
+static IMP orig_ct_getActiveContextsCallback = NULL;
 static IMP orig_ct_getDefaultVoiceCtx = NULL;
 static IMP orig_ct_getCurrentDataCtx = NULL;
+static IMP orig_ct_getPreferredDataCtx = NULL;
 static IMP orig_ct_getSmsReadyStateErr = NULL;
 static IMP orig_ct_getSmsReadyStateComp = NULL;
+
+static id
+fallback_subscription_context(id res, NSError *__autoreleasing *err)
+{
+	if (!res) {
+		id synth = synthetic_subscription_context();
+		if (synth) {
+			if (err) {
+				*err = nil;
+			}
+			return synth;
+		}
+	}
+	return res;
+}
 
 static id
 hook_ct_getSubInfo(id self, SEL _cmd, NSError *__autoreleasing *err)
@@ -772,14 +882,39 @@ hook_ct_getSubInfo(id self, SEL _cmd, NSError *__autoreleasing *err)
 	return res;
 }
 
+static void
+hook_ct_getSubInfoCallback(id self, SEL _cmd, void (^comp)(id, NSError *))
+{
+	if (!orig_ct_getSubInfoCallback) {
+		if (comp) {
+			comp(synthetic_subscription_info(), nil);
+		}
+		return;
+	}
+	void (^wrapped)(id, NSError *) = ^(id info, NSError *err) {
+		if (!subscription_info_has_subs(info)) {
+			id synth = synthetic_subscription_info();
+			if (synth && comp) {
+				comp(synth, nil);
+				return;
+			}
+		}
+		if (comp) {
+			comp(info, err);
+		}
+	};
+	((void (*)(id, SEL, void (^)(id, NSError *)))orig_ct_getSubInfoCallback)(self, _cmd, wrapped);
+}
+
 static id
 hook_ct_getActiveContexts(id self, SEL _cmd, NSError *__autoreleasing *err)
 {
 	id res = orig_ct_getActiveContexts
 	    ? ((id (*)(id, SEL, NSError *__autoreleasing *))orig_ct_getActiveContexts)(self, _cmd, err)
 	    : nil;
-	if (!subscription_info_has_subs(res)) {
-		id synth = synthetic_subscription_info();
+	Class ctxsCls = NSClassFromString(@"CTXPCContexts");
+	if (!active_contexts_has_subs(res)) {
+		id synth = synthetic_active_contexts();
 		if (synth) {
 			if (err) {
 				*err = nil;
@@ -787,7 +922,37 @@ hook_ct_getActiveContexts(id self, SEL _cmd, NSError *__autoreleasing *err)
 			return synth;
 		}
 	}
+	if (res && ctxsCls && ![res isKindOfClass:ctxsCls]) {
+		if (err) {
+			*err = nil;
+		}
+		return nil;
+	}
 	return res;
+}
+
+static void
+hook_ct_getActiveContextsCallback(id self, SEL _cmd, void (^comp)(id, NSError *))
+{
+	if (!orig_ct_getActiveContextsCallback) {
+		if (comp) {
+			comp(synthetic_active_contexts(), nil);
+		}
+		return;
+	}
+	void (^wrapped)(id, NSError *) = ^(id ctxs, NSError *err) {
+		if (!active_contexts_has_subs(ctxs)) {
+			id synth = synthetic_active_contexts();
+			if (synth && comp) {
+				comp(synth, nil);
+				return;
+			}
+		}
+		if (comp) {
+			comp(ctxs, err);
+		}
+	};
+	((void (*)(id, SEL, void (^)(id, NSError *)))orig_ct_getActiveContextsCallback)(self, _cmd, wrapped);
 }
 
 static id
@@ -796,16 +961,7 @@ hook_ct_getDefaultVoiceCtx(id self, SEL _cmd, NSError *__autoreleasing *err)
 	id res = orig_ct_getDefaultVoiceCtx
 	    ? ((id (*)(id, SEL, NSError *__autoreleasing *))orig_ct_getDefaultVoiceCtx)(self, _cmd, err)
 	    : nil;
-	if (!res) {
-		id synth = synthetic_subscription_context();
-		if (synth) {
-			if (err) {
-				*err = nil;
-			}
-			return synth;
-		}
-	}
-	return res;
+	return fallback_subscription_context(res, err);
 }
 
 static id
@@ -814,16 +970,16 @@ hook_ct_getCurrentDataCtx(id self, SEL _cmd, NSError *__autoreleasing *err)
 	id res = orig_ct_getCurrentDataCtx
 	    ? ((id (*)(id, SEL, NSError *__autoreleasing *))orig_ct_getCurrentDataCtx)(self, _cmd, err)
 	    : nil;
-	if (!res) {
-		id synth = synthetic_subscription_context();
-		if (synth) {
-			if (err) {
-				*err = nil;
-			}
-			return synth;
-		}
-	}
-	return res;
+	return fallback_subscription_context(res, err);
+}
+
+static id
+hook_ct_getPreferredDataCtx(id self, SEL _cmd, NSError *__autoreleasing *err)
+{
+	id res = orig_ct_getPreferredDataCtx
+	    ? ((id (*)(id, SEL, NSError *__autoreleasing *))orig_ct_getPreferredDataCtx)(self, _cmd, err)
+	    : nil;
+	return fallback_subscription_context(res, err);
 }
 
 static id
@@ -1373,12 +1529,18 @@ install_sms_hooks(void)
 		if (ctCls && (atomic_load(&g_hooks_mask) & HOOK_CT_CLIENT) == 0u) {
 			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getSubscriptionInfoWithError:"),
 			                      (IMP)hook_ct_getSubInfo, &orig_ct_getSubInfo);
+			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getSubscriptionInfo:"),
+			                      (IMP)hook_ct_getSubInfoCallback, &orig_ct_getSubInfoCallback);
 			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getActiveContexts:"),
 			                      (IMP)hook_ct_getActiveContexts, &orig_ct_getActiveContexts);
+			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getActiveContextsWithCallback:"),
+			                      (IMP)hook_ct_getActiveContextsCallback, &orig_ct_getActiveContextsCallback);
 			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getUserDefaultVoiceSubscriptionContext:"),
 			                      (IMP)hook_ct_getDefaultVoiceCtx, &orig_ct_getDefaultVoiceCtx);
 			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getCurrentDataSubscriptionContextSync:"),
 			                      (IMP)hook_ct_getCurrentDataCtx, &orig_ct_getCurrentDataCtx);
+			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getPreferredDataSubscriptionContextSync:"),
+			                      (IMP)hook_ct_getPreferredDataCtx, &orig_ct_getPreferredDataCtx);
 			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getSmsReadyState:error:"),
 			                      (IMP)hook_ct_getSmsReadyStateErr, &orig_ct_getSmsReadyStateErr);
 			cellsms_hook_instance(ctCls, NSSelectorFromString(@"getSmsReadyState:completion:"),

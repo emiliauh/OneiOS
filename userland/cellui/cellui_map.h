@@ -366,8 +366,15 @@ cellui_mg_bool_override(int proc_kind, const struct ob_cell_state *st, const cha
 struct cellui_about_plan {
 	bool has_carrier;
 	bool has_modem;
+	size_t carrier_index;
 	size_t insert_index;
 	int best_rank;
+};
+
+enum {
+	CELLUI_CARRIER_ACTION_NONE = 0,
+	CELLUI_CARRIER_ACTION_INSERT = 1,
+	CELLUI_CARRIER_ACTION_REPLACE = 2,
 };
 
 static inline bool
@@ -375,7 +382,8 @@ cellui_about_is_carrier_spec(const char *ident, const char *name)
 {
 	return (ident && (strcmp(ident, "CARRIER") == 0 ||
 	                  strcmp(ident, "CARRIER_VERSION") == 0 ||
-	                  strcmp(ident, "ONEIOS_CELL_CARRIER") == 0)) ||
+	                  strcmp(ident, "ONEIOS_CELL_CARRIER") == 0 ||
+	                  strcmp(ident, "Carrier") == 0)) ||
 	       (name && strcmp(name, "Carrier") == 0);
 }
 
@@ -384,7 +392,8 @@ cellui_about_is_modem_spec(const char *ident, const char *name)
 {
 	return (ident && (strcmp(ident, "MODEM_FIRMWARE") == 0 ||
 	                  strcmp(ident, "ModemVersion") == 0 ||
-	                  strcmp(ident, "ONEIOS_CELL_MODEM_FW") == 0)) ||
+	                  strcmp(ident, "ONEIOS_CELL_MODEM_FW") == 0 ||
+	                  strcmp(ident, "ONEIOS_CELL_MODEM_FIRMWARE") == 0)) ||
 	       (name && strcmp(name, "Modem Firmware") == 0);
 }
 
@@ -416,6 +425,7 @@ cellui_about_plan_init(struct cellui_about_plan *plan, size_t count)
 	}
 	plan->has_carrier = false;
 	plan->has_modem = false;
+	plan->carrier_index = SIZE_MAX;
 	plan->insert_index = count;
 	plan->best_rank = 0;
 }
@@ -429,6 +439,9 @@ cellui_about_plan_step(
 	}
 	if (cellui_about_is_carrier_spec(ident, name)) {
 		plan->has_carrier = true;
+		if (plan->carrier_index == SIZE_MAX) {
+			plan->carrier_index = idx;
+		}
 	}
 	if (cellui_about_is_modem_spec(ident, name)) {
 		plan->has_modem = true;
@@ -438,6 +451,22 @@ cellui_about_plan_step(
 		plan->best_rank = rank;
 		plan->insert_index = idx + 1;
 	}
+}
+
+static inline int
+cellui_about_carrier_action(
+    const struct cellui_about_plan *plan, bool want_carrier, bool carrier_already_managed, size_t count)
+{
+	if (!plan || !want_carrier) {
+		return CELLUI_CARRIER_ACTION_NONE;
+	}
+	if (!plan->has_carrier) {
+		return CELLUI_CARRIER_ACTION_INSERT;
+	}
+	if (plan->carrier_index < count && !carrier_already_managed) {
+		return CELLUI_CARRIER_ACTION_REPLACE;
+	}
+	return CELLUI_CARRIER_ACTION_NONE;
 }
 
 static inline struct cellui_about_plan

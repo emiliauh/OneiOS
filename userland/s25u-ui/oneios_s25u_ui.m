@@ -475,6 +475,58 @@ static void apply_aperture_windows_transform(double shiftPt) {
 }
 @end
 
+static UIImage *create_island_pill_image(double pillW, double pillH, double renderScale) {
+    if (pillW <= 0.0 || pillH <= 0.0 || renderScale <= 0.0) {
+        return nil;
+    }
+    size_t pxW = (size_t)llround(pillW * renderScale);
+    size_t pxH = (size_t)llround(pillH * renderScale);
+    if (pxW == 0 || pxH == 0) {
+        return nil;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) {
+        return nil;
+    }
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL,
+        pxW,
+        pxH,
+        8,
+        pxW * 4,
+        cs,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        return nil;
+    }
+
+    CGRect pxRect = CGRectMake(0.0, 0.0, (CGFloat)pxW, (CGFloat)pxH);
+    CGContextClearRect(ctx, pxRect);
+    CGContextSetAllowsAntialiasing(ctx, true);
+    CGContextSetShouldAntialias(ctx, true);
+
+    CGFloat pxR = fmin((CGFloat)pxW, (CGFloat)pxH) * (CGFloat)0.5;
+    CGPathRef path = CGPathCreateWithRoundedRect(pxRect, pxR, pxR, NULL);
+    if (path) {
+        // Use near-black #030303 instead of pure monochrome (0,0,0) so CoreAnimation/Metal
+        // retains full 4-channel RGBA8888 alpha without taking a 1-channel A8/XR10 path.
+        CGContextSetRGBFillColor(ctx, 0.01, 0.01, 0.01, 1.0);
+        CGContextAddPath(ctx, path);
+        CGContextFillPath(ctx);
+        CGPathRelease(path);
+    }
+
+    CGImageRef cg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!cg) {
+        return nil;
+    }
+    UIImage *img = [UIImage imageWithCGImage:cg scale:(CGFloat)renderScale orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    return img;
+}
+
 @implementation OneiOSS25UIslandOverlay
 
 + (instancetype)sharedOverlay {
@@ -570,18 +622,22 @@ static void apply_aperture_windows_transform(double shiftPt) {
 #pragma clang diagnostic pop
         }
         win.userInteractionEnabled = NO;
+        win.opaque = NO;
         win.backgroundColor = [UIColor clearColor];
         win.windowLevel = UIWindowLevelStatusBar + 50.0;
         win.clipsToBounds = NO;
         win.hidden = YES;
 
         UIViewController *root = [[OneiOSS25URootViewController alloc] init];
+        root.view.opaque = NO;
         root.view.backgroundColor = [UIColor clearColor];
         root.view.userInteractionEnabled = NO;
         win.rootViewController = root;
 
         UIImageView *pill = [[UIImageView alloc] initWithFrame:CGRectZero];
         pill.opaque = NO;
+        pill.layer.opaque = NO;
+        pill.layer.contentsFormat = kCAContentsFormatRGBA8Uint;
         pill.backgroundColor = [UIColor clearColor];
         pill.contentMode = UIViewContentModeScaleToFill;
         pill.userInteractionEnabled = NO;
@@ -826,19 +882,16 @@ static void apply_aperture_windows_transform(double shiftPt) {
                 fabs(self.pillImageW - pillW) > 1e-4 ||
                 fabs(self.pillImageH - pillH) > 1e-4 ||
                 fabs(self.pillImageScale - renderScale) > 1e-4) {
-                UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
-                fmt.opaque = NO;
-                fmt.scale = (CGFloat)renderScale;
-                UIGraphicsImageRenderer *renderer =
-                    [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(pillW, pillH) format:fmt];
-                self.pillView.image = [renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
-                    [[UIColor blackColor] setFill];
-                    [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0.0, 0.0, pillW, pillH)
-                                                cornerRadius:(CGFloat)(pillH * 0.5)] fill];
-                }];
-                self.pillImageW = pillW;
-                self.pillImageH = pillH;
-                self.pillImageScale = renderScale;
+                UIImage *pillImg = create_island_pill_image(pillW, pillH, renderScale);
+                if (pillImg) {
+                    self.pillView.image = pillImg;
+                    self.pillView.opaque = NO;
+                    self.pillView.layer.opaque = NO;
+                    self.pillView.layer.contentsFormat = kCAContentsFormatRGBA8Uint;
+                    self.pillImageW = pillW;
+                    self.pillImageH = pillH;
+                    self.pillImageScale = renderScale;
+                }
             }
             self.pillView.frame = CGRectMake(layout.island_pill.x, layout.island_pill.y, pillW, pillH);
             self.pillView.hidden = NO;

@@ -38,8 +38,11 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
     `UIWindow.safeAreaInsets` and `UIScreen._displayCornerRadius` active.
   - When shown as a fallback, the `120 x 34 pt` (`cornerRadius = 17.0 pt`) capsule at
     `x = 180.0..300.0 pt`, `y = 8.0..42.0 pt` (covering the `11..34 pt` punch hole with `3 pt` top / `8 pt` bottom margin)
-    is rendered into a transparent `UIImageView` rasterized via `UIGraphicsImageRenderer` + `UIBezierPath` whenever
-    `(w, h, scale)` changes for smooth anti-aliased semicircular end-caps without `CALayer` corner quirks, and
+    is rendered into a transparent `UIImageView` (`opaque = NO`, `layer.contentsFormat = kCAContentsFormatRGBA8Uint`)
+    via an explicit 32-bit RGBA `CGBitmapContextCreate` (`kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big`)
+    + `CGPathCreateWithRoundedRect` filled with near-black `(0.01, 0.01, 0.01, 1.0)` (`#030303`) whenever
+    `(w, h, scale)` changes so CoreAnimation/Metal keeps full 4-channel RGBA8888 alpha for anti-aliased semicircular
+    end-caps without dropping into an un-rounded 1-channel/XR10 path, and
     `s25u_ui_strip_ampm` strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F narrow no-break space
     (`\xE2\x80\xAF`), and AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
   - Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and whenever `(isLandscape, showPill, showClock, nativeAperture, nativeTime, coverSheet)` transitions.

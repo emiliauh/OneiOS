@@ -1,6 +1,6 @@
-# Project /private/var APFS Data volume capacity (f_blocks) and free/available
-# blocks (f_bfree/f_bavail) from live Android host available space minus reserve
-# headroom while preserving live APFS used_blocks (opt-in via oneios-host-storage-statfs=1
+# Clamp /private/var APFS Data volume free/available blocks (f_bfree/f_bavail)
+# to live Android host available space minus reserve headroom without inflating
+# real APFS container capacity (f_blocks) (opt-in via oneios-host-storage-statfs=1
 # or DT /chosen/xnuhost host-storage-statfs=1; default 0 preserves S24 Ultra behavior).
 # All hook sites check oneios_host_statfs_enabled() before dereferencing mount_t or statfs pointers.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
@@ -36,15 +36,15 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 index 208d9ac..e8f42c1 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -3829,6 +3829,109 @@ oneios_cp_emul_visflags(mount_t mp)
+@@ -3829,6 +3829,120 @@ oneios_cp_emul_visflags(mount_t mp)
  	}
  	return MNT_CPROTECT;
  }
 +
 +/*
-+ * 0130: Opt-in host-available storage projection on /private/var Data mount
++ * 0130: Opt-in host-available storage clamping on /private/var Data mount
 + * (oneios-host-storage-statfs=1 or DT /chosen/xnuhost host-storage-statfs=1).
-+ * Default 0 preserves S24 Ultra behavior unchanged.
++ * Default 0 preserves S24 Ultra behavior unchanged. Never inflates f_blocks.
 + */
 +static mount_t oneios_data_mount = NULL;
 +
@@ -104,25 +104,36 @@ index 208d9ac..e8f42c1 100644
 +	if (!oneios_host_storage_stats(NULL, &host_avail, NULL, &reserve_bytes)) {
 +		return;
 +	}
-+	uint64_t used_blocks = (*blocks > *bfree) ? (*blocks - *bfree) : 0;
++	uint64_t apfs_total = *blocks;
++	uint64_t apfs_avail = *bavail;
 +	uint64_t safe_bytes = host_avail > reserve_bytes ? (host_avail - reserve_bytes) : 0;
 +	uint64_t safe_blocks = safe_bytes / (uint64_t)bsize;
-+	uint64_t projected_blocks = (UINT64_MAX - used_blocks >= safe_blocks)
-+	    ? (used_blocks + safe_blocks)
-+	    : UINT64_MAX;
++	uint64_t clamped_avail = (safe_blocks < *bavail) ? safe_blocks : *bavail;
++	uint64_t clamped_free = (safe_blocks < *bfree) ? safe_blocks : *bfree;
++	if (clamped_free > apfs_total) {
++		clamped_free = apfs_total;
++	}
++	if (clamped_avail > clamped_free) {
++		clamped_avail = clamped_free;
++	}
 +	if (!logged) {
 +		logged = 1;
-+		uint64_t projected_mib = (projected_blocks <= UINT64_MAX / (uint64_t)bsize)
-+		    ? ((projected_blocks * (uint64_t)bsize) >> 20)
++		uint64_t apfs_total_mib = (apfs_total <= UINT64_MAX / (uint64_t)bsize)
++		    ? ((apfs_total * (uint64_t)bsize) >> 20)
 +		    : (UINT64_MAX >> 20);
-+		printf("oneios-host-statfs: /private/var bsize=%u apfs_avail=%llu MiB host_avail=%llu MiB reserve=%llu MiB safe_avail=%llu MiB projected_total=%llu MiB\n",
-+		    bsize, (unsigned long long)((*bavail * (uint64_t)bsize) >> 20),
++		uint64_t apfs_avail_mib = (apfs_avail <= UINT64_MAX / (uint64_t)bsize)
++		    ? ((apfs_avail * (uint64_t)bsize) >> 20)
++		    : (UINT64_MAX >> 20);
++		uint64_t clamped_avail_mib = (clamped_avail <= UINT64_MAX / (uint64_t)bsize)
++		    ? ((clamped_avail * (uint64_t)bsize) >> 20)
++		    : (UINT64_MAX >> 20);
++		printf("oneios-host-statfs: /private/var bsize=%u apfs_total=%llu MiB apfs_avail=%llu MiB host_avail=%llu MiB reserve=%llu MiB safe_avail=%llu MiB clamped_avail=%llu MiB\n",
++		    bsize, (unsigned long long)apfs_total_mib, (unsigned long long)apfs_avail_mib,
 +		    (unsigned long long)(host_avail >> 20), (unsigned long long)(reserve_bytes >> 20),
-+		    (unsigned long long)(safe_bytes >> 20), (unsigned long long)projected_mib);
++		    (unsigned long long)(safe_bytes >> 20), (unsigned long long)clamped_avail_mib);
 +	}
-+	*bfree = safe_blocks;
-+	*bavail = safe_blocks;
-+	*blocks = projected_blocks;
++	*bfree = clamped_free;
++	*bavail = clamped_avail;
 +}
 +
 +int

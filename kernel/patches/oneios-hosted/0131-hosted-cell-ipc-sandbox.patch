@@ -1,0 +1,182 @@
+# Opt-in Sandbox allowlist for Stage 4 cellular IPC (imagent/MobileSMS for
+# /dev/oneios-cell-sms, callservicesd/MobilePhone for /dev/oneios-cell-voice,
+# and read-only sysctl kern.oneios_cell_state for those four processes).
+# Gated on oneios_cell_ipc_sandbox_mask() (oneios-cell-sms=1 / DT cell-sms=1,
+# oneios-cell-voice=1 / DT cell-voice=1; disabled by oneios-cell=0 or per-lane
+# =0; default 0 leaves S24 Ultra and default boots completely unchanged).
+# Gate is checked before dereferencing vnode, vnode_getname, proc, or namestring.
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -848,6 +848,124 @@
+ #define HOSTED_MAC_WRAP(m, v, e) (e)
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0131): Opt-in Sandbox allowlist for Stage 4 cellular IPC
++ * (/dev/oneios-cell-sms, /dev/oneios-cell-voice, read-only sysctl kern.oneios_cell_state).
++ * Default 0 preserves S24 Ultra and default boots completely unchanged.
++ */
++enum {
++	ONEIOS_CELL_IPC_SMS_BIT   = 1u << 0,
++	ONEIOS_CELL_IPC_VOICE_BIT = 1u << 1,
++};
++
++struct proc;
++extern bool oneios_dt_xnuhost_flag(const char *prop);
++extern struct proc *current_proc(void);
++extern const char *proc_best_name(struct proc *p);
++
++int oneios_cell_ipc_sandbox_mask(void);
++int oneios_cell_ipc_allow_sysctl_read(const char *namestring, int is_write);
++
++int
++oneios_cell_ipc_sandbox_mask(void)
++{
++	static int cached_mask = -1;
++	int mask = __atomic_load_n(&cached_mask, __ATOMIC_RELAXED);
++	if (mask >= 0) {
++		return mask;
++	}
++	uint32_t cell = 1;
++	if (PE_parse_boot_argn("oneios-cell", &cell, sizeof(cell)) && cell == 0) {
++		mask = 0;
++	} else {
++		uint32_t sms = 0;
++		uint32_t voice = 0;
++		if (!PE_parse_boot_argn("oneios-cell-sms", &sms, sizeof(sms))) {
++			sms = oneios_dt_xnuhost_flag("cell-sms") ? 1u : 0u;
++		}
++		if (!PE_parse_boot_argn("oneios-cell-voice", &voice, sizeof(voice))) {
++			voice = oneios_dt_xnuhost_flag("cell-voice") ? 1u : 0u;
++		}
++		mask = 0;
++		if (sms == 1u) {
++			mask |= (int)ONEIOS_CELL_IPC_SMS_BIT;
++		}
++		if (voice == 1u) {
++			mask |= (int)ONEIOS_CELL_IPC_VOICE_BIT;
++		}
++	}
++	__atomic_store_n(&cached_mask, mask, __ATOMIC_RELAXED);
++	return mask;
++}
++
++static bool
++oneios_cell_ipc_proc_allowed(const char *pname, unsigned mask, unsigned lane_bits)
++{
++	if (pname == NULL) {
++		return false;
++	}
++	if ((mask & lane_bits & ONEIOS_CELL_IPC_SMS_BIT) != 0 &&
++	    (strcmp(pname, "imagent") == 0 || strcmp(pname, "MobileSMS") == 0)) {
++		return true;
++	}
++	if ((mask & lane_bits & ONEIOS_CELL_IPC_VOICE_BIT) != 0 &&
++	    (strcmp(pname, "callservicesd") == 0 || strcmp(pname, "MobilePhone") == 0)) {
++		return true;
++	}
++	return false;
++}
++
++static bool
++oneios_cell_ipc_allow_vnode_open(vfs_context_t ctx, struct vnode *vp)
++{
++	unsigned mask = (unsigned)oneios_cell_ipc_sandbox_mask();
++	if (mask == 0 || ctx == NULL || vp == NULL || vnode_vtype(vp) != VCHR) {
++		return false;
++	}
++	struct proc *p = vfs_context_proc(ctx);
++	if (p == NULL) {
++		return false;
++	}
++	const char *pname = proc_best_name(p);
++	if (!oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT)) {
++		return false;
++	}
++	const char *name = vnode_getname(vp);
++	if (name == NULL) {
++		return false;
++	}
++	bool allow = false;
++	if ((strcmp(name, "oneios-cell-sms") == 0 || strcmp(name, "/dev/oneios-cell-sms") == 0) &&
++	    oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_SMS_BIT)) {
++		allow = true;
++	} else if ((strcmp(name, "oneios-cell-voice") == 0 || strcmp(name, "/dev/oneios-cell-voice") == 0) &&
++	    oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_VOICE_BIT)) {
++		allow = true;
++	}
++	vnode_putname(name);
++	return allow;
++}
++
++int
++oneios_cell_ipc_allow_sysctl_read(const char *namestring, int is_write)
++{
++	unsigned mask = (unsigned)oneios_cell_ipc_sandbox_mask();
++	if (mask == 0 || is_write != 0 || namestring == NULL) {
++		return 0;
++	}
++	if (strcmp(namestring, "kern.oneios_cell_state") != 0) {
++		return 0;
++	}
++	struct proc *p = current_proc();
++	if (p == NULL) {
++		return 0;
++	}
++	const char *pname = proc_best_name(p);
++	return oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT) ? 1 : 0;
++}
++#endif /* XNU_HOSTED */
++
+ void
+ mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp, off_t offset,
+     struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl, u_int *csflags,
+@@ -1766,6 +1884,12 @@
+ 	if ((acc_mode & FWRITE) == 0 && droidvm_owner_debug_vnode_read()) {
+ 		return 0;
+ 	}
++#if XNU_HOSTED
++	if (oneios_cell_ipc_sandbox_mask() != 0 &&
++	    oneios_cell_ipc_allow_vnode_open(ctx, vp)) {
++		return 0;
++	}
++#endif
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
+diff --git a/security/mac_system.c b/security/mac_system.c
+--- a/security/mac_system.c
++++ b/security/mac_system.c
+@@ -209,19 +209,30 @@
++#if XNU_HOSTED
++extern int oneios_cell_ipc_sandbox_mask(void);
++extern int oneios_cell_ipc_allow_sysctl_read(const char *namestring, int is_write);
++#endif /* XNU_HOSTED */
++
+ int
+ mac_system_check_sysctlbyname(kauth_cred_t cred, const char *namestring, int *name,
+     size_t namelen, user_addr_t oldctl, size_t oldlen,
+     user_addr_t newctl, size_t newlen)
+ {
+ 	int error;
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_system_enforce) {
+ 		return 0;
+ 	}
+ #endif
++#if XNU_HOSTED
++	if (oneios_cell_ipc_sandbox_mask() != 0 &&
++	    oneios_cell_ipc_allow_sysctl_read(namestring, (newctl != 0 || newlen != 0) ? 1 : 0)) {
++		return 0;
++	}
++#endif
+ 
+ 	MAC_CHECK(system_check_sysctlbyname, cred, namestring,
+ 	    name, namelen, oldctl, oldlen, newctl, newlen);
+ 
+ 	return error;
+ }

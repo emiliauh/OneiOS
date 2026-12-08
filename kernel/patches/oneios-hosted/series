@@ -737,8 +737,13 @@
 0128-hosted-dyld-inject-multi.patch
 # 0129: Skip duplicate bindfs mounts in oneios_cryptex_views when native_cryptex_os_view already mounted /private/preboot.
 0129-cryptex-bindfs-dedup.patch
-# 0130: Opt-in host-available statfs projection on /private/var (oneios-host-storage-statfs=1 or DT
+# 0130: Opt-in host-available statfs clamping on /private/var (oneios-host-storage-statfs=1 or DT
 # /chosen/xnuhost host-storage-statfs=1; default 0 preserves S24 Ultra behavior), backing OneiOSHostedDisk
-# VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Projects f_blocks=used+safe_blocks
-# and f_bfree=f_bavail=safe_blocks so storage UI reflects live Android host capacity above sparse image size.
+# VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Clamps f_bfree/f_bavail to
+# safe_blocks (host_avail - reserve) without ever inflating real APFS container capacity (f_blocks).
 0130-host-storage-statfs.patch
+# 0131: Opt-in Sandbox allowlist for Stage 4 cellular IPC (oneios-cell-sms=1 / DT cell-sms=1 for
+# imagent/MobileSMS on /dev/oneios-cell-sms; oneios-cell-voice=1 / DT cell-voice=1 for
+# callservicesd/MobilePhone on /dev/oneios-cell-voice; read-only sysctl kern.oneios_cell_state for those
+# four processes; disabled by oneios-cell=0 or per-lane =0; default 0 leaves S24 Ultra unchanged).
+0131-hosted-cell-ipc-sandbox.patch

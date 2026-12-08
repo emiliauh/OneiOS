@@ -750,4 +750,331 @@ grep -qF 'oneios_is_bindfs_mount("/private/preboot", ctx)' "$p0129" &&
   grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", ctx)' "$p0129" ||
   fail "0129: preboot bindfs deduplication checks missing"
 ok "0129: oneios_cryptex_views avoids duplicate preboot/OS bindfs mounts"
+
+p0131=kernel/patches/oneios-hosted/0131-hosted-cell-ipc-sandbox.patch
+grep -qFx '0131-hosted-cell-ipc-sandbox.patch' kernel/patches/oneios-hosted/series || fail "0131: missing from series"
+grep -qF 'oneios-cell-sms' "$p0131" &&
+  grep -qF 'oneios-cell-voice' "$p0131" &&
+  grep -qF 'kern.oneios_cell_state' "$p0131" &&
+  grep -qF 'vnode_putname(name);' "$p0131" ||
+  fail "0131: missing device/sysctl names or vnode_putname cleanup"
+for proc_name in '"imagent"' '"MobileSMS"' '"callservicesd"' '"MobilePhone"'; do
+  grep -qF "$proc_name" "$p0131" || fail "0131: missing allowlisted process $proc_name"
+done
+awk '
+  /^\+oneios_cell_ipc_allow_vnode_open\(/ { in_open = 1; gate = 0 }
+  in_open && /^\+.*oneios_cell_ipc_sandbox_mask\(\)/ { gate = NR }
+  in_open && /(vnode_vtype|vfs_context_proc|proc_best_name|vnode_getname|strcmp)\(/ && !gate {
+    print "0131: vnode/proc/strcmp accessed before mask gate in allow_vnode_open"; bad = 1
+  }
+  in_open && /^\+\}/ { in_open = 0 }
+  /^\+oneios_cell_ipc_allow_sysctl_read\(/ { in_sys = 1; sgate = 0 }
+  in_sys && /^\+.*oneios_cell_ipc_sandbox_mask\(\)/ { sgate = NR }
+  in_sys && /(strcmp|current_proc|proc_best_name)\(/ && !sgate {
+    print "0131: strcmp/proc accessed before mask gate in allow_sysctl_read"; bad = 1
+  }
+  in_sys && /^\+\}/ { in_sys = 0 }
+  /^\+mac_vnode_check_open\(/ || /^ mac_vnode_check_open\(/ { in_macv = 1; mvgate = 0 }
+  in_macv && /^\+.*oneios_cell_ipc_sandbox_mask\(\) != 0/ { mvgate = NR }
+  in_macv && /^\+.*oneios_cell_ipc_allow_vnode_open\(/ && !mvgate {
+    print "0131: allow_vnode_open called without mask gate in mac_vnode_check_open"; bad = 1
+  }
+  in_macv && /^ \}/ { in_macv = 0 }
+  /^\+mac_system_check_sysctlbyname\(/ || /^ mac_system_check_sysctlbyname\(/ { in_macs = 1; msgate = 0 }
+  in_macs && /^\+.*oneios_cell_ipc_sandbox_mask\(\) != 0/ { msgate = NR }
+  in_macs && /^\+.*oneios_cell_ipc_allow_sysctl_read\(/ && !msgate {
+    print "0131: allow_sysctl_read called without mask gate in mac_system_check_sysctlbyname"; bad = 1
+  }
+  in_macs && /^ \}/ { in_macs = 0 }
+  END { if (!gate || !sgate) { print "0131: missing gate"; bad = 1 } exit bad }
+' "$p0131" || fail "0131: gate ordering violated"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '
+    /^\+#if XNU_HOSTED$/ { copy = 1; next }
+    copy && /^\+#endif \/\* XNU_HOSTED \*\/$/ { exit }
+    copy && /^\+/ { print substr($0, 2) }
+  ' "$p0131" > "$t/extract.c"
+  grep -qF 'oneios_cell_ipc_allow_vnode_open(' "$t/extract.c" || fail "0131: extract missing allow_vnode_open"
+  grep -qF 'oneios_cell_ipc_allow_sysctl_read(' "$t/extract.c" || fail "0131: extract missing allow_sysctl_read"
+  cat > "$t/test_0131.c" << 'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+enum vtype { VNON, VREG, VDIR, VBLK, VCHR, VLNK };
+struct proc { const char *name; };
+struct vnode { enum vtype type; const char *name; };
+struct vfs_context { struct proc *p; };
+typedef struct vfs_context *vfs_context_t;
+
+static int g_has_cell = 0; static uint32_t g_cell = 1;
+static int g_has_sms = 0; static uint32_t g_sms = 0;
+static int g_has_voice = 0; static uint32_t g_voice = 0;
+static bool g_dt_sms = false;
+static bool g_dt_voice = false;
+static struct proc *g_cur_proc = NULL;
+static int g_getname_calls = 0;
+static int g_putname_calls = 0;
+static int g_vtype_calls = 0;
+
+bool oneios_dt_xnuhost_flag(const char *prop) {
+    if (prop == NULL) return false;
+    if (strcmp(prop, "cell-sms") == 0) return g_dt_sms;
+    if (strcmp(prop, "cell-voice") == 0) return g_dt_voice;
+    return false;
+}
+static int PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
+    uint32_t *out = (uint32_t *)ptr;
+    if (max_len < (int)sizeof(uint32_t)) return 0;
+    if (strcmp(arg, "oneios-cell") == 0 && g_has_cell) { *out = g_cell; return 1; }
+    if (strcmp(arg, "oneios-cell-sms") == 0 && g_has_sms) { *out = g_sms; return 1; }
+    if (strcmp(arg, "oneios-cell-voice") == 0 && g_has_voice) { *out = g_voice; return 1; }
+    return 0;
+}
+struct proc *current_proc(void) { return g_cur_proc; }
+const char *proc_best_name(struct proc *p) { return p ? p->name : "?"; }
+static struct proc *vfs_context_proc(vfs_context_t ctx) { return ctx ? ctx->p : NULL; }
+static enum vtype vnode_vtype(struct vnode *vp) { g_vtype_calls++; return vp->type; }
+static const char *vnode_getname(struct vnode *vp) { g_getname_calls++; return vp->name; }
+static void vnode_putname(const char *name) { (void)name; g_putname_calls++; }
+
+#include "extract.c"
+
+static void run_case(void (*fn)(void)) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) { fn(); _exit(0); }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+static void case_default_off(void) {
+    struct proc imagent = { "imagent" };
+    struct vnode sms_vp = { VCHR, "oneios-cell-sms" };
+    struct vfs_context ctx = { &imagent };
+    g_cur_proc = &imagent;
+    assert(oneios_cell_ipc_sandbox_mask() == 0);
+    assert(!oneios_cell_ipc_allow_vnode_open(&ctx, &sms_vp));
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+    assert(g_vtype_calls == 0 && g_getname_calls == 0 && g_putname_calls == 0);
+}
+
+static void case_sms_only(void) {
+    g_has_sms = 1; g_sms = 1;
+    struct proc imagent = { "imagent" }, msms = { "MobileSMS" }, calld = { "callservicesd" }, sb = { "SpringBoard" };
+    struct vnode sms1 = { VCHR, "oneios-cell-sms" }, sms2 = { VCHR, "/dev/oneios-cell-sms" };
+    struct vnode reg = { VREG, "oneios-cell-sms" }, voice = { VCHR, "oneios-cell-voice" };
+    struct vfs_context c_im = { &imagent }, c_ms = { &msms }, c_cd = { &calld }, c_sb = { &sb };
+    assert(oneios_cell_ipc_sandbox_mask() == 1);
+    assert(oneios_cell_ipc_allow_vnode_open(&c_im, &sms1));
+    assert(oneios_cell_ipc_allow_vnode_open(&c_ms, &sms2));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_im, &reg));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_im, &voice));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_cd, &voice));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_sb, &sms1));
+    assert(g_getname_calls == g_putname_calls);
+    g_cur_proc = &imagent; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 1);
+    g_cur_proc = &msms; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 1);
+    g_cur_proc = &imagent; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 1) == 0);
+    g_cur_proc = &imagent; assert(oneios_cell_ipc_allow_sysctl_read("kern.bootargs", 0) == 0);
+    g_cur_proc = &calld; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+    g_cur_proc = &sb; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+}
+
+static void case_voice_dt_and_kill(void) {
+    g_dt_voice = true;
+    struct proc calld = { "callservicesd" }, mphone = { "MobilePhone" }, imagent = { "imagent" };
+    struct vnode v1 = { VCHR, "oneios-cell-voice" }, v2 = { VCHR, "/dev/oneios-cell-voice" };
+    struct vfs_context c_cd = { &calld }, c_mp = { &mphone }, c_im = { &imagent };
+    assert(oneios_cell_ipc_sandbox_mask() == 2);
+    assert(oneios_cell_ipc_allow_vnode_open(&c_cd, &v1));
+    assert(oneios_cell_ipc_allow_vnode_open(&c_mp, &v2));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_im, &v1));
+    assert(g_getname_calls == g_putname_calls);
+    g_cur_proc = &calld; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 1);
+    g_cur_proc = &mphone; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 1);
+    g_cur_proc = &imagent; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+}
+
+static void case_cell_zero_overrides_dt(void) {
+    g_dt_sms = true; g_dt_voice = true;
+    g_has_cell = 1; g_cell = 0;
+    assert(oneios_cell_ipc_sandbox_mask() == 0);
+    struct proc imagent = { "imagent" };
+    struct vnode sms = { VCHR, "oneios-cell-sms" };
+    struct vfs_context ctx = { &imagent };
+    g_cur_proc = &imagent;
+    assert(!oneios_cell_ipc_allow_vnode_open(&ctx, &sms));
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+}
+
+int main(void) {
+    run_case(case_default_off);
+    run_case(case_sms_only);
+    run_case(case_voice_dt_and_kill);
+    run_case(case_cell_zero_overrides_dt);
+    return 0;
+}
+EOF
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  c0131=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0131.c" -o "$t/test_0131")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0131[@]}" 2> /dev/null || "${CC:-cc}" "${c0131[@]}" || fail "0131: build"
+  "$t/test_0131" || fail "0131: cell IPC sandbox allowlist test failed"
+  rm -rf "$t"
+fi
+ok "0131: opt-in cell IPC sandbox allowlist"
+
+p0130=kernel/patches/oneios-hosted/0130-host-storage-statfs.patch
+grep -qFx '0130-host-storage-statfs.patch' kernel/patches/oneios-hosted/series || fail "0130: missing from series"
+! grep -qE '^\+[[:space:]]*\*blocks[[:space:]]*=' "$p0130" || fail "0130: must never inflate or assign *blocks"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '
+    /^\+static mount_t oneios_data_mount/ { copy = 1 }
+    copy && /^ #endif \/\* XNU_HOSTED \*\// { exit }
+    copy && /^\+/ { print substr($0, 2) }
+  ' "$p0130" > "$t/extract.c"
+  grep -qF 'oneios_host_statfs_clamp(' "$t/extract.c" || fail "0130: missing clamp function"
+  cat > "$t/test_0130.c" << 'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define MNT_RDONLY 0x00000001u
+#define MNT_ROOTFS 0x00004000u
+
+struct vfsstatfs {
+    uint32_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    char f_mntonname[64];
+    char f_fstypename[16];
+};
+struct mount {
+    uint32_t mnt_flag;
+    struct vfsstatfs st;
+};
+typedef struct mount *mount_t;
+
+static int g_has_arg = 0; static uint32_t g_arg = 0;
+static bool g_dt_flag = false;
+static int g_stats_ok = 1;
+static uint64_t g_host_avail = 0, g_reserve = 0;
+static char g_last_log[256];
+
+bool oneios_dt_xnuhost_flag(const char *prop) {
+    return prop != NULL && strcmp(prop, "host-storage-statfs") == 0 && g_dt_flag;
+}
+static int PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
+    uint32_t *out = (uint32_t *)ptr;
+    if (max_len < (int)sizeof(uint32_t)) return 0;
+    if (strcmp(arg, "oneios-host-storage-statfs") == 0 && g_has_arg) { *out = g_arg; return 1; }
+    return 0;
+}
+static uint32_t vfs_flags(mount_t mp) { return mp->mnt_flag; }
+static struct vfsstatfs *vfs_statfs(mount_t mp) { return &mp->st; }
+int oneios_host_storage_stats(uint64_t *a, uint64_t *avail, uint64_t *b, uint64_t *res) {
+    (void)a; (void)b;
+    if (!g_stats_ok) return 0;
+    if (avail) *avail = g_host_avail;
+    if (res) *res = g_reserve;
+    return 1;
+}
+static int test_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(g_last_log, sizeof(g_last_log), fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+#define printf(...) test_printf(__VA_ARGS__)
+#include "extract.c"
+#undef printf
+
+static void run_case(void (*fn)(void)) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) { fn(); _exit(0); }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+static void case_off_leaves_untouched(void) {
+    struct mount mp = { 0, { 4096, 8960000, 7035904, 7035904, "/private/var", "apfs" } };
+    g_host_avail = 100ULL << 30; g_reserve = 8ULL << 30;
+    struct vfsstatfs out;
+    assert(oneios_host_statfs_enabled() == 0);
+    assert(oneios_host_statfs_clamp_vfs(&mp, &mp.st, &out) == 0);
+    oneios_host_statfs_clamp(&mp, mp.st.f_bsize, &mp.st.f_blocks, &mp.st.f_bfree, &mp.st.f_bavail);
+    assert(mp.st.f_blocks == 8960000 && mp.st.f_bfree == 7035904 && mp.st.f_bavail == 7035904);
+}
+
+static void case_small_img_large_host_no_inflate(void) {
+    g_has_arg = 1; g_arg = 1;
+    struct mount mp = { 0, { 4096, 8960000, 7035904, 7035904, "/private/var", "apfs" } };
+    g_host_avail = 134016ULL << 20; g_reserve = 8192ULL << 20;
+    struct vfsstatfs out;
+    assert(oneios_host_statfs_clamp_vfs(&mp, &mp.st, &out) == 0);
+    oneios_host_statfs_clamp(&mp, mp.st.f_bsize, &mp.st.f_blocks, &mp.st.f_bfree, &mp.st.f_bavail);
+    assert(mp.st.f_blocks == 8960000);
+    assert(mp.st.f_bfree == 7035904);
+    assert(mp.st.f_bavail == 7035904);
+    assert(mp.st.f_bavail <= mp.st.f_bfree && mp.st.f_bfree <= mp.st.f_blocks);
+    assert(strstr(g_last_log, "apfs_total=35000 MiB") != NULL);
+    assert(strstr(g_last_log, "clamped_avail=27484 MiB") != NULL);
+}
+
+static void case_grown_img_clamps_to_host_safe_avail(void) {
+    g_dt_flag = true;
+    uint64_t b128 = (128ULL << 30) / 4096;
+    uint64_t avail120 = (120ULL << 30) / 4096;
+    uint64_t safe60 = (60ULL << 30) / 4096;
+    struct mount mp = { 0, { 4096, b128, avail120, avail120, "/private/var", "apfs" } };
+    g_host_avail = 68ULL << 30; g_reserve = 8ULL << 30;
+    struct vfsstatfs out;
+    assert(oneios_host_statfs_clamp_vfs(&mp, &mp.st, &out) == 1);
+    assert(out.f_blocks == b128);
+    assert(out.f_bfree == safe60 && out.f_bavail == safe60);
+    assert(out.f_bavail <= out.f_bfree && out.f_bfree <= out.f_blocks);
+}
+
+static void case_host_below_reserve_zeroes_avail(void) {
+    g_has_arg = 1; g_arg = 1;
+    struct mount mp = { 0, { 4096, 8960000, 7035904, 7035904, "/private/var", "apfs" } };
+    g_host_avail = 4ULL << 30; g_reserve = 8ULL << 30;
+    struct vfsstatfs out;
+    assert(oneios_host_statfs_clamp_vfs(&mp, &mp.st, &out) == 1);
+    assert(out.f_blocks == 8960000 && out.f_bfree == 0 && out.f_bavail == 0);
+}
+
+int main(void) {
+    run_case(case_off_leaves_untouched);
+    run_case(case_small_img_large_host_no_inflate);
+    run_case(case_grown_img_clamps_to_host_safe_avail);
+    run_case(case_host_below_reserve_zeroes_avail);
+    return 0;
+}
+EOF
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  c0130=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0130.c" -o "$t/test_0130")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0130[@]}" 2> /dev/null || "${CC:-cc}" "${c0130[@]}" || fail "0130: build"
+  "$t/test_0130" || fail "0130: statfs clamp test failed"
+  rm -rf "$t"
+fi
+ok "0130: host storage statfs clamps bfree/bavail without inflating f_blocks"
 echo "all $pass tests passed"

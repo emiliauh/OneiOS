@@ -1631,3 +1631,47 @@ fn test_present_zero_copy_run_sends_xhdb() {
     assert_eq!(end, run::End::Closed);
     assert!(p.is_ahb() && p.is_zero_copy() && window.posted().is_empty());
 }
+
+/// Even while waiting for `session/ready` (`hold`), receiving `Kind::Options` triggers `choose` + `XHDB` at once
+/// without locking or posting any buffer until `ready` appears.
+#[test]
+fn test_present_zero_copy_run_sends_xhdb_during_hold() {
+    let (g, helper, frame) = run_guest();
+    let ready = std::env::temp_dir().join(format!("oneios-hold-xhdb-{}", std::process::id()));
+    let _ = std::fs::remove_file(&ready);
+    Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_ZERO_COPY, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
+    let window = FakeLayer::new(3, 0, usize::MAX, RW, RH);
+    let ahb = FakeAhb::working();
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    let end = std::thread::scope(|s| {
+        let ready_path = ready.clone();
+        let poster = s.spawn(|| {
+            let mut d = Direct::new();
+            run::run(
+                helper.as_fd(),
+                &frame,
+                &mut d,
+                &p,
+                BUFFER_BGRA_8888,
+                DATASPACE_SRGB,
+                Some(ready_path),
+                None,
+                &|| false,
+            )
+        });
+        let mut buf = [0u8; Message::BYTES];
+        assert!(sys::poll_one(g.x.as_fd(), libc::POLLIN, 2000, true).unwrap() != 0);
+        let pkt = sys::recv_packet(g.x.as_fd(), &mut buf, 0).unwrap();
+        assert_eq!(pkt.length, Message::BYTES);
+        let m = Message::parse(&buf).unwrap();
+        assert!(m.is(Kind::Buffers));
+        assert_eq!((m.a, m.b, m.c, m.d), (RW, RH, RW, BUFFER_BGRA_8888 as u32));
+        assert_eq!(pkt.fds.len(), present::SLOTS);
+        // Ready file never appeared: no frames locked or posted while holding.
+        assert!(ahb.st().locks == 0 && window.posted().is_empty());
+        drop(g);
+        poster.join().unwrap()
+    });
+    assert_eq!(end, run::End::Closed);
+    assert!(p.is_ahb() && p.is_zero_copy());
+}

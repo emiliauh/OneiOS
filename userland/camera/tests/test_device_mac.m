@@ -38,6 +38,16 @@ static CFTypeRef prop(Obj o, const char *name)
   return e ? NULL : v;
 }
 
+@interface TestZeroColorNode : NSObject
+- (int)colorSpaceProperties;
+- (id)configuration;
+@end
+
+@implementation TestZeroColorNode
+- (int)colorSpaceProperties { return 0; }
+- (id)configuration { return nil; }
+@end
+
 int main(void)
 {
   @autoreleasepool {
@@ -215,6 +225,26 @@ int main(void)
     CHECK(sv->base->set(stream, CFSTR("VideoOutputsEnabled"), (__bridge CFTypeRef)@{ @"PrimaryScaler": @YES }) == 0);
     CHECK(sv->base->set(stream, CFSTR("FormatIndex"), (__bridge CFTypeRef)@1) == 0);
     CHECK(sv->base->set(stream, CFSTR("FormatIndex"), (__bridge CFTypeRef)@9) != 0);
+    // Color info outside source-node hooks returns 709/709/601 defaults; a node reporting colorSpaceProperties == 0
+    // resolves to BWVideoFormat's non-color-managed props (1) instead of returning NULL (-12780 on FrontVirtualWide).
+    Class bw_fmt = objc_getClass("BWVideoFormat");
+    CHECK(bw_fmt != Nil);
+    NSDictionary *expected_props1 = ((id (*)(Class, SEL, int))objc_msgSend)(
+        bw_fmt, sel_registerName("pixelBufferAttachmentsForColorSpaceProperties:"), 1);
+    int resolved_props = ((int (*)(Class, SEL, int, uint32_t, CMVideoDimensions, uint32_t))objc_msgSend)(
+        bw_fmt,
+        sel_registerName("colorSpacePropertiesWithSourceColorSpace:sourcePixelFormat:sourceDimensions:requestedPixelFormat:"),
+        0, '420f', (CMVideoDimensions){0, 0}, '420f');
+    CHECK(resolved_props == 1 && expected_props1 != nil);
+    NSDictionary *unhooked_colors = (__bridge_transfer NSDictionary *)prop(stream, "VideoOutputsColorInfo");
+    CHECK(unhooked_colors != nil && [unhooked_colors[@"PrimaryScaler"] isEqualToDictionary:expected_props1]);
+    const char *cnames[] = { "PrimaryScaler", "StillImage" };
+    CHECK(oneios_camera_node_colour_info(cnames, 2) == NULL);
+    TestZeroColorNode *zero_node = [TestZeroColorNode new];
+    NSDictionary *zero_colors = (__bridge_transfer NSDictionary *)oneios_camera_node_colour_info_for_node(
+        (__bridge void *)zero_node, cnames, 2);
+    CHECK(zero_colors != nil && [zero_colors[@"PrimaryScaler"] isEqualToDictionary:expected_props1] &&
+          [zero_colors[@"StillImage"] isEqualToDictionary:expected_props1]);
     CFDictionaryRef back_configs = prop(stream, "VideoOutputConfigurations");
     CHECK(back_configs && CFDictionaryContainsKey(back_configs, CFSTR("PrimaryScaler")) &&
           CFDictionaryContainsKey(back_configs, CFSTR("StillImageRaw")));

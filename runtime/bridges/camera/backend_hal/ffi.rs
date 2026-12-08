@@ -9,7 +9,7 @@
 use super::*;
 use crate::cam_log;
 use crate::convert::Yuv;
-use crate::core::{Backend, FrameSink};
+use crate::core::{system_server_running, Backend, FrameSink, TorchControl};
 use crate::meta::{
     set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
     FLASH_MODE_OFF, FLASH_MODE_TORCH,
@@ -81,6 +81,7 @@ extern "C" {
     ) -> *mut AIBinderClass;
     fn AIBinder_associateClass(binder: *mut AIBinder, class: *const AIBinderClass) -> bool;
     fn AIBinder_new(class: *const AIBinderClass, args: *mut c_void) -> *mut AIBinder;
+    fn AIBinder_incStrong(binder: *mut AIBinder);
     fn AIBinder_decStrong(binder: *mut AIBinder);
     fn AIBinder_prepareTransaction(binder: *mut AIBinder, input: *mut *mut AParcel) -> i32;
     fn AIBinder_transact(
@@ -553,6 +554,31 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
     STATUS_OK
 }
 
+/// The provider callback the HAL calls (ICameraProviderCallback), preventing callbacks to a stopped One UI `cameraserver`.
+extern "C" fn provider_callback_transact(_: *mut AIBinder, code: u32, input: *const AParcel, out: *mut AParcel) -> i32 {
+    let mut p = AParcelRef(input.cast_mut());
+    match code.wrapping_sub(FIRST_CALL_TRANSACTION) {
+        PROVIDER_CALLBACK_DEVICE_STATUS | PROVIDER_CALLBACK_TORCH_STATUS => {
+            let _ = read_provider_status(&mut p);
+            reply_ok(out);
+        }
+        PROVIDER_CALLBACK_PHYSICAL_STATUS => {
+            let _ = read_provider_physical_status(&mut p);
+            reply_ok(out);
+        }
+        METHOD_INTERFACE_VERSION => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(3);
+        }
+        METHOD_INTERFACE_HASH => {
+            reply_ok(out);
+            AParcelRef(out).write_string(PROVIDER_V3_HASH);
+        }
+        _ => return STATUS_UNKNOWN_TRANSACTION,
+    }
+    STATUS_OK
+}
+
 extern "C" fn class_create(args: *mut c_void) -> *mut c_void {
     args
 }
@@ -627,6 +653,7 @@ pub struct HalBackend {
     session_class: usize,
     provider: usize,
     callback: usize,
+    provider_callback: usize,
     devices: Vec<(String, usize)>,
     submitter: Option<JoinHandle<()>>,
     /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
@@ -663,10 +690,15 @@ impl HalBackend {
                 AIBinder_Class_define(name.as_ptr(), class_create, class_destroy, transact)
             };
             let provider_class = define(PROVIDER, no_transact);
+            let provider_callback_class = define(PROVIDER_CALLBACK, provider_callback_transact);
             let device_class = define(DEVICE, no_transact);
             let session_class = define(SESSION, no_transact);
             let callback_class = define(CALLBACK, callback_transact);
-            if provider_class.is_null() || device_class.is_null() || session_class.is_null() || callback_class.is_null()
+            if provider_class.is_null()
+                || provider_callback_class.is_null()
+                || device_class.is_null()
+                || session_class.is_null()
+                || callback_class.is_null()
             {
                 return Err(libc::ENOMEM);
             }
@@ -698,12 +730,30 @@ impl HalBackend {
                 cam_log!("hal: using camera provider {chosen_name}");
             }
             let callback = AIBinder_new(callback_class, null_mut());
-            if callback.is_null() {
+            let provider_callback = AIBinder_new(provider_callback_class, null_mut());
+            if callback.is_null() || provider_callback.is_null() {
+                if !callback.is_null() {
+                    AIBinder_decStrong(callback);
+                }
+                if !provider_callback.is_null() {
+                    AIBinder_decStrong(provider_callback);
+                }
+                AIBinder_decStrong(provider);
                 return Err(libc::ENOMEM);
             }
             vintf(callback); // a vendor process may call it only with this
+            vintf(provider_callback);
+            // Inside takeover sessions (no system_server/cameraserver running), replace One UI cameraserver's stale
+            // provider callback so torch/device notifications never target a stopped cameraserver; leave it untouched
+            // when invoked manually via camctl under One UI.
+            if (!system_server_running() || std::env::var_os("ONEIOS_CAMERA_SET_CALLBACK").is_some())
+                && call(provider, PROVIDER_SET_CALLBACK, "setCallback", |p| p.write_binder(provider_callback)).is_none()
+            {
+                cam_log!("hal: ICameraProvider::setCallback failed (continuing)");
+            }
             (self.device_class, self.session_class) = (device_class as usize, session_class as usize);
-            (self.provider, self.callback) = (provider as usize, callback as usize);
+            (self.provider, self.callback, self.provider_callback) =
+                (provider as usize, callback as usize, provider_callback as usize);
         }
         self.ready = true;
         Ok(())
@@ -1019,79 +1069,149 @@ impl Backend for HalBackend {
 
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
         self.init()?;
-        let level = level_milli.min(1000);
-        let torch_id = if !camera.parent.is_empty() { &camera.parent } else { &camera.id };
-        // If this camera (or its parent logical camera) is currently streaming, patch CAM_TAG_FLASH_MODE in the
-        // capture request settings (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
-        {
-            let mut st = stream();
-            if st.running && (st.active_id == camera.id || st.active_id == *torch_id) {
-                st.torch_level = level;
-                if !st.base_settings.is_empty() {
-                    let mut patched = st.base_settings.clone();
-                    let mode = if level > 0 { FLASH_MODE_TORCH } else { FLASH_MODE_OFF };
-                    if set_u8(&mut patched, CAM_TAG_FLASH_MODE, &[mode]).is_ok() {
-                        st.settings = patched;
-                        WAKE.notify_all();
-                        cam_log!("hal: camera {} torch {level}/1000 via capture request", camera.id);
-                        return Ok(());
-                    }
-                }
-            }
+        set_torch_with(&self.devices, &mut self.torch_device_id, &mut self.torch_sysfs, camera, level_milli)
+    }
+
+    fn torch_control(&mut self) -> Option<Box<dyn TorchControl>> {
+        if self.init().is_err() {
+            return None;
         }
-        let device =
-            self.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
-        if level == 0 {
-            let aidl_ok =
-                call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some();
-            self.torch_device_id = None;
-            let prev_sysfs = self.torch_sysfs.take();
-            if let Some(path) = prev_sysfs.as_deref() {
-                set_sysfs_torch(0, Some(path));
-            }
-            if aidl_ok || prev_sysfs.is_some() {
-                cam_log!("hal: camera {} torch off", camera.id);
-                return Ok(());
-            }
-            return Err(libc::EIO);
-        }
-        let strength = torch_strength_level(level, camera.flash_max_level);
-        let aidl_ok = if camera.flash_max_level > 1 {
-            call(device, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
-                write_torch_strength(p, strength)
+        let devices = self
+            .devices
+            .iter()
+            .filter(|(_, ptr)| *ptr != 0)
+            .map(|(id, ptr)| {
+                // SAFETY: each live binder in `self.devices` is retained once for `HalTorchControl`.
+                unsafe { AIBinder_incStrong(*ptr as *mut AIBinder) };
+                (id.clone(), *ptr)
             })
-            .is_some()
-                || call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
-        } else {
-            call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
-        };
-        if aidl_ok {
-            self.torch_device_id = Some(torch_id.clone());
-            cam_log!(
-                "hal: camera {} torch {level}/1000 (strength {strength}/{})",
-                camera.id,
-                camera.flash_max_level.max(1)
-            );
-            return Ok(());
-        }
-        if let Some(path) = set_sysfs_torch(level, self.torch_sysfs.as_deref()) {
-            cam_log!("hal: camera {} torch {level}/1000 via sysfs {path}", camera.id);
-            self.torch_sysfs = Some(path);
-            return Ok(());
-        }
-        Err(libc::EIO)
+            .collect();
+        Some(Box::new(HalTorchControl { devices, torch_device_id: None, torch_sysfs: None }))
     }
 }
 
-impl Drop for HalBackend {
-    fn drop(&mut self) {
-        if let Some(id) = self.torch_device_id.take() {
-            if let Some(device) = self.devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder) {
-                drop(call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false)));
+fn set_torch_with(
+    devices: &[(String, usize)],
+    torch_device_id: &mut Option<String>,
+    torch_sysfs: &mut Option<String>,
+    camera: &CamInfo,
+    level_milli: u32,
+) -> Result<(), i32> {
+    let level = level_milli.min(1000);
+    let torch_id = if !camera.parent.is_empty() { &camera.parent } else { &camera.id };
+    // If this camera (or its parent logical camera) is currently streaming, patch CAM_TAG_FLASH_MODE in the
+    // capture request settings (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
+    {
+        let mut st = stream();
+        if st.running && (st.active_id == camera.id || st.active_id == *torch_id) {
+            st.torch_level = level;
+            if !st.base_settings.is_empty() {
+                let mut patched = st.base_settings.clone();
+                let mode = if level > 0 { FLASH_MODE_TORCH } else { FLASH_MODE_OFF };
+                if set_u8(&mut patched, CAM_TAG_FLASH_MODE, &[mode]).is_ok() {
+                    st.settings = patched;
+                    WAKE.notify_all();
+                    cam_log!("hal: camera {} torch {level}/1000 via capture request", camera.id);
+                    return Ok(());
+                }
             }
         }
-        if let Some(path) = self.torch_sysfs.take() {
-            set_sysfs_torch(0, Some(&path));
+    }
+    let device = devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder);
+    if level == 0 {
+        let aidl_ok = device
+            .and_then(|dev| call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)))
+            .is_some();
+        *torch_device_id = None;
+        let prev_sysfs = torch_sysfs.take();
+        clear_sysfs_torch(prev_sysfs.as_deref());
+        if aidl_ok || prev_sysfs.is_some() {
+            cam_log!("hal: camera {} torch off", camera.id);
+            return Ok(());
+        }
+        return Err(if device.is_none() { libc::ENODEV } else { libc::EIO });
+    }
+    let strength = torch_strength_level(level, camera.flash_max_level);
+    let aidl_ok = match device {
+        Some(dev) if camera.flash_max_level > 1 => {
+            call(dev, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
+                write_torch_strength(p, strength)
+            })
+            .is_some()
+                || call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        }
+        Some(dev) => call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some(),
+        None => false,
+    };
+    if aidl_ok {
+        *torch_device_id = Some(torch_id.clone());
+        cam_log!(
+            "hal: camera {} torch {level}/1000 (strength {strength}/{})",
+            camera.id,
+            camera.flash_max_level.max(1)
+        );
+        return Ok(());
+    }
+    if let Some(path) = set_sysfs_torch(level, torch_sysfs.as_deref()) {
+        cam_log!("hal: camera {} torch {level}/1000 via sysfs {path}", camera.id);
+        *torch_sysfs = Some(path);
+        return Ok(());
+    }
+    Err(if device.is_none() { libc::ENODEV } else { libc::EIO })
+}
+
+fn torch_drop_cleanup(
+    devices: &mut Vec<(String, usize)>,
+    torch_device_id: &mut Option<String>,
+    torch_sysfs: &mut Option<String>,
+) {
+    if let Some(id) = torch_device_id.take() {
+        if let Some(device) = devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder) {
+            drop(call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false)));
+        }
+    }
+    clear_sysfs_torch(torch_sysfs.take().as_deref());
+    for (_, ptr) in devices.drain(..) {
+        if ptr != 0 {
+            // SAFETY: each owned device binder reference released once on drop.
+            unsafe { AIBinder_decStrong(ptr as *mut AIBinder) };
+        }
+    }
+}
+
+struct HalTorchControl {
+    devices: Vec<(String, usize)>,
+    torch_device_id: Option<String>,
+    torch_sysfs: Option<String>,
+}
+
+impl TorchControl for HalTorchControl {
+    fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        set_torch_with(&self.devices, &mut self.torch_device_id, &mut self.torch_sysfs, camera, level_milli)
+    }
+
+    fn emergency_off(&self) -> Arc<dyn Fn() + Send + Sync> {
+        Arc::new(|| clear_sysfs_torch(None))
+    }
+}
+
+impl Drop for HalTorchControl {
+    fn drop(&mut self) {
+        torch_drop_cleanup(&mut self.devices, &mut self.torch_device_id, &mut self.torch_sysfs);
+    }
+}
+
+// SAFETY: binder proxies held in `HalTorchControl` are thread-safe NDK AIBinder pointers owned exclusively by it.
+unsafe impl Send for HalTorchControl {}
+
+impl Drop for HalBackend {
+    fn drop(&mut self) {
+        torch_drop_cleanup(&mut self.devices, &mut self.torch_device_id, &mut self.torch_sysfs);
+        for ptr in [self.callback, self.provider_callback, self.provider] {
+            if ptr != 0 {
+                // SAFETY: each owned binder reference released once on drop.
+                unsafe { AIBinder_decStrong(ptr as *mut AIBinder) };
+            }
         }
     }
 }

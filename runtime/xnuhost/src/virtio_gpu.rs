@@ -12,7 +12,7 @@
 //! fenced on a context's ring is returned to the guest only when its fence retires (what crosvm does, and what
 //! UniXNU-droidvm's DroidVMVirtioGpu3D.cpp waits for). Guest blobs can be the scanout (SET_SCANOUT_BLOB); the 2D
 //! commands stay.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -350,7 +350,7 @@ struct Resource {
 struct Blob {
     mem: u32,
     size: u64,
-    entries: Vec<Entry>,
+    entries: Arc<[Entry]>,
     /// True when created by or attached to a non-fast (slow-lane) context, so RESOURCE_UNREF (ctx=0) must wait behind
     /// pending slow-lane commands instead of unbinding/freeing the BO out from under a queued SUBMIT_3D.
     slow_used: bool,
@@ -371,15 +371,6 @@ struct Scan {
     format: u32,
     stride: u32,
     offset: u32,
-}
-
-/// A flush of the blob scanout handed to the display helper: set by flush_blob, posted by work() once the command's
-/// reply is held as the display's (ctx 0, which no context has), and answered when the helper has the frame.
-#[derive(Clone, Copy)]
-struct Post {
-    blob: u32,
-    rect: Rect,
-    seq: u64,
 }
 
 /// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X us
@@ -857,7 +848,89 @@ pub(crate) fn blob_rows_bgrx(
     Gpu::rows_into(&scan, entries, &clipped, dst, BGRX8) == RESP_OK_NODATA
 }
 
-/// What the command lanes share (C: everything `cmd` guards).
+/// Reusable per-lane request, response, and row-conversion scratch buffers so fast commands avoid contention on `core`.
+#[derive(Default)]
+struct Scratch {
+    req: Vec<u32>,
+    resp: Vec<u8>,
+    row: Vec<u8>,
+}
+
+/// Work prepared under `core` that executes unlocked (`prepare_blob`, `board.post`), under `frame_io` (`rows_into`,
+/// `scanout_write`, `flush_copy`), or under `gpu_op` (`self.b.*`) without holding `core`.
+enum OffLock {
+    Done(u32),
+    GetCapsetInfo {
+        index: u32,
+    },
+    GetCapset {
+        id: u32,
+        version: u32,
+    },
+    CtxCreate {
+        ctx: u32,
+        capset: u32,
+        name: [u8; 64],
+        name_len: usize,
+        hint: [u8; 3],
+        fast: bool,
+        reset_gen: u64,
+    },
+    CtxDestroy {
+        ctx: u32,
+    },
+    Submit3d {
+        ctx: u32,
+        hint: [u8; 3],
+        off: usize,
+        len: usize,
+    },
+    CreateBlob {
+        ctx: u32,
+        res: u32,
+        mem: u32,
+        flags: u32,
+        blob_id: u64,
+        size: u64,
+        guest_mem: bool,
+        host: bool,
+        n: u32,
+        slow_used: bool,
+        need_renderer: bool,
+        reset_gen: u64,
+    },
+    MapBlob {
+        res: u32,
+    },
+    Attach {
+        ctx: u32,
+        res: u32,
+        on: bool,
+        slow_ctx: bool,
+    },
+    Unref3d {
+        res: u32,
+    },
+    FlushDirect {
+        entries: Arc<[Entry]>,
+        scan: Scan,
+        rect: Rect,
+        seq: u64,
+        need_first_frame: bool,
+    },
+    FlushCopy {
+        entries: Arc<[Entry]>,
+        scan: Scan,
+        frame: Frame,
+        rect: Rect,
+        clipped: Rect,
+        full: bool,
+        start_ns: u64,
+        need_first_frame: bool,
+    },
+}
+
+/// What the command lanes share under `core`.
 struct Core {
     res: Vec<Resource>,
     scanout_resource: u32,
@@ -865,6 +938,15 @@ struct Core {
     /// 3D: the blobs (None: the 2D device)
     blobs: Option<HashMap<u32, Blob>>,
     ctx: Vec<Ctx>,
+    /// Resource ids currently mid-creation or mid-unref outside `core`, preventing duplicate resource reuse races.
+    busy_blobs: HashSet<u32>,
+    /// Context ids currently mid-creation outside `core`.
+    creating_ctx: HashSet<u32>,
+    /// Bumped on every `teardown` so off-lock `CtxCreate`/`CreateBlob` unwinds stale renderer state instead of committing.
+    reset_gen: u64,
+    /// Context and blob ids drained in a non-blocking shutdown while `gpu_op` was busy, cleared by `worker`'s exit teardown.
+    teardown_ctxs: Vec<u32>,
+    teardown_blobs: Vec<u32>,
     // The blobs the host holds (2026-11-13): bytes of the live ones, made and unref'd since the start, and the last
     // line's figures (blob_note).
     blob_bytes: u64,
@@ -874,13 +956,10 @@ struct Core {
     noted_made: u64,
     noted_unref: u64,
     scan: Scan,
-    post: Option<Post>,
     display_seq: u64,
     flush_note: FlushNote,
-    /// a command's bytes (whole words: drm2kgsl reads the stream as words in place) and its response, kept
-    req: Vec<u32>,
-    resp: Vec<u8>,
-    row: Vec<u8>,
+    /// Scratch buffers for synchronous 2D `handle()` on queue 0.
+    scratch: Scratch,
 }
 
 /// A fenced command whose chain goes back to the guest when its context's ring passes the fence.
@@ -927,6 +1006,10 @@ pub struct Gpu {
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
     core: Mutex<Core>,
+    /// Serializes calls into `self.b` (drm2kgsl's unsynchronized tables) without holding `core` or covering `prepare_blob`.
+    gpu_op: Mutex<()>,
+    /// Serializes direct frame buffer / scanout writes outside `core`.
+    frame_io: Mutex<()>,
     lanes: Mutex<Lanes>,
     idle: Condvar,
     slow_cv: Condvar,
@@ -946,6 +1029,24 @@ pub type GpuDev = Arc<Virtio<Gpu>>;
 static HALF_SAID: AtomicU32 = AtomicU32::new(0);
 /// RESOURCE_CREATE_BLOBs refused as INVALID_PARAMETER (create_blob's line).
 static BLOB_REFUSED: AtomicU32 = AtomicU32::new(0);
+
+fn refuse_blob(res: u32, ctx: u32, mem: u32, flags: u32, size: u64, n: u32, why: std::fmt::Arguments) -> u32 {
+    let k = BLOB_REFUSED.fetch_add(1, Ordering::Relaxed);
+    if k < 32 || k % 1024 == 0 {
+        logi!(
+            "virtio-gpu: blob {} of context {} refused ({} so far): mem {} flags {:#x}, {} bytes, {} entries: {}",
+            res,
+            ctx,
+            k + 1,
+            mem,
+            flags,
+            size,
+            n,
+            why
+        );
+    }
+    RESP_ERR_INVALID_PARAMETER
+}
 
 /// A view of `v`'s bytes.
 fn words_as_bytes(v: &mut [u32]) -> &mut [u8] {
@@ -1008,8 +1109,8 @@ impl Core {
     }
 
     /// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X
-    /// us max Y us (Z MiB)` and `display-damage:` (full/partial/invalid guest damage counts). The device's one thread
-    /// does it, so the guest's next commands (a frame's submissions, its blobs) wait behind it.
+    /// us max Y us (Z MiB)` and `display-damage:` (full/partial/invalid guest damage counts). Copies run outside `core`
+    /// under `frame_io` so slow-lane work never stalls behind a display flush.
     fn flush_note_damage(&mut self, start_ns: u64, end_ns: u64, bytes: u64, valid: bool, full: bool) {
         self.flush_note.note_damage(start_ns, end_ns, bytes, valid, full);
     }
@@ -1069,126 +1170,161 @@ impl Gpu {
     /// backboardd's first frames are black, and the guest is ready (session/ready) at the first that is not
     /// (2026-11-15). Called before the frame is posted to the display helper, so that session/ready is there when the
     /// helper sees the frame. `first_frame` stops the calls once the rule has said yes.
-    fn frame_shown(&self, c: &mut Core, entries: &[Entry], direct: bool) {
+    fn frame_shown_check(&self, entries: &[Entry], direct_scan: Option<&Scan>) -> bool {
         let boot = self.board.boot_framebuffer();
-        if c.first_frame || (!entries.is_empty() && boot != 0 && entries[0].addr == boot) {
-            return;
+        if !entries.is_empty() && boot != 0 && entries[0].addr == boot {
+            return false;
         }
-        let lit = if direct { Gpu::blob_lit(&c.scan, entries) } else { self.board.frame().is_some_and(|d| d.lit()) };
-        if self.board.guest_frame(lit) {
+        let lit = match direct_scan {
+            Some(scan) => Gpu::blob_lit(scan, entries),
+            None => self.board.frame().is_some_and(|d| d.lit()),
+        };
+        self.board.guest_frame(lit)
+    }
+
+    fn frame_shown(&self, c: &mut Core, entries: &[Entry], direct: bool) {
+        if !c.first_frame && self.frame_shown_check(entries, direct.then_some(&c.scan)) {
             c.first_frame = true;
         }
     }
 
     // ---- flushes ---------------------------------------------------------------------------------------------------
-    /// The rows of a blob scanout's rectangle (clipped to the display) into xnuhost's frame, then the helper is told.
-    /// B,G,R,X/A (the guest's display driver's format) goes straight from the guest's pages into the frame.
-    fn flush_copy(&self, c: &mut Core, entries: &[Entry], rect: &Rect) -> u32 {
+    /// Copies a blob scanout rectangle from guest pages into xnuhost's frame under `frame_io` (no `core` lock held) and
+    /// notifies the board.
+    fn flush_copy_unlocked(&self, entries: &[Entry], scan: &Scan, rect: &Rect, row: &mut Vec<u8>) -> u32 {
         let Some(d) = self.board.frame() else { return RESP_OK_NODATA };
-        let same = c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA;
-        // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer.
+        let same = scan.format == FMT_BGRX || scan.format == FMT_BGRA;
+        // SAFETY: callers hold `frame_io` (only one flush writer at a time).
         let px = unsafe { d.bytes_mut() };
-        let mut row = std::mem::take(&mut c.row);
         row.resize(rect.w as usize * 4 + 4, 0);
         let mut status = RESP_OK_NODATA;
         for y in 0..rect.h {
             let to = (rect.y + y) as usize * d.stride as usize + rect.x as usize * 4;
             let n = rect.w as usize * 4;
-            let at = c.scan.offset as u64 + (rect.y + y) as u64 * c.scan.stride as u64 + rect.x as u64 * 4;
+            let at = scan.offset as u64 + (rect.y + y) as u64 * scan.stride as u64 + rect.x as u64 * 4;
             let into = if same { &mut px[to..to + n] } else { &mut row[..n] };
             if !segments_read(entries, at, into) {
                 status = RESP_ERR_INVALID_PARAMETER;
                 break;
             }
             if !same {
-                convert(&mut px[to..to + n], &row, c.scan.format, rect.w as usize);
+                convert(&mut px[to..to + n], row, scan.format, rect.w as usize);
             }
         }
-        c.row = row;
         if status == RESP_OK_NODATA && rect.w != 0 && rect.h != 0 {
             self.board.flush(rect.x, rect.y, rect.w, rect.h);
         }
         status
     }
 
-    /// RESOURCE_FLUSH of a blob: when it is the scanout (SET_SCANOUT_BLOB), its rows go from the guest's pages to the
-    /// display: handed to a helper that copies them itself (work() posts it), else copied here.
-    fn flush_blob(&self, c: &mut Core, id: u32, rect: &Rect) -> u32 {
-        let Some(d) = self.board.frame() else { return RESP_OK_NODATA };
+    /// Validates a blob flush under `core` and snapshots the `Arc<[Entry]>` + scanout parameters so all pixel copies
+    /// and display posts run outside `core`.
+    fn flush_blob_plan(&self, c: &mut Core, id: u32, rect: &Rect) -> OffLock {
+        let Some(d) = self.board.frame() else { return OffLock::Done(RESP_OK_NODATA) };
         if id != c.scanout_resource || c.scan.width == 0 {
-            return RESP_OK_NODATA;
+            return OffLock::Done(RESP_OK_NODATA);
         }
         if !rect.ok(c.scan.width, c.scan.height) {
-            return RESP_ERR_INVALID_PARAMETER;
+            return OffLock::Done(RESP_ERR_INVALID_PARAMETER);
         }
         let (w, hgt) = rect.clip(d.width, d.height);
         if w == 0 || hgt == 0 {
-            return RESP_OK_NODATA;
+            return OffLock::Done(RESP_OK_NODATA);
         }
-        let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries);
-        let status = self.flush_blob_rows(c, &d, &entries, id, rect, w, hgt);
-        c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries = entries;
-        status
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn flush_blob_rows(
-        &self,
-        c: &mut Core,
-        d: &Frame,
-        entries: &[Entry],
-        id: u32,
-        rect: &Rect,
-        w: u32,
-        hgt: u32,
-    ) -> u32 {
+        let entries = c.blobs.as_ref().unwrap().get(&id).unwrap().entries.clone();
         let start_ns = time::monotonic_ns();
         crate::frame_path::flush(start_ns / 1000);
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
         if self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct() {
             c.display_seq += 1;
-            c.post = Some(Post { blob: id, rect: clipped, seq: c.display_seq });
-            self.frame_shown(c, entries, true);
-            return RESP_OK_NODATA;
+            return OffLock::FlushDirect {
+                entries,
+                scan: c.scan,
+                rect: clipped,
+                seq: c.display_seq,
+                need_first_frame: !c.first_frame,
+            };
         }
         let full = rect.x == 0 && rect.y == 0 && w == d.width && hgt == d.height;
-        let gbpp = format_bpp(c.scan.format) as u64;
+        OffLock::FlushCopy {
+            entries,
+            scan: c.scan,
+            frame: d,
+            rect: *rect,
+            clipped,
+            full,
+            start_ns,
+            need_first_frame: !c.first_frame,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_flush_copy(
+        &self,
+        entries: &[Entry],
+        scan: &Scan,
+        d: &Frame,
+        rect: &Rect,
+        clipped: &Rect,
+        full: bool,
+        start_ns: u64,
+        need_first_frame: bool,
+    ) -> u32 {
+        let gbpp = format_bpp(scan.format) as u64;
+        let mut copied = 0u64;
+        let mut status = RESP_OK_NODATA;
+        let _fio = lock(&self.frame_io);
         // The DRM back end: the rows go straight into the panel's next buffer (one copy a frame, not two: until
         // 2026-11-28 into xnuhost's frame, then from it into the buffer, and the flush waited for the flip before it).
         // The rectangle copied is the damage plus what that buffer missed; clipped to the scanout.
-        let scan = c.scan;
-        let mut copied = 0u64;
-        let mut status = RESP_OK_NODATA;
-        let drm = self.board.scanout_write([rect.x, rect.y, w, hgt], &mut |view, [x, y, rw, rh]| {
+        let drm = self.board.scanout_write([rect.x, rect.y, clipped.w, clipped.h], &mut |view, [x, y, rw, rh]| {
             let r = Rect { x, y, w: rw, h: rh };
             let (rw, rh) = r.clip(scan.width.min(view.width), scan.height.min(view.height));
             if rw == 0 || rh == 0 {
                 return true;
             }
             copied = rw as u64 * rh as u64 * gbpp;
-            status = Gpu::rows_into(&scan, entries, &Rect { x, y, w: rw, h: rh }, view, BGRX8);
+            status = Gpu::rows_into(scan, entries, &Rect { x, y, w: rw, h: rh }, view, BGRX8);
             status == RESP_OK_NODATA
         });
         if drm.is_some() {
+            drop(_fio);
             let end_ns = time::monotonic_ns();
-            c.flush_note_damage(start_ns, end_ns, copied, status == RESP_OK_NODATA && w != 0 && hgt != 0, full);
-            if status == RESP_OK_NODATA {
-                self.frame_shown(c, entries, true); // xnuhost's frame was not written: the guest's pages say
+            let shown = status == RESP_OK_NODATA && need_first_frame && self.frame_shown_check(entries, Some(scan));
+            let mut c = lock(&self.core);
+            c.flush_note_damage(
+                start_ns,
+                end_ns,
+                copied,
+                status == RESP_OK_NODATA && clipped.w != 0 && clipped.h != 0,
+                full,
+            );
+            if shown {
+                c.first_frame = true;
             }
             return status;
         }
-        let status = Gpu::rows_into(&c.scan, entries, &clipped, d, self.display_format());
+        let status = Gpu::rows_into(scan, entries, clipped, d, self.display_format());
+        drop(_fio);
         let end_ns = time::monotonic_ns();
+        let shown = if status == RESP_OK_NODATA {
+            // first: session/ready before the helper is told of the frame
+            let s = need_first_frame && self.frame_shown_check(entries, None);
+            self.board.flush(rect.x, rect.y, clipped.w, clipped.h);
+            s
+        } else {
+            false
+        };
+        let mut c = lock(&self.core);
         c.flush_note_damage(
             start_ns,
             end_ns,
-            w as u64 * hgt as u64 * gbpp,
-            status == RESP_OK_NODATA && w != 0 && hgt != 0,
+            clipped.w as u64 * clipped.h as u64 * gbpp,
+            status == RESP_OK_NODATA && clipped.w != 0 && clipped.h != 0,
             full,
         );
-        if status == RESP_OK_NODATA {
-            self.frame_shown(c, entries, false); // first: session/ready before the helper is told of the frame
-            self.board.flush(rect.x, rect.y, w, hgt);
+        if shown {
+            c.first_frame = true;
         }
         status
     }
@@ -1204,8 +1340,8 @@ impl Gpu {
         }
         let gbpp = format_bpp(scan.format) as u64;
         let dbpp = pixels::bpp(dformat) as usize;
-        // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer; a DRM buffer's view is
-        // written only by the writer display.rs gave it to.
+        // SAFETY: callers writing into `xnuhost`'s frame hold `frame_io`; a DRM buffer's view is written only by the
+        // writer display.rs gave it to.
         let px = unsafe { d.bytes_mut() };
         // The same layout in the guest and in `d` (half floats into half floats, B,G,R,X/A into B,G,R,X): a row is its
         // bytes, copied segment by segment, a pixel split between two segments too (no carry, no conversion call per
@@ -1303,141 +1439,117 @@ impl Gpu {
     }
 
     // ---- the commands ----------------------------------------------------------------------------------------------
-    /// The 3D commands and the blob ones. None: not one of them (command() goes on to the 2D ones).
-    fn command3d(&self, c: &mut Core, h: &Hdr, body: &[u8], resp: &mut [u8], resp_size: &mut usize) -> Option<u32> {
+    /// Validates and plans a 3D or blob command under `core`. Returns `None` when the command is 2D (or a 2D fallback
+    /// resource in a 3D device), else `(off_lock_work, initial_resp_size)`.
+    fn plan_3d(&self, c: &mut Core, h: &Hdr, body: &[u8], resp_max: usize) -> Option<(OffLock, usize)> {
         let b = self.b.as_deref();
         let left = body.len();
-        let resp_max = resp.len();
         let a = |i: usize| le::u32(body, i * 4);
         Some(match h.kind {
             CMD_GET_CAPSET_INFO => {
                 if left < 8 || resp_max < HDR + 16 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    (OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR)
+                } else {
+                    (OffLock::GetCapsetInfo { index: a(0) }, HDR)
                 }
-                let mut info = [0u32; 4];
-                if let Some(b) = b.filter(|b| a(0) < b.capset_count()) {
-                    if let Some((id, version, size)) = b.capset_info(a(0)) {
-                        info[..3].copy_from_slice(&[id, version, size]);
-                    }
-                }
-                for (i, v) in info.iter().enumerate() {
-                    resp[HDR + i * 4..HDR + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                *resp_size = HDR + 16;
-                RESP_OK_CAPSET_INFO
             }
             CMD_GET_CAPSET => {
                 if left < 8 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    (OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR)
+                } else {
+                    (OffLock::GetCapset { id: a(0), version: a(1) }, HDR)
                 }
-                let n = b.map_or(0, |b| b.capset(a(0), a(1), &mut resp[HDR..]));
-                if n == 0 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
-                }
-                *resp_size = HDR + n;
-                RESP_OK_CAPSET
             }
             CMD_CTX_CREATE => {
                 if left < 8 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 let name_len = (left - 8).min(64).min(a(0) as usize);
-                let Some(b) = b.filter(|_| h.ctx != 0 && c.ctx_find(h.ctx).is_none()) else {
-                    return Some(RESP_ERR_INVALID_CONTEXT_ID);
-                };
-                if c.ctx.len() >= MAX_CTX {
-                    return Some(RESP_ERR_OUT_OF_MEMORY);
+                if b.is_none() || h.ctx == 0 || c.ctx_find(h.ctx).is_some() || c.creating_ctx.contains(&h.ctx) {
+                    return Some((OffLock::Done(RESP_ERR_INVALID_CONTEXT_ID), HDR));
                 }
-                let name = &body[8..8 + name_len];
-                if let Err(e) = b.ctx_create(h.ctx, a(1) & 0xff, name) {
-                    return Some(if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC });
+                if c.ctx.len() + c.creating_ctx.len() >= MAX_CTX {
+                    return Some((OffLock::Done(RESP_ERR_OUT_OF_MEMORY), HDR));
                 }
-                c.ctx.push(Ctx { id: h.ctx, fast: name.starts_with(b"xnu:backboardd") });
-                // context_init's bits 8-23: the creating task's role and its thread's QoS (OneiOSAdreno.cpp
-                // oneios_gpu_hint).
-                b.hint(h.ctx, [(a(1) >> 8) as u8, (a(1) >> 16) as u8, 0]);
-                RESP_OK_NODATA
+                let mut name = [0u8; 64];
+                name[..name_len].copy_from_slice(&body[8..8 + name_len]);
+                let fast = name[..name_len].starts_with(b"xnu:backboardd");
+                c.creating_ctx.insert(h.ctx);
+                (
+                    OffLock::CtxCreate {
+                        ctx: h.ctx,
+                        capset: a(1) & 0xff,
+                        name,
+                        name_len,
+                        hint: [(a(1) >> 8) as u8, (a(1) >> 16) as u8, 0],
+                        fast,
+                        reset_gen: c.reset_gen,
+                    },
+                    HDR,
+                )
             }
             CMD_CTX_DESTROY => {
-                let Some(i) = c.ctx_find(h.ctx) else { return Some(RESP_ERR_INVALID_CONTEXT_ID) };
-                if let Some(b) = b {
-                    b.ctx_destroy(h.ctx);
-                }
+                let Some(i) = c.ctx_find(h.ctx) else {
+                    return Some((OffLock::Done(RESP_ERR_INVALID_CONTEXT_ID), HDR));
+                };
                 c.ctx.remove(i);
-                self.retire(h.ctx, None, 0); // its rings are gone: nothing would retire these
-                RESP_OK_NODATA
+                (OffLock::CtxDestroy { ctx: h.ctx }, HDR)
             }
             CMD_SUBMIT_3D => {
                 if left < 8 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 if c.ctx_find(h.ctx).is_none() {
-                    return Some(RESP_ERR_INVALID_CONTEXT_ID);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_CONTEXT_ID), HDR));
                 }
                 let size = a(0) as usize;
                 if size == 0 || size > left - 8 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
-                let b = b?;
-                b.hint(h.ctx, h.pad); // the submitting task's role, QoS and frame deadline
-                if b.submit(h.ctx, &body[8..8 + size]).is_err() {
-                    RESP_ERR_UNSPEC
-                } else {
-                    RESP_OK_NODATA
-                }
+                b?;
+                (OffLock::Submit3d { ctx: h.ctx, hint: h.pad, off: HDR + 8, len: size }, HDR)
             }
-            CMD_RESOURCE_CREATE_BLOB => return Some(self.create_blob(c, h, body)),
+            CMD_RESOURCE_CREATE_BLOB => return Some((self.plan_create_blob(c, h, body), HDR)),
             CMD_RESOURCE_MAP_BLOB => {
                 if left < 16 || resp_max < HDR + 8 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
-                let Some(bl) = c.blob(a(0)) else { return Some(RESP_ERR_INVALID_RESOURCE_ID) };
-                // Only what lies in the pool can be mapped: the guest maps pool base + offset from its own RAM.
-                let mapped = b.filter(|_| bl.mem == gpu3d::BLOB_HOST3D).and_then(|b| b.map_blob(a(0)).ok());
-                let Some((offset, info)) = mapped.filter(|&(o, _)| o <= u32::MAX as u64) else {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                let Some(bl) = c.blob(a(0)) else {
+                    return Some((OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID), HDR));
                 };
-                resp[HDR..HDR + 4].copy_from_slice(&(info | MAP_INFO_POOL).to_le_bytes());
-                resp[HDR + 4..HDR + 8].copy_from_slice(&(offset as u32).to_le_bytes());
-                *resp_size = HDR + 8;
-                RESP_OK_MAP_INFO
+                // Only what lies in the pool can be mapped: the guest maps pool base + offset from its own RAM.
+                if bl.mem != gpu3d::BLOB_HOST3D || b.is_none() {
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
+                }
+                (OffLock::MapBlob { res: a(0) }, HDR)
             }
             CMD_RESOURCE_UNMAP_BLOB => {
                 if left < 4 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 if c.blob(a(0)).is_some() {
-                    RESP_OK_NODATA
+                    (OffLock::Done(RESP_OK_NODATA), HDR)
                 } else {
-                    RESP_ERR_INVALID_RESOURCE_ID
+                    (OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID), HDR)
                 }
             }
             CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE => {
                 if left < 4 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 let Some(ctx_idx) = c.ctx_find(h.ctx) else {
-                    return Some(RESP_ERR_INVALID_CONTEXT_ID);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_CONTEXT_ID), HDR));
                 };
                 if c.blob(a(0)).is_none() {
-                    return Some(RESP_ERR_INVALID_RESOURCE_ID);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID), HDR));
                 }
                 let slow_ctx = !c.ctx[ctx_idx].fast;
-                match b?.attach(h.ctx, a(0), h.kind == CMD_CTX_ATTACH_RESOURCE) {
-                    Ok(()) => {
-                        if slow_ctx {
-                            if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&a(0))) {
-                                bl.slow_used = true;
-                            }
-                        }
-                        RESP_OK_NODATA
-                    }
-                    Err(_) => RESP_ERR_UNSPEC,
-                }
+                b?;
+                (OffLock::Attach { ctx: h.ctx, res: a(0), on: h.kind == CMD_CTX_ATTACH_RESOURCE, slow_ctx }, HDR)
             }
             CMD_RESOURCE_UNREF => {
                 if left < 4 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 let id = a(0);
                 c.blob(id)?; // a 2D resource, or nothing
@@ -1445,34 +1557,32 @@ impl Gpu {
                     c.scanout_resource = 0;
                     c.scan.width = 0;
                 }
-                if let Some(b) = b {
-                    b.unref(id);
-                }
                 c.blob_del(id);
                 c.blobs_unref += 1;
-                RESP_OK_NODATA
+                c.busy_blobs.insert(id);
+                (OffLock::Unref3d { res: id }, HDR)
             }
             CMD_SET_SCANOUT_BLOB => {
                 // scanout, resource, width, height, format, padding, strides[4], offsets[4]
                 if left < 16 + 56 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 let rect = Rect::decode(body);
                 let v = |i: usize| le::u32(body, 16 + i * 4);
                 if v(0) != 0 {
-                    return Some(RESP_ERR_INVALID_SCANOUT_ID);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_SCANOUT_ID), HDR));
                 }
                 if v(1) == 0 {
                     c.scanout_resource = 0;
                     c.scan.width = 0;
-                    return Some(RESP_OK_NODATA);
+                    return Some((OffLock::Done(RESP_OK_NODATA), HDR));
                 }
                 let Some(bl) = c.blob(v(1)).filter(|bl| !bl.entries.is_empty()) else {
-                    return Some(RESP_ERR_INVALID_RESOURCE_ID);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID), HDR));
                 };
                 let (w, hh, format, stride, offset) = (v(2), v(3), v(4), v(6), v(10));
                 if !format_known(format) {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 let row = w as u64 * format_bpp(format) as u64;
                 if w == 0
@@ -1484,7 +1594,7 @@ impl Gpu {
                     || !rect.ok(w, hh)
                     || offset as u64 + (hh as u64 - 1) * stride as u64 + row > bl.size
                 {
-                    return Some(RESP_ERR_INVALID_PARAMETER);
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 if format == FMT_RGBA16F
                     && c.scan.format != FMT_RGBA16F
@@ -1500,116 +1610,213 @@ impl Gpu {
                 }
                 c.scanout_resource = v(1);
                 c.scan = Scan { width: w, height: hh, format, stride, offset };
-                RESP_OK_NODATA
+                (OffLock::Done(RESP_OK_NODATA), HDR)
+            }
+            CMD_RESOURCE_FLUSH => {
+                if left < 20 {
+                    return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
+                }
+                let rect = Rect::decode(body);
+                let id = a(4);
+                c.blob(id)?;
+                (self.flush_blob_plan(c, id, &rect), HDR)
             }
             _ => return None,
         })
     }
 
-    fn create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8]) -> u32 {
-        let b = self.b.as_deref();
+    fn plan_create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8]) -> OffLock {
         let left = body.len();
         if left < 32 {
-            return RESP_ERR_INVALID_PARAMETER;
+            return OffLock::Done(RESP_ERR_INVALID_PARAMETER);
         }
         let a = |i: usize| le::u32(body, i * 4);
         let (res, mem, flags, n) = (a(0), a(1), a(2), a(3)); // resource, blob_mem, blob_flags, nr_entries
         let (blob_id, size) = (le::u64(body, 16), le::u64(body, 24));
-        if res == 0 || c.find(res).is_some() || c.blob(res).is_some() {
-            return RESP_ERR_INVALID_RESOURCE_ID;
+        if res == 0 || c.find(res).is_some() || c.blob(res).is_some() || c.busy_blobs.contains(&res) {
+            return OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID);
         }
         let guest_mem = mem == gpu3d::BLOB_GUEST || mem == gpu3d::BLOB_HOST3D_GUEST;
         let host = mem == gpu3d::BLOB_HOST3D || mem == gpu3d::BLOB_HOST3D_GUEST;
-        // A refused blob is one line naming the check (the guest only logs `command 10c response 1205`; the phone's
-        // 2026-11-23 13:51 session had two before the abort of drm2kgsl patch 0009, and nothing said why). Rare: the
-        // first 32, then every 1024th.
-        let refuse = |why: std::fmt::Arguments| {
-            let k = BLOB_REFUSED.fetch_add(1, Ordering::Relaxed);
-            if k < 32 || k % 1024 == 0 {
-                logi!(
-                    "virtio-gpu: blob {} of context {} refused ({} so far): mem {} flags {:#x}, {} bytes, {} entries: {}",
-                    res,
-                    h.ctx,
-                    k + 1,
-                    mem,
-                    flags,
-                    size,
-                    n,
-                    why
-                );
-            }
-            RESP_ERR_INVALID_PARAMETER
-        };
+        let refuse = |why| refuse_blob(res, h.ctx, mem, flags, size, n, why);
         if !guest_mem && !host {
-            return refuse(format_args!("no such blob memory"));
+            return OffLock::Done(refuse(format_args!("no such blob memory")));
         }
         let max = BLOB_ENTRIES.load(Ordering::Relaxed);
         if size == 0 || n > max || (if guest_mem { n == 0 } else { n != 0 }) {
-            return refuse(format_args!("size or entry count (at most {max}; guest memory needs entries)"));
+            return OffLock::Done(refuse(format_args!(
+                "size or entry count (at most {max}; guest memory needs entries)"
+            )));
         }
         if left - 32 < n as usize * 16 {
-            return refuse(format_args!("the request holds {} bytes of entries, not {}", left - 32, n as usize * 16));
+            return OffLock::Done(refuse(format_args!(
+                "the request holds {} bytes of entries, not {}",
+                left - 32,
+                n as usize * 16
+            )));
         }
         if host && c.ctx_find(h.ctx).is_none() {
-            return RESP_ERR_INVALID_CONTEXT_ID;
+            return OffLock::Done(RESP_ERR_INVALID_CONTEXT_ID);
         }
-        let mut entries = Vec::new();
+        if c.blobs.as_ref().is_some_and(|t| t.len() + c.busy_blobs.len() >= MAX_BLOBS) {
+            return OffLock::Done(RESP_ERR_OUT_OF_MEMORY);
+        }
+        let slow_used = host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
+        let need_renderer = self.b.is_some() && (host || flags & gpu3d::BLOB_FLAG_GUEST_HANDLE != 0);
+        c.busy_blobs.insert(res);
+        OffLock::CreateBlob {
+            ctx: h.ctx,
+            res,
+            mem,
+            flags,
+            blob_id,
+            size,
+            guest_mem,
+            host,
+            n,
+            slow_used,
+            need_renderer,
+            reset_gen: c.reset_gen,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_create_blob(
+        &self,
+        body: &[u8],
+        ctx: u32,
+        res: u32,
+        mem: u32,
+        flags: u32,
+        blob_id: u64,
+        size: u64,
+        guest_mem: bool,
+        host: bool,
+        n: u32,
+        slow_used: bool,
+        need_renderer: bool,
+        reset_gen: u64,
+    ) -> u32 {
+        let mut entries_vec = Vec::new();
         if guest_mem {
             // The segments are guest RAM, whole host pages each (udmabuf takes nothing else), and cover the blob.
-            entries.reserve_exact(n as usize);
+            entries_vec.reserve_exact(n as usize);
             let mut total = 0u64;
             for i in 0..n as usize {
                 let e = Entry::decode(&body[32 + i * 16..]);
                 if e.length == 0 || (e.addr | e.length as u64) & 0xfff != 0 {
-                    return refuse(format_args!(
-                        "entry {i} at {:#x}, {} bytes, is not whole 4 KiB pages",
-                        e.addr, e.length
-                    ));
+                    lock(&self.core).busy_blobs.remove(&res);
+                    return refuse_blob(
+                        res,
+                        ctx,
+                        mem,
+                        flags,
+                        size,
+                        n,
+                        format_args!("entry {i} at {:#x}, {} bytes, is not whole 4 KiB pages", e.addr, e.length),
+                    );
                 }
                 if xh_core::hooks::ram(e.addr, e.length as u64).is_none() {
-                    return refuse(format_args!("entry {i} at {:#x}, {} bytes, is not guest RAM", e.addr, e.length));
+                    lock(&self.core).busy_blobs.remove(&res);
+                    return refuse_blob(
+                        res,
+                        ctx,
+                        mem,
+                        flags,
+                        size,
+                        n,
+                        format_args!("entry {i} at {:#x}, {} bytes, is not guest RAM", e.addr, e.length),
+                    );
                 }
                 total += e.length as u64;
-                entries.push(e);
+                entries_vec.push(e);
             }
             if total < size {
-                return refuse(format_args!("the entries hold {total} bytes"));
+                lock(&self.core).busy_blobs.remove(&res);
+                return refuse_blob(res, ctx, mem, flags, size, n, format_args!("the entries hold {total} bytes"));
             }
         }
-        if c.blobs.as_ref().is_some_and(|t| t.len() >= MAX_BLOBS) {
-            return RESP_ERR_OUT_OF_MEMORY;
-        }
-        // The renderer makes every blob of a context, and a display blob it may be asked to attach to one later.
-        let made = match b {
-            Some(b) if host || flags & gpu3d::BLOB_FLAG_GUEST_HANDLE != 0 => {
-                b.create_blob(if host { h.ctx } else { 0 }, res, mem, flags, blob_id, size, &entries)
+        let entries: Arc<[Entry]> = Arc::from(entries_vec);
+        let mut made_renderer = false;
+        if need_renderer {
+            if self.stopping.load(Ordering::Acquire) {
+                lock(&self.core).busy_blobs.remove(&res);
+                return RESP_ERR_UNSPEC;
             }
-            _ => Ok(()),
+            let b = self.b.as_deref().expect("a 3D device");
+            // Build udmabufs unlocked so slow-lane allocations never block fast submissions, flushes, or drm2kgsl.
+            let prepared = if !entries.is_empty() {
+                match b.prepare_blob(&entries) {
+                    Ok(p) => Some(p),
+                    Err(e) if host => {
+                        lock(&self.core).busy_blobs.remove(&res);
+                        return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                Some(gpu3d::PreparedBlob::default())
+            };
+            if let Some(prep) = prepared {
+                if self.stopping.load(Ordering::Acquire) {
+                    lock(&self.core).busy_blobs.remove(&res);
+                    return RESP_ERR_UNSPEC;
+                }
+                let made = {
+                    let _op = lock(&self.gpu_op);
+                    b.create_blob_prepared(if host { ctx } else { 0 }, res, mem, flags, blob_id, size, &entries, prep)
+                };
+                match made {
+                    Ok(()) => made_renderer = true,
+                    Err(e) if host => {
+                        lock(&self.core).busy_blobs.remove(&res);
+                        return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let stale = {
+            let mut c = lock(&self.core);
+            if c.reset_gen != reset_gen || self.stopping.load(Ordering::Acquire) {
+                if !made_renderer {
+                    c.busy_blobs.remove(&res);
+                }
+                true
+            } else {
+                c.busy_blobs.remove(&res);
+                if let Some(t) = c.blobs.as_mut() {
+                    t.insert(res, Blob { mem, size, entries, slow_used });
+                }
+                c.blob_bytes += size;
+                c.blobs_made += 1;
+                false
+            }
         };
-        if let (Err(e), true) = (made, host) {
-            return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
+        if stale {
+            if made_renderer {
+                if let Some(b) = self.b.as_deref() {
+                    let _op = lock(&self.gpu_op);
+                    b.unref(res);
+                }
+                lock(&self.core).busy_blobs.remove(&res);
+            }
+            return RESP_ERR_UNSPEC;
         }
-        let slow_used = host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
-        if let Some(t) = c.blobs.as_mut() {
-            t.insert(res, Blob { mem, size, entries, slow_used });
-        }
-        c.blob_bytes += size;
-        c.blobs_made += 1;
         RESP_OK_NODATA
     }
 
-    fn command(&self, c: &mut Core, req: &[u8], resp: &mut [u8], resp_size: &mut usize) -> u32 {
-        let h = Hdr::decode(req);
-        let body = &req[HDR..];
+    fn command_2d(
+        &self,
+        c: &mut Core,
+        h: &Hdr,
+        body: &[u8],
+        resp: &mut [u8],
+        resp_size: &mut usize,
+        row: &mut Vec<u8>,
+    ) -> u32 {
         let left = body.len();
         let resp_max = resp.len();
-        *resp_size = HDR;
-        if c.blobs.is_some() {
-            c.blob_note();
-            if let Some(status) = self.command3d(c, &h, body, resp, resp_size) {
-                return status;
-            }
-        }
         let a = |i: usize| le::u32(body, i * 4);
         match h.kind {
             CMD_GET_DISPLAY_INFO => {
@@ -1706,10 +1913,8 @@ impl Gpu {
                 let rect = Rect::decode(body);
                 let (offset, id) = (le::u64(body, 16), a(6));
                 let Some(i) = c.find(id) else { return RESP_ERR_INVALID_RESOURCE_ID };
-                let mut row = std::mem::take(&mut c.row);
                 let r = &mut c.res[i];
                 if !rect.ok(r.width, r.height) || r.backing.is_empty() {
-                    c.row = row;
                     return RESP_ERR_INVALID_PARAMETER;
                 }
                 let gbpp = format_bpp(r.format) as u64;
@@ -1718,14 +1923,13 @@ impl Gpu {
                 for y in 0..rect.h {
                     // `offset` is where the rectangle's first pixel is in the backing; rows follow at the resource's
                     // stride.
-                    if !segments_read(&r.backing, offset + y as u64 * r.width as u64 * gbpp, &mut row) {
+                    if !segments_read(&r.backing, offset + y as u64 * r.width as u64 * gbpp, row) {
                         status = RESP_ERR_INVALID_PARAMETER;
                         break;
                     }
                     let to = ((rect.y + y) as usize * r.width as usize + rect.x as usize) * r.dbpp as usize;
-                    convert_to(&mut r.pixels[to..], r.dformat, &row, r.format, rect.w as usize);
+                    convert_to(&mut r.pixels[to..], r.dformat, row, r.format, rect.w as usize);
                 }
-                c.row = row;
                 status
             }
             CMD_RESOURCE_FLUSH => {
@@ -1734,9 +1938,6 @@ impl Gpu {
                 }
                 let rect = Rect::decode(body);
                 let id = a(4);
-                if c.blob(id).is_some() {
-                    return self.flush_blob(c, id, &rect);
-                }
                 let Some(i) = c.find(id) else { return RESP_ERR_INVALID_RESOURCE_ID };
                 if !rect.ok(c.res[i].width, c.res[i].height) {
                     return RESP_ERR_INVALID_PARAMETER;
@@ -1748,7 +1949,8 @@ impl Gpu {
                     let (w, hgt) = rect.clip(d.width, d.height);
                     let r = &c.res[i];
                     let bpp = r.dbpp as usize;
-                    // SAFETY: the device's lanes (one at a time, under `core`) are the frame's only writer.
+                    let _fio = lock(&self.frame_io);
+                    // SAFETY: `frame_io` (only one flush writer at a time) guards frame pixel stores.
                     let px = unsafe { d.bytes_mut() };
                     for y in 0..hgt as usize {
                         let (ry, n) = (rect.y as usize + y, w as usize * bpp);
@@ -1757,6 +1959,7 @@ impl Gpu {
                         px[to..to + n].copy_from_slice(&r.pixels[from..from + n]);
                     }
                     wc_store_barrier();
+                    drop(_fio);
                     let backing = std::mem::take(&mut c.res[i].backing);
                     self.frame_shown(c, &backing, false); // first: session/ready before the helper is told of the frame
                     c.res[i].backing = backing;
@@ -1770,32 +1973,52 @@ impl Gpu {
         }
     }
 
-    /// Runs the command of a chain on queue 0 and writes its response. Returns the response's length (0: a chain that
-    /// is no command), the command's header and the status. With `core` held (C: `cmd`).
-    fn serve(&self, c: &mut Core, iov: &[Viov]) -> (u32, Hdr, u32) {
-        // Gather the readable parts (the command), find the writable ones (the response).
+    fn plan_command(
+        &self,
+        c: &mut Core,
+        req: &[u8],
+        resp: &mut [u8],
+        resp_max: usize,
+        row: &mut Vec<u8>,
+    ) -> (OffLock, usize, bool) {
+        let h = Hdr::decode(req);
+        let body = &req[HDR..];
+        let mut resp_size = HDR;
+        if c.blobs.is_some() {
+            c.blob_note();
+            if let Some((op, sz)) = self.plan_3d(c, &h, body, resp_max) {
+                let ctx_alive = h.ctx != 0 && h.kind != CMD_CTX_DESTROY && c.ctx_find(h.ctx).is_some();
+                return (op, sz, ctx_alive);
+            }
+        }
+        let status = self.command_2d(c, &h, body, &mut resp[..resp_max], &mut resp_size, row);
+        let ctx_alive = h.ctx != 0 && h.kind != CMD_CTX_DESTROY && c.ctx_find(h.ctx).is_some();
+        (OffLock::Done(status), resp_size, ctx_alive)
+    }
+
+    /// Synchronous 2D queue-0 handler (used when `self.b` is None).
+    fn serve_2d(&self, iov: &[Viov]) -> u32 {
         let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
         if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
-            return (0, Hdr::default(), 0);
+            return 0;
         }
-        let mut req = std::mem::take(&mut c.req);
-        let mut resp = std::mem::take(&mut c.resp);
-        req.clear();
-        req.resize(req_size.div_ceil(4), 0);
-        let req_bytes = &mut words_as_bytes(&mut req)[..req_size];
+        let mut c = lock(&self.core);
+        let mut s = std::mem::take(&mut c.scratch);
+        s.req.clear();
+        s.req.resize(req_size.div_ceil(4), 0);
+        let req_bytes = &mut words_as_bytes(&mut s.req)[..req_size];
         virtio::read_chain(iov, 0, req_bytes);
-        resp.clear();
-        resp.resize(resp_max.max(4096), 0);
+        s.resp.clear();
+        s.resp.resize(resp_max.max(4096), 0);
         let input = Hdr::decode(req_bytes);
         let mut resp_size = HDR;
-        let status = self.command(c, req_bytes, &mut resp[..resp_max], &mut resp_size);
-        let out = self.answer(&input, status);
-        out.encode(&mut resp);
+        let status =
+            self.command_2d(&mut c, &input, &req_bytes[HDR..], &mut s.resp[..resp_max], &mut resp_size, &mut s.row);
+        self.answer(&input, status).encode(&mut s.resp);
         let resp_size = resp_size.min(resp_max);
-        virtio::write_chain(iov, 0, &resp[..resp_size]);
-        c.req = req;
-        c.resp = resp;
-        (resp_size as u32, input, status)
+        virtio::write_chain(iov, 0, &s.resp[..resp_size]);
+        c.scratch = s;
+        resp_size as u32
     }
 
     /// The cursor queue's chain: accepted, not drawn.
@@ -1823,26 +2046,57 @@ impl Gpu {
         out
     }
 
-    fn teardown(&self, c: &mut Core) {
+    fn teardown(&self, blocking: bool) {
+        let mut c = if blocking {
+            lock(&self.core)
+        } else if let Ok(c) = self.core.try_lock() {
+            c
+        } else {
+            return;
+        };
+        c.reset_gen = c.reset_gen.wrapping_add(1);
         c.res.clear();
         c.scanout_resource = 0;
         c.scan.width = 0;
-        let Some(blobs) = c.blobs.as_mut() else { return };
+        let Some(blobs) = c.blobs.as_mut() else {
+            lock(&self.lanes).fences.clear();
+            return;
+        };
+        let blob_ids: Vec<u32> = blobs.drain().map(|(id, _)| id).collect();
+        let ctxs: Vec<u32> = c.ctx.drain(..).map(|x| x.id).collect();
+        c.blob_bytes = 0;
+        c.teardown_ctxs.extend(ctxs);
+        c.teardown_blobs.extend(blob_ids);
+        lock(&self.lanes).fences.clear(); // their chains were the old queue's
+        if c.teardown_ctxs.is_empty() && c.teardown_blobs.is_empty() {
+            return;
+        }
+        // In non-blocking `shutdown()`, only run renderer teardown here if `gpu_op` is uncontended (keeping
+        // `core` and `gpu_op` deadlock-free via `try_lock`); otherwise `worker`'s stopping exit finishes `teardown(true)`.
+        let _try_op;
+        let (ctxs, blob_ids) = if blocking {
+            (std::mem::take(&mut c.teardown_ctxs), std::mem::take(&mut c.teardown_blobs))
+        } else {
+            match self.gpu_op.try_lock() {
+                Ok(op) => {
+                    _try_op = op;
+                    (std::mem::take(&mut c.teardown_ctxs), std::mem::take(&mut c.teardown_blobs))
+                }
+                Err(_) => return,
+            }
+        };
+        drop(c);
+        let _blocking_op = if blocking { Some(lock(&self.gpu_op)) } else { None };
         // Destroy contexts first so KGSL draw contexts detach and drain any in-flight GPU work before guest blobs are
         // unbound/freed on a device reset.
-        for ctx in c.ctx.drain(..) {
-            if let Some(b) = self.b.as_deref() {
-                b.ctx_destroy(ctx.id);
-            }
-        }
         if let Some(b) = self.b.as_deref() {
-            for id in blobs.keys() {
-                b.unref(*id);
+            for ctx in ctxs {
+                b.ctx_destroy(ctx);
+            }
+            for id in blob_ids {
+                b.unref(id);
             }
         }
-        blobs.clear();
-        c.blob_bytes = 0;
-        lock(&self.lanes).fences.clear(); // their chains were the old queue's
     }
 
     // ---- the 3D device's control queue: its own threads --------------------------------------------------------------
@@ -1866,61 +2120,282 @@ impl Gpu {
         l.slow_done != l.slow_queued
     }
 
+    fn execute_offlock(
+        &self,
+        op: OffLock,
+        body: &[u8],
+        resp: &mut [u8],
+        resp_max: usize,
+        resp_size: &mut usize,
+        ctx_alive: &mut bool,
+    ) -> u32 {
+        match op {
+            OffLock::Done(status) => status,
+            OffLock::GetCapsetInfo { index } => {
+                let mut info = [0u32; 4];
+                if let Some(b) = self.b.as_deref() {
+                    let _op = lock(&self.gpu_op);
+                    if index < b.capset_count() {
+                        if let Some((id, version, size)) = b.capset_info(index) {
+                            info[..3].copy_from_slice(&[id, version, size]);
+                        }
+                    }
+                }
+                for (i, v) in info.iter().enumerate() {
+                    resp[HDR + i * 4..HDR + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                *resp_size = HDR + 16;
+                RESP_OK_CAPSET_INFO
+            }
+            OffLock::GetCapset { id, version } => {
+                let n = if let Some(b) = self.b.as_deref() {
+                    let _op = lock(&self.gpu_op);
+                    b.capset(id, version, &mut resp[HDR..resp_max])
+                } else {
+                    0
+                };
+                if n == 0 {
+                    return RESP_ERR_INVALID_PARAMETER;
+                }
+                *resp_size = HDR + n;
+                RESP_OK_CAPSET
+            }
+            OffLock::CtxCreate { ctx, capset, name, name_len, hint, fast, reset_gen } => {
+                let b = self.b.as_deref().expect("a 3D device");
+                let res = if self.stopping.load(Ordering::Acquire) {
+                    Err(gpu3d::Errno(libc::ECANCELED))
+                } else {
+                    let _op = lock(&self.gpu_op);
+                    let r = b.ctx_create(ctx, capset, &name[..name_len]);
+                    if r.is_ok() {
+                        b.hint(ctx, hint);
+                    }
+                    r
+                };
+                let stale = {
+                    let mut c = lock(&self.core);
+                    c.creating_ctx.remove(&ctx);
+                    if res.is_err() {
+                        false
+                    } else if c.reset_gen != reset_gen || self.stopping.load(Ordering::Acquire) {
+                        true
+                    } else {
+                        c.ctx.push(Ctx { id: ctx, fast });
+                        *ctx_alive = true;
+                        false
+                    }
+                };
+                if let Err(e) = res {
+                    return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
+                }
+                if stale {
+                    let _op = lock(&self.gpu_op);
+                    b.ctx_destroy(ctx);
+                    return RESP_ERR_UNSPEC;
+                }
+                RESP_OK_NODATA
+            }
+            OffLock::CtxDestroy { ctx } => {
+                if let Some(b) = self.b.as_deref() {
+                    let _op = lock(&self.gpu_op);
+                    b.ctx_destroy(ctx);
+                }
+                self.retire(ctx, None, 0); // its rings are gone: nothing would retire these
+                RESP_OK_NODATA
+            }
+            OffLock::CreateBlob {
+                ctx,
+                res,
+                mem,
+                flags,
+                blob_id,
+                size,
+                guest_mem,
+                host,
+                n,
+                slow_used,
+                need_renderer,
+                reset_gen,
+            } => self.finish_create_blob(
+                body,
+                ctx,
+                res,
+                mem,
+                flags,
+                blob_id,
+                size,
+                guest_mem,
+                host,
+                n,
+                slow_used,
+                need_renderer,
+                reset_gen,
+            ),
+            OffLock::MapBlob { res } => {
+                let b = self.b.as_deref().expect("a 3D device");
+                let mapped = {
+                    let _op = lock(&self.gpu_op);
+                    b.map_blob(res).ok()
+                };
+                let Some((offset, info)) = mapped.filter(|&(o, _)| o <= u32::MAX as u64) else {
+                    return RESP_ERR_INVALID_PARAMETER;
+                };
+                resp[HDR..HDR + 4].copy_from_slice(&(info | MAP_INFO_POOL).to_le_bytes());
+                resp[HDR + 4..HDR + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+                *resp_size = HDR + 8;
+                RESP_OK_MAP_INFO
+            }
+            OffLock::Attach { ctx, res, on, slow_ctx } => {
+                let b = self.b.as_deref().expect("a 3D device");
+                let r = {
+                    let _op = lock(&self.gpu_op);
+                    b.attach(ctx, res, on)
+                };
+                match r {
+                    Ok(()) => {
+                        if slow_ctx {
+                            if let Some(bl) = lock(&self.core).blobs.as_mut().and_then(|t| t.get_mut(&res)) {
+                                bl.slow_used = true;
+                            }
+                        }
+                        RESP_OK_NODATA
+                    }
+                    Err(_) => RESP_ERR_UNSPEC,
+                }
+            }
+            OffLock::Unref3d { res } => {
+                if let Some(b) = self.b.as_deref() {
+                    let _op = lock(&self.gpu_op);
+                    b.unref(res);
+                }
+                lock(&self.core).busy_blobs.remove(&res);
+                RESP_OK_NODATA
+            }
+            OffLock::FlushCopy { entries, scan, frame, rect, clipped, full, start_ns, need_first_frame } => {
+                self.run_flush_copy(&entries, &scan, &frame, &rect, &clipped, full, start_ns, need_first_frame)
+            }
+            OffLock::Submit3d { .. } | OffLock::FlushDirect { .. } => unreachable!("handled in work()"),
+        }
+    }
+
     /// Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a
     /// resource the slow lane may still be making is not answered: None, and the caller runs it again later.
-    fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
-        let mut c = lock(&self.core);
-        let (written, input, status) = self.serve(&mut c, iov);
+    fn work(&self, scratch: &mut Scratch, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
+        let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
+        if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
+            return Some(0);
+        }
+        scratch.req.clear();
+        scratch.req.resize(req_size.div_ceil(4), 0);
+        let req_bytes = &mut words_as_bytes(&mut scratch.req)[..req_size];
+        virtio::read_chain(iov, 0, req_bytes);
+        scratch.resp.clear();
+        scratch.resp.resize(resp_max.max(4096), 0);
+        let input = Hdr::decode(req_bytes);
+        let (op, mut resp_size, mut ctx_alive) = {
+            let mut c = lock(&self.core);
+            let req_bytes = &words_as_bytes(&mut scratch.req)[..req_size];
+            self.plan_command(&mut c, req_bytes, &mut scratch.resp, resp_max, &mut scratch.row)
+        };
         // A command of the fast lane that names a resource the slow lane has not made yet (an app's IOSurface the render
         // server attaches, the unref of an app's blob) waits for the slow lane's commands that came before it, and runs
         // again.
-        if may_wait && status == RESP_ERR_INVALID_RESOURCE_ID && self.slow_pending() {
+        if may_wait && matches!(op, OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID)) && self.slow_pending() {
             return None;
         }
+        if let OffLock::FlushDirect { entries, scan, rect, seq, need_first_frame } = op {
+            // A frame for the helper: its flush is answered when the helper has it in the layer. Held before it is
+            // posted (and `write_chain` + session/ready before hold/post), since the answer may come first.
+            let written = HDR.min(resp_max);
+            self.answer(&input, RESP_OK_NODATA).encode(&mut scratch.resp);
+            virtio::write_chain(iov, 0, &scratch.resp[..written]);
+            if need_first_frame && self.frame_shown_check(&entries, Some(&scan)) {
+                lock(&self.core).first_frame = true;
+            }
+            let p = Pending { head, written: written as u32, ctx: 0, ring: 0, fence: seq, gen };
+            self.hold(p);
+            let done = self.done.get().expect("the device's done");
+            let posted = self.board.post(
+                &entries,
+                scan.offset as u64,
+                scan.stride,
+                scan.width,
+                scan.height,
+                [rect.x, rect.y, rect.w, rect.h],
+                seq,
+                done,
+            );
+            if !posted {
+                {
+                    let _fio = lock(&self.frame_io);
+                    self.flush_copy_unlocked(&entries, &scan, &rect, &mut scratch.row);
+                }
+                self.retire(0, Some(0), seq);
+            }
+            return Some(RESP_OK_NODATA);
+        }
+        if let OffLock::Submit3d { ctx, hint, off, len } = op {
+            let b = self.b.as_deref().expect("a 3D device");
+            let want_hold = input.flags & FLAG_FENCE != 0 && input.flags & FLAG_RING_IDX != 0 && ctx_alive;
+            let written = HDR.min(resp_max);
+            let cmds = &words_as_bytes(&mut scratch.req)[off..off + len];
+            let p = Pending {
+                head,
+                written: written as u32,
+                ctx: input.ctx,
+                ring: input.ring as u32,
+                fence: input.fence,
+                gen,
+            };
+            let _op = lock(&self.gpu_op);
+            b.hint(ctx, hint); // the submitting task's role, QoS and frame deadline
+            if b.submit(ctx, cmds).is_err() {
+                drop(_op);
+                self.answer(&input, RESP_ERR_UNSPEC).encode(&mut scratch.resp);
+                virtio::write_chain(iov, 0, &scratch.resp[..written]);
+                self.push_pending(&p);
+                return Some(RESP_ERR_UNSPEC);
+            }
+            self.answer(&input, RESP_OK_NODATA).encode(&mut scratch.resp);
+            virtio::write_chain(iov, 0, &scratch.resp[..written]);
+            if !want_hold || self.stopping.load(Ordering::Acquire) {
+                drop(_op);
+                self.push_pending(&p);
+                return Some(RESP_OK_NODATA);
+            }
+            // Keep submit + submit_fence under one `gpu_op` hold so slow work cannot cut between them.
+            self.hold(p);
+            if b.submit_fence(input.ctx, input.ring as u32, input.fence).is_err() {
+                self.retire(input.ctx, Some(input.ring as u32), input.fence);
+            }
+            return Some(RESP_OK_NODATA);
+        }
+        let body = &words_as_bytes(&mut scratch.req)[HDR..req_size];
+        let status = self.execute_offlock(op, body, &mut scratch.resp, resp_max, &mut resp_size, &mut ctx_alive);
+        self.answer(&input, status).encode(&mut scratch.resp);
+        let written = resp_size.min(resp_max);
+        virtio::write_chain(iov, 0, &scratch.resp[..written]);
         // A command fenced on a context's ring is returned when the ring passes the fence; any other at once (a fence
         // on the device's own ring has nothing to wait for: the 2D commands are done when they return).
         let hold = written > 0
             && status < RESP_ERR_UNSPEC
             && input.flags & FLAG_FENCE != 0
             && input.flags & FLAG_RING_IDX != 0
-            && c.ctx_find(input.ctx).is_some();
-        let mut p = Pending { head, written, ctx: input.ctx, ring: input.ring as u32, fence: input.fence, gen };
-        if let Some(post) = c.post.take() {
-            // A frame for the helper: its flush is answered when the helper has it in the layer. Held before it is
-            // posted, since the answer may come first. Not posted after all (the helper went): copied here, answered
-            // now.
-            (p.ctx, p.ring, p.fence) = (0, 0, post.seq);
-            self.hold(p);
-            let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries);
-            let r = post.rect;
-            let done = self.done.get().expect("the device's done");
-            let s = c.scan;
-            let posted = self.board.post(
-                &entries,
-                s.offset as u64,
-                s.stride,
-                s.width,
-                s.height,
-                [r.x, r.y, r.w, r.h],
-                post.seq,
-                done,
-            );
-            if !posted {
-                self.flush_copy(&mut c, &entries, &r);
-            }
-            c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries = entries;
-            if !posted {
-                self.retire(0, Some(0), post.seq);
-            }
-            return Some(status);
-        }
+            && ctx_alive;
+        let p =
+            Pending { head, written: written as u32, ctx: input.ctx, ring: input.ring as u32, fence: input.fence, gen };
         if !hold {
             self.push_pending(&p);
             return Some(status);
         }
         self.hold(p);
+        if self.stopping.load(Ordering::Acquire) {
+            self.retire(input.ctx, Some(input.ring as u32), input.fence);
+            return Some(status);
+        }
         // May retire it before it returns. A refused fence is retired here.
         let b = self.b.as_deref().expect("a 3D device");
+        let _op = lock(&self.gpu_op);
         if b.submit_fence(input.ctx, input.ring as u32, input.fence).is_err() {
             self.retire(input.ctx, Some(input.ring as u32), input.fence);
         }
@@ -2036,6 +2511,7 @@ fn created_resource_id(iov: &[Viov]) -> Option<u32> {
 
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
+    let mut scratch = Scratch::default();
     loop {
         let job = {
             let mut l = lock(&g.lanes);
@@ -2070,7 +2546,7 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
             if g.stopping.load(Ordering::Acquire) {
                 return;
             }
-            g.work(job.head, &job.iov, job.gen, false);
+            g.work(&mut scratch, job.head, &job.iov, job.gen, false);
             created_res = created_resource_id(&job.iov);
         }
         let mut l = lock(&g.lanes);
@@ -2091,6 +2567,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
+    let mut scratch = Scratch::default();
     loop {
         if g.stopping.load(Ordering::Acquire) {
             break;
@@ -2111,8 +2588,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         };
         g.fast_want(true);
         if reset {
-            let mut c = lock(&g.core);
-            g.teardown(&mut c);
+            g.teardown(true);
         }
         loop {
             if g.stopping.load(Ordering::Acquire) {
@@ -2131,7 +2607,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 g.slow_cv.notify_all();
                 continue;
             }
-            if g.work(head, chain, gen, true).is_none() {
+            if g.work(&mut scratch, head, chain, gen, true).is_none() {
                 let wanted_res = missing_resource_id(chain);
                 let mut handed_back = false;
                 {
@@ -2173,7 +2649,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 if g.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                g.work(head, chain, gen, false);
+                g.work(&mut scratch, head, chain, gen, false);
             }
         }
         g.fast_want(false);
@@ -2182,9 +2658,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         g.idle.notify_all();
     }
     if g.stopping.load(Ordering::Acquire) {
-        let mut c = lock(&g.core);
-        g.teardown(&mut c);
-        drop(c);
+        g.teardown(true);
         g.slow_cv.notify_all();
         g.idle.notify_all();
     }
@@ -2192,7 +2666,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
 
 impl virtio::Device for Gpu {
     fn handle(&self, _dev: &Virtio<Self>, queue: u32, _head: u16, iov: &[Viov]) -> Option<u32> {
-        Some(if queue == 0 { self.serve(&mut lock(&self.core), iov).0 } else { self.serve_cursor(iov) })
+        Some(if queue == 0 { self.serve_2d(iov) } else { self.serve_cursor(iov) })
     }
 
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, _size: u32) -> u32 {
@@ -2206,8 +2680,7 @@ impl virtio::Device for Gpu {
 
     fn reset(&self, _dev: &Virtio<Self>) {
         if self.b.is_none() {
-            let mut c = lock(&self.core);
-            self.teardown(&mut c);
+            self.teardown(true);
             return;
         }
         // With the device's lock held: the queues are already gone; the worker forgets the rest before its next
@@ -2274,6 +2747,11 @@ pub fn create_in(
         first_frame: false,
         blobs: three_d.then(HashMap::new),
         ctx: Vec::new(),
+        busy_blobs: HashSet::new(),
+        creating_ctx: HashSet::new(),
+        reset_gen: 0,
+        teardown_ctxs: Vec::new(),
+        teardown_blobs: Vec::new(),
         blob_bytes: 0,
         blobs_made: 0,
         blobs_unref: 0,
@@ -2281,12 +2759,9 @@ pub fn create_in(
         noted_made: 0,
         noted_unref: 0,
         scan: Scan::default(),
-        post: None,
         display_seq: 0,
         flush_note: FlushNote::default(),
-        req: Vec::new(),
-        resp: Vec::new(),
-        row: Vec::new(),
+        scratch: Scratch::default(),
     };
     let gpu = Gpu {
         width,
@@ -2294,6 +2769,8 @@ pub fn create_in(
         b,
         board,
         core: Mutex::new(core),
+        gpu_op: Mutex::new(()),
+        frame_io: Mutex::new(()),
         lanes: Mutex::new(Lanes::default()),
         idle: Condvar::new(),
         slow_cv: Condvar::new(),
@@ -2355,9 +2832,7 @@ pub fn shutdown(dev: &GpuDev) {
     g.slow_cv.notify_all();
     g.idle.notify_all();
     g.wake(false);
-    if let Ok(mut c) = g.core.try_lock() {
-        g.teardown(&mut c);
-    }
+    g.teardown(false);
 }
 
 /// Test hook: waits until the 3D device's threads have nothing left to do.

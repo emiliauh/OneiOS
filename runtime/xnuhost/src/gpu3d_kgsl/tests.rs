@@ -51,6 +51,7 @@ fn scenario(name: &str, body: fn()) {
             | "lowest_clears_vcpu_boost_and_queue_reuse"
             | "idle_releases_vcpu_boost"
             | "tiered_uclamp_and_l3_constraint"
+            | "l3_constraint_enodev_silently_disables_after_first_attempt"
     );
     if !udmabuf && !policy {
         println!("drm2kgsl on a stand-in KGSL: {name}: skipped (no /dev/udmabuf here: the memory scenarios need it)");
@@ -1159,6 +1160,73 @@ fn tiered_uclamp_and_l3_constraint() {
                 s.l3_constraints
             );
         }
+
+        r.gpu.unref(2);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+    });
+}
+
+/// Patch 0015 (SM8750/S25U `ENODEV`): when the host kernel returns `ENODEV` for `KGSL_PROP_L3_PWR_CONSTRAINT`,
+/// `drm2kgsl` marks L3 constraints unsupported on the first error and never repeats the failing ioctl on subsequent
+/// Mid/Top/Governor transitions, while still applying `PWR_MAX` and `uclamp`.
+#[test]
+fn l3_constraint_enodev_silently_disables_after_first_attempt() {
+    scenario("l3_constraint_enodev_silently_disables_after_first_attempt", || {
+        let submit_direct = |c: &Context, queue: u32, res: u32, fence: u32| -> Result<(), i32> {
+            c.seqno.set(c.seqno.get() + 1);
+            let mut req = Req::new(7);
+            req.u32(0).u32(queue).u32(1).u32(1).u32(fence);
+            req.u32(1).u32(res).u64(0);
+            req.u32(1).u32(0).u32(0).u32(4).u32(0).u32(0).u64(0);
+            let len = req.0.len() as u32;
+            req.0[4..8].copy_from_slice(&len.to_le_bytes());
+            req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
+            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
+            if c.shmem_u32(0) != c.seqno.get() {
+                return Err(-libc::EIO);
+            }
+            Ok(())
+        };
+        let r = renderer(kgsl::A750);
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let q = r.queue_new(&render, 0x8000_0000);
+        assert_ne!(q, 0);
+        assert_eq!(r.guest_buffer(&render, 2, 1, render.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        {
+            let mut s = stand();
+            s.l3_errno = libc::ENODEV;
+            s.l3_calls = 0;
+            s.constraints.clear();
+            s.l3_constraints.clear();
+        }
+
+        // 1. Mid tier attempts L3 once, receives ENODEV, and latches `unsupported = true`.
+        drm2kgsl_sys::set_tier(1);
+        assert!(submit_direct(&render, q, 2, 1).is_ok());
+        assert_eq!(stand().l3_calls, 1, "first Mid submit tries L3_PWR_CONSTRAINT once");
+
+        // 2. Subsequent Mid and Top submits must never call L3_PWR_CONSTRAINT again, while still setting PWR_MAX.
+        assert!(submit_direct(&render, q, 2, 2).is_ok());
+        drm2kgsl_sys::set_tier(2);
+        assert!(submit_direct(&render, q, 2, 3).is_ok());
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 640);
+        {
+            let s = stand();
+            assert_eq!(s.l3_calls, 1, "ENODEV must latch unsupported without retrying on later submits");
+            assert!(
+                s.constraints.iter().any(|c| c.context == q && c.kind == 1 && c.level == 1),
+                "Top tier PWR_MAX must remain active after L3_PWR_CONSTRAINT ENODEV: {:?}",
+                s.constraints
+            );
+        }
+
+        // 3. Stepping back to Governor clears PWR_MAX cleanly and issues zero L3 clear ioctls.
+        drm2kgsl_sys::set_tier(0);
+        assert!(submit_direct(&render, q, 2, 4).is_ok());
+        assert_eq!(stand().l3_calls, 1);
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0);
 
         r.gpu.unref(2);
         r.gpu.unref(1);

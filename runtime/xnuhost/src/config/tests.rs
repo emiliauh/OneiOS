@@ -1474,6 +1474,7 @@ fn host_device() {
     assert!(c.display_ack_send && c.gpu_level == GpuLevel::Hold);
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 250, 20));
     assert_eq!(c.ram_session_reserve, 2048 << 20);
+    assert_eq!(c.corner_radius, 19);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(448), 120_000));
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
@@ -1492,6 +1493,7 @@ fn host_device() {
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     let mut c = host_clear(c);
     c.panel_fallback = None;
+    c.corner_radius = 0;
     c.pen = Pen::Off;
     c.encoder = Encoder::Off;
     c.session_mode = SessionMode::Hosted;

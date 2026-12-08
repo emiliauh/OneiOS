@@ -58,7 +58,7 @@ pub const TABLE: &[HostDevice] = &[
         platforms: &["sun"],
         config: &[
             "panel-fallback=1440x3120@120",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
@@ -68,6 +68,7 @@ pub const TABLE: &[HostDevice] = &[
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
+            "corner-radius=19",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
         ],

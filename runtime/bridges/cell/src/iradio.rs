@@ -1155,6 +1155,25 @@ pub enum AccessNetwork {
     Ngran = 6,
 }
 
+impl AccessNetwork {
+    /// Maps a registration [`RadioTech`] to the `IRadioData.setupDataCall` access network.
+    pub fn from_radio_tech(rat: RadioTech) -> AccessNetwork {
+        match rat {
+            RadioTech::Gsm | RadioTech::Gprs | RadioTech::Edge => AccessNetwork::Geran,
+            RadioTech::Umts
+            | RadioTech::Hsdpa
+            | RadioTech::Hsupa
+            | RadioTech::Hspa
+            | RadioTech::Hspap
+            | RadioTech::TdScdma => AccessNetwork::Utran,
+            RadioTech::Lte | RadioTech::LteCa => AccessNetwork::Eutran,
+            RadioTech::Iwlan => AccessNetwork::Iwlan,
+            RadioTech::Nr => AccessNetwork::Ngran,
+            RadioTech::Unknown | RadioTech::Other(_) => AccessNetwork::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum PdpProtocolType {
@@ -1572,6 +1591,57 @@ impl SetupDataCallResult {
             item.encode(p);
         }
     }
+
+    /// Returns the first non-loopback, non-multicast IPv4 address from `addresses` as `A.B.C.D/P` (default `/32`).
+    pub fn ipv4_addr_cidr(&self) -> Option<String> {
+        self.addresses.iter().find_map(|a| normalize_ipv4_cidr(&a.address))
+    }
+
+    /// Returns the first valid unicast IPv4 gateway from `gateways`.
+    pub fn ipv4_gateway(&self) -> Option<std::net::Ipv4Addr> {
+        self.gateways.iter().find_map(|g| parse_unicast_ipv4(g))
+    }
+
+    /// Returns deduplicated valid unicast IPv4 DNS servers from `dnses`.
+    pub fn ipv4_dns(&self) -> Vec<[u8; 4]> {
+        let mut out = Vec::new();
+        for raw in &self.dnses {
+            if let Some(ip) = parse_unicast_ipv4(raw) {
+                let octets = ip.octets();
+                if !out.contains(&octets) {
+                    out.push(octets);
+                }
+            }
+        }
+        out
+    }
+
+    /// Clamped IPv4 MTU (`576..=1500`) if reported by the modem.
+    pub fn effective_mtu_v4(&self) -> Option<u16> {
+        u16::try_from(self.mtu_v4).ok().filter(|&m| (576..=1500).contains(&m))
+    }
+}
+
+fn parse_unicast_ipv4(raw: &str) -> Option<std::net::Ipv4Addr> {
+    let host = raw.trim().split('/').next()?.trim();
+    let ip: std::net::Ipv4Addr = host.parse().ok()?;
+    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()).then_some(ip)
+}
+
+fn normalize_ipv4_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (ip_part, prefix) = match trimmed.split_once('/') {
+        Some((ip, p)) => {
+            let p: u8 = p.trim().parse().ok()?;
+            if p > 32 {
+                return None;
+            }
+            (ip, p)
+        }
+        None => (trimmed, 32),
+    };
+    let ip = parse_unicast_ipv4(ip_part)?;
+    Some(format!("{ip}/{prefix}"))
 }
 
 // ---- IRadioMessaging: SmsAcknowledgeFailCause, GsmSmsMessage, SendSmsResult, privacy-safe PDU header -----------

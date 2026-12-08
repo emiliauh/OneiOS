@@ -536,6 +536,42 @@ pub const fn should_apply_own_uclamp(cur: u32, want: u32, elapsed_ticks: u64, ho
     }
 }
 
+/// Target `own_uclamp` when entering guest WFI: applies `held` (`cpu-ui-hold-ms`) only when it lowers or preserves
+/// `current`, never boosting a sleeping vCPU from `0` back up to `ui_clamp` after a background/default turn already
+/// dropped the active vCPU clamp past the 2 ms hold.
+#[inline]
+pub const fn idle_target(held: u32, current: u32) -> u32 {
+    if held < current {
+        held
+    } else {
+        current
+    }
+}
+
+#[inline]
+fn quantized_own_uclamp(lo: u32) -> u32 {
+    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+    let (clamped, _) = thread_clamp(lo, hi);
+    let want = quantize_uclamp(clamped);
+    if want > hi {
+        hi
+    } else {
+        want
+    }
+}
+
+fn apply_own_uclamp(v: &Vcpu, want: u32) {
+    if v.own_uclamp.load(Relaxed) == want {
+        return;
+    }
+    // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN: the policy stays SCHED_OTHER. A host without uclamp (ENOSYS,
+    // EINVAL) is not asked again for the same value.
+    if crate::task::sched_setattr_uclamp(0, 0x18 | 0x20, want, 0) == 0 || xh_core::sys::errno() != libc::EINTR {
+        v.own_uclamp.store(want, Relaxed);
+    }
+    v.perf.count(crate::perf::Count::VcpuUclampSets, 1);
+}
+
 /// Sets the uclamp.min of vCPU `v`'s own thread (call it on that thread) when it differs from what the thread carries:
 /// the floor of the work it does now. [`idle`] clears it to 0 immediately; active execution uses
 /// [`own_uclamp_active`] to coalesce fine-grained cpufreq jitter and rapid UI/default dispatch alternation.
@@ -543,18 +579,7 @@ pub fn own_uclamp(v: &Vcpu, lo: u32) {
     if UCLAMP_ALL.load(Relaxed) {
         return; // uclamp-rule=all: the cpufreq device and drm2kgsl set the vCPU thread's clamp, as before 03d85ac
     }
-    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
-    let (clamped, _) = thread_clamp(lo, hi);
-    let lo = quantize_uclamp(clamped).min(hi);
-    if v.own_uclamp.load(Relaxed) == lo {
-        return;
-    }
-    // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN: the policy stays SCHED_OTHER. A host without uclamp (ENOSYS,
-    // EINVAL) is not asked again for the same value.
-    if crate::task::sched_setattr_uclamp(0, 0x18 | 0x20, lo, 0) == 0 || xh_core::sys::errno() != libc::EINTR {
-        v.own_uclamp.store(lo, Relaxed);
-    }
-    v.perf.count(crate::perf::Count::VcpuUclampSets, 1);
+    apply_own_uclamp(v, quantized_own_uclamp(lo));
 }
 
 /// Active-execution variant of [`own_uclamp`]: quantizes `lo` to 64-unit buckets, applies upward changes immediately,
@@ -564,9 +589,7 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     if UCLAMP_ALL.load(Relaxed) {
         return;
     }
-    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
-    let (clamped, _) = thread_clamp(lo, hi);
-    let want = quantize_uclamp(clamped).min(hi);
+    let want = quantized_own_uclamp(lo);
     let cur = v.own_uclamp.load(Relaxed);
     if want == cur {
         if want != 0 {
@@ -579,7 +602,7 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     if !should_apply_own_uclamp(cur, want, elapsed, hold_ticks) {
         return;
     }
-    own_uclamp(v, want);
+    apply_own_uclamp(v, want);
     v.own_uclamp_at.store(now_ticks, Relaxed);
 }
 
@@ -1111,8 +1134,10 @@ mod machine {
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
         // guest's request "keeps its request" while idle, DroidVMCpufreq.c). Its next release or request sets it again.
         // cpu-ui-hold-ms (fix/120fps-latency): except within the hold after the last interactive turn, whose clamp
-        // stays so the next beat's work begins on a warm core.
-        own_uclamp(v, idle_clamp(v, began));
+        // stays so the next beat's work begins on a warm core; never boost above the active clamp or when already waking.
+        if v.cpu.irq_pending.load(Acquire) == 0 && !session::stopping() {
+            own_uclamp(v, idle_target(idle_clamp(v, began), v.own_uclamp.load(Relaxed)));
+        }
         if session::stopping() {
             park_stopping(v);
         }
@@ -2305,5 +2330,19 @@ int main(void)
             assert!(!v.timer_armed.load(Acquire));
             assert_eq!(v.timer_host_at.load(Acquire), 0);
         }
+    }
+
+    #[test]
+    fn idle_target_never_boosts_sleeping_vcpu() {
+        use super::idle_target;
+        // Hold still active matching or below current clamp: keep hold or clamp down to hold.
+        assert_eq!(idle_target(768, 1024), 768);
+        assert_eq!(idle_target(512, 512), 512);
+        // Hold expired: drop to 0.
+        assert_eq!(idle_target(0, 768), 0);
+        assert_eq!(idle_target(0, 0), 0);
+        // Background/default turn already dropped own_uclamp to 0 while ui_until was active: do not boost on WFI.
+        assert_eq!(idle_target(768, 0), 0);
+        assert_eq!(idle_target(512, 320), 320);
     }
 }

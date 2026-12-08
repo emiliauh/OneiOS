@@ -4,7 +4,7 @@
 //! /dev/udmabuf; the two lanes.
 use std::os::fd::{AsFd, AsRawFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use xh_core::mmio::MmioDevice;
@@ -416,6 +416,8 @@ struct Fake {
     /// Per-instance blob hold bitmask (for `blob_id == 0x5205 | 0x5206`), isolated across parallel tests.
     hold: AtomicI32,
     in_blob: AtomicU64,
+    prep_hold: AtomicBool,
+    in_prep: AtomicBool,
 }
 
 impl Fake {
@@ -487,6 +489,14 @@ impl Gpu3d for Arc<Fake> {
             self.retire(ctx, ring, fence);
         }
         Ok(())
+    }
+    fn prepare_blob(&self, _entries: &[Entry]) -> Result<gpu3d::PreparedBlob, Errno> {
+        while self.prep_hold.load(Ordering::Acquire) {
+            self.in_prep.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.in_prep.store(false, Ordering::Release);
+        Ok(gpu3d::PreparedBlob::default())
     }
     fn create_blob(
         &self,
@@ -1986,5 +1996,212 @@ fn fast_lane_wakes_on_target_resource_without_waiting_for_unrelated_slow_blobs()
     idle(&g.dev);
     assert_eq!(g.ram.u32(bad_resp), RESP_ERR_INVALID_RESOURCE_ID);
     assert_eq!(g.returned(), 2);
+    shutdown(&dev);
+}
+
+/// Slow-lane `prepare_blob` (`udmabufs`) runs completely unlocked so fast-lane `CMD_SUBMIT_3D` and
+/// `CMD_RESOURCE_FLUSH` finish without stalling behind guest page preparation.
+#[test]
+fn fast_submit_and_flush_proceed_while_slow_prepare_blob_holds() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_with(0, 46, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board: board.clone(), dev: dev.clone() };
+
+    for (ctx, name) in [(1u32, b"test".as_slice()), (2u32, b"xnu:backboardd".as_slice())] {
+        g.clear();
+        for (i, v) in [(0, CMD_CTX_CREATE), (4, ctx), (6, name.len() as u32), (7, 6)] {
+            g.cmd(i, v);
+        }
+        g.cmd_bytes(8, name);
+        assert_eq!(g.g(24, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+    }
+
+    // Register a guest scanout blob (res=10) backed by RAM page 0x40000.
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (6, 10), (7, gpu3d::BLOB_GUEST), (8, 8), (9, 1), (12, 0x1000)] {
+        g.cmd(i, v);
+    }
+    g.extra_u64s(&[g.pa(0x40000), 0x1000]);
+    assert_eq!(g.g(14, 16, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    g.clear();
+    for (i, v) in [(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 10), (12, 8), (13, 4), (14, 2), (16, 40)] {
+        g.cmd(i, v);
+    }
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    // Pause slow worker inside unlocked `prepare_blob` (`BLOB_HOST3D_GUEST` with entries).
+    fake.prep_hold.store(true, Ordering::Release);
+    fake.in_prep.store(false, Ordering::Release);
+    let slow_req = 0x30000;
+    let slow_resp = 0x31000;
+    g.ram.fill(slow_req, 0, 128);
+    g.ram.fill(slow_resp, 0xee, 32);
+    for (i, v) in [
+        (0, CMD_RESOURCE_CREATE_BLOB),
+        (4, 1),
+        (6, 50),
+        (7, gpu3d::BLOB_HOST3D_GUEST),
+        (8, 1),
+        (9, 1),
+        (10, 0x9001),
+        (12, 0x1000),
+    ] {
+        g.ram.set_u32(slow_req + i * 4, v);
+    }
+    g.ram.set_u64(slow_req + 14 * 4, g.pa(0x50000));
+    g.ram.set_u64(slow_req + 14 * 4 + 8, 0x1000);
+    g.d.send_at(0, 0, &[(g.pa(slow_req), 14 * 4 + 16, false), (g.pa(slow_resp), 24, true)], false);
+    g.d.kick(0);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !fake.in_prep.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(fake.in_prep.load(Ordering::Acquire), "slow worker did not enter prepare_blob");
+
+    // Send fast SUBMIT_3D (head 2) + fast RESOURCE_FLUSH (head 4) while slow prepare_blob stays blocked.
+    let sub_req = 0x30400;
+    let sub_resp = 0x31100;
+    g.ram.fill(sub_req, 0, 64);
+    g.ram.fill(sub_resp, 0xee, 32);
+    for (i, v) in [(0, CMD_SUBMIT_3D), (4, 2), (6, 4), (8, 0x1234_5678)] {
+        g.ram.set_u32(sub_req + i * 4, v);
+    }
+    g.d.send_at(0, 2, &[(g.pa(sub_req), 9 * 4, false), (g.pa(sub_resp), 24, true)], false);
+
+    let flush_req = 0x30800;
+    let flush_resp = 0x31200;
+    g.ram.fill(flush_req, 0, 64);
+    g.ram.fill(flush_resp, 0xee, 32);
+    for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 10)] {
+        g.ram.set_u32(flush_req + i * 4, v);
+    }
+    g.d.send_at(0, 4, &[(g.pa(flush_req), 12 * 4, false), (g.pa(flush_resp), 24, true)], false);
+    g.d.kick(0);
+
+    let mut reaped = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while (!reaped.contains(&2) || !reaped.contains(&4)) && std::time::Instant::now() < deadline {
+        if let Some((h, _)) = g.d.reap(0) {
+            reaped.push(h);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(reaped.contains(&2) && reaped.contains(&4), "fast submit/flush stalled behind prepare_blob: {reaped:?}");
+    assert_eq!(g.ram.u32(sub_resp), RESP_OK_NODATA);
+    assert_eq!(g.ram.u32(flush_resp), RESP_OK_NODATA);
+    assert!(fake.in_prep.load(Ordering::Acquire), "slow prepare_blob must still be paused when fast work finishes");
+    assert!(!reaped.contains(&0));
+
+    fake.prep_hold.store(false, Ordering::Release);
+    idle(&g.dev);
+    assert_eq!(g.ram.u32(slow_resp), RESP_OK_NODATA);
+    shutdown(&dev);
+}
+
+/// Slow-lane `create_blob_prepared` holding `gpu_op` must not stall `CMD_RESOURCE_FLUSH` + `board.post` on `core`.
+#[test]
+fn fast_flush_does_not_stall_behind_slow_create_blob() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_with(0, 47, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board: board.clone(), dev: dev.clone() };
+
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 1), (6, 4), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (6, 10), (7, gpu3d::BLOB_GUEST), (8, 8), (9, 1), (12, 0x1000)] {
+        g.cmd(i, v);
+    }
+    g.extra_u64s(&[g.pa(0x40000), 0x1000]);
+    assert_eq!(g.g(14, 16, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    g.clear();
+    for (i, v) in [(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 10), (12, 8), (13, 4), (14, 2), (16, 40)] {
+        g.cmd(i, v);
+    }
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    board.st().direct = true;
+    fake.hold.store(0b01, Ordering::Release);
+    fake.in_blob.store(0, Ordering::Release);
+
+    let slow_req = 0x30000;
+    let slow_resp = 0x31000;
+    g.ram.fill(slow_req, 0, 64);
+    g.ram.fill(slow_resp, 0xee, 32);
+    for (i, v) in
+        [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 51), (7, gpu3d::BLOB_HOST3D), (8, 1), (10, 0x5205), (12, 4096)]
+    {
+        g.ram.set_u32(slow_req + i * 4, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(slow_req), 14 * 4, false), (g.pa(slow_resp), 24, true)], false);
+    g.d.kick(0);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while fake.in_blob.load(Ordering::Acquire) != 0x5205 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(fake.in_blob.load(Ordering::Acquire), 0x5205);
+
+    let flush_req = 0x30400;
+    let flush_resp = 0x31100;
+    g.ram.fill(flush_req, 0, 64);
+    g.ram.fill(flush_resp, 0xee, 32);
+    for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 10)] {
+        g.ram.set_u32(flush_req + i * 4, v);
+    }
+    g.d.send_at(0, 2, &[(g.pa(flush_req), 12 * 4, false), (g.pa(flush_resp), 24, true)], false);
+    g.d.kick(0);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while board.st().posts < 1 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(board.st().posts, 1, "CMD_RESOURCE_FLUSH stalled behind slow create_blob");
+    let seq = board.st().post_seq;
+    let done = board.st().post_done.clone().unwrap();
+    done(seq);
+
+    let mut reaped = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !reaped.contains(&2) && std::time::Instant::now() < deadline {
+        if let Some((h, _)) = g.d.reap(0) {
+            reaped.push(h);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(reaped.contains(&2), "flush completion did not reap while create_blob held gpu_op");
+    assert_eq!(g.ram.u32(flush_resp), RESP_OK_NODATA);
+    assert_eq!(fake.in_blob.load(Ordering::Acquire), 0x5205);
+
+    fake.hold.store(0, Ordering::Release);
+    idle(&g.dev);
+    assert_eq!(g.ram.u32(slow_resp), RESP_OK_NODATA);
     shutdown(&dev);
 }

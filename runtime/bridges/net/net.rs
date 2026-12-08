@@ -10,7 +10,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use xh_core::bytes::be;
@@ -48,6 +48,8 @@ pub struct NetConfig {
     /// answer the guest's DNS queries through the bridge's own socket (DnsRelay; xnuhost sets it for wifi=tap and
     /// wifi=cell): default false
     pub dns_relay: bool,
+    /// interface MTU advertised to the guest in DHCP Option 26 when < 1500 (0: follow tap MTU)
+    pub mtu: u16,
 }
 
 impl Default for NetConfig {
@@ -62,8 +64,29 @@ impl Default for NetConfig {
             lease_s: 86400,
             dhcp: true,
             dns_relay: false,
+            mtu: 0,
         }
     }
+}
+
+/// Active tap MTU (576..=1500), updated by `oneios-net.sh` / `SetupDataCallResult` so DHCP Option 26 and
+/// `DnsRelay` truncation track 464XLAT (e.g. 1436) vs Wi-Fi (1500).
+static TAP_MTU: AtomicU16 = AtomicU16::new(1500);
+
+/// Sets the tap MTU used for DHCP Option 26 (`< 1500`) and DNS UDP payload truncation (`0` restores `1500`).
+pub fn set_tap_mtu(mtu: u16) {
+    let v = if mtu == 0 { 1500 } else { mtu.clamp(576, 1500) };
+    TAP_MTU.store(v, Ordering::Relaxed);
+}
+
+fn effective_mtu(c: &NetConfig) -> u16 {
+    let raw = if c.mtu != 0 { c.mtu } else { TAP_MTU.load(Ordering::Relaxed) };
+    raw.clamp(576, 1500)
+}
+
+/// Maximum DNS over UDP payload size that fits in one Ethernet frame for `mtu` without IP fragmentation.
+pub fn relay_payload_max_for(mtu: u16) -> usize {
+    usize::from(mtu.clamp(576, 1500)).saturating_sub(20 + 8).min(FRAME_MAX - 14 - 20 - 8)
 }
 
 /// Gets each frame for the guest (from the bridge's receive thread, or from send for a DHCP answer): true when the
@@ -150,6 +173,11 @@ pub fn dhcp_reply(c: &NetConfig, frame: &[u8]) -> Option<Vec<u8>> {
         options.extend([6, 4 * dns.len() as u8]);
         dns.iter().for_each(|d| options.extend(d.to_be_bytes()));
     }
+    let mtu = effective_mtu(c);
+    if mtu < 1500 {
+        options.extend([26, 2]);
+        options.extend(mtu.to_be_bytes());
+    }
     options.push(255);
     let bootp_out = (240 + options.len()).max(300); // BOOTP's minimum, which some clients insist on
     let mut out = vec![0u8; 14 + 20 + 8 + bootp_out];
@@ -194,8 +222,15 @@ pub struct Net {
     wake: OwnedFd,
     thread: Option<JoinHandle<()>>,
     counts: Arc<Counts>,
-    /// The guest's DNS through the bridge's own socket (config.dns_relay), or None.
+    /// The guest's DNS through the bridge's own UDP socket (`config.dns_relay`), or None.
     relay: Option<DnsRelay>,
+}
+
+#[cfg(test)]
+impl Net {
+    pub(crate) fn relay_servers(&self, asked: [u8; 4]) -> Vec<[u8; 4]> {
+        self.relay.as_ref().map_or_else(Vec::new, |r| r.servers(asked))
+    }
 }
 
 /// How far the guest's frames go, for the `net: 60 s:` line (the receive thread writes it; kind.rs says why). Every
@@ -477,10 +512,54 @@ fn receiver(fd: Arc<OwnedFd>, wake: OwnedFd, running: Arc<AtomicBool>, rx: RxFn,
 /// 0: none, as on mobile data's point-to-point links). A home router answers DNS for its network, also where it refuses
 /// public servers.
 static RELAY_GATEWAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RELAY_UPLINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static RELAY_UPLINK_GEN: AtomicU64 = AtomicU64::new(0);
+static RELAY_SERVERS: std::sync::Mutex<Vec<[u8; 4]>> = std::sync::Mutex::new(Vec::new());
 
 /// Sets the relay's gateway (None: there is none).
 pub fn set_dns_gateway(ip: Option<[u8; 4]>) {
     RELAY_GATEWAY.store(ip.map_or(0, u32::from_be_bytes), Ordering::Relaxed);
+}
+
+/// Binds the DNS relay socket to `iface` (None: default host routing) so cellular `wifi=cell` queries hit the
+/// active uplink even when `wlan0` still owns Android's default policy rule `31000`.
+pub fn set_dns_uplink(iface: Option<&str>) {
+    let next = iface.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let mut guard = RELAY_UPLINK.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard != next {
+        *guard = next;
+        RELAY_UPLINK_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Sets carrier/uplink DNS IPv4 servers (from `IRadioData` `SetupDataCallResult.dnses`) preferred before public DNS.
+pub fn set_dns_servers(servers: &[[u8; 4]]) {
+    let mut clean = Vec::new();
+    for &ip in servers {
+        let addr = std::net::Ipv4Addr::from(ip);
+        if !addr.is_unspecified() && !addr.is_loopback() && !addr.is_multicast() && !clean.contains(&ip) {
+            clean.push(ip);
+        }
+    }
+    *RELAY_SERVERS.lock().unwrap_or_else(|e| e.into_inner()) = clean;
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_socket_device(fd: std::os::fd::RawFd, iface: Option<&str>) -> bool {
+    let bytes = iface.unwrap_or("").as_bytes();
+    if bytes.len() >= libc::IFNAMSIZ {
+        return false;
+    }
+    let mut name = [0u8; libc::IFNAMSIZ];
+    name[..bytes.len()].copy_from_slice(bytes);
+    let len = if bytes.is_empty() { 0 } else { (bytes.len() + 1) as libc::socklen_t };
+    // SAFETY: `name` is a NUL-terminated buffer within `IFNAMSIZ` bytes.
+    unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, name.as_ptr().cast(), len) == 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn bind_socket_device(_fd: std::os::fd::RawFd, _iface: Option<&str>) -> bool {
+    false
 }
 
 /// A query the relay sent on: whom to answer and with which ID.
@@ -495,22 +574,22 @@ struct Pending {
 }
 
 /// The guest's DNS over the bridge's own UDP socket (why: kind.rs `DnsQuery`). Each query goes to the uplink's gateway,
-/// the server the guest asked (unless it is the tap's own address) and the configured public servers at once, under an
-/// ID of the relay's; the first answer goes back to the guest as if from the server it asked, the later ones are
-/// dropped. xnuhost's socket is a root process's on One UI's default network: no forwarding, no NAT, no rule of ours.
+/// the server the guest asked (unless it is the tap's own address), any carrier DNS servers, and the configured public
+/// servers at once, under an ID of the relay's; the first answer goes back to the guest as if from the server it
+/// asked, the later ones are dropped.
 struct DnsRelay {
     sock: Arc<OwnedFd>,
     pending: Arc<std::sync::Mutex<std::collections::HashMap<u16, Pending>>>,
     next: std::sync::atomic::AtomicU32,
     public: Vec<[u8; 4]>,
     net: (u32, u32),
+    bound_gen: AtomicU64,
+    bound_iface: std::sync::Mutex<Option<String>>,
     running: Arc<AtomicBool>,
     wake: OwnedFd,
     thread: Option<JoinHandle<()>>,
 }
 
-/// A DNS answer longer than a frame holds goes back as its header with TC set (the guest asks again over TCP).
-const RELAY_PAYLOAD_MAX: usize = FRAME_MAX - 14 - 20 - 8;
 /// Queries older than this are forgotten (the guest asked again long before).
 const RELAY_PENDING_S: u64 = 10;
 
@@ -551,16 +630,18 @@ impl DnsRelay {
             next: std::sync::atomic::AtomicU32::new(seed),
             public: c.dns.iter().filter(|&&d| d != 0).map(|d| d.to_be_bytes()).collect(),
             net: (c.host_ip, c.netmask),
+            bound_gen: AtomicU64::new(u64::MAX),
+            bound_iface: std::sync::Mutex::new(None),
             running,
             wake: wake_tx,
             thread: Some(thread),
         })
     }
 
-    /// The servers for a query to `asked`: the gateway, `asked` (a unicast address off the tap's network), the
-    /// configured ones; each once.
+    /// The servers for a query to `asked`: the gateway, `asked` (a unicast address off the tap's network), any active
+    /// carrier DNS servers, and the configured public ones; each once.
     fn servers(&self, asked: [u8; 4]) -> Vec<[u8; 4]> {
-        let mut v: Vec<[u8; 4]> = Vec::with_capacity(4);
+        let mut v: Vec<[u8; 4]> = Vec::with_capacity(6);
         let gateway = RELAY_GATEWAY.load(Ordering::Relaxed);
         if gateway != 0 {
             v.push(gateway.to_be_bytes());
@@ -569,12 +650,35 @@ impl DnsRelay {
         if a != 0 && asked[0] < 224 && a & self.net.1 != self.net.0 & self.net.1 {
             v.push(asked);
         }
+        for d in RELAY_SERVERS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied() {
+            let da = u32::from_be_bytes(d);
+            if da & self.net.1 != self.net.0 & self.net.1 && !v.contains(&d) {
+                v.push(d);
+            }
+        }
         for d in &self.public {
             if !v.contains(d) {
                 v.push(*d);
             }
         }
         v
+    }
+
+    fn sync_uplink(&self) {
+        let gen = RELAY_UPLINK_GEN.load(Ordering::Acquire);
+        if self.bound_gen.load(Ordering::Acquire) == gen {
+            return;
+        }
+        let target = RELAY_UPLINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ok = match target.as_deref() {
+            Some(iface) => bind_socket_device(self.sock.as_raw_fd(), Some(iface)),
+            None => {
+                let _ = bind_socket_device(self.sock.as_raw_fd(), None);
+                false
+            }
+        };
+        *self.bound_iface.lock().unwrap_or_else(|e| e.into_inner()) = if ok { target } else { None };
+        self.bound_gen.store(gen, Ordering::Release);
     }
 
     /// Sends `q` on. False: not taken (the frame goes to the tap as it is).
@@ -586,6 +690,7 @@ impl DnsRelay {
         if servers.is_empty() {
             return false;
         }
+        self.sync_uplink();
         let mut message = q.message.to_vec();
         let id = {
             let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -613,17 +718,30 @@ impl DnsRelay {
         let mut sent = 0;
         for s in &servers {
             let to = sockaddr(*s, 53);
-            // SAFETY: a valid buffer of its length and a sockaddr_in of its size.
-            let n = unsafe {
-                libc::sendto(
-                    self.sock.as_raw_fd(),
-                    message.as_ptr().cast(),
-                    message.len(),
-                    libc::MSG_DONTWAIT,
-                    std::ptr::addr_of!(to).cast(),
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
+            let send_once = || {
+                // SAFETY: a valid buffer of its length and a sockaddr_in of its size.
+                unsafe {
+                    libc::sendto(
+                        self.sock.as_raw_fd(),
+                        message.as_ptr().cast(),
+                        message.len(),
+                        libc::MSG_DONTWAIT,
+                        std::ptr::addr_of!(to).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                }
             };
+            let mut n = send_once();
+            if n < 0 {
+                let err = errno();
+                if matches!(err, libc::ENETUNREACH | libc::ENODEV | libc::EINVAL | libc::EPERM) {
+                    let mut bound = self.bound_iface.lock().unwrap_or_else(|e| e.into_inner());
+                    if bound.take().is_some() {
+                        let _ = bind_socket_device(self.sock.as_raw_fd(), None);
+                        n = send_once();
+                    }
+                }
+            }
             if n < 0 {
                 counts.dns_relay_failed.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -712,7 +830,7 @@ fn relay_receiver(
             continue; // a later server's answer to a query already answered
         };
         buf[..2].copy_from_slice(&p.id.to_be_bytes());
-        if n > RELAY_PAYLOAD_MAX {
+        if n > relay_payload_max_for(TAP_MTU.load(Ordering::Relaxed)) {
             buf[2] |= 0x02; // TC
             buf[4..12].fill(0); // no question or records: the guest asks again over TCP
             n = 12;

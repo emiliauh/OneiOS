@@ -105,9 +105,43 @@ pub fn plane_type_name(v: u64) -> &'static str {
     }
 }
 
+/// Extracts a clean one-line summary from an ASCII `DRM_MODE_PROP_BLOB` payload (such as Qualcomm SDE CRTC/plane
+/// `capabilities` blobs), or returns `None` for empty or binary blobs (such as `EDID` or `MODE_ID`).
+pub fn format_text_blob(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let trimmed = &bytes[..end];
+    if trimmed.is_empty()
+        || trimmed.iter().any(|&b| !(matches!(b, b'\n' | b'\r' | b'\t' | b' ') || b.is_ascii_graphic()))
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(trimmed).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("; ");
+    const MAX_LEN: usize = 512;
+    if joined.len() <= MAX_LEN {
+        Some(joined)
+    } else {
+        let mut cut = MAX_LEN;
+        while !joined.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        Some(format!("{}...", &joined[..cut]))
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
-    use super::{connection_name, connector_type_name, format_mode, fourcc_name, mode_hz, plane_type_name, ModeInfo};
+    use super::{
+        connection_name, connector_type_name, format_mode, format_text_blob, fourcc_name, mode_hz, plane_type_name,
+        ModeInfo,
+    };
     use std::ffi::CString;
     use std::fmt::Write as _;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -120,9 +154,13 @@ mod linux {
     const DRM_IOCTL_MODE_GETCRTC: u32 = iowr(b'd', 0xa1, std::mem::size_of::<Crtc>());
     const DRM_IOCTL_MODE_GETCONNECTOR: u32 = iowr(b'd', 0xa7, std::mem::size_of::<Connector>());
     const DRM_IOCTL_MODE_GETPROPERTY: u32 = iowr(b'd', 0xaa, std::mem::size_of::<GetProperty>());
+    const DRM_IOCTL_MODE_GETPROPBLOB: u32 = iowr(b'd', 0xac, std::mem::size_of::<GetBlob>());
     const DRM_IOCTL_MODE_GETPLANERESOURCES: u32 = iowr(b'd', 0xb5, std::mem::size_of::<PlaneRes>());
     const DRM_IOCTL_MODE_GETPLANE: u32 = iowr(b'd', 0xb6, std::mem::size_of::<Plane>());
     const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u32 = iowr(b'd', 0xb9, std::mem::size_of::<ObjGetProperties>());
+
+    const DRM_MODE_PROP_ENUM: u32 = 1 << 3;
+    const DRM_MODE_PROP_BLOB: u32 = 1 << 4;
 
     const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
     const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
@@ -258,18 +296,84 @@ mod linux {
         }
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct GetBlob {
+        blob_id: u32,
+        length: u32,
+        data: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PropEnum {
+        value: u64,
+        name: [u8; 32],
+    }
+
+    const _: () = assert!(std::mem::size_of::<GetBlob>() == 16 && std::mem::size_of::<PropEnum>() == 40);
+
     fn call<T>(fd: RawFd, req: u32, arg: *mut T) -> bool {
         // SAFETY: callers pass matching DRM ioctl structs and valid array pointers.
         unsafe { ioctl(fd, req, arg) }.is_ok()
     }
 
-    fn prop_name(fd: RawFd, prop_id: u32) -> String {
+    fn cstr_name(buf: &[u8]) -> String {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    }
+
+    fn read_blob(fd: RawFd, blob_id: u32) -> Option<Vec<u8>> {
+        if blob_id == 0 {
+            return None;
+        }
+        let mut head = GetBlob { blob_id, ..Default::default() };
+        if !call(fd, DRM_IOCTL_MODE_GETPROPBLOB, &mut head) || head.length == 0 {
+            return None;
+        }
+        let cap = (head.length as usize).min(4096);
+        let mut buf = vec![0u8; cap];
+        let mut get = GetBlob { blob_id, length: cap as u32, data: buf.as_mut_ptr() as u64 };
+        if !call(fd, DRM_IOCTL_MODE_GETPROPBLOB, &mut get) {
+            return None;
+        }
+        let actual = (get.length as usize).min(cap);
+        buf.truncate(actual);
+        Some(buf)
+    }
+
+    fn format_prop(fd: RawFd, prop_id: u32, val: u64) -> (String, String) {
         let mut p = GetProperty { prop_id, ..Default::default() };
         if !call(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut p) {
-            return format!("prop#{prop_id}");
+            let name = format!("prop#{prop_id}");
+            let entry = format!("{name}={val}");
+            return (name, entry);
         }
-        let end = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
-        String::from_utf8_lossy(&p.name[..end]).into_owned()
+        let name = cstr_name(&p.name);
+        if (p.flags & DRM_MODE_PROP_ENUM) != 0 && p.count_enum_blobs > 0 {
+            let n = (p.count_enum_blobs as usize).min(64);
+            let mut enums = vec![PropEnum::default(); n];
+            let mut p2 = GetProperty {
+                prop_id,
+                enum_blob_ptr: enums.as_mut_ptr() as u64,
+                count_enum_blobs: n as u32,
+                ..Default::default()
+            };
+            if call(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut p2) {
+                let actual = (p2.count_enum_blobs as usize).min(n);
+                if let Some(found) = enums[..actual].iter().find(|e| e.value == val) {
+                    return (name.clone(), format!("{name}={val}({})", cstr_name(&found.name)));
+                }
+            }
+        }
+        if (p.flags & DRM_MODE_PROP_BLOB) != 0 && val != 0 && name != "MODE_ID" {
+            if let Some(blob) = read_blob(fd, val as u32) {
+                if let Some(summary) = format_text_blob(&blob) {
+                    return (name.clone(), format!("{name}={val}{{{summary}}}"));
+                }
+            }
+        }
+        (name.clone(), format!("{name}={val}"))
     }
 
     fn open_node(path: &str) -> Result<OwnedFd, String> {
@@ -409,8 +513,7 @@ mod linux {
             }
             let n_props = (conn.count_props as usize).min(props.len());
             if n_props > 0 {
-                let names: Vec<String> =
-                    (0..n_props).map(|i| format!("{}={}", prop_name(raw, props[i]), prop_vals[i])).collect();
+                let names: Vec<String> = (0..n_props).map(|i| format_prop(raw, props[i], prop_vals[i]).1).collect();
                 let _ = writeln!(out, "  props: {}", names.join(", "));
             }
         }
@@ -438,8 +541,7 @@ mod linux {
             if call(raw, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut obj) {
                 let n = (obj.count_props as usize).min(props.len());
                 if n > 0 {
-                    let names: Vec<String> =
-                        (0..n).map(|i| format!("{}={}", prop_name(raw, props[i]), prop_vals[i])).collect();
+                    let names: Vec<String> = (0..n).map(|i| format_prop(raw, props[i], prop_vals[i]).1).collect();
                     let _ = writeln!(out, "  props: {}", names.join(", "));
                 }
             }
@@ -474,11 +576,11 @@ mod linux {
                 if call(raw, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut obj) {
                     let n = (obj.count_props as usize).min(props.len());
                     for i in 0..n {
-                        let name = prop_name(raw, props[i]);
+                        let (name, entry) = format_prop(raw, props[i], prop_vals[i]);
                         if name == "type" {
                             ptype = plane_type_name(prop_vals[i]);
                         }
-                        prop_list.push(format!("{name}={}", prop_vals[i]));
+                        prop_list.push(entry);
                     }
                 }
                 let nf = (plane.count_format_types as usize).min(fmts.len());
@@ -550,5 +652,18 @@ mod tests {
         assert_eq!(plane_type_name(1), "Primary");
         assert_eq!(plane_type_name(2), "Cursor");
         assert_eq!(std::mem::size_of::<ModeInfo>(), 68);
+    }
+
+    #[test]
+    fn blob_text_decoding() {
+        assert_eq!(
+            format_text_blob(b"has_src_split=1\nmax_linewidth=5760\n\0"),
+            Some("has_src_split=1; max_linewidth=5760".into())
+        );
+        assert_eq!(format_text_blob(b"\x00\x00\x00"), None);
+        assert_eq!(format_text_blob(b"\x00\xff\x01binary"), None);
+        let long = "k=v\n".repeat(200);
+        let out = format_text_blob(long.as_bytes()).unwrap();
+        assert!(out.ends_with("...") && out.len() <= 515);
     }
 }

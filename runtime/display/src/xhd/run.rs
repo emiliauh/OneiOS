@@ -194,6 +194,10 @@ struct Shared {
     held: Option<(f64, u64)>,
     /// xnuhost's options as the reader has them (the poster gives them to the layer before its first lock).
     options: u32,
+    /// Reader saw `Kind::Options` so the poster can run `layer.choose` + send `XHDB` immediately even during `hold`.
+    options_seen: bool,
+    /// Poster has run `layer.choose` and exported `XHDB` (if zero-copy).
+    chosen: bool,
 }
 
 struct Pipe {
@@ -258,6 +262,8 @@ pub fn run(
             forgotten: 0,
             held: None,
             options: 0,
+            options_seen: false,
+            chosen: false,
         }),
         work: Condvar::new(),
         posted: Condvar::new(),
@@ -380,6 +386,15 @@ fn read_loop(
         }
         if !super::drain_direct(fd, f.width, f.height, &mut pending, Some(direct)) {
             break End::Closed;
+        }
+        if direct.options_seen {
+            direct.options_seen = false;
+            let mut s = pipe.lock();
+            s.options = direct.options;
+            s.options_seen = true;
+            if !s.chosen {
+                pipe.work.notify_one();
+            }
         }
         if hold {
             if ready_count > 0 {
@@ -515,14 +530,14 @@ fn post_loop(
     loop {
         {
             let mut s = pipe.lock();
-            while s.changed.w == 0 && s.end.is_none() {
+            while s.changed.w == 0 && !(s.options_seen && !s.chosen) && s.end.is_none() {
                 s = pipe.work.wait(s).unwrap_or_else(|e| e.into_inner());
             }
             if let Some(e) = s.end {
                 return e;
             }
-            if frames == 0 {
-                // xnuhost's options come right after the hello, before any frame: the reader has them by now.
+            if !s.chosen && (s.options_seen || s.changed.w != 0) {
+                s.chosen = true;
                 let options = s.options;
                 drop(s);
                 layer.choose(options);
@@ -534,6 +549,7 @@ fn post_loop(
                         eprintln!("oneios-display: sending XHDB dma-buf pool failed ({e})");
                     }
                 }
+                continue;
             }
         }
         // Locked whole: Surface then copies nothing back from the last buffer (xhd::buffers), and the poster fills

@@ -5,27 +5,32 @@ phone and iOS 27 have, what of it is feasible on the hosted design, in what orde
 read on the phone or in a file with the command given; **[I]** inference; **[U]** unknown until a phone session;
 **[E]** an effort estimate (a guess, in working days of one agent with phone access).
 
-**Status (2026-12-06).** iOS still has no Apple baseband node in the device tree, so CommCenter runs as
-`CommCenter-noncellular` ([userland.md](userland.md) section 4). What is now built and tested across S24 Ultra (`SM-S928B`, AIDL v2) and S25 Ultra (`SM-S938U`, `pa3q`, Android 17 / One UI 9.0, AIDL v3):
-1. **Stage 1 (`phone sim` + `xnuhost` `cell:` line + 464XLAT/IPv6 uplink):** `onecell-parse` (`runtime/bridges/cell/parse/`)
+**Status (2026-12-07).** iOS still has no Apple baseband node in the device tree, so CommCenter runs as
+`CommCenter-noncellular` ([userland.md](userland.md) section 4). What is now built and verified across S24 Ultra (`SM-S928B`, AIDL v2) and S25 Ultra (`SM-S938U`, `pa3q`, Android 17 / One UI 9.0, AIDL v3):
+1. **Stage 1 (`phone sim` + `xnuhost` `cell:` line + 464XLAT/CLAT NAT + Option 26 MTU + bound `DnsRelay`):** `onecell-parse` (`runtime/bridges/cell/parse/`)
    is wired into `oneios-tool phone sim [status|esim|probe]` (privacy-safe SIM1/SIM2 + active/stored eSIM counts +
    `wifi=cell` verdict; strips all ICCID/IMSI/EID/phone numbers/cell IDs) and into `xnuhost`
-   (`runtime/xnuhost/src/session/bridges.rs`) so `wifi=cell` runs both `ip -4 route get 1.1.1.1` and
-   `ip -6 route get 2606:4700:4700::1111`, parses `Snapshot::parse_session_with_v6`, and logs a lasting `cell:` summary
-   & uplink verdict at session start (safe with zygote stopped). `onecell-parse::uplink` and
-   `runtime/bridges/net/oneios-net.sh` also handle 464XLAT (`192.0.0.0/24`, MTU 1436, `TCPMSS --clamp-mss-to-pmtu`,
-   `/data/misc/net/rt_tables` fallback) and dual-stack IPv4/IPv6 cellular routes.
-2. **Stage 2 (Direct Android Stable AIDL `IRadio*` v2 + v3 host client & `IRadioMessaging`):** `runtime/bridges/cell/`
+   (`runtime/xnuhost/src/session/bridges.rs`) so `wifi=cell` (and `cell-iradio=1` on `galaxy-s25-ultra`) runs both
+   `ip -4 route get 1.1.1.1` and `ip -6 route get 2606:4700:4700::1111`, parses `Snapshot::parse_session_with_v6`, and
+   logs a lasting `cell:` summary & uplink verdict at session start (safe with zygote stopped). On `galaxy-s25-ultra`,
+   `wifi-cell-if-no-wifi` and `cell-iradio` default ON in `bridges.rs` (overridable via `xnuhost.conf` `=0`, leaving
+   `galaxy-s24-ultra` defaults 100% unchanged). `runtime/bridges/net/oneios-net.sh` handles both direct 464XLAT
+   (`rmnet_data7`, MTU 1436, `TCPMSS --clamp-mss-to-pmtu`, `/data/misc/net/rt_tables` lookup) and `v4-<base>` CLAT
+   overrides (even when `wlan0` is still present, resolving `<base>`'s table without pinning `follow()`), while
+   `onebridges::net` advertises DHCP Option 26 (`Interface MTU`), caps UDP DNS responses to the tap MTU (`1408` bytes
+   at MTU `1436`), binds `DnsRelay` via `SO_BINDTODEVICE` (`ip rule 11000` `oif`) with unbound fallback, and prefers
+   carrier IPv4 DNS from `SetupDataCallResult`.
+2. **Stage 2 (Direct Android Stable AIDL `IRadio*` v2 + v3 host client, `IRadioMessaging`, & data-call recovery):** `runtime/bridges/cell/`
    (`onecell` + `cellctl`) implements a static AIDL client over `onebridges::hal::{aidl, binder}` for Samsung
    `rild`'s `android.hardware.radio.{modem,sim,network,data,messaging}.IRadio*/slot1` & `/slot2` plus
    `IRadioConfig/default` — accepting **both version 2** (verified read-only against live `SM-S928B` `rild`, 2026-12-06)
    **and version 3** (verified read-only against live `SM-S938U` `rild`, 2026-12-06), keeping S24 Ultra v2 defaults 100%
-   intact. Covers `setResponseFunctions`, `getBasebandVersion`, `getIccCardStatus` (SIM + eUICC
-   `has_eid`/`slotMap`/`supportedMepMode`), `getOperator`, `getDataRegistrationState`, `getSignalStrength`,
-   `getDataCallList`, `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` (`newSms`,
-   `acknowledgeLastIncomingGsmSms`, `sendSms`), unsolicited `IRadio*Indication` / `IRadio*Response`, `*_ACK_EXP` wakelock
-   acknowledgements, and clean detach (`setResponseFunctions(null, null)`) on shutdown. Opt-in in `xnuhost` via
-   `cell-iradio=1` / `ONEIOS_CELL_IRADIO=1` (no S24 Ultra default flipped unbooted).
+   intact. Covers `setResponseFunctions`, `getBasebandVersion`, `getIccCardStatus`, `getOperator`,
+   `getDataRegistrationState`, `getSignalStrength`, `getDataCallList`, `setupDataCall`, `deactivateDataCall`,
+   `IRadioMessaging`, `AccessNetwork::from_radio_tech`, and `SetupDataCallResult` IPv4/gateway/DNS/MTU extraction.
+   When `wifi=cell` starts (or when `rild` kept a data call whose Linux IPv4 link disappeared during `wifi=auto`
+   without Wi-Fi), `bridges.rs` recovers/activates the PDP data call cleanly, configures its Linux interface/table
+   only if absent, and tears it down cleanly before `RadioClient::close()` on exit.
 3. **Stage 3 (iOS 27.2.1 `24B156` selector audit + `en1` integration plan):** verified against the `24B156` dyld
    shared cache index (`out/dsc-index`): `STTelephonyStateProvider`'s key ObjC readers (`subscriptionInfoForSlot:`,
    `isSIMPresentForSlot:`, `isDualSIMEnabled`, `carrierBundleInfoForSlot:`, `signalStrengthChanged:info:`, etc.) remain
@@ -100,6 +105,19 @@ Read-only verified via adb beside One UI on `R5CXC3LHCEZ` (`su -c` where marked)
 | SIMs & baseband | `gsm.sim.state=ABSENT,LOADED` (SIM2 active), `persist.radio.multisim.config=dsds`, `gsm.version.ril-impl=Samsung RIL Preload`, `ril.data.intfprefix=rmnet_data`, baseband `S938USQUDDZJB`; `cellctl snapshot`: `SIM2 ready, NR_SA (T-Mobile)` | `getprop`, `cellctl snapshot` |
 | Data uplink & 464XLAT | `rmnet_data7@rmnet_ipa0` UP (`ifindex=37`, `mtu=1436`), IPv4 `192.0.0.8/27` via `192.0.0.7` (RFC 7335 464XLAT directly on `rmnet_data7`) + global IPv6; `ip -4 route get 1.1.1.1` reports `via 192.0.0.7 dev rmnet_data7 table rmnet_data7 src 192.0.0.8 uid 0` + `\n cache mtu 1436`; `/data/misc/net/rt_tables` maps `1037 rmnet_data7` (no `/etc/iproute2/rt_tables`); `/proc/net/ip_tables_targets` includes `TCPMSS` | `su -c 'ip -4 route get 1.1.1.1; ip -6 route get 2606:4700:4700::1111; cat /data/misc/net/rt_tables; cat /proc/net/ip_tables_targets'` |
 | Radio HALs (AIDL v3, served by `rild`) | `IRadioConfig/default` and `IRadio{Modem,Sim,Network,Data,Messaging}/slot1,2` all at **version 3**; live `GET_VERSION` (3) and `GET_HASH` verified read-only via `cellctl probe` matching AOSP frozen `aidl_api/.../3/`: `modem`=`8586a5528f0085c15cff4b6628f1b8153aca29ad`, `sim`=`ea7be3035be8d4869237a6478d2e0bb0efcc1e87`, `network`=`c45c122528c07c449ea08f6eacaace17bb7abc38`, `data`=`cd8913a3f9d39f1cc0a5fcf9e90257be94ec38df`, `messaging`=`30b0bc0e84679bc3b5ccb3a52da34c47cda6b7eb`, `config`=`1e3dcfffc1e90fc886cf5a22ecaa94601b115710` (note: AOSP v3 keeps all v2 method ordinals intact and only appends new methods at interface ends + `infrastructureBitmap` at end of `DataProfileInfo`) | `su -c 'cellctl probe'` |
+
+| `rmnet_data8` while `wlan0` is on (2026-12-07) | With `wlan0` connected (`192.168.16.180/24`), Android tears down internet `rmnet_data7` (`192.0.0.8/27`) and leaves only `rmnet_data8` (global IPv6, `table rmnet_data8`, no IPv4/CLAT; IMS PDN — ICMPv6 to `2606:4700:4700::1111` drops 100%). Routing rules include `11000: from all iif lo oif <iface> uidrange 0-0 lookup <iface>` (`SO_BINDTODEVICE` for root) and `31000: from all fwmark 0x0/0xffff iif lo lookup wlan0`; `ip6tables -t nat` does not exist on SM8750 kernel | `su -c 'ip -4 addr; ip -6 addr scope global; ip -4 rule; ip6tables -t nat -L -n'` |
+
+## 1c. S25 Ultra Boot 1 (`0.1.61` `8972632f`, 2026-12-07) findings (`IMG_7486.jpg`, `IMG_7487.jpg`, `ioslog.txt`, `xnuhost.log`) [F]
+
+Boot 1 (`out/session-logs/2026-12-07-s25u-boot1/`) ran pre-branch `0.1.61` while `wlan0` was connected (`xnuhost.log:113`: `wlan0 192.168.16.180/24`):
+1. **Why host cellular was unbridged:** `wifi=auto` gave `wlan0` exclusively to guest `en0` (`wifi::wlan`, 0 TX/RX frames), leaving host cellular unused; additionally on `feat/s25u-gaps-and-bridges` before 2026-12-07, `galaxy-s25-ultra` still defaulted `wifi-cell-if-no-wifi` and `cell-iradio` to off, `ONEIOS_NET_UPLINK` froze `follow()` across switches and bypassed `oif`/`v4-<base>` CLAT table lookup, `onebridges::net` lacked DHCP Option 26 (`mtu`) + `SO_BINDTODEVICE` on `DnsRelay`, and `bridges.rs` never invoked `setupDataCall`/Linux interface setup when switching from Wi-Fi (`wifi=cell`) or recovering a dropped PDP call.
+2. **Why Settings had no "Cellular" row and Control Center's Cellular tile was disabled (`IMG_7486.jpg`, `IMG_7487.jpg`):**
+   - `userland/config/device-iphone18,2.toml` `[adt.absent]` omits `/baseband` so `launchd` loads `com.apple.CommCenter-noncellular.plist` (because cellular `com.apple.CommCenter.plist` aborts without Apple baseband hardware).
+   - `CommCenter[94]` logs `Found 0 personalities in cache` (`6690`), `Initializing NoBBRadioModule` (`7135`), `DarwinPDPConfig: bootstrap 1...` (`0/0 PDP Managers`), and `Personalities updated with 0 elems` (`7871`).
+   - Control Center (`ConnectivityModule.bundle`: `[Cellular Data Module]`) logs `Visibility Preference: unsupported` (`18434-18438`), queries `com.apple.commcenter.xpc`, receives `_CTServerConnectionGetCellularDataSettings(): isCapable = 0 isEnabled = 1 isAirplaneMode = 0` (`130598`, `283644`) and `totalSubscriptions=0 visibleSubscriptions=0` (`283647`), and updates state to `off [ capable: 0 enabled: 1 airplaneMode: 0 ... ]`.
+   - Settings (`Preferences[455]`) logs `Not including com.apple.settings.cellular due to being hidden.` (`269527`, `278287`, `295356`, `935266`) from MobileGestalt (`HasBaseband=0`, `cellular-data=0`) + 0 CoreTelephony subscriptions.
+   - **Honest split:** actual internet routing over cellular (`wifi=cell`) **does not need Settings/Control Center UI** (iOS already reports `isEnabled = 1` and routes IPv4 over the tap NAT); conversely, making Cellular status/toggles visible in SpringBoard/Preferences without crash-looping `CommCenter` requires Stage 4 `OB_CH_CELL` + in-process ObjC hooks (`STTelephonyStateProvider`, `STTelephonyStatusDomainDataProvider`, CoreTelephony/MobileGestalt overrides), never enabling Apple's `/baseband` node.
 
 ## 2. What iOS 27 needs (`24A446` & `24B156`) [F unless marked]
 
@@ -242,24 +260,24 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `onecell-parse::Snapshot` | all four (or `parse_session` / `parse_session_with_v6` with `getprop` + route alone) | `summary()` (one `cell:` line with 464XLAT/MTU/dual-stack tags), `detail_lines()`, `cell_uplink()` verdict |
 | `onecell::iradio` | Frozen AOSP v2 & v3 AIDL codecs for `IRadio{Modem,Sim,Network,Data,Messaging,Config}` | Verified S24U v2 & S25U v3 hashes (`classify_service_version`), `DataProfileInfo` v3 `infrastructureBitmap`, `CardStatus` (`has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity`), `SignalStrength`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` (`sendSms`, `acknowledgeLastIncomingGsmSms`, `newSms` GSM 03.40 header summary) |
 | `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client with 10 callback objects (Modem, Sim, Network, Data, Messaging per slot), `Condvar` reply waiting (no polling), automatic `*_ACK_EXP` `responseAcknowledgement()`, and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
-| `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` -> `/data/misc/net/rt_tables` numeric table `1037`), configures `oneios0` MTU (`1436` on 464XLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, omits `192.0.0.*` XLAT peer from `gateway:` DNS relay |
+| `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` / `v4-rmnet_data*` -> `<base>` table `1037`), configures `oneios0` MTU (`1436` / `1280` on 464XLAT/CLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, emits `uplink:` / `mtu:` / `gateway:` (`gateway: none` on `192.0.0.*`), clears `rp_filter` on `oneios0` |
+| `onebridges::net` | Host tap backend, DHCP & `DnsRelay` | Advertises DHCP Option 26 (`Interface MTU`) when `< 1500`, scales UDP DNS truncation cap to tap MTU (`1408` bytes at MTU `1436`), binds `DnsRelay` via `SO_BINDTODEVICE` (`ip rule 11000` `oif`) with unbound fallback, prefers carrier IPv4 DNS from `SetupDataCallResult` |
 | `cellctl` | `cellctl probe \| snapshot \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `status` refuses while `com.android.phone` is running unless `--force` |
 | `drivers/cell/` | Stage 4 guest cellular status protocol & BSD driver | `oneios_cell_proto.h` (`OB_CH_CELL = 9`, 52-byte `struct ob_cell_state`, zero PII) + `OneiOSCell.c` (`oneios-cell=0` gate, `sysctl kern.oneios_cell_state`, `/dev/oneios-cell`) |
 | `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` gracefully during an open session), privacy-safe summary + eSIM readiness + `cellctl` probe wrapper |
 
-Host & device verification (2026-12-06):
-- `runtime/bridges/net/test-oneios-net.sh` (464XLAT MTU 1436 + TCPMSS + `/data/misc/net/rt_tables` + `gateway: none` + `1500` restore + IPv6-only uplink rejection).
+Host & device verification (2026-12-07):
+- `runtime/bridges/net/test-oneios-net.sh` (464XLAT MTU 1436 + `v4-rmnet_data7` override resolving base table `1037` and MTU `1280` + TCPMSS + `/data/misc/net/rt_tables` + `gateway: none` + `1500` restore + IPv6-only uplink rejection).
 - `drivers/cell/tests/host.sh` (52-byte wire layout, sanitizer scrubbing of control chars/non-ASCII, `oneios-cell=0` boot-arg gate, `sysctl kern.oneios_cell_state`, `/dev/oneios-cell` 0444).
-- `cargo test --manifest-path runtime/Cargo.toml -p onecell-parse` and `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone sim`.
-- Cross-compiled `aarch64-linux-android` `onecell` + `onecell-parse` test binaries (`test_iradio`, `test_snapshot`, `test_parse`) plus read-only `cellctl probe` and `cellctl snapshot` executed on live `SM-S938U` (`R5CXC3LHCEZ`).
-- `cargo clippy --manifest-path runtime/Cargo.toml --target aarch64-linux-android -p onecell -p onecell-parse --all-targets --no-deps -- -D warnings` (clean).
+- `cargo test --manifest-path runtime/Cargo.toml -p onecell-parse` and `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tweaks` (macOS).
+- Cross-compiled `aarch64-linux-android` test binaries (`onecell_parse`, `iradio`, `snapshot`, `onebridges` `net::` / `wifi::cell::` / `wifi::uplink::`) executed on live `SM-S938U` (`R5CXC3LHCEZ`), plus `cargo clippy` checks (`aarch64-linux-android` on `onecell-parse`/`onecell`/`onebridges`, `x86_64-linux-android` on `xnuhost --lib --tests`).
 
 ## 9a. Stage 4 (`STTelephonyStateProvider` ObjC hook) & Stage 3 (`en1`) integration
 
 **Stage 4 (`STTelephonyStateProvider` ObjC hook over `OB_CH_CELL`):**
 1. Shared bridge wiring (`OB_CH_CELL = 9`, **complete and host-tested**, not yet iOS-booted):
    - `drivers/bridge/oneios_bridge_proto.h` & `drivers/bridge/OneiOSBridge.c` / `drivers/sources.txt`: `OB_CH_CELL = 9` (`OB_CH_COUNT = 10`), `oneios_cell_start()` called from `OneiOSBridge.c`, and `bsd cell/OneiOSCell.c` compiled in `drivers/sources.txt`.
-   - `runtime/bridges/proto/bridge.rs`, `runtime/bridges/devices/bridge_dev.rs` (`CellStatus`), `runtime/bridges/cell/src/client.rs` (`RadioClient::on_state_change`), and `runtime/xnuhost/src/session/bridges.rs`: advertise `1 << OB_CH_CELL` in `HELLO` when `wifi=cell` is active, answer `OB_CELL_QUERY` with the sanitized 52-byte `ObCellState`, and push `OB_CELL_STATE` on change from `Snapshot::parse_session_with_v6` (`OB_CELL_FLAG_XLAT464`) and live `RadioClient` updates (zero PII).
+   - `runtime/bridges/proto/bridge.rs`, `runtime/bridges/devices/bridge_dev.rs` (`CellStatus`), `runtime/bridges/cell/src/client.rs` (`RadioClient::on_state_change`), and `runtime/xnuhost/src/session/bridges.rs`: advertise `1 << OB_CH_CELL` in `HELLO` when `wifi=cell` or `cell-iradio=1` (`galaxy-s25-ultra` default) is active, answer `OB_CELL_QUERY` with the sanitized 52-byte `ObCellState`, and push `OB_CELL_STATE` on change from `Snapshot::parse_session_with_v6` (`OB_CELL_FLAG_XLAT464`) and live `RadioClient` updates (zero PII).
 2. In iOS 27.2.1 (`24B156`) userland (`SystemStatusServer` / `SpringBoard`, injected into SpringBoard alongside existing userland tweaks):
    - Poll `sysctlbyname("kern.oneios_cell_state", &st, &sz, NULL, 0)` on a `dispatch_source` / observer (or open `/dev/oneios-cell`, checking `st.version == OB_CELL_PROTO_VERSION && st.seq != 0`).
    - Hook `STTelephonyStateProvider`:
@@ -277,12 +295,12 @@ Host & device verification (2026-12-06):
 Phone proof commands (when ready for a cellular session on `SM-S928B` or `SM-S938U`):
 - Beside One UI (read-only): `oneios-tool phone sim` / `oneios-tool phone sim esim` / `oneios-tool phone sim probe --binary <path-to-cellctl>` (or `cellctl probe` / `cellctl snapshot` on device).
 - The first mobile-data session (not booted yet): in One UI enable a SIM or eSIM profile and Mobile data, turn Wi-Fi
-  off, `oneios-tool phone conf set wifi-cell-if-no-wifi=1` (and `cell-iradio=1` for the IRadio lines), then switch.
+  off (`galaxy-s25-ultra` defaults `wifi-cell-if-no-wifi=1` & `cell-iradio=1`, or pass `wifi=cell` explicitly even with Wi-Fi on), then switch.
   Proof lines in `xnuhost.log`: `net: the phone's IPv4 interfaces at the start: ... rmnet_dataN ...`, `wifi: One UI had
   no Wi-Fi connection and mobile data on rmnet_dataN: iOS gets the made-up network over it (wifi=cell;
-  wifi-cell-if-no-wifi=1)`, `cell: SIMn ready, ... wifi=cell: over mobile data (rmnet_dataN, ...)`, `oneios-net: up:
-  oneios0 192.168.77.1/24 -> rmnet_dataN (table ..., mtu 1436)`, on 464XLAT links `oneios-net: gateway: none` /
-  `oneios-net: 464xlat: peer ...`, and with `cell-iradio=1` `cell: iradio SIMn: ...` on the READY slot. Take the keys out
+  galaxy-s25-ultra default)`, `cell: SIMn ready, ... wifi=cell: over mobile data (rmnet_dataN, ...)`, `oneios-net: uplink: rmnet_dataN`,
+  `oneios-net: mtu: 1436`, `oneios-net: up: oneios0 192.168.77.1/24 -> rmnet_dataN (table ..., mtu 1436)`, on 464XLAT links `oneios-net: gateway: none` /
+  `oneios-net: 464xlat: peer ...`, and with `cell-iradio=1` `cell: iradio SIMn: ...` on the READY slot. Take explicit conf keys out
   again with `phone conf unset` if the session shows a fault.
 
 ## 10. Risks and rules

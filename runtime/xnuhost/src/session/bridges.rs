@@ -465,11 +465,46 @@ pub struct Bridges {
     pub wifi_up: bool,
     /// opt-in AIDL IRadio* v2/v3 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
     pub cell: Option<onecell::client::RadioClient>,
-    /// Stage 4 OB_CH_CELL sanitized telemetry channel (active only when wifi=cell runs)
+    /// Stage 4 OB_CH_CELL sanitized telemetry channel (active when wifi=cell or cell-iradio=1 runs)
     pub cell_status: Option<Arc<bridge_dev::CellStatus>>,
+    /// IPv4 address/route/rule we configured on a `SetupDataCallResult` interface when Android netd hadn't yet
+    cell_route_cleanup: Option<CellLinkGuard>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
+}
+
+struct CellLinkGuard {
+    ifname: String,
+    cidr: String,
+    table: u32,
+}
+
+impl CellLinkGuard {
+    fn teardown(&self) {
+        let tbl = self.table.to_string();
+        let _ = std::process::Command::new("ip")
+            .args([
+                "-4",
+                "rule",
+                "del",
+                "from",
+                "all",
+                "iif",
+                "lo",
+                "oif",
+                &self.ifname,
+                "lookup",
+                &tbl,
+                "priority",
+                "11000",
+            ])
+            .output();
+        let _ = std::process::Command::new("ip")
+            .args(["-4", "route", "del", "default", "dev", &self.ifname, "table", &tbl])
+            .output();
+        let _ = std::process::Command::new("ip").args(["-4", "addr", "del", &self.cidr, "dev", &self.ifname]).output();
+    }
 }
 
 /// The brightness bridge, for the input thread's power key.
@@ -498,26 +533,52 @@ fn mac_text(a: &[u8; 6]) -> String {
 
 /// sh <runtime>/bin/oneios-net.sh VERB: the tap's address, forwarding and NAT (up), undone (down).
 fn net_script(runtime: &str, verb: &str) -> bool {
+    net_script_with_uplink(runtime, verb, None)
+}
+
+fn net_script_with_uplink(runtime: &str, verb: &str, uplink_override: Option<&str>) -> bool {
     if runtime.is_empty() {
         return false;
     }
     let script = format!("{runtime}/bin/oneios-net.sh");
-    let output = std::process::Command::new("sh").arg(&script).arg(verb).output();
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg(&script).arg(verb);
+    if let Some(up) = uplink_override.filter(|s| !s.is_empty()) {
+        if std::env::var_os("ONEIOS_NET_UPLINK").is_none() {
+            cmd.env("ONEIOS_NET_UPLINK", up);
+        }
+    }
+    let output = cmd.output();
     let code = output.as_ref().map_or(-1, |o| o.status.into_raw_status_code());
+    if verb == "down" {
+        onebridges::net::set_dns_gateway(None);
+        onebridges::net::set_dns_uplink(None);
+        onebridges::net::set_dns_servers(&[]);
+        onebridges::net::set_tap_mtu(1500);
+    }
     if let Ok(o) = output.as_ref() {
-        // Its lines into this log as before, and the uplink's gateway for the bridge's DNS relay (`gateway: A.B.C.D`
-        // or `gateway: none`, at each `up`, also one a `follow` runs).
+        // Its lines into this log as before, plus gateway/uplink/MTU state for DnsRelay and DHCP Option 26.
         for line in String::from_utf8_lossy(&o.stdout).lines().chain(String::from_utf8_lossy(&o.stderr).lines()) {
             logi!("{line}");
-            if let Some(gateway) = line.strip_prefix("oneios-net: gateway: ") {
-                onebridges::net::set_dns_gateway(net_gateway(gateway));
-            }
+            apply_net_script_line(line);
         }
     }
     if code != 0 {
         loge!("network: `oneios-net.sh {}` ended with status {}: the guest has no route out", verb, code);
     }
     code == 0
+}
+
+fn apply_net_script_line(line: &str) {
+    if let Some(gateway) = line.strip_prefix("oneios-net: gateway: ") {
+        onebridges::net::set_dns_gateway(net_gateway(gateway));
+    } else if let Some(uplink) = line.strip_prefix("oneios-net: uplink: ") {
+        onebridges::net::set_dns_uplink(Some(uplink));
+    } else if let Some(mtu_str) = line.strip_prefix("oneios-net: mtu: ") {
+        if let Ok(mtu) = mtu_str.trim().parse::<u16>() {
+            onebridges::net::set_tap_mtu(mtu);
+        }
+    }
 }
 
 /// The phone's interfaces with an IPv4 address, as `ip -4 -o addr show` gives them (`N: NAME    inet A/P ...`).
@@ -539,15 +600,20 @@ fn parse_ipv4(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// First cellular IPv4 interface (`rmnet*`/`ccmni*`, then `v4-rmnet*`/`v4-ccmni*`), even if `wlan*` is also up.
+fn mobile_uplink_from_ipv4(ipv4: &[(String, String)]) -> Option<String> {
+    let mobile =
+        |prefixes: &[&str]| ipv4.iter().map(|(n, _)| n).find(|n| prefixes.iter().any(|p| n.starts_with(p))).cloned();
+    mobile(&["rmnet", "ccmni"]).or_else(|| mobile(&["v4-rmnet", "v4-ccmni"]))
+}
+
 /// The mobile data interface to use instead of the Wi-Fi chip: None while wlan0 has an address (One UI was on Wi-Fi at
 /// the switch, which iOS then joins itself). The modem's own (rmnet*, ccmni*) before 464XLAT's IPv4 side (v4-*).
 fn mobile_instead_of_wifi(ipv4: &[(String, String)]) -> Option<String> {
     if ipv4.iter().any(|(n, _)| n.starts_with("wlan")) {
         return None;
     }
-    let mobile =
-        |prefixes: &[&str]| ipv4.iter().map(|(n, _)| n).find(|n| prefixes.iter().any(|p| n.starts_with(p))).cloned();
-    mobile(&["rmnet", "ccmni"]).or_else(|| mobile(&["v4-rmnet", "v4-ccmni"]))
+    mobile_uplink_from_ipv4(ipv4)
 }
 
 /// Builds the lasting `cell:` startup line for `wifi=cell` from `getprop`, `ip -4 route get 1.1.1.1`, and
@@ -798,9 +864,215 @@ fn cell_state_merge_radio(
     st
 }
 
+/// Whether this host matches Galaxy S25 Ultra (SM-S938, SM8750), leaving S24 Ultra defaults unchanged.
+fn is_s25_ultra(config: &Config) -> bool {
+    config.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s25-ultra")
+}
+
+/// A `key=0|1` of xnuhost.conf when given, else the environment variable NAME (`1`/`0`), else `default`.
+fn env_or_conf_default(conf: Option<bool>, name: &str, default: bool) -> bool {
+    if let Some(v) = conf {
+        return v;
+    }
+    match std::env::var(name).ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
+}
+
 /// A `key=0|1` of xnuhost.conf when given, else the environment variable NAME (`1`: on), else off.
+#[cfg_attr(not(test), allow(dead_code))]
 fn env_or_conf(conf: Option<bool>, name: &str) -> bool {
-    conf.unwrap_or_else(|| std::env::var(name).is_ok_and(|v| v == "1"))
+    env_or_conf_default(conf, name, false)
+}
+
+fn valid_net_ifname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 16
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn cell_table_number(ifname: &str) -> Option<u32> {
+    let base = ifname.strip_prefix("v4-").unwrap_or(ifname);
+    if !valid_net_ifname(base) {
+        return None;
+    }
+    if let Ok(rt) = std::fs::read_to_string("/data/misc/net/rt_tables") {
+        for line in rt.lines() {
+            let mut w = line.split_whitespace();
+            if let (Some(num), Some(name)) = (w.next(), w.next()) {
+                if name == base || name == ifname {
+                    if let Ok(parsed) = num.parse::<u32>() {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    let idx = std::fs::read_to_string(format!("/sys/class/net/{base}/ifindex")).ok()?.trim().parse::<u32>().ok()?;
+    Some(1000 + idx)
+}
+
+fn run_ip(args: &[&str]) -> bool {
+    std::process::Command::new("ip").args(args).output().is_ok_and(|o| o.status.success())
+}
+
+fn ensure_data_call_link(
+    dc: &onecell::iradio::SetupDataCallResult,
+    ipv4: &[(String, String)],
+) -> Option<CellLinkGuard> {
+    if dc.active != onecell::iradio::DataCallActive::Active || !valid_net_ifname(&dc.ifname) {
+        return None;
+    }
+    let clat_name = format!("v4-{}", dc.ifname);
+    if ipv4.iter().any(|(n, _)| n == &dc.ifname || n == &clat_name) {
+        return None;
+    }
+    let cidr = dc.ipv4_addr_cidr()?;
+    let table = cell_table_number(&dc.ifname)?;
+    let tbl_str = table.to_string();
+    if let Some(mtu) = dc.effective_mtu_v4() {
+        let mtu_str = mtu.to_string();
+        let _ = run_ip(&["link", "set", "dev", &dc.ifname, "mtu", &mtu_str, "up"]);
+    } else {
+        let _ = run_ip(&["link", "set", "dev", &dc.ifname, "up"]);
+    }
+    if !run_ip(&["-4", "addr", "replace", &cidr, "dev", &dc.ifname]) {
+        return None;
+    }
+    if let Some(gw) = dc.ipv4_gateway() {
+        let gw_str = gw.to_string();
+        let _ = run_ip(&[
+            "-4", "route", "replace", "default", "via", &gw_str, "dev", &dc.ifname, "onlink", "table", &tbl_str,
+        ]);
+    } else {
+        let _ = run_ip(&["-4", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str]);
+    }
+    let _ = run_ip(&[
+        "-4", "rule", "del", "from", "all", "iif", "lo", "oif", &dc.ifname, "lookup", &tbl_str, "priority", "11000",
+    ]);
+    let _ = run_ip(&[
+        "-4", "rule", "add", "from", "all", "iif", "lo", "oif", &dc.ifname, "uidrange", "0-0", "lookup", &tbl_str,
+        "priority", "11000",
+    ]);
+    logi!(
+        "cell: configured {} (table {}{}) from IRadioData",
+        dc.ifname,
+        table,
+        dc.effective_mtu_v4().map_or(String::new(), |m| format!(", mtu {m}"))
+    );
+    Some(CellLinkGuard { ifname: dc.ifname.clone(), cidr, table })
+}
+
+fn cellular_slot(data_slot: Option<usize>) -> onecell::iradio::RadioSlot {
+    match std::env::var("ONEIOS_CELL_SLOT").ok().as_deref() {
+        Some("2") => onecell::iradio::RadioSlot::Slot2,
+        Some("1") => onecell::iradio::RadioSlot::Slot1,
+        _ if data_slot == Some(1) => onecell::iradio::RadioSlot::Slot2,
+        _ => onecell::iradio::RadioSlot::Slot1,
+    }
+}
+
+impl Bridges {
+    fn start_cell(
+        &mut self,
+        cell_status: &Arc<bridge_dev::CellStatus>,
+        cell_iradio: bool,
+        activate_data: bool,
+    ) -> (onecell::Snapshot, Option<String>) {
+        use onecell::iradio::{AccessNetwork, AppState, CardState, DataCallActive, DataProfileInfo, DataRequestReason};
+
+        let snap = log_cell_startup();
+        let data_slot = snap.data_slot();
+        let base_cell = cell_state_from_snapshot(&snap);
+        cell_status.update(base_cell);
+        let mut cell_uplink: Option<String> = None;
+
+        if cell_iradio {
+            let slot = cellular_slot(data_slot);
+            match onecell::client::RadioClient::open(None, slot) {
+                Ok(client) => {
+                    let status_cb = Arc::clone(cell_status);
+                    client.on_state_change(Some(Arc::new(move |radio| {
+                        status_cb.update(cell_state_merge_radio(&base_cell, radio));
+                    })));
+                    let mut st = client.refresh_all(Duration::from_millis(1500));
+                    if activate_data
+                        && !snap.props.airplane
+                        && !st
+                            .data_calls
+                            .iter()
+                            .any(|d| d.active == DataCallActive::Active && d.ipv4_addr_cidr().is_some())
+                    {
+                        let sim_ready = st.card.as_ref().is_some_and(|c| {
+                            c.card_state == CardState::Present
+                                && c.primary_app().is_some_and(|a| a.app_state == AppState::Ready)
+                        });
+                        let reg_rat = st.data_reg.as_ref().filter(|r| r.reg_state.is_registered()).map(|r| r.rat);
+                        if sim_ready {
+                            if let Some(rat) = reg_rat {
+                                let an = AccessNetwork::from_radio_tech(rat);
+                                match client.setup_data_call(
+                                    an,
+                                    &DataProfileInfo::internet(""),
+                                    true,
+                                    DataRequestReason::Normal,
+                                    Duration::from_millis(5000),
+                                ) {
+                                    Ok(dc) if dc.cause == 0 && dc.active == DataCallActive::Active => {
+                                        logi!(
+                                            "cell: iradio setupDataCall active on {}{}",
+                                            if dc.ifname.is_empty() { "modem" } else { dc.ifname.as_str() },
+                                            if dc.ipv4_addr_cidr().is_some() {
+                                                ""
+                                            } else {
+                                                " (IPv6 only, no IPv4 address)"
+                                            }
+                                        );
+                                        st = client.refresh_all(Duration::from_millis(1000));
+                                    }
+                                    Ok(dc) => logi!("cell: iradio setupDataCall rejected (cause {})", dc.cause),
+                                    Err(e) => logi!("cell: iradio setupDataCall failed: {e}"),
+                                }
+                            }
+                        }
+                    }
+                    cell_status.update(cell_state_merge_radio(&base_cell, &st));
+                    logi!("{}", st.summary_line());
+                    if activate_data {
+                        if let Some(dc) = st
+                            .data_calls
+                            .iter()
+                            .find(|d| d.active == DataCallActive::Active && valid_net_ifname(&d.ifname))
+                        {
+                            let ipv4 = host_ipv4();
+                            if self.cell_route_cleanup.is_none() {
+                                self.cell_route_cleanup = ensure_data_call_link(dc, &ipv4);
+                            }
+                            let refreshed = host_ipv4();
+                            let clat = format!("v4-{}", dc.ifname);
+                            if refreshed.iter().any(|(n, _)| n == &clat) {
+                                cell_uplink = Some(clat);
+                            } else if refreshed.iter().any(|(n, _)| n == &dc.ifname) {
+                                cell_uplink = Some(dc.ifname.clone());
+                            }
+                            let dns = dc.ipv4_dns();
+                            if !dns.is_empty() {
+                                onebridges::net::set_dns_servers(&dns);
+                            }
+                            if let Some(mtu) = dc.effective_mtu_v4() {
+                                onebridges::net::set_tap_mtu(mtu);
+                            }
+                        }
+                    }
+                    self.cell = Some(client);
+                }
+                Err(e) => logi!("cell: iradio slot{}: {e}", slot.number()),
+            }
+        }
+        (snap, cell_uplink)
+    }
 }
 
 /// `oneios-net.sh`'s gateway text as an address: `A.B.C.D`, or None (`none`, anything else).
@@ -1292,18 +1564,29 @@ impl Bridges {
                 ipv4.iter().map(|(n, a)| format!("{n} {a}")).collect::<Vec<_>>().join(", ")
             }
         );
+        let s25u = is_s25_ultra(config);
+        let cell_if_no_wifi = env_or_conf_default(config.wifi_cell_if_no_wifi, "ONEIOS_WIFI_CELL_IF_NO_WIFI", s25u);
+        let cell_iradio = env_or_conf_default(config.cell_iradio, "ONEIOS_CELL_IRADIO", s25u);
         let mut wifi = config.wifi;
-        // wifi-cell-if-no-wifi=1 in xnuhost.conf (`phone conf set`), else ONEIOS_WIFI_CELL_IF_NO_WIFI=1 (a host row's).
-        // Without either, the S24 Ultra's wifi=auto always gave iOS the Wi-Fi chip, so a switch made on mobile data
-        // alone left iOS with no network and no line saying why (docs/cellular.md 4).
+        let mut up_uplink: Option<String> = None;
+        let mut cell_probed: Option<String> = None;
+        // wifi-cell-if-no-wifi=1 in xnuhost.conf (`phone conf set`), else ONEIOS_WIFI_CELL_IF_NO_WIFI=1, or true by
+        // default on galaxy-s25-ultra (leaving galaxy-s24-ultra's default off).
         if wifi == Wifi::Auto {
             if let Some(mobile) = mobile_instead_of_wifi(&ipv4) {
-                if env_or_conf(config.wifi_cell_if_no_wifi, "ONEIOS_WIFI_CELL_IF_NO_WIFI") {
+                if cell_if_no_wifi {
                     logi!(
                         "wifi: One UI had no Wi-Fi connection and mobile data on {mobile}: iOS gets the made-up network \
-                         over it (wifi=cell; wifi-cell-if-no-wifi=1); with Wi-Fi connected before the switch, the Wi-Fi chip"
+                         over it (wifi=cell; {}); with Wi-Fi connected before the switch, the Wi-Fi chip",
+                        if config.wifi_cell_if_no_wifi.is_some() {
+                            "wifi-cell-if-no-wifi=1"
+                        } else if s25u {
+                            "galaxy-s25-ultra default"
+                        } else {
+                            "ONEIOS_WIFI_CELL_IF_NO_WIFI=1"
+                        }
                     );
-                    std::env::set_var("ONEIOS_NET_UPLINK", &mobile); // oneios-net.sh routes the tap there
+                    up_uplink = Some(mobile); // passed only to initial `up` so `follow` tracks future switches
                     wifi = Wifi::Cell;
                 } else {
                     logi!(
@@ -1311,6 +1594,41 @@ impl Bridges {
                          data until it joins a network; wifi-cell-if-no-wifi=1 (phone conf set) gives it the mobile data"
                     );
                 }
+            } else if !ipv4.iter().any(|(n, _)| n.starts_with("wlan")) && cell_if_no_wifi && cell_iradio {
+                // If com.android.phone exit cleared Linux IPv4 while rild kept an active IPv4 data call, recover it.
+                let (_, probed_uplink) = self.start_cell(&cell_status, true, false);
+                if let Some(client) = &self.cell {
+                    let st = client.state();
+                    if let Some(dc) = st.data_calls.iter().find(|d| {
+                        d.active == onecell::iradio::DataCallActive::Active
+                            && valid_net_ifname(&d.ifname)
+                            && d.ipv4_addr_cidr().is_some()
+                    }) {
+                        self.cell_route_cleanup = ensure_data_call_link(dc, &ipv4);
+                        let refreshed = host_ipv4();
+                        let clat = format!("v4-{}", dc.ifname);
+                        up_uplink = if refreshed.iter().any(|(n, _)| n == &clat) {
+                            Some(clat)
+                        } else if refreshed.iter().any(|(n, _)| n == &dc.ifname) {
+                            Some(dc.ifname.clone())
+                        } else {
+                            probed_uplink
+                        };
+                        let dns = dc.ipv4_dns();
+                        if !dns.is_empty() {
+                            onebridges::net::set_dns_servers(&dns);
+                        }
+                        if let Some(mtu) = dc.effective_mtu_v4() {
+                            onebridges::net::set_tap_mtu(mtu);
+                        }
+                        logi!(
+                            "wifi: recovered active IRadioData uplink {} for wifi=cell",
+                            up_uplink.as_deref().unwrap_or(dc.ifname.as_str())
+                        );
+                        wifi = Wifi::Cell;
+                    }
+                }
+                cell_probed = up_uplink.clone();
             }
         }
         match wifi {
@@ -1324,38 +1642,14 @@ impl Bridges {
             Wifi::Cell => {
                 // The phone's uplink as a made-up, already-joined network with no 802.11 (wifi::cell): iOS's
                 // configd leases an address from the bridge and its frames go to the tap and oneios-net.sh's NAT,
-                // so data works over mobile data when there is no Wi-Fi.
-                let snap = log_cell_startup();
-                let data_slot = snap.data_slot();
-                let base_cell = cell_state_from_snapshot(&snap);
-                cell_status.update(base_cell);
-                if env_or_conf(config.cell_iradio, "ONEIOS_CELL_IRADIO") {
-                    // The slot whose SIM is READY at the switch (gsm.sim.state; on this dual-SIM phone the active
-                    // line, an eSIM often, can be slot 2, and slot 1 was hard-wired), ONEIOS_CELL_SLOT=1|2 over it.
-                    let slot = match std::env::var("ONEIOS_CELL_SLOT").ok().as_deref() {
-                        Some("2") => onecell::iradio::RadioSlot::Slot2,
-                        Some("1") => onecell::iradio::RadioSlot::Slot1,
-                        _ if data_slot == Some(1) => onecell::iradio::RadioSlot::Slot2,
-                        _ => onecell::iradio::RadioSlot::Slot1,
-                    };
-                    match onecell::client::RadioClient::open(None, slot) {
-                        Ok(client) => {
-                            let status_cb = Arc::clone(&cell_status);
-                            client.on_state_change(Some(Arc::new(move |radio| {
-                                status_cb.update(cell_state_merge_radio(&base_cell, radio));
-                            })));
-                            let st = client.refresh_all(Duration::from_millis(1500));
-                            cell_status.update(cell_state_merge_radio(&base_cell, &st));
-                            logi!("{}", st.summary_line());
-                            self.cell = Some(client);
-                        }
-                        Err(e) => logi!("cell: iradio slot{}: {e}", slot.number()),
-                    }
-                }
+                // so data works over mobile data when there is no Wi-Fi (or when wifi=cell is explicit).
+                let cell_iface =
+                    if self.cell.is_none() { self.start_cell(&cell_status, cell_iradio, true).1 } else { cell_probed };
+                let initial_uplink = up_uplink.or(cell_iface).or_else(|| mobile_uplink_from_ipv4(&host_ipv4()));
                 net.dns_relay = true;
                 let open = onebridges::wifi::cell::prepare(net.guest_mac);
                 if net_device(slots, &net, open) {
-                    net_script(&config.runtime, "up");
+                    net_script_with_uplink(&config.runtime, "up", initial_uplink.as_deref());
                     self.net_up = net_follow(&config.runtime);
                 }
             }
@@ -1394,6 +1688,10 @@ impl Bridges {
                     } else {
                         onebridges::wifi::wlan::close();
                     }
+                }
+                if cell_iradio && self.cell.is_none() {
+                    // Populate Stage 4 OB_CH_CELL SIM/signal/operator telemetry on S25U even when Wi-Fi owns en0.
+                    let _ = self.start_cell(&cell_status, true, false);
                 }
             }
             Wifi::Off => logi!("wifi: off (wifi=off): iOS gets no network device"),
@@ -1602,14 +1900,17 @@ impl Bridges {
         if self.wifi_up {
             onebridges::wifi::wlan::close(); // the network left, the supplicant and wlan0 as One UI left them
         }
+        if self.net_up {
+            net_script(&self.runtime, "down");
+        }
+        if let Some(guard) = self.cell_route_cleanup.take() {
+            guard.teardown();
+        }
         if let Some(cell) = self.cell.take() {
             cell.close(); // detach IRadio* callbacks cleanly before One UI's com.android.phone restarts
         }
         if let Some(status) = self.cell_status.take() {
             status.listen(None);
-        }
-        if self.net_up {
-            net_script(&self.runtime, "down");
         }
     }
 }
@@ -1854,5 +2155,44 @@ mod uplink_tests {
         let clat = parse_ipv4("30: v4-rmnet_data1    inet 192.0.0.4/32 scope global v4-rmnet_data1\n");
         assert_eq!(mobile_instead_of_wifi(&clat).as_deref(), Some("v4-rmnet_data1"));
         assert_eq!(mobile_instead_of_wifi(&[]), None);
+        // Explicit wifi=cell still discovers cellular even when wlan0 is up.
+        assert_eq!(super::mobile_uplink_from_ipv4(&all).as_deref(), Some("rmnet_data2"));
+        assert_eq!(super::mobile_uplink_from_ipv4(&clat).as_deref(), Some("v4-rmnet_data1"));
+    }
+
+    #[test]
+    fn s25_ultra_cell_defaults_leave_s24_ultra_untouched() {
+        let mut s24 = crate::config::Config::default();
+        s24.host = onebridges::hw::host_find("galaxy-s24-ultra").map(crate::config::Host);
+        assert!(!super::is_s25_ultra(&s24));
+        assert!(!super::env_or_conf_default(
+            s24.wifi_cell_if_no_wifi,
+            "ONEIOS_TEST_S25U_FLAG",
+            super::is_s25_ultra(&s24)
+        ));
+
+        let mut s25 = crate::config::Config::default();
+        s25.host = onebridges::hw::host_find("galaxy-s25-ultra").map(crate::config::Host);
+        assert!(super::is_s25_ultra(&s25));
+        std::env::remove_var("ONEIOS_TEST_S25U_FLAG");
+        assert!(super::env_or_conf_default(
+            s25.wifi_cell_if_no_wifi,
+            "ONEIOS_TEST_S25U_FLAG",
+            super::is_s25_ultra(&s25)
+        ));
+        assert!(!super::env_or_conf_default(Some(false), "ONEIOS_TEST_S25U_FLAG", super::is_s25_ultra(&s25)));
+        std::env::set_var("ONEIOS_TEST_S25U_FLAG", "0");
+        assert!(!super::env_or_conf_default(None, "ONEIOS_TEST_S25U_FLAG", super::is_s25_ultra(&s25)));
+        std::env::remove_var("ONEIOS_TEST_S25U_FLAG");
+    }
+
+    #[test]
+    fn net_script_line_updates_dns_uplink_and_mtu() {
+        super::apply_net_script_line("oneios-net: gateway: none");
+        super::apply_net_script_line("oneios-net: uplink: rmnet_data7");
+        super::apply_net_script_line("oneios-net: mtu: 1436");
+        assert_eq!(onebridges::net::relay_payload_max_for(1436), 1408);
+        onebridges::net::set_dns_uplink(None);
+        onebridges::net::set_tap_mtu(1500);
     }
 }

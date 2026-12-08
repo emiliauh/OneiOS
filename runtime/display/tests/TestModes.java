@@ -47,7 +47,76 @@ public final class TestModes {
               && OneiOSDisplay.dataspace("scrgb-linear") == 406913024 && OneiOSDisplay.dataspace("rec709") == -2, "dataspace names");
         check(OneiOSDisplay.colourModeName(9).equals("DISPLAY_P3") && OneiOSDisplay.colourModeName(0).equals("NATIVE")
               && OneiOSDisplay.colourModeName(42).equals("42"), "colour mode names");
+        testApplyModeSpecs();
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
+    }
+
+    public static final class LegacySpecs {
+        public int defaultMode;
+    }
+
+    public static final class ArraySpecs {
+        public String displayToken;
+        public int defaultMode;
+    }
+
+    public static final class LegacySc {
+        static Object lastToken;
+        static LegacySpecs lastSpecs;
+
+        public static boolean setDesiredDisplayModeSpecs(String token, LegacySpecs specs) {
+            lastToken = token;
+            lastSpecs = specs;
+            return true;
+        }
+    }
+
+    public static final class ArraySc {
+        static Object lastToken;
+        static ArraySpecs lastSpecs;
+
+        public static boolean setDesiredDisplayModeSpecs(String token, ArraySpecs[] specs) {
+            if (specs == null || specs.length != 1 || specs[0] == null || specs[0].displayToken == null) {
+                return false;
+            }
+            lastToken = token;
+            lastSpecs = specs[0];
+            return specs[0].displayToken.equals(token);
+        }
+    }
+
+    public static final class RefusingArraySc {
+        public static boolean setDesiredDisplayModeSpecs(String token, ArraySpecs[] specs) {
+            return false;
+        }
+    }
+
+    private static void testApplyModeSpecs() {
+        try {
+            LegacySpecs legacy = new LegacySpecs();
+            legacy.defaultMode = 2;
+            boolean viaArray = OneiOSDisplay.applyModeSpecs(LegacySc.class, String.class, "disp-0", legacy);
+            check(!viaArray && "disp-0".equals(LegacySc.lastToken) && LegacySc.lastSpecs == legacy,
+                    "legacy single-specs DesiredDisplayModeSpecs overload");
+
+            ArraySpecs arrSpecs = new ArraySpecs();
+            arrSpecs.defaultMode = 0;
+            viaArray = OneiOSDisplay.applyModeSpecs(ArraySc.class, String.class, "disp-17", arrSpecs);
+            check(viaArray && "disp-17".equals(ArraySc.lastToken) && ArraySc.lastSpecs == arrSpecs
+                    && "disp-17".equals(arrSpecs.displayToken),
+                    "Android 17 DesiredDisplayModeSpecs[] overload sets displayToken");
+
+            boolean refused = false;
+            try {
+                OneiOSDisplay.applyModeSpecs(RefusingArraySc.class, String.class, "disp-17", new ArraySpecs());
+            } catch (IllegalStateException expected) {
+                refused = true;
+            }
+            check(refused, "SurfaceFlinger returning false throws IllegalStateException");
+        } catch (Throwable t) {
+            t.printStackTrace();
+            check(false, "applyModeSpecs threw unexpectedly: " + t);
+        }
     }
 }

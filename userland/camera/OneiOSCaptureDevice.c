@@ -1313,9 +1313,34 @@ learned_colour_copy(void)
 	return d != NULL ? d : new_dict();
 }
 
+/* Default non-color-managed 709/709/601 attachments matching BWVideoFormat props=1 without clobbering learned_colour. */
+static CFDictionaryRef
+default_colour_info(const char *const *names, size_t n)
+{
+	CFMutableDictionaryRef dict = new_dict(), attach = new_dict();
+
+	if (dict != NULL && attach != NULL) {
+		CFDictionarySetValue(attach, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+		CFDictionarySetValue(attach, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2);
+		CFDictionarySetValue(attach, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2);
+		for (size_t i = 0; i < n; i++) {
+			CFStringRef k = CFStringCreateWithCString(NULL, names[i], kCFStringEncodingUTF8);
+			if (k != NULL) {
+				CFDictionarySetValue(dict, k, attach);
+				CFRelease(k);
+			}
+		}
+	}
+	if (attach != NULL) {
+		CFRelease(attach);
+	}
+	return dict;
+}
+
 /* VideoOutputsColorInfo when CMCapture never set one: the source node's expected attachments of each of the stream's
- * outputs (the rendered ones and the passive ones it configured), asked while the node allocates its pools
- * (oneios_camera_node_colour_info); outside that, the colours learned before. With s->lock held. */
+ * outputs (the rendered ones and the passive ones it configured), asked while the node prepares/allocates pools
+ * (oneios_camera_node_colour_info); outside that, previously learned colours, or 709/709/601 defaults if nothing
+ * was learned yet. With s->lock held. */
 static CFDictionaryRef
 node_colour_info(const struct stream *s)
 {
@@ -1323,6 +1348,7 @@ node_colour_info(const struct stream *s)
 	char extra[24][64];
 	size_t n = 0;
 	const void *d;
+	CFDictionaryRef learned;
 
 	for (int i = 0; i < OUTPUTS; i++) {
 		names[n++] = output_names[i];
@@ -1344,7 +1370,15 @@ node_colour_info(const struct stream *s)
 		}
 	}
 	d = oneios_camera_node_colour_info(names, n);
-	return d != NULL ? d : learned_colour_copy();
+	if (d != NULL) {
+		return d;
+	}
+	learned = learned_colour_copy();
+	if (CFDictionaryGetCount(learned) > 0) {
+		return learned;
+	}
+	CFRelease(learned);
+	return default_colour_info(names, n);
 }
 
 /* Tags pb with the colour learned for output (true), or leaves it (false: the caller's defaults apply). */

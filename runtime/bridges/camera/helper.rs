@@ -14,7 +14,7 @@
 //! holds the camera only between START and STOP. Between messages it sleeps in poll(2): a message, a stream that
 //! ended by itself (an eventfd the back end's thread writes) or a signal wakes it (the C woke every 200 ms to look).
 use crate::cam_log;
-use crate::core::Core;
+use crate::core::{Core, TorchWorker};
 use crate::msg::{self, Kind, Msg};
 use crate::pod::Pod;
 use crate::proto::{OcCamera, Role, OC_MAX_CAMERAS};
@@ -23,6 +23,7 @@ use crate::util::{atoi, set_verbose, strerror};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -132,6 +133,7 @@ pub fn main() -> i32 {
         Ok(n) => cam_log!("{}: {n} cameras", core.backend_name()),
         Err(e) => cam_log!("{}: no cameras: {}", core.backend_name(), strerror(e)),
     }
+    let mut torch_worker = core.torch_control().map(TorchWorker::spawn);
 
     let ring = core.ring_fd();
     let hello = Msg { a: CAM_RING_VERSION, ..Msg::new(Kind::Hello) };
@@ -199,14 +201,24 @@ pub fn main() -> i32 {
                 send_state(channel, &core, 0);
             }
             Some(Kind::Torch) => {
-                if let Err(e) = core.set_torch(message.a, message.b) {
+                if let Some(worker) = &torch_worker {
+                    if let Some(camera) = core.resolve_torch_camera(message.a, message.b) {
+                        worker.send(camera, message.b);
+                    } else if message.b > 0 {
+                        cam_log!("torch role {} level {}: no camera", message.a, message.b);
+                    }
+                } else if let Err(e) = core.set_torch(message.a, message.b) {
                     cam_log!("torch role {} level {}: {}", message.a, message.b, strerror(e));
                 }
             }
             _ => {}
         }
     }
-    let _ = core.set_torch(0, 0); // never leave the flashlight on when returning to One UI
+    if let Some(mut worker) = torch_worker.take() {
+        worker.shutdown(core.resolve_torch_camera(0, 0), Duration::from_millis(250));
+    } else {
+        let _ = core.set_torch(0, 0); // never leave the flashlight on when returning to One UI
+    }
     core.stop(); // closes the camera: the HAL keeps nothing of ours
     0
 }

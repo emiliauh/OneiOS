@@ -112,6 +112,8 @@ pub struct Direct {
     pub pending: Option<PendingFrame>,
     /// xnuhost's options (OPTION_*), 0 until an "options" message says otherwise.
     pub options: u32,
+    /// True after receiving an `Options` message not yet handed to `Shared`.
+    pub options_seen: bool,
 }
 
 impl Direct {

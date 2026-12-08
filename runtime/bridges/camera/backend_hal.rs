@@ -17,14 +17,21 @@
 //! tested); the binder calls and the buffers are Android's only (`ffi`).
 
 pub const PROVIDER: &str = "android.hardware.camera.provider.ICameraProvider";
+pub const PROVIDER_CALLBACK: &str = "android.hardware.camera.provider.ICameraProviderCallback";
 pub const DEVICE: &str = "android.hardware.camera.device.ICameraDevice";
 pub const SESSION: &str = "android.hardware.camera.device.ICameraDeviceSession";
 pub const CALLBACK: &str = "android.hardware.camera.device.ICameraDeviceCallback";
+/// The AIDL hash of android.hardware.camera.provider version 3 (verified from `android.hardware.camera.provider-V3-ndk.so`).
+pub const PROVIDER_V3_HASH: &str = "261437c3d7d6ad09d5560eee5196a28c0b27106e";
 /// The AIDL hash of android.hardware.camera.device version 3 (aidl_api/.../3/.hash).
 pub const DEVICE_V3_HASH: &str = "ac7c7f74993871015f73daff1ea0c7f4d4f85ca7";
 
+pub const PROVIDER_SET_CALLBACK: u32 = 0;
 pub const PROVIDER_GET_ID_LIST: u32 = 2;
 pub const PROVIDER_GET_DEVICE: u32 = 3;
+pub const PROVIDER_CALLBACK_DEVICE_STATUS: u32 = 0;
+pub const PROVIDER_CALLBACK_TORCH_STATUS: u32 = 1;
+pub const PROVIDER_CALLBACK_PHYSICAL_STATUS: u32 = 2;
 pub const DEVICE_GET_CHARACTERISTICS: u32 = 0;
 pub const DEVICE_GET_PHYSICAL_CHARACTERISTICS: u32 = 1;
 pub const DEVICE_OPEN: u32 = 4;
@@ -94,16 +101,47 @@ pub fn sysfs_torch_brightness(level_milli: u32, max_brightness: u32) -> u32 {
 
 /// Linux LED class torch nodes (Qualcomm `pm8350c-flash-led` on S24 Ultra exposes `led:torch_0` .. `led:torch_3`).
 pub const SYSFS_TORCH_LEDS: [&str; 2] = ["/sys/class/leds/led:torch_0", "/sys/class/leds/torch-light0"];
+/// All LED class torch nodes checked on turn-off/exit (SM8650/SM8750 quad-LED torches expose `led:torch_0..3`).
+pub const SYSFS_TORCH_LEDS_ALL: [&str; 5] = [
+    "/sys/class/leds/led:torch_0",
+    "/sys/class/leds/led:torch_1",
+    "/sys/class/leds/led:torch_2",
+    "/sys/class/leds/led:torch_3",
+    "/sys/class/leds/torch-light0",
+];
 /// Samsung camera flash sysfs fallback (`0` = off, `1` = torch on).
 pub const SYSFS_SAMSUNG_REAR_FLASH: &str = "/sys/class/camera/flash/rear_flash";
+
+/// Resets `active_path` (if any) and every nonzero torch sysfs node under `dirs` / `rear_flash` back to `0`.
+pub fn clear_sysfs_torch_in(dirs: &[&str], rear_flash: &str, active_path: Option<&str>) {
+    if let Some(p) = active_path {
+        let _ = std::fs::write(p, "0\n");
+    }
+    for dir in dirs {
+        let brightness = format!("{dir}/brightness");
+        let is_lit =
+            std::fs::read_to_string(&brightness).ok().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|v| v > 0);
+        if is_lit {
+            let _ = std::fs::write(&brightness, "0\n");
+        }
+    }
+    if let Ok(val) = std::fs::read_to_string(rear_flash) {
+        if val.trim() != "0" && !val.trim().is_empty() {
+            let _ = std::fs::write(rear_flash, "0\n");
+        }
+    }
+}
+
+/// Resets `active_path` and any nonzero hardware torch LED sysfs node back to `0`.
+pub fn clear_sysfs_torch(active_path: Option<&str>) {
+    clear_sysfs_torch_in(&SYSFS_TORCH_LEDS_ALL, SYSFS_SAMSUNG_REAR_FLASH, active_path);
+}
 
 /// Best-effort sysfs torch fallback when AIDL/NDK torch control is unavailable. Returns the sysfs path written
 /// (`Some(path)`) so callers can always restore it to `0` on turn-off or exit.
 pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<String> {
     if level_milli == 0 {
-        if let Some(p) = active_path {
-            let _ = std::fs::write(p, "0\n");
-        }
+        clear_sysfs_torch(active_path);
         return None;
     }
     for dir in SYSFS_TORCH_LEDS {
@@ -123,6 +161,16 @@ pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<St
         return Some(SYSFS_SAMSUNG_REAR_FLASH.to_owned());
     }
     None
+}
+
+/// Reads an `ICameraProviderCallback::cameraDeviceStatusChange(id, status)` / `torchModeStatusChange(id, status)` payload.
+pub fn read_provider_status(p: &mut impl Parcel) -> Option<(String, i32)> {
+    Some((p.read_string()?, p.read_i32()?))
+}
+
+/// Reads an `ICameraProviderCallback::physicalCameraDeviceStatusChange(id, physId, status)` payload.
+pub fn read_provider_physical_status(p: &mut impl Parcel) -> Option<(String, String, i32)> {
+    Some((p.read_string()?, p.read_string()?, p.read_i32()?))
 }
 
 /// The parcel operations the layouts use (libbinder_ndk's AParcel_* of backend_hal.c). Reads give None on a failed
@@ -1055,5 +1103,36 @@ pub(crate) mod tests {
         assert_eq!(cfg.read_i32(), Some(DATASPACE_JFIF));
         assert_eq!(cfg.read_i32(), Some(0));
         assert_eq!(cfg.read_string().as_deref(), Some("6"));
+
+        let mut cb = Fake::default();
+        cb.write_string("0");
+        cb.write_i32(2);
+        cb.write_string("0");
+        cb.write_string("2");
+        cb.write_i32(1);
+        cb.rewind();
+        assert_eq!(read_provider_status(&mut cb), Some(("0".to_owned(), 2)));
+        assert_eq!(read_provider_physical_status(&mut cb), Some(("0".to_owned(), "2".to_owned(), 1)));
+
+        let tmp = std::env::temp_dir().join(format!("oneios-torch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let led0 = tmp.join("led_torch_0");
+        let led1 = tmp.join("led_torch_1");
+        let led3 = tmp.join("led_torch_3");
+        let rear = tmp.join("rear_flash");
+        for d in [&led0, &led1, &led3] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("brightness"), "40\n").unwrap();
+        }
+        std::fs::write(&rear, "1\n").unwrap();
+        let dirs =
+            [led0.to_str().unwrap().to_owned(), led1.to_str().unwrap().to_owned(), led3.to_str().unwrap().to_owned()];
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        clear_sysfs_torch_in(&refs, rear.to_str().unwrap(), None);
+        for d in [&led0, &led1, &led3] {
+            assert_eq!(std::fs::read_to_string(d.join("brightness")).unwrap().trim(), "0");
+        }
+        assert_eq!(std::fs::read_to_string(&rear).unwrap().trim(), "0");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -33,6 +33,21 @@ route_v4_get() {
   ip -4 route get 1.1.1.1 2>/dev/null
 }
 
+# Queries `ip -4 route get 1.1.1.1` matching `dev $1`, retrying with `oif $1` when an override like
+# `ONEIOS_NET_UPLINK` picked a different interface than Android's default rule (`wlan0`), keeping continuation lines
+# (`cache mtu ...`) intact.
+route_v4_info_for() {
+  r=$(route_v4_get)
+  if printf '%s\n' "$r" | grep -q " dev $1 "; then
+    printf '%s\n' "$r"
+    return
+  fi
+  r=$(ip -4 route get 1.1.1.1 oif "$1" 2>/dev/null || true)
+  if printf '%s\n' "$r" | grep -q " dev $1 "; then
+    printf '%s\n' "$r"
+  fi
+}
+
 route_v6_get() {
   ip -6 route get 2606:4700:4700::1111 2>/dev/null
 }
@@ -49,31 +64,42 @@ uplink_v6() {
 }
 
 route_table_for() {
-  route_v4_get | sed -n "s/.* dev $1 .* table \([^ ]*\).*/\1/p" | head -n 1
+  route_v4_info_for "$1" | sed -n "s/.* dev $1 .* table \([^ ]*\).*/\1/p" | head -n 1
+}
+
+# Resolves a table name via /data/misc/net/rt_tables or 1000 + sysfs ifindex.
+lookup_named_table() {
+  t=$1
+  if [ -n "$t" ] && [ -r "$RT_TABLES" ]; then
+    num=$(sed -n "s/^[[:space:]]*\([0-9][0-9]*\)[[:space:]]\{1,\}$t\([[:space:]]\|$\).*/\1/p" "$RT_TABLES" 2>/dev/null | head -n 1)
+    if [ -n "$num" ]; then echo "$num"; return 0; fi
+  fi
+  if [ -n "$t" ] && [ -r "$SYS/class/net/$t/ifindex" ]; then
+    echo $((1000 + $(cat "$SYS/class/net/$t/ifindex")))
+    return 0
+  fi
+  return 1
 }
 
 # Resolves the uplink's netd routing table number: prefers an explicit `table NAME` from `ip -4 route get` (mapping
 # named tables like `rmnet_data7` via /data/misc/net/rt_tables or 1000 + ifindex so mount namespaces without rt_tables
-# still work), falling back to 1000 + ifindex.
+# still work). For Android 464XLAT `v4-<base>` interfaces, resolves `<base>` before `v4-<base>`'s own ifindex because
+# netd installs CLAT routes in `<base>`'s table (e.g. `rmnet_data7` -> 1037).
 resolve_table() {
   rt=$(route_table_for "$1")
   case "$rt" in
     ''|*[!0-9]*)
-      if [ -n "$rt" ] && [ -r "$RT_TABLES" ]; then
-        num=$(sed -n "s/^[[:space:]]*\([0-9][0-9]*\)[[:space:]]\{1,\}$rt\([[:space:]]\|$\).*/\1/p" "$RT_TABLES" 2>/dev/null | head -n 1)
-        if [ -n "$num" ]; then echo "$num"; return; fi
+      if [ -n "$rt" ]; then
+        if lookup_named_table "$rt"; then return; fi
+        if [ "$rt" != "$1" ]; then echo "$rt"; return; fi
       fi
-      if [ -n "$rt" ] && [ -r "$SYS/class/net/$rt/ifindex" ]; then
-        echo $((1000 + $(cat "$SYS/class/net/$rt/ifindex")))
-        return
-      fi
-      if [ -n "$rt" ] && [ "$rt" != "$1" ]; then
-        echo "$rt"
-        return
-      fi
-      if [ -r "$SYS/class/net/$1/ifindex" ]; then
-        echo $((1000 + $(cat "$SYS/class/net/$1/ifindex")))
-      else
+      case "$1" in
+        v4-*)
+          base=${1#v4-}
+          if lookup_named_table "$base"; then return; fi
+          ;;
+      esac
+      if ! lookup_named_table "$1"; then
         echo "$rt"
       fi
       ;;
@@ -81,12 +107,19 @@ resolve_table() {
   esac
 }
 
-# Returns the uplink's effective MTU clamped to 1500 (e.g. 1436 for 464XLAT on rmnet_data7).
+# Returns the uplink's effective MTU clamped to 1500 (e.g. 1436 for 464XLAT on rmnet_data7, 1280 on v4-rmnet_data*).
 resolve_mtu() {
-  m=$(route_v4_get | sed -n 's/.* mtu \([0-9][0-9]*\).*/\1/p' | head -n 1)
+  m=$(route_v4_info_for "$1" | sed -n 's/.* mtu \([0-9][0-9]*\).*/\1/p' | head -n 1)
   if [ -z "$m" ] && [ -r "$SYS/class/net/$1/mtu" ]; then
     m=$(cat "$SYS/class/net/$1/mtu" 2>/dev/null)
   fi
+  case "$1" in
+    v4-*)
+      if [ -z "$m" ] && [ -r "$SYS/class/net/${1#v4-}/mtu" ]; then
+        m=$(cat "$SYS/class/net/${1#v4-}/mtu" 2>/dev/null)
+      fi
+      ;;
+  esac
   case "$m" in
     ''|*[!0-9]*) echo 1500 ;;
     *) if [ "$m" -gt 0 ] && [ "$m" -lt 1500 ]; then echo "$m"; else echo 1500; fi ;;
@@ -115,6 +148,9 @@ up() {
   fi
   ip link set "$TAP" up || exit 1
   echo 1 > "$PROC/sys/net/ipv4/ip_forward"
+  if [ -w "$PROC/sys/net/ipv4/conf/$TAP/rp_filter" ]; then
+    echo 0 > "$PROC/sys/net/ipv4/conf/$TAP/rp_filter" 2>/dev/null || true
+  fi
   # Only the rules this script adds: a delete by priority alone would take netd's rule of that priority with it.
   # The guest's rule by its tap and priority, whatever table it named: an `up` after the uplink changed replaces it.
   ip rule del from all iif "$TAP" priority $PRIO_OUT 2>/dev/null
@@ -137,6 +173,8 @@ up() {
     iptables -w -t mangle -F $CHAIN 2>/dev/null || true
     iptables -w -t mangle -X $CHAIN 2>/dev/null || true
   fi
+  say "uplink: $UP"
+  say "mtu: $TAP_MTU"
   if [ "$TAP_MTU" -lt 1500 ]; then
     say "up: $TAP $HOST/24 -> $UP (table $TABLE, mtu $TAP_MTU)"
   else
@@ -177,9 +215,11 @@ follow() {
     CUR_MTU=$(cat "$SYS/class/net/$TAP/mtu" 2>/dev/null || echo 1500)
     [ "$CUR_MTU" = "$WANT_MTU" ] || MTU_OK=0
   fi
-  # Our rule's table as `ip rule` prints it: a number, or the interface's name where netd named the table.
+  # Our rule's table as `ip rule` prints it: a number, or the interface's name where netd named the table (for
+  # `v4-<base>` CLAT interfaces, netd names the table `<base>`).
   WAS=$(ip rule show 2>/dev/null | sed -n "s/^$PRIO_OUT:.* iif $TAP lookup \([^ ]*\).*/\1/p" | head -n 1)
-  if [ "$MTU_OK" = 1 ] && { [ "$WAS" = "$WANT" ] || [ "$WAS" = "$NOW" ] || { [ -n "$ROUTE_TABLE" ] && [ "$WAS" = "$ROUTE_TABLE" ]; }; }; then
+  BASE=${NOW#v4-}
+  if [ "$MTU_OK" = 1 ] && { [ "$WAS" = "$WANT" ] || [ "$WAS" = "$NOW" ] || { [ "$BASE" != "$NOW" ] && [ "$WAS" = "$BASE" ]; } || { [ -n "$ROUTE_TABLE" ] && [ "$WAS" = "$ROUTE_TABLE" ]; }; }; then
     exit 0
   fi
   say "the default network changed: ${WAS:-no rule} -> $NOW (table $WANT)"

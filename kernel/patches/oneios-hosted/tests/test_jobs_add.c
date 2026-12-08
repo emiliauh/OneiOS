@@ -37,8 +37,18 @@ main(void)
 	strcpy(small, "aaaa");
 	CHECK(oneios_jobs_list_add(small, sizeof(small), "bbbbbbb") == 0 && strcmp(small, "aaaa") == 0);
 
+	/* Leading '.' expands to "com.apple." and checks buffer fit against the expanded length. */
+	strcpy(l, "-");
+	CHECK(oneios_jobs_list_add(l, sizeof(l), ".biomed,.sirittsd") == 2);
+	CHECK(strcmp(l, "com.apple.biomed,com.apple.sirittsd") == 0);
+
+	char dot_fit[22];
+	strcpy(dot_fit, "a");                        /* 1 used; ",com.apple.b" = 12 (total 14); ",com.apple.cdef" would be 29 > 22 */
+	CHECK(oneios_jobs_list_add(dot_fit, sizeof(dot_fit), ".b,.cdef") == 1);
+	CHECK(strcmp(dot_fit, "a,com.apple.b") == 0);
+
 	if (failures == 0) {
-		printf("0125: oneios_jobs_list_add: 7 cases\n");
+		printf("0125: oneios_jobs_list_add: 9 cases\n");
 	}
 	return failures != 0;
 }

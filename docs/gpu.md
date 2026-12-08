@@ -1128,7 +1128,48 @@ hold effect improves active pre-submission and touch tails without raising idle 
 causing earlier thermal restriction. The 2D-only host build passed 268 xnuhost library tests,
 including configuration precedence and counter deltas. Phone validation is pending.
 
+### 2.6 S25 Ultra (SM8750, Adreno 830) Boot 1 GPU diagnosis, L3_PWR_CONSTRAINT ENODEV, and virtio-gpu lock-split (2026-12-07)
 
+Audited Boot 1 logs from Galaxy S25 Ultra (`SM-S938U`, SM8750, `/dev/kgsl-3d0` chip `0x44050000`, gpu id `6850`, clocks
+`160-1200 MHz`, `1 priorities`, iOS 27.2.1 `24B156`; note Boot 1 ran release `0.1.61` `8972632f`) in
+`out/session-logs/2026-12-07-s25u-boot1/`:
+
+1. **`L3_PWR_CONSTRAINT ENODEV` spam (6,042x in `xnuhost.log`; fixed in `0015-tiered-uclamp-and-l3-constraint.patch`, host-coded only):**
+   SM8750 KGSL returns `ENODEV` (`No such device`) for `IOCTL_KGSL_SETPROPERTY(KGSL_PROP_L3_PWR_CONSTRAINT)`. Previously
+   `kgsl_set_l3_constraint` in `runtime/xnuhost/drm2kgsl/patches/0015-tiered-uclamp-and-l3-constraint.patch` only latched
+   `unsupported = true` on `EINVAL`, `ENOTSUP`, `ENOSYS`, and `EOPNOTSUPP`, retrying and calling `drm_err` on every
+   Mid/Top transition. Adding `ENODEV` and `ENOENT` disables `KGSL_PROP_L3_PWR_CONSTRAINT` silently after the first
+   attempt while preserving `PWR_MAX` and tiered `uclamp`. Added `Stand::{l3_calls, l3_errno}` and policy test
+   `l3_constraint_enodev_silently_disables_after_first_attempt` in
+   `runtime/xnuhost/src/gpu3d_kgsl/tests.rs` and `runtime/xnuhost/src/gpu3d_kgsl/tests/kgsl.rs`.
+2. **Unlocked `prepare_blob` and disjoint `virtio_gpu` locks (`gpu3d.rs`, `gpu3d_kgsl.rs`, `virtio_gpu.rs`; host-clippy clean, Linux tests/boot pending):**
+   In Boot 1, `blobs made` reached `454`/10 s (mean `674-2596 us`, max `18462 us`, of which `/dev/udmabuf` took
+   `266-1329 us` mean) and `submit calls` spiked up to `10244 us`. Previously `virtio_gpu::work()` held `self.core` across
+   every `self.b` (`drm2kgsl`) call, `/dev/udmabuf` creation, `board.post`, and row copies, blocking fast-lane
+   `CMD_SUBMIT_3D`, `CMD_SET_SCANOUT_BLOB`, and `CMD_RESOURCE_FLUSH` behind slow-lane app blobs:
+   - Split `Gpu3d::prepare_blob` + `Gpu3d::create_blob_prepared` (`PreparedBlob` in `runtime/xnuhost/src/gpu3d.rs`,
+     implemented in `runtime/xnuhost/src/gpu3d_kgsl.rs`) so `/dev/udmabuf` creation runs completely outside `core` and
+     `gpu_op`.
+   - Separated `virtio_gpu::Gpu` locks into `core: Mutex<Core>` (O(1) resource/context state and `busy_blobs` /
+     `creating_ctx` / `reset_gen` coordination), `gpu_op: Mutex<()>` (serializes `self.b`), and `frame_io: Mutex<()>`
+     (serializes pixel buffer writes), changed `Blob::entries` to `Arc<[Entry]>` for lock-free flush/post handoffs,
+     and gave `worker` and `slow_worker` stack `Scratch` buffers while keeping `CMD_SUBMIT_3D` + fenced `submit_fence`
+     under a single `gpu_op` hold.
+   - Added concurrency tests `fast_submit_and_flush_proceed_while_slow_prepare_blob_holds` and
+     `fast_flush_does_not_stall_behind_slow_create_blob` in `runtime/xnuhost/src/virtio_gpu/tests.rs`.
+3. **S25 Ultra Boot 1 power/clocks & `metal2vulkan-rt` observations (open follow-ups; no unbooted S24U/rt default flips):**
+   - `gpu-level=hold` pinned 100% of active frames at `Top` (`1200 MHz` + `uclamp.min 640`, `118-250` keep-alives/10 s)
+     even when UI GPU time at `Top` was `737-3002 us`, alongside `1,837` rotated `[2340 x 1080]` `texture over
+     buffer refused` retries after landscape orientation (`06:46:38.714` in `ioslog.txt`; `1080x2340` initial panel
+     mode without `IOMFBSupportsRotation`), `backboardd` at `18/729M` pools (`481M` used, `555` host blobs / `1238 MiB`),
+     and `thermal: trapping (case 46.3 C)` at `165.1 s`. Wait on Boot 2 (with native `1440x3120@120` display mode and
+     daemon fixes) before flipping `gpu-level=hold` -> `gpu-level=deadline` on `galaxy-s25-ultra` A/B.
+   - `metal2vulkan-rt` / shader translation gaps observed in `ioslog.txt` (require `external/metal2vulkan` checkout on
+     the Linux build laptop + Xcode Metal build): `rwppCornerResponseShort` failing `8x` on `RuntimeFact { fact:
+     "StorageTextureNumericType" }` (patch `0015-compute-storage-texture-format-variants.patch` retries
+     `NeedsInput(StorageTextureFormat)` rather than `Gap::KernelInput` for `StorageTextureNumericType`), `EntryNotFound`
+     on CoreImage stitchable (`TYPE=5`) kernel `_asgDownH` (`available: 233`) and Espresso `TARR_transpose_kernel_f16_pack4`
+     (`available: 4`), and rotated texture `over` support for non-portrait buffers (`userland/metal/rt/README.md`).
 
 ## 3. Tests on the PC
 

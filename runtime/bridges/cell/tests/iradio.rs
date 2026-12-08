@@ -567,3 +567,53 @@ fn messaging_wire_parcels_privacy_and_dispatcher() {
     disp.dispatch(slot_obj(slot, OBJ_MSG_RESP), MSG_RESP_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS, &mut p.reader()).unwrap();
     assert_eq!(disp.wait_reply(82, Duration::from_millis(50)).unwrap().payload, ResponsePayload::Void);
 }
+
+#[test]
+fn setup_data_call_ipv4_mtu_dns_and_access_network_helpers() {
+    assert_eq!(AccessNetwork::from_radio_tech(RadioTech::Nr), AccessNetwork::Ngran);
+    assert_eq!(AccessNetwork::from_radio_tech(RadioTech::LteCa), AccessNetwork::Eutran);
+    assert_eq!(AccessNetwork::from_radio_tech(RadioTech::Lte), AccessNetwork::Eutran);
+    assert_eq!(AccessNetwork::from_radio_tech(RadioTech::Umts), AccessNetwork::Utran);
+    assert_eq!(AccessNetwork::from_radio_tech(RadioTech::Edge), AccessNetwork::Geran);
+    assert_eq!(AccessNetwork::from_radio_tech(RadioTech::Iwlan), AccessNetwork::Iwlan);
+    assert_eq!(AccessNetwork::from_radio_tech(RadioTech::Unknown), AccessNetwork::Unknown);
+
+    let dc = SetupDataCallResult {
+        cause: 0,
+        cid: 1,
+        active: DataCallActive::Active,
+        protocol: PdpProtocolType::Ipv4v6,
+        ifname: "rmnet_data7".into(),
+        addresses: vec![
+            LinkAddress { address: "2607:fc20:f22d:421::1/64".into(), ..Default::default() },
+            LinkAddress { address: "127.0.0.1/8".into(), ..Default::default() },
+            LinkAddress { address: "192.0.0.8".into(), ..Default::default() },
+        ],
+        dnses: vec![
+            "fd00:976a::9".into(),
+            "127.0.0.53".into(),
+            "10.177.0.34".into(),
+            "10.177.0.34".into(),
+            "10.177.0.210/32".into(),
+        ],
+        gateways: vec!["fe80::a".into(), "192.0.0.7".into()],
+        mtu_v4: 1436,
+        mtu_v6: 1436,
+        ..Default::default()
+    };
+    assert_eq!(dc.ipv4_addr_cidr().as_deref(), Some("192.0.0.8/32"));
+    assert_eq!(dc.ipv4_gateway(), Some(std::net::Ipv4Addr::new(192, 0, 0, 7)));
+    assert_eq!(dc.ipv4_dns(), vec![[10, 177, 0, 34], [10, 177, 0, 210]]);
+    assert_eq!(dc.effective_mtu_v4(), Some(1436));
+
+    let v6_only = SetupDataCallResult {
+        addresses: vec![LinkAddress { address: "2607:fc20:f22d:421::1/64".into(), ..Default::default() }],
+        gateways: vec!["fe80::a".into()],
+        mtu_v4: 0,
+        ..Default::default()
+    };
+    assert_eq!(v6_only.ipv4_addr_cidr(), None);
+    assert_eq!(v6_only.ipv4_gateway(), None);
+    assert!(v6_only.ipv4_dns().is_empty());
+    assert_eq!(v6_only.effective_mtu_v4(), None);
+}

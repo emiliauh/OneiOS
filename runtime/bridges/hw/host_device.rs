@@ -158,8 +158,10 @@ static TABLE: [HostDevice; 10] = [
     //   20,000-28,000/30 s E/P spill preemptions and 13,000-20,000/30 s pull-back IPIs across homogeneous Oryon cores.
     // - oneios-malloc-reclaim=backboardd,SpringBoard [F] (hosted 0117) and oneios-disable-jobs-add=... [F] (hosted 0125):
     //   deferred libmalloc reclamation for UI servers plus disabling non-applicable background jobs (mediaanalysisd,
-    //   intelligenceflowd, PerfPowerServices). Camera stays enabled (metal2vulkan-rt, not legacy 624bab3), native 120 Hz
-    //   panel-fallback, S Pen, and hardware encoder stay enabled.
+    //   intelligenceflowd, intelligenceplatformd, PerfPowerServices, plus Boot 1 additions biomed/sirittsd/modelcatalogd
+    //   compacted via 0125's leading '.' -> com.apple. shorthand; biomed spawned IntelligencePlatformComputeService
+    //   to 86-99% CPU / 726k traps / 703k page fills+unmaps per 30 s). Camera stays enabled (metal2vulkan-rt, not
+    //   legacy 624bab3), native 120 Hz panel-fallback, S Pen, and hardware encoder stay enabled.
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -169,7 +171,7 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["sun"],
         config: &[
             "panel-fallback=1440x3120@120",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
@@ -179,6 +181,7 @@ static TABLE: [HostDevice; 10] = [
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
+            "corner-radius=19",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
         ],

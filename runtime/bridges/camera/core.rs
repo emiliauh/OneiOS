@@ -11,8 +11,9 @@ use crate::util::{monotonic_ns, sleep_until, strerror};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Where a back end's pictures go: the core's stream.
 pub trait FrameSink: Send + Sync {
@@ -42,6 +43,148 @@ pub trait Backend: Send {
     /// Sets the camera's torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
     fn set_torch(&mut self, _camera: &CamInfo, _level_milli: u32) -> Result<(), i32> {
         Err(libc::ENOSYS)
+    }
+    /// Returns a standalone torch controller that runs off the main helper `poll()` thread.
+    fn torch_control(&mut self) -> Option<Box<dyn TorchControl>> {
+        None
+    }
+}
+
+/// Independent torch control handle extracted from a [`Backend`] so `oneios-camera` can run binder/HAL torch
+/// calls on a dedicated latest-wins worker thread without ever wedging the main `poll()` loop or exit.
+pub trait TorchControl: Send {
+    fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32>;
+    /// Non-blocking fallback (e.g. resetting LED sysfs nodes to 0) if the worker times out in HAL IPC on exit.
+    fn emergency_off(&self) -> Arc<dyn Fn() + Send + Sync> {
+        Arc::new(|| {})
+    }
+}
+
+struct TorchMailbox {
+    pending: Option<(CamInfo, u32)>,
+    active_cam: Option<CamInfo>,
+    in_flight: bool,
+    quit: bool,
+    alive: bool,
+}
+
+struct TorchShared {
+    lock: Mutex<TorchMailbox>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+/// Runs torch toggles asynchronously with latest-wins coalescing and bounded shutdown fallback.
+pub struct TorchWorker {
+    shared: Arc<TorchShared>,
+    emergency_off: Arc<dyn Fn() + Send + Sync>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TorchWorker {
+    pub fn spawn(mut control: Box<dyn TorchControl>) -> TorchWorker {
+        let emergency_off = control.emergency_off();
+        let shared = Arc::new(TorchShared {
+            lock: Mutex::new(TorchMailbox {
+                pending: None,
+                active_cam: None,
+                in_flight: false,
+                quit: false,
+                alive: true,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("torch-worker".into())
+            .spawn(move || {
+                loop {
+                    let next = {
+                        let mut s = worker_shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        while s.pending.is_none() && !s.quit {
+                            s = worker_shared.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if let Some((cam, level)) = s.pending.take() {
+                            s.in_flight = true;
+                            if level > 0 {
+                                s.active_cam = Some(cam.clone());
+                            }
+                            Some((cam, level))
+                        } else {
+                            s.alive = false;
+                            worker_shared.done.notify_all();
+                            None
+                        }
+                    };
+                    let Some((cam, level)) = next else { break };
+                    if let Err(e) = control.set_torch(&cam, level) {
+                        cam_log!("torch camera {} level {}: {}", cam.id, level, strerror(e));
+                    } else if level == 0 {
+                        let mut s = worker_shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        if s.pending.is_none() {
+                            s.active_cam = None;
+                        }
+                    }
+                    let mut s = worker_shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.in_flight = false;
+                    worker_shared.done.notify_all();
+                }
+                drop(control);
+            })
+            .ok();
+        if handle.is_none() {
+            let mut s = shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            s.alive = false;
+        }
+        TorchWorker { shared, emergency_off, handle }
+    }
+
+    pub fn send(&self, camera: CamInfo, level_milli: u32) {
+        let mut s = self.shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        s.pending = Some((camera, level_milli.min(1000)));
+        self.shared.wake.notify_one();
+    }
+
+    pub fn shutdown(&mut self, fallback_cam: Option<CamInfo>, timeout: Duration) {
+        if self.handle.is_none() {
+            return;
+        }
+        let still_alive = {
+            let mut s = self.shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let needs_off =
+                s.active_cam.is_some() || s.in_flight || s.pending.as_ref().is_some_and(|(_, level)| *level > 0);
+            if needs_off {
+                let target =
+                    s.active_cam.clone().or_else(|| s.pending.as_ref().map(|(c, _)| c.clone())).or(fallback_cam);
+                if let Some(cam) = target {
+                    s.pending = Some((cam, 0));
+                }
+            }
+            s.quit = true;
+            self.shared.wake.notify_all();
+            let (s, _) =
+                self.shared.done.wait_timeout_while(s, timeout, |st| st.alive).unwrap_or_else(PoisonError::into_inner);
+            s.alive
+        };
+        if !still_alive {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        } else {
+            (self.emergency_off)();
+            cam_log!("torch: worker timed out turning off after {} ms; forced sysfs off", timeout.as_millis());
+            // Detach the wedged binder call thread so helper shutdown is never stalled until SIGKILL.
+            self.handle.take();
+        }
+    }
+}
+
+impl Drop for TorchWorker {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.shutdown(None, Duration::from_millis(250));
+        }
     }
 }
 
@@ -320,18 +463,32 @@ impl Core {
         self.running = false;
     }
 
-    /// Sets the rear camera torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
-    /// `role == 0` selects the default rear camera with flash (wide first, else any back camera).
-    pub fn set_torch(&mut self, role: u32, level_milli: u32) -> Result<(), i32> {
-        let level = level_milli.min(1000);
-        let idx = if level == 0 {
+    /// Resolves which camera owns torch control for `role` and `level_milli`.
+    pub fn resolve_torch_camera(&self, role: u32, level_milli: u32) -> Option<CamInfo> {
+        let index = self.resolve_torch_index(role, level_milli)?;
+        Some(self.cameras[index].clone())
+    }
+
+    /// Returns a standalone torch controller from the active backend when supported.
+    pub fn torch_control(&mut self) -> Option<Box<dyn TorchControl>> {
+        self.backend.torch_control()
+    }
+
+    fn resolve_torch_index(&self, role: u32, level_milli: u32) -> Option<usize> {
+        if level_milli == 0 {
             self.torch_camera
                 .or_else(|| (role != 0).then(|| self.by_role(role)).flatten())
                 .or_else(|| self.default_torch_camera())
         } else {
             (role != 0).then(|| self.by_role(role)).flatten().or_else(|| self.default_torch_camera())
-        };
-        let Some(index) = idx else {
+        }
+    }
+
+    /// Sets the rear camera torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
+    /// `role == 0` selects the default rear camera with flash (wide first, else any back camera).
+    pub fn set_torch(&mut self, role: u32, level_milli: u32) -> Result<(), i32> {
+        let level = level_milli.min(1000);
+        let Some(index) = self.resolve_torch_index(role, level) else {
             return if level == 0 { Ok(()) } else { Err(libc::ENODEV) };
         };
         let camera = self.cameras[index].clone();
@@ -644,5 +801,74 @@ mod tests {
         assert_eq!(core.torch_level(), 1000);
         assert_eq!(core.set_torch(0, 0), Ok(()));
         assert_eq!(core.torch_level(), 0);
+    }
+
+    #[test]
+    fn torch_worker_coalesces_and_forces_off_on_timeout() {
+        use std::sync::mpsc;
+
+        type Gate = (mpsc::Sender<()>, Arc<Mutex<Option<mpsc::Receiver<()>>>>);
+
+        struct ScriptedTorch {
+            gate: Option<Gate>,
+            log: Arc<Mutex<Vec<(String, u32)>>>,
+            emergency: Arc<AtomicBool>,
+        }
+        impl TorchControl for ScriptedTorch {
+            fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+                self.log.lock().unwrap().push((camera.id.clone(), level_milli));
+                if let Some((started, release)) = self.gate.take() {
+                    let _ = started.send(());
+                    if let Some(rx) = release.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                Ok(())
+            }
+            fn emergency_off(&self) -> Arc<dyn Fn() + Send + Sync> {
+                let flag = Arc::clone(&self.emergency);
+                Arc::new(move || flag.store(true, Ordering::Release))
+            }
+        }
+
+        // Case 1: coalesced toggles end cleanly with OFF on shutdown.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let emergency = Arc::new(AtomicBool::new(false));
+        let (tx_start, rx_start) = mpsc::channel();
+        let (tx_rel, rx_rel) = mpsc::channel();
+        let mut w = TorchWorker::spawn(Box::new(ScriptedTorch {
+            gate: Some((tx_start, Arc::new(Mutex::new(Some(rx_rel))))),
+            log: Arc::clone(&log),
+            emergency: Arc::clone(&emergency),
+        }));
+        let cam = CamInfo::named("0", "");
+        w.send(cam.clone(), 850);
+        rx_start.recv_timeout(Duration::from_secs(2)).unwrap();
+        w.send(cam.clone(), 500);
+        w.send(cam.clone(), 250);
+        w.send(cam.clone(), 900);
+        let _ = tx_rel.send(());
+        w.shutdown(Some(cam.clone()), Duration::from_secs(2));
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.first(), Some(&("0".to_owned(), 850)));
+        assert_eq!(calls.last(), Some(&("0".to_owned(), 0)));
+        assert!(calls.len() <= 3, "expected coalescing, got {calls:?}");
+        assert!(!emergency.load(Ordering::Acquire));
+
+        // Case 2: wedged binder call triggers emergency_off after bounded timeout instead of hanging shutdown.
+        let wedged_log = Arc::new(Mutex::new(Vec::new()));
+        let wedged_emergency = Arc::new(AtomicBool::new(false));
+        let (tx_wstart, rx_wstart) = mpsc::channel();
+        let (tx_wrel, rx_wrel) = mpsc::channel();
+        let mut w2 = TorchWorker::spawn(Box::new(ScriptedTorch {
+            gate: Some((tx_wstart, Arc::new(Mutex::new(Some(rx_wrel))))),
+            log: wedged_log,
+            emergency: Arc::clone(&wedged_emergency),
+        }));
+        w2.send(cam.clone(), 850);
+        rx_wstart.recv_timeout(Duration::from_secs(2)).unwrap();
+        w2.shutdown(Some(cam), Duration::from_millis(30));
+        assert!(wedged_emergency.load(Ordering::Acquire));
+        let _ = tx_wrel.send(());
     }
 }

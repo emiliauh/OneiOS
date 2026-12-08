@@ -388,6 +388,7 @@ pub fn drain_direct(
             Some(Kind::Options) => {
                 if let Some(d) = direct.as_deref_mut() {
                     d.options = m.a;
+                    d.options_seen = true;
                 }
             }
             Some(Kind::Flush) => {

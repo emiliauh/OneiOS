@@ -636,36 +636,13 @@ impl Kgsl {
         blob_id: u64,
         size: u64,
         entries: &[Entry],
+        mut chunks: Vec<Chunk>,
     ) -> Result<(), Errno> {
         if res == 0 || d2k::resource_exists(res) {
             return Err(Errno(libc::EINVAL));
         }
-        // The guest's pages; with more than one chunk the list stays ours (chunked).
-        let mut chunks = Vec::new();
-        if !entries.is_empty() {
-            let u0 = now_us();
-            let made = gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, entries);
-            let u1 = now_us();
-            if let Some(s) = st().as_mut() {
-                s.t.udma_sum += u1 - u0;
-            }
-            chunks = match made {
-                Ok(c) => c,
-                Err(e) => {
-                    say!(0, "gpu: udmabuf over {} segments of a {} byte blob: {}", entries.len(), size, e);
-                    return Err(e);
-                }
-            };
-            if chunks.len() > 1 {
-                say!(
-                    2,
-                    "gpu: resource {}: {} bytes in {} segments as {} udmabufs",
-                    res,
-                    size,
-                    entries.len(),
-                    chunks.len()
-                );
-            }
+        if !entries.is_empty() && chunks.len() > 1 {
+            say!(2, "gpu: resource {}: {} bytes in {} segments as {} udmabufs", res, size, entries.len(), chunks.len());
         }
         let dup = |c: &Chunk| c.fd.try_clone().map_err(|_| Errno(libc::EMFILE));
         if blob_mem == gpu3d::BLOB_GUEST {
@@ -1029,8 +1006,51 @@ impl Gpu3d for Kgsl {
         res
     }
 
+    fn prepare_blob(&self, entries: &[Entry]) -> Result<gpu3d::PreparedBlob, Errno> {
+        if entries.is_empty() {
+            return Ok(gpu3d::PreparedBlob::default());
+        }
+        let u0 = now_us();
+        let chunks = gpu3d::udmabufs(self.ram_fd, self.ram_phys, self.ram_size, entries).inspect_err(|e| {
+            let bytes: u64 = entries.iter().map(|seg| seg.length as u64).sum();
+            say!(0, "gpu: udmabuf over {} segments of a {} byte blob: {}", entries.len(), bytes, e);
+        })?;
+        Ok(gpu3d::PreparedBlob { chunks, prep_us: now_us().saturating_sub(u0) })
+    }
+
     /// The cost of a blob on the host (udmabufs of its pages, drm2kgsl's import and bind): one per guest BO, and a
     /// process drawing icons made 1335 under 1 MiB (phone, 2026-11-12). Counted in the 10 s host line.
+    fn create_blob_prepared(
+        &self,
+        id: u32,
+        res: u32,
+        blob_mem: u32,
+        flags: u32,
+        blob_id: u64,
+        size: u64,
+        entries: &[Entry],
+        prepared: gpu3d::PreparedBlob,
+    ) -> Result<(), Errno> {
+        let gpu3d::PreparedBlob { chunks, prep_us } = prepared;
+        let start = now_us();
+        let r = self.create_blob_now(id, res, blob_mem, flags, blob_id, size, entries, chunks);
+        let d2k_took = now_us().saturating_sub(start);
+        let took = prep_us + d2k_took;
+        if let Some(s) = st().as_mut() {
+            s.t.udma_sum += prep_us;
+            s.t.blob_n += 1;
+            s.t.blob_sum += took;
+            s.t.blob_max = s.t.blob_max.max(took);
+            s.report(now_us());
+        }
+        if r.is_ok() && id != 0 && blob_mem != gpu3d::BLOB_GUEST {
+            if let Some(first) = entries.first() {
+                self.note_pages(id, res, first.addr);
+            }
+        }
+        r
+    }
+
     fn create_blob(
         &self,
         id: u32,
@@ -1041,21 +1061,19 @@ impl Gpu3d for Kgsl {
         size: u64,
         entries: &[Entry],
     ) -> Result<(), Errno> {
-        let start = now_us();
-        let r = self.create_blob_now(id, res, blob_mem, flags, blob_id, size, entries);
-        let took = now_us() - start;
-        if let Some(s) = st().as_mut() {
-            s.t.blob_n += 1;
-            s.t.blob_sum += took;
-            s.t.blob_max = s.t.blob_max.max(took);
-            s.report(start + took);
+        if res == 0 || d2k::resource_exists(res) {
+            return Err(Errno(libc::EINVAL));
         }
-        if r.is_ok() && id != 0 && blob_mem != gpu3d::BLOB_GUEST {
-            if let Some(first) = entries.first() {
-                self.note_pages(id, res, first.addr);
+        let prepared = match self.prepare_blob(entries) {
+            Ok(p) => p,
+            Err(e) => {
+                // Keep direct callers failing before `create_blob_now` without counting failed udmabuf setup as a
+                // registered blob, matching prior `create_blob_now` early-return behavior while timing errors cleanly.
+                let _ = e;
+                return Err(e);
             }
-        }
-        r
+        };
+        self.create_blob_prepared(id, res, blob_mem, flags, blob_id, size, entries, prepared)
     }
 
     fn map_blob(&self, res: u32) -> Result<(u64, u32), Errno> {

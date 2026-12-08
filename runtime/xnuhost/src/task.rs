@@ -341,6 +341,60 @@ pub const fn needs_thread_uclamp_syscall(cached: u32, lo: u32, hi: u32) -> (bool
     }
 }
 
+/// Decides whether an iOS thread carrying packed `cached` (`0` = freshly cloned Linux default `min=0, max=1024`) needs
+/// a `sched_setattr` syscall for quantized `(lo, hi)`: boosts (`lo > cur_lo`), thermal ceiling changes (`hi != cur_hi`),
+/// background dispatches (`is_bg`), and fresh non-default threads apply immediately; non-background downward `lo`
+/// drops are held for `hold_ticks` (~2 ms) so short default/UI jitter avoids `sched_setattr` churn.
+#[inline]
+pub const fn should_apply_thread_uclamp(
+    cached: u32,
+    lo: u32,
+    hi: u32,
+    is_bg: bool,
+    elapsed_ticks: u64,
+    hold_ticks: u64,
+) -> (bool, u32) {
+    let (need_raw, want) = needs_thread_uclamp_syscall(cached, lo, hi);
+    if !need_raw || cached == 0 || is_bg {
+        return (need_raw, want);
+    }
+    let prev = cached - 1;
+    let cur_lo = prev & 0x7ff;
+    let cur_hi = prev >> 11;
+    if hi != cur_hi || lo > cur_lo {
+        return (true, want);
+    }
+    (elapsed_ticks >= hold_ticks, want)
+}
+
+/// High bit of `Task::maps_out`: set by `order_as` while holding `t.lock()` to wait for in-flight lock-free
+/// `XS_OP_MAP`-only fault releases (`maps_out & !ORDER_ACTIVE`) to retire before ordering unmap/protect/clone work.
+pub const ORDER_ACTIVE: u32 = 1 << 31;
+
+/// Reserves a slot in `maps_out` for a lock-free `XS_OP_MAP`-only release while `ORDER_ACTIVE` is clear. Returns `false`
+/// when an `order_as` call is active, forcing the caller onto `t.lock()`.
+#[inline]
+pub fn maps_out_try_acquire(maps_out: &std::sync::atomic::AtomicU32) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    let mut cur = maps_out.load(Acquire);
+    loop {
+        if (cur & ORDER_ACTIVE) != 0 {
+            return false;
+        }
+        match maps_out.compare_exchange_weak(cur, cur + 1, SeqCst, Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Releases one `XS_OP_MAP`-only slot from `maps_out`, returning `true` when this was the last in-flight batch while
+/// `ORDER_ACTIVE` was set (so the caller should wake `futex(&maps_out)`).
+#[inline]
+pub fn maps_out_release(maps_out: &std::sync::atomic::AtomicU32) -> bool {
+    maps_out.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == (1 | ORDER_ACTIVE)
+}
+
 /// Computes the hand-off spin budget (in counter ticks) for one release:
 /// - Explicit `spin-host`/`spin-task` config (`Some(t)`) always wins verbatim.
 /// - Otherwise (`None`), returns `adaptive_ticks` only when `multi_core` is true (vCPU and iOS thread can run
@@ -451,6 +505,9 @@ mod machine {
         /// too: the kernel's flush has returned, so nothing may use the old mapping meanwhile. A taker whose batch has
         /// only maps sets nothing: a map that comes late costs a fault, not a stale page.
         unmaps_out: AtomicBool,
+        /// Lock-free `XS_OP_MAP`-only fault releases executing without `t.lock()` (bits 0..30), plus `ORDER_ACTIVE`
+        /// (bit 31) set by `order_as` while holding `t.lock()` and waiting for them to drain.
+        maps_out: AtomicU32,
         /// The trim (docs/booter.md 2.6, "The trim"): the counter at the last release of one of its threads (at its
         /// creation before the first), written by every release; the counter at its last trim (0 = never trimmed);
         /// whether its host mappings were dropped since its last release.
@@ -475,6 +532,7 @@ mod machine {
                 npending: AtomicU32::new(0),
                 running: AtomicU32::new(0),
                 unmaps_out: AtomicBool::new(false),
+                maps_out: AtomicU32::new(0),
                 last_release: AtomicU64::new(0),
                 last_trim: AtomicU64::new(0),
                 trim_streak: AtomicU32::new(0),
@@ -493,9 +551,90 @@ mod machine {
         fn qlock(&self) -> MutexGuard<'_, Queue> {
             self.qlock.lock().unwrap_or_else(|e| e.into_inner())
         }
+        fn finish_map_drain(&self) {
+            if maps_out_release(&self.maps_out) {
+                futex(self.maps_out.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, i32::MAX as u32, None);
+            }
+        }
         fn index(&self) -> usize {
             (self as *const Task as usize - TASKS.as_ptr() as usize) / std::mem::size_of::<Task>()
         }
+    }
+
+    struct OrderActive<'a>(&'a Task);
+
+    impl<'a> OrderActive<'a> {
+        /// Marks `ORDER_ACTIVE` under `t.lock()` and waits for all concurrent lock-free `MapGuard` releases to finish
+        /// so `order_as` executes after every previously dequeued `XS_OP_MAP`.
+        fn begin(t: &'a Task) -> Self {
+            let guard = OrderActive(t);
+            if (t.maps_out.fetch_or(ORDER_ACTIVE, SeqCst) & !ORDER_ACTIVE) != 0 {
+                let step = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+                while !t.dead() {
+                    let cur = t.maps_out.load(Acquire);
+                    if (cur & !ORDER_ACTIVE) == 0 {
+                        break;
+                    }
+                    futex(t.maps_out.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, cur, Some(&step));
+                }
+            }
+            guard
+        }
+    }
+
+    impl Drop for OrderActive<'_> {
+        fn drop(&mut self) {
+            self.0.maps_out.fetch_and(!ORDER_ACTIVE, SeqCst);
+        }
+    }
+
+    struct MapGuard<'a>(&'a Task);
+
+    impl Drop for MapGuard<'_> {
+        fn drop(&mut self) {
+            self.0.finish_map_drain();
+        }
+    }
+
+    enum ReleaseDrain<'a> {
+        None,
+        Unmap(MutexGuard<'a, Placed>),
+        Map(MapGuard<'a>),
+    }
+
+    impl ReleaseDrain<'_> {
+        fn is_active(&self) -> bool {
+            !matches!(self, Self::None)
+        }
+        fn complete(&mut self, t: &Task) {
+            match std::mem::replace(self, Self::None) {
+                Self::None => {}
+                Self::Unmap(guard) => {
+                    unmaps_done(t);
+                    drop(guard);
+                }
+                Self::Map(guard) => drop(guard),
+            }
+        }
+    }
+
+    fn try_take_map_only<'a>(t: &'a Task, tp: *mut XsTrapPage, ops: *mut XsOp) -> Option<(usize, ReleaseDrain<'a>)> {
+        if t.unmaps_out.load(Acquire) || (t.maps_out.load(Acquire) & ORDER_ACTIVE) != 0 {
+            return None;
+        }
+        let mut q = t.qlock();
+        if t.unmaps_out.load(Acquire) || q.nunmaps != 0 || t.npending.load(Relaxed) == 0 || t.dead() {
+            return None;
+        }
+        if !maps_out_try_acquire(&t.maps_out) {
+            return None;
+        }
+        let guard = MapGuard(t);
+        let nops = take_queue(t, &mut q, ops);
+        word!(tp, ops_done).store(0, Relaxed);
+        word!(tp, nops).store(nops as u32, Relaxed);
+        drop(q);
+        Some((nops, ReleaseDrain::Map(guard)))
     }
 
     struct Thread {
@@ -508,6 +647,8 @@ mod machine {
         affinity: AtomicU64,
         /// the uclamp it carries, (min | max << 11) + 1 (0: never set; the uclamp hook)
         uclamp: AtomicU32,
+        /// counter: when `uclamp` was last written or held active (for 2 ms downward hysteresis)
+        uclamp_at: AtomicU64,
         /// counter: its last release
         released_at: AtomicU64,
     }
@@ -522,6 +663,7 @@ mod machine {
                 epoch: AtomicU32::new(0),
                 affinity: AtomicU64::new(0),
                 uclamp: AtomicU32::new(0),
+                uclamp_at: AtomicU64::new(0),
                 released_at: AtomicU64::new(0),
             }
         }
@@ -1467,6 +1609,7 @@ mod machine {
             return neg(libc::EINVAL);
         }
         let mut placed = t.lock();
+        let _order = OrderActive::begin(t);
         let mut q = t.qlock();
         if t.dead() {
             t.npending.store(0, SeqCst);
@@ -1589,6 +1732,7 @@ mod machine {
         t.npending.store(0, Relaxed);
         t.running.store(0, Relaxed);
         t.unmaps_out.store(false, Relaxed);
+        t.maps_out.store(0, Relaxed);
         t.last_release.store(cpu::counter(), Relaxed);
         t.last_trim.store(0, Relaxed);
         t.trim_streak.store(0, Relaxed);
@@ -1813,11 +1957,11 @@ mod machine {
         order(t, &[XsOp { op: XS_OP_PROTECT, prot, va, size, ..ZERO_OP }])
     }
 
-    /// The deferred maps and unmaps of a task, ordered now (before a read or write of its memory from outside), and the
-    /// unmaps a taker is carrying out waited for: a read through a mapping the kernel has flushed would see a page that
-    /// may be another's by now, where it must fault (EFAULT, and the kernel fills the page).
+    /// The deferred maps and unmaps of a task, ordered now (before a read or write of its memory from outside), and any
+    /// in-flight map or unmap batch waited for: a read through a mapping the kernel has flushed would see a page that
+    /// may be another's by now, and a read/write of a newly faulted region needs its lock-free map finished.
     fn flush_pending(t: &Task) {
-        if t.npending.load(Relaxed) != 0 {
+        if t.npending.load(Relaxed) != 0 || t.maps_out.load(Acquire) != 0 {
             order(t, &[]);
         } else if t.unmaps_out.load(Acquire) {
             drop(t.lock());
@@ -1872,6 +2016,7 @@ mod machine {
         th.epoch.store(0, Relaxed);
         th.affinity.store(0, Relaxed);
         th.uclamp.store(0, Relaxed);
+        th.uclamp_at.store(0, Relaxed);
         th.released_at.store(0, Relaxed);
         th.used.store(true, Release);
         drop(tb);
@@ -2190,18 +2335,23 @@ mod machine {
             // thread's held clamp and extends the hold (cpu::stamp_ui_turn); idle()'s drop to 0 waits it out.
             cpu::stamp_ui_turn(v, class, entered, lo);
             let cached = th.uclamp.load(Relaxed);
-            let (need_sys, want) = needs_thread_uclamp_syscall(cached, lo, hi);
+            let hold_ticks = cpu::counter_hz() / 500;
+            let elapsed = entered.saturating_sub(th.uclamp_at.load(Relaxed));
+            let (need_sys, want) = should_apply_thread_uclamp(cached, lo, hi, class == 3, elapsed, hold_ticks);
             if need_sys {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
                     // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN | UTIL_CLAMP_MAX
                     if sched_setattr_uclamp(tid as i32, 0x18 | 0x20 | 0x40, lo, hi) == 0 || errno() != libc::EINTR {
                         th.uclamp.store(want, Relaxed);
+                        th.uclamp_at.store(entered, Relaxed);
                     }
                     p.count(Count::UclampSets, 1);
                 }
-            } else if cached != want {
+            } else if cached == 0 {
                 th.uclamp.store(want, Relaxed);
+            } else if cached == want && lo != 0 {
+                th.uclamp_at.store(entered, Relaxed);
             }
         }
         let multi_core = want_mask.count_ones() > 1;
@@ -2210,25 +2360,30 @@ mod machine {
         let spin_task_cfg = SPIN_TASK_CONFIGURED.load(Relaxed).then(|| SPIN_TASK.load(Relaxed));
         let spin_host_cfg = SPIN_HOST_CONFIGURED.load(Relaxed).then(|| SPIN_HOST.load(Relaxed));
         loop {
-            // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. The
-            // task's lock is held until it says they are done, so no unmap or protect of the task can pass them; with
-            // unmaps among them (unmaps_out) no other thread of the task is released before they are done either. The
-            // thread counts as running from here (running, under qlock in the same hold that takes the queue).
-            let mut drain: Option<MutexGuard<'_, Placed>> = None;
+            // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs.
+            // Pure map-only batches (no unmaps pending or out and no order_as active) run lock-free via `maps_out` so
+            // parallel threads fault without blocking on `t.lock()`. Batches with unmaps still hold `t.lock()` across
+            // completion so no protect/unmap or other thread release passes them.
+            let mut drain = ReleaseDrain::None;
             let mut nops = 0usize;
             let ops = (tp as usize + XS_OPS_OFF as usize) as *mut XsOp;
             t.running.fetch_add(1, SeqCst); // counted first, then the queue is read (running)
             if t.npending.load(SeqCst) != 0 || t.unmaps_out.load(SeqCst) {
-                // `lock`: also the wait for a taker that is carrying out unmaps (it holds `lock` until they are done).
-                let guard = t.lock();
-                let mut q = t.qlock();
-                if t.npending.load(Relaxed) != 0 && !t.dead() {
-                    nops = take_queue(t, &mut q, ops);
-                    word!(tp, ops_done).store(0, Relaxed);
-                    word!(tp, nops).store(nops as u32, Relaxed);
-                    drain = Some(guard);
+                if let Some((taken, map_drain)) = try_take_map_only(t, tp, ops) {
+                    nops = taken;
+                    drain = map_drain;
+                } else {
+                    // `lock`: also waits for an active `order_as` or a taker carrying out unmaps.
+                    let guard = t.lock();
+                    let mut q = t.qlock();
+                    if t.npending.load(Relaxed) != 0 && !t.dead() {
+                        nops = take_queue(t, &mut q, ops);
+                        word!(tp, ops_done).store(0, Relaxed);
+                        word!(tp, nops).store(nops as u32, Relaxed);
+                        drain = ReleaseDrain::Unmap(guard);
+                    }
+                    drop(q);
                 }
-                drop(q);
             }
             // SAFETY: the thread is stopped in its handler (to_host was set): the state is ours to write until to_task.
             unsafe { ptr::write(addr_of_mut!((*tp).state), *state) };
@@ -2282,26 +2437,23 @@ mod machine {
                 // XS_HOST_OPS_ACK on `to_host` itself, so an ACK arriving between this load and FUTEX_WAIT returns EAGAIN
                 // instead of sleeping 200 ms holding the task lock (YMGPwcca/OneiOS 9e5a9933).
                 let mut event = to_host.load(Acquire);
-                if drain.is_some() && xs_host_event_has_ack(event) {
+                if drain.is_active() && xs_host_event_has_ack(event) {
                     for i in 0..nops {
                         log_map_failure(t, &get_op(ops, i), "in the released thread");
                     }
-                    unmaps_done(t);
-                    drain = None;
+                    drain.complete(t);
                     p.step(Step::Drain, perf::ticks_ns(cpu::counter() - released));
                     // The stub may have trapped while we retired the acknowledged batch. Refresh `event` so a stale
                     // XS_HOST_OPS_ACK never sends a redundant kick or enters FUTEX_WAIT only to get EAGAIN
                     // (YMGPwcca/OneiOS 5b764230).
                     event = refresh_after_ack(event, || to_host.load(Acquire));
                 }
-                if drain.is_none() && event == XS_HOST_TRAPPED {
+                if !drain.is_active() && event == XS_HOST_TRAPPED {
                     break;
                 }
                 if t.dead() {
                     v.run_word.store(0, SeqCst);
-                    if drain.take().is_some() {
-                        unmaps_done(t);
-                    }
+                    drain.complete(t);
                     if sleeping {
                         word!(tp, host_sleeping).store(0, Relaxed);
                     }
@@ -2792,5 +2944,46 @@ mod tests {
         assert_eq!(effective_spin_ticks(None, true, hot + 1, hot, spin), 0); // long/idle turn: never spin
         assert_eq!(effective_spin_ticks(None, true, 120, hot, spin), spin); // hot multi-core burst: spin 16 us
         assert_eq!(effective_spin_ticks(None, true, hot, hot, spin), spin);
+    }
+
+    #[test]
+    fn thread_uclamp_hysteresis_and_lockfree_maps_out() {
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Fresh default thread (0 -> (0, 1024)): no syscall needed.
+        let (need, packed0) = should_apply_thread_uclamp(0, 0, 1024, false, 0, 48_000);
+        assert!(!need);
+        // Fresh thread receiving a non-default clamp applies immediately.
+        let (need, packed512) = should_apply_thread_uclamp(0, 512, 1024, false, 0, 48_000);
+        assert!(need);
+        // Downward drop (512 -> 320) on non-background thread is held inside the 2 ms window.
+        let (need, _) = should_apply_thread_uclamp(packed512, 320, 1024, false, 24_000, 48_000);
+        assert!(!need, "non-BG downward drop inside 2 ms must hold previous clamp");
+        // Same downward drop applies once 2 ms hold elapses.
+        let (need, packed320) = should_apply_thread_uclamp(packed512, 320, 1024, false, 48_000, 48_000);
+        assert!(need);
+        // Upward boost applies immediately even with elapsed == 0.
+        let (need, _) = should_apply_thread_uclamp(packed320, 768, 1024, false, 0, 48_000);
+        assert!(need);
+        // Background dispatch drops to 0 immediately without waiting 2 ms.
+        let (need, got) = should_apply_thread_uclamp(packed512, 0, 1024, true, 0, 48_000);
+        assert!(need);
+        assert_eq!(got, packed0);
+        // Thermal uclamp.max ceiling change applies immediately even when lo drops with it.
+        let (need, _) = should_apply_thread_uclamp(packed512, 448, 448, false, 0, 48_000);
+        assert!(need);
+
+        // Lock-free maps_out counter + ORDER_ACTIVE handshake.
+        let maps_out = AtomicU32::new(0);
+        assert!(maps_out_try_acquire(&maps_out));
+        assert!(maps_out_try_acquire(&maps_out));
+        assert_eq!(maps_out.load(Relaxed), 2);
+        assert!(!maps_out_release(&maps_out), "ORDER_ACTIVE not set yet");
+        // order_as sets ORDER_ACTIVE while 1 map batch remains in flight.
+        maps_out.fetch_or(ORDER_ACTIVE, Relaxed);
+        assert!(!maps_out_try_acquire(&maps_out), "new lock-free map must yield to ORDER_ACTIVE");
+        assert!(maps_out_release(&maps_out), "last map under ORDER_ACTIVE must signal futex wake");
+        assert_eq!(maps_out.load(Relaxed), ORDER_ACTIVE);
     }
 }

@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9640,6 +9640,42 @@ oneios_jobs_telemetry(void)
+@@ -9640,6 +9640,51 @@ oneios_jobs_telemetry(void)
  	}
  	return oneios_jobs_disable_default + n + 1;
  }
@@ -10,12 +10,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * 0096's loops-only list, or an explicit oneios-disable-jobs=) instead of replacing it. The default is 0.6 KiB, too long
 + * to repeat in a boot-arg beside the others, so a phone's host row (the S25 Ultra's: the jobs that used CPU there for
 + * features that cannot work on it) names only what it adds. An empty list or "-" (none) takes the added labels alone.
++ * A leading '.' expands to "com.apple." so device boot-args-add stays inside the 1024-byte kernel command line.
 + * A label that would not fit whole is left out with the rest. Pure: kernel/tests/host.sh builds it from this patch.
 + * Returns how many labels were added.
 + */
 +static unsigned
 +oneios_jobs_list_add(char *labels, size_t size, const char *more)
 +{
++	static const char apple_pfx[] = "com.apple.";
++	const size_t pfx_len = sizeof(apple_pfx) - 1;
 +	unsigned added = 0;
 +	if (labels[0] == '-' && labels[1] == '\0') {
 +		labels[0] = '\0';
@@ -27,11 +30,18 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		}
 +		size_t n = (size_t)(end - s), used = strlen(labels), comma = used ? 1 : 0;
 +		if (n > 0) {
-+			if (used + comma + n + 1 > size) {
++			size_t prefix = (s[0] == '.' && n > 1) ? pfx_len : 0;
++			if (used + comma + prefix + (prefix ? n - 1 : n) + 1 > size) {
 +				break;
 +			}
 +			if (comma) {
 +				labels[used++] = ',';
++			}
++			if (prefix) {
++				memcpy(labels + used, apple_pfx, prefix);
++				used += prefix;
++				s++;
++				n--;
 +			}
 +			memcpy(labels + used, s, n);
 +			labels[used + n] = '\0';
@@ -44,12 +54,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static void
  oneios_jobs_disable(void)
  {
-@@ -9655,6 +9691,14 @@ oneios_jobs_disable(void)
+@@ -9655,6 +9700,14 @@ oneios_jobs_disable(void)
  	}
  	vfs_context_t ctx = vfs_context_current();
  	(void)PE_parse_boot_argn("oneios-disable-jobs", labels, sizeof(labels));
 +	{
-+		static char more[512];                                          /* 0125 */
++		static char more[1024];                                         /* 0125 */
 +		more[0] = '\0';
 +		if (PE_parse_boot_argn("oneios-disable-jobs-add", more, sizeof(more)) && more[0] != '\0') {
 +			unsigned n = oneios_jobs_list_add(labels, sizeof(labels), more);

@@ -94,7 +94,11 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size
   (1440x3120 at 60 Hz is another mode than 1440x3120 at 120 Hz): when the active id or size differs (FHD+
   1080x2340 is One UI's default resolution setting) the helper waits up to a second (20 x 50 ms) for the mode to
-  become active; when it is already active it does not wait. Then the display's projection is set to the active
+  become active; when it is already active it does not wait. Android 17+ (`SM-S938U` / One UI 9.0, SDK 37) replaced
+  `SurfaceControl.setDesiredDisplayModeSpecs(IBinder, DesiredDisplayModeSpecs)` with the array overload
+  `(IBinder, DesiredDisplayModeSpecs[])` and requires each element's `displayToken` field to be non-null; `applyModeSpecs`
+  tries the single-object signature first and falls back to populating `displayToken` and passing a 1-element array
+  (`TestModes.java` host-tested on JVM, 21 checks, 0 failed; not yet iOS-booted after this fix). Then the display's projection is set to the active
   mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
   refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
@@ -135,8 +139,12 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   (the boot console, 2D resources): it is put into the snapshot too. A frame that cannot be read (a slot reused, a
   segment outside RAM, no snapshot: half-float frames or no memory for it) is answered with the failure flag and
   xnuhost copies the frames itself from then on. The guest flushes its whole surface every frame, so the helper finds
-  the damage itself: each scanline is read once into the cache, then its tiles are hashed there and copied into the snapshot
-  only when their hashes differ ("The snapshot" below). An unchanged frame is answered at once and nothing is posted. A
+  the damage itself: each scanline is read once (zero-copy via `Direct::Walk::row_view` when contiguous, falling back to
+  `self.row` on non-contiguous segments), then its tiles are hashed (AArch64 `neon,aes` `vaeseq_u8`/`vaesmcq_u8` masking
+  the `X` byte when `aes` is present, with a scalar fallback elsewhere) and copied into the snapshot only when their
+  hashes differ ("The snapshot" below; `bench_snapshot_update_1440x3120` on `SM-S938U` `R5CXC3LHCEZ`, 30 frames 1440x3120
+  at 5% dirty: `1.44 -> 0.97 ms/frame` / `18.5 GB/s` on cores 0..5, `0.35 ms/frame` / `51.1 GB/s` on Prime cores 6..7).
+  An unchanged frame is answered at once and nothing is posted. A
   changed one: the layer's buffer is locked whole and the helper fills from the snapshot what that buffer lacks ("The
   layer's buffers" below). Protocol: `docs/booter.md` 2.8. Every 10 s the log has `10 s: N frames from xnuhost, U
   unchanged (nothing posted), P posted (M from guest RAM, C% of the rows changed, F% filled); guest pages read in one
@@ -253,14 +261,17 @@ Host tests: `test_present_choice`, `test_present_fallbacks`, `test_present_ring`
 post whole with its dataspace, the damage), `test_present_in_flight_and_release` (the third lock waits for a
 completion, the fourth for its release fence), `test_present_gives_up`, `test_present_run` (xnuhost's option through
 the whole run loop onto a fake compositor), plus `test_xhdb_protocol_exchange`, `test_present_zero_copy_opt_in_and_fallback`,
-and `test_present_zero_copy_run_sends_xhdb` for Step 2 (`OPTION_ZERO_COPY` / `display-zero-copy=1` / `ONEIOS_DISPLAY_ZERO_COPY=1`, off by default:
+and `test_present_zero_copy_run_sends_xhdb` / `test_present_zero_copy_run_sends_xhdb_during_hold` for Step 2 (`OPTION_ZERO_COPY` / `display-zero-copy=1` / `ONEIOS_DISPLAY_ZERO_COPY=1`, off by default:
 adds `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER`, duplicates each slot's primary dma-buf fd via `AHardwareBuffer_getNativeHandle`,
-and sends `XHDB` over `display.sock` via `SCM_RIGHTS`, falling back to standard AHB CPU copy if `GPU_FRAMEBUFFER` is
-unsupported). On the `xnuhost` side (`runtime/xnuhost/src/{config.rs,display.rs}`, `runtime/switches/src/lib.rs`), opt-in
+and sends `XHDB` (`width`, `height`, `stride` in pixels, `format`) over `display.sock` via `SCM_RIGHTS` as soon as `Kind::Options`
+arrives—even while holding for `session/ready`—falling back to standard AHB CPU copy if `GPU_FRAMEBUFFER` is
+unsupported). On `SM-S938U` (`R5CXC3LHCEZ`), NDK unit test `jni::tests::ahb_write_only_and_gpu_framebuffer_dmabuf`
+verified `1440x3120 BGRA_8888` `WRITE_ONLY | GPU_FRAMEBUFFER` allocation succeeds with `stride = 1472 px` (`18,370,560`-byte
+dma-buf fd, CPU `AHardwareBuffer_lock` fallback also functional). On the `xnuhost` side (`runtime/xnuhost/src/{config.rs,display.rs}`, `runtime/switches/src/lib.rs`), opt-in
 `display-zero-copy=1` (default `0`, leaving S24 Ultra's `display-present=ahb` default unchanged) emits `OPTION_ZERO_COPY`
 alongside `OPTION_PRESENT_AHB`, receives and validates `XHDB` `SCM_RIGHTS` dma-buf fds in `reader_main` (tested by
 `display::tests::the_zero_copy_option_and_xhdb_receipt`), and falls back cleanly to `ahb`/`window` on any missing or
-malformed `XHDB`. This covers step 1 and both sides of step 2 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`; host-tested only, not yet iOS-booted).
+malformed `XHDB`. This covers step 1 and both sides of step 2 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`; Step 3 GPU 2D blit into the `XHDB` dma-bufs + acquire fence handoff awaits `gpu3d_kgsl`; host-tested only, not yet iOS-booted).
 
 ## In a session
 
@@ -320,7 +331,8 @@ adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test -- --datasp
 adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test --seconds 20 --format rgba16f'
 # what surfaceflinger has while it runs (second shell)
 adb shell su -c 'dumpsys SurfaceFlinger --list' | grep OneiOS
-# read-only DRM/KMS probe (stage 3a of docs/plan-ios-first-session.md; no master, nothing set)
+# read-only DRM/KMS probe (stage 3a of docs/plan-ios-first-session.md; no master, nothing set;
+# decodes enum values such as `frame_trigger_mode` and ASCII capability blobs such as `has_src_split` / `primary_smart_plane_id`)
 adb shell su -c '/data/local/tmp/oneios-display-test/displayctl drm'
 # clean up
 adb shell su -c 'rm -rf /data/local/tmp/oneios-display-test'

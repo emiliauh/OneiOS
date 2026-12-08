@@ -10,11 +10,13 @@ script=$here/oneios-net.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 log=$tmp/log
-mkdir -p "$tmp/bin" "$tmp/sys/class/net/oneios0" "$tmp/sys/class/net/rmnet0" "$tmp/sys/class/net/wlan0" "$tmp/sys/class/net/rmnet_data7" "$tmp/proc/sys/net/ipv4"
+mkdir -p "$tmp/bin" "$tmp/sys/class/net/oneios0" "$tmp/sys/class/net/rmnet0" "$tmp/sys/class/net/wlan0" "$tmp/sys/class/net/rmnet_data7" "$tmp/sys/class/net/v4-rmnet_data7" "$tmp/proc/sys/net/ipv4"
 echo 5 > "$tmp/sys/class/net/rmnet0/ifindex"
 echo 44 > "$tmp/sys/class/net/wlan0/ifindex"
 echo 37 > "$tmp/sys/class/net/rmnet_data7/ifindex"
+echo 45 > "$tmp/sys/class/net/v4-rmnet_data7/ifindex"
 echo 1436 > "$tmp/sys/class/net/rmnet_data7/mtu"
+echo 1280 > "$tmp/sys/class/net/v4-rmnet_data7/mtu"
 echo 1500 > "$tmp/sys/class/net/wlan0/mtu"
 echo 1500 > "$tmp/sys/class/net/oneios0/mtu"
 printf '1037 rmnet_data7\n' > "$tmp/rt_tables"
@@ -152,4 +154,22 @@ if run up > "$tmp/v6only" 2>&1; then
 fi
 grep -qF "rmnet_data7 has IPv6 only" "$tmp/v6only" || { echo "FAIL: missing IPv6-only diagnostic"; cat "$tmp/v6only"; exit 1; }
 
-echo "oneios-net: pass (up, follow, 464XLAT mtu 1436, ipv6-only diagnostic, and down; only our rules, never netd's 16000)"
+# ONEIOS_NET_UPLINK=v4-rmnet_data7 while wlan0 wins `ip -4 route get 1.1.1.1`: must still resolve base table
+# rmnet_data7 (1037, not v4-rmnet_data7's ifindex 1045 and not wlan0's 1044), honor v4-rmnet_data7 MTU (1280), and
+# let follow stay idle when ip rule prints `lookup rmnet_data7`.
+echo wlan0 > "$tmp/uplink"
+: > "$tmp/route6"
+: > "$log"
+ONEIOS_NET_UPLINK=v4-rmnet_data7 run up > "$tmp/v4clat"
+grep -qF "oneios-net: uplink: v4-rmnet_data7" "$tmp/v4clat" || { echo "FAIL: v4-rmnet uplink line"; cat "$tmp/v4clat"; exit 1; }
+grep -qF "oneios-net: mtu: 1280" "$tmp/v4clat" || { echo "FAIL: v4-rmnet mtu line"; cat "$tmp/v4clat"; exit 1; }
+check "v4-rmnet resolves base rmnet_data7 table 1037" "ip rule add from all iif oneios0 lookup 1037 priority 16010"
+refuse "v4-rmnet must not use its own ifindex table 1045" "lookup 1045"
+check "v4-rmnet tap MTU lowered to 1280" "ip link set oneios0 mtu 1280"
+printf '16010:\tfrom all iif oneios0 lookup rmnet_data7\n' > "$tmp/rule"
+: > "$log"
+ONEIOS_NET_UPLINK=v4-rmnet_data7 run follow > "$tmp/out"
+refuse "follow on v4-rmnet_data7 with lookup rmnet_data7: no churn" "ip rule add"
+[ ! -s "$tmp/out" ] || { echo "FAIL: follow churned on v4-rmnet_data7"; cat "$tmp/out"; exit 1; }
+
+echo "oneios-net: pass (up, follow, 464XLAT mtu 1436, v4-rmnet override, ipv6-only diagnostic, and down; only our rules, never netd's 16000)"

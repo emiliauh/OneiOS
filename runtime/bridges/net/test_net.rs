@@ -100,3 +100,38 @@ fn net() {
     assert!(net.send(&ping[..10]) == Err(libc::EINVAL) && net.send(&[0u8; 2000]) == Err(libc::EINVAL));
     drop(net);
 }
+
+#[test]
+fn dhcp_mtu_option_and_relay_cap() {
+    let default_cfg = NetConfig { mtu: 1500, ..NetConfig::default() };
+    let r1500 = dhcp_reply(&default_cfg, &make_dhcp(1, 0x11223344)).unwrap();
+    assert_eq!(dhcp_option(&r1500, 26), None);
+
+    let xlat_cfg = NetConfig { mtu: 1436, ..NetConfig::default() };
+    let r1436 = dhcp_reply(&xlat_cfg, &make_dhcp(3, 0x22334455)).unwrap();
+    assert_eq!(dhcp_option(&r1436, 26), Some(&[0x05u8, 0x9c][..]));
+
+    assert_eq!(relay_payload_max_for(1436), 1408);
+    assert_eq!(relay_payload_max_for(1500), 1472);
+    assert_eq!(relay_payload_max_for(200), 548);
+}
+
+#[test]
+fn dns_relay_servers_and_uplink_globals() {
+    let (mine, _wire) = socketpair(libc::SOCK_DGRAM);
+    let c = NetConfig { dns_relay: true, ..NetConfig::default() };
+    let net = Net::open_fd(&c, mine, Arc::new(|_| true)).unwrap();
+    set_dns_gateway(Some([10, 0, 0, 1]));
+    set_dns_servers(&[[127, 0, 0, 53], [192, 168, 77, 1], [10, 177, 0, 34], [10, 177, 0, 34]]);
+    set_dns_uplink(Some("rmnet_data7"));
+
+    assert_eq!(
+        net.relay_servers([9, 9, 9, 9]),
+        vec![[10, 0, 0, 1], [9, 9, 9, 9], [10, 177, 0, 34], [8, 8, 8, 8], [1, 1, 1, 1]]
+    );
+
+    set_dns_uplink(None);
+    set_dns_servers(&[]);
+    set_dns_gateway(None);
+    drop(net);
+}

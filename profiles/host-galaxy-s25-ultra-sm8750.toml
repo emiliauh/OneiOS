@@ -6,8 +6,8 @@
 # [F] values below combine two S25 Ultra measurements:
 #   - SM-S938B (pa3qxeea, S938BXXSDDZJ1): denis0001-dev/OneiOS-S25-Ultra (gpuctl, 2026-11-15) and YumikoHayamato/OneiOS
 #     branch s25-ultra-sm8750 (2026-11-19); DriftCore647/OneiOS-S25-Ultra sessions 1-19 (2026-12-02).
-#   - SM-S938U (pa3q, US, S938USQUDDZJB): read-only live ADB probe on R5CXC3LHCEZ (2026-12-06, this tree; not booted
-#     with xnuhost yet).
+#   - SM-S938U (pa3q, US, S938USQUDDZJB): read-only live ADB probe on R5CXC3LHCEZ (2026-12-06), plus Boot 1
+#     xnuhost session to SpringBoard (2026-12-07, out/session-logs/2026-12-07-s25u-boot1/).
 
 [host]
 label = "Galaxy S25 Ultra"
@@ -40,7 +40,10 @@ zram_kb = 12582908
 # 16 steps, MIDR 0x514f0014), cpu6-7 capacity 1024 (1017600..4473600 kHz, 16 steps, MIDR 0x513f0014); PAC (paca pacg),
 # BTI, LRCPC/ILRCPC, LSE atomics (bridgectl treble: armv8.3+ pac=yes lse=yes rcpc=yes). Default host_device.rs sets
 # ONEIOS_CPU_ALL_P=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1 (without ONEIOS_CPU_ALL_P=1, bridgectl cpu
-# plans 2 E + 6 P).
+# plans 2 E + 6 P). SM-S938U Boot 1 measured 0 pull-back IPIs, up 5.50 us / down 6.69 us mean hand-off, 0115 no-op
+# under 0 E + 8 P, 980,388 sched_setattr uclamp calls, and t.lock() contention across 15,657,264 fault-map releases;
+# fixed cleanly for Boot 2 (cpu::idle_target, task::should_apply_thread_uclamp, lock-free maps_out, plus biomed /
+# sirittsd / modelcatalogd disabled in 0125).
 nvcpu_default = 8
 note = "Cache sysfs has level/type but no size (L1d/L2/L3 print 0; nothing passes them to the guest)."
 
@@ -87,7 +90,7 @@ als = "als_rear (event6 on SM-S938U, event7 on SM-S938B)"
 [sensors]
 battery = "power_supply/battery, 5000 mAh, samsung backend works (SM-S938B & SM-S938U [F]; ac/usb/wireless)"
 backlight = "panel0-backlight, max_brightness 12750 (SM-S938U idle sample 514, DRM prop 1574; One UI manual top unmeasured)"
-thermal = "samsung backend (29 zones of interest / 68 total): first passive trip 105.0 C, hot 125.0 C (median of 25 SoC zones); no cpu-hw-trip-* zones; ONEIOS_THERMAL_SOC_TRIPS=1 [F]"
+thermal = "samsung backend (29 zones of interest / 68 total): first passive trip 105.0 C, hot 125.0 C (median of 25 SoC zones); no cpu-hw-trip-* zones; ONEIOS_THERMAL_SOC_TRIPS=1 [F]. SM-S938U Boot 1 measured case 34.6 -> 46.3 C (trapping at 165.1 s) -> 48.5 C peak (lrp), SoC 95.4 -> 105.5 C, battery 31.7 -> 40.9 C; thermal-cap-uclamp-max=448 (step 2 at 50.0 C) never engaged."
 bluetooth = "AIDL android.hardware.bluetooth.IBluetoothHci/default v1 (hash f0eb2eb6d3b970cef8fb1b6e22c4ec39a4da5119) on /dev/binder; /dev/hwbinder node exists without hwservicemanager (BR_DEAD_REPLY -EPIPE). runtime/bridges/bt/hci_hidl.rs speaks AIDL v1 cleanly via probe_aidl() fallback (ported 2026-11-24; bt_addr 18 B at /mnt/vendor/efs/bluetooth/bt_addr) [F]"
 wonder = "Google Wonder 1.6+ on wiphy 0 (wonder.ko loaded, physical_name=wondertap0, mosey_server in /system_ext/bin); 12 OUI 00:1a:11 subcommands: 1 SET_FREQUENCY, 2 SET_FILTER, 3 SET_FIXED_TX_RATE, 4 SET_REGULATORY, 5 GET_IF_MAC_ADDR, 6 SET_CHANNEL_SCHEDULE_REQ, 7 GET_MAC_TSF, 8 GET_CAP, 9 GET_CHANNEL_STATUS_REPORT, 10 SET_STATION_INFO, 11 SET_FEATURES, 15 SET_TX_RATE_TEST (SM-S938U wifictl p2p [F])"
 hals = "AIDL: health, thermal, power (v5), vibrator (+ VibratorManager), lights, sensors, wifi (IWifi + ISupplicant), bluetooth (IBluetoothHci v1 + ISehBluetooth), audio core, codec2, camera internal/0 + external/0, composer3, allocator [F SM-S938U]"

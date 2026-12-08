@@ -31,12 +31,13 @@ void oneios_camera_disable_responsive_shutter(void);
 /* The colour attachments the source node expects on an output's buffers (learned from the source node, oneios_camera_node_colour_info): the
  * stream reports them in VideoOutputsColorInfo and tags that output's frames with them. OneiOSCaptureDevice.c. */
 void oneios_camera_learn_output_colour(const void *output, const void *attachments); /* CFStringRef, CFDictionaryRef */
-/* Wrap -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] so its node is known while it runs;
- * oneios_camera_node_colour_info() then gives that node's expected colour attachments of each named output whose
- * colour-space properties are not 0 (a retained CFDictionary keyed by output name, learned too), or NULL outside it.
- * After oneios_camera_name_format_failures. */
+/* Wrap -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] (and configuration live transitions)
+ * so its node is known while it runs; oneios_camera_node_colour_info() then gives that node's expected colour
+ * attachments of each named output (falling back to non-color-managed props when the node reports 0), or NULL
+ * outside the node call. After oneios_camera_name_format_failures. */
 void oneios_camera_learn_output_colours(void);
 const void *oneios_camera_node_colour_info(const char *const *outputs, size_t count);
+const void *oneios_camera_node_colour_info_for_node(void *node, const char *const *outputs, size_t count);
 
 /* Scales a frame's NV12 picture into a two-plane 4:2:0 buffer of any size (nearest pixel; video_range: 420v's
  * 16-235/240 levels), into a two-plane 10-bit buffer ('x420'/'xf20' 4:2:0, or 'x422'/'xf22' 4:2:2 with chroma_422;

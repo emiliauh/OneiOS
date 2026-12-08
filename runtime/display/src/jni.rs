@@ -750,3 +750,40 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     drop(present); // the child hidden and let go, then the window
     end as Jint
 }
+
+#[cfg(all(test, feature = "jni", target_os = "android"))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use xhd::present::Backend;
+
+    #[test]
+    fn ahb_write_only_and_gpu_framebuffer_dmabuf() {
+        for zero_copy in [false, true] {
+            let mut ahb = Ahb::new(std::ptr::null_mut(), 120, std::ptr::null_mut());
+            ahb.set_zero_copy(zero_copy);
+            assert!(
+                ahb.supported(1440, 3120, xhd::BUFFER_BGRA_8888),
+                "AHardwareBuffer_isSupported(1440x3120 BGRA_8888, zero_copy={zero_copy}) returned false"
+            );
+            let stride = ahb
+                .allocate(0, 1440, 3120, xhd::BUFFER_BGRA_8888)
+                .unwrap_or_else(|e| panic!("allocate failed (zero_copy={zero_copy}): {e}"));
+            assert!(stride >= 1440, "unexpected stride {stride}");
+            let fd = ahb.dmabuf_fd(0).unwrap_or_else(|| panic!("dmabuf_fd returned None (zero_copy={zero_copy})"));
+            // SAFETY: `libc::stat` is plain old data; zero-initializing before `fstat` is valid.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `fd` is an open dma-buf descriptor and `st` is valid writable storage.
+            let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
+            assert_eq!(rc, 0, "fstat on dma-buf failed");
+            assert!(st.st_size >= (stride as i64) * 3120 * 4, "dma-buf size {} smaller than frame", st.st_size);
+            let bits = ahb
+                .lock(0)
+                .unwrap_or_else(|e| panic!("AHardwareBuffer_lock fallback failed (zero_copy={zero_copy}): {e}"));
+            assert!(!bits.is_null());
+            let _fence = ahb.unlock(0).expect("unlock failed");
+            eprintln!("ahb probe ok: zero_copy={zero_copy} stride={stride} px dmabuf_bytes={}", st.st_size);
+            ahb.close();
+        }
+    }
+}

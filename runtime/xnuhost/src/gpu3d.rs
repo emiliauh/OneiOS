@@ -75,6 +75,27 @@ pub trait Gpu3d: Send + Sync {
         size: u64,
         entries: &[Entry],
     ) -> Result<(), Errno>;
+    /// Builds host dma-bufs (`udmabufs`) for `entries` ahead of [`Self::create_blob_prepared`], allowing the caller to
+    /// drop the virtio-gpu core lock across `/dev/udmabuf` ioctls.
+    fn prepare_blob(&self, _entries: &[Entry]) -> Result<PreparedBlob, Errno> {
+        Ok(PreparedBlob::default())
+    }
+    /// Registers a blob whose `entries` were already prepared by [`Self::prepare_blob`].
+    #[allow(clippy::too_many_arguments)]
+    fn create_blob_prepared(
+        &self,
+        ctx: u32,
+        res: u32,
+        blob_mem: u32,
+        flags: u32,
+        blob_id: u64,
+        size: u64,
+        entries: &[Entry],
+        prepared: PreparedBlob,
+    ) -> Result<(), Errno> {
+        drop(prepared);
+        self.create_blob(ctx, res, blob_mem, flags, blob_id, size, entries)
+    }
     /// Where a host blob is in the pool the guest knows (/arm-io/virtio-gpu drm-host-pool), and how to cache it.
     fn map_blob(&self, res: u32) -> Result<(u64, u32), Errno>;
     fn attach(&self, ctx: u32, res: u32, attach: bool) -> Result<(), Errno>;
@@ -173,6 +194,13 @@ fn udmabuf_dev() -> Result<RawFd, Errno> {
 pub struct Chunk {
     pub fd: OwnedFd,
     pub size: u64,
+}
+
+/// Guest udmabufs prepared outside the virtio-gpu core/renderer locks, together with the time spent building them (us).
+#[derive(Debug, Default)]
+pub struct PreparedBlob {
+    pub chunks: Vec<Chunk>,
+    pub prep_us: u64,
 }
 
 fn parameter(name: &str) -> i64 {

@@ -6,6 +6,7 @@
 // release renamed is a fallback here, not a build error. The socket, the mapped frame and the copy
 // into the layer's buffers are native (src/jni.rs).
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 
 public final class OneiOSDisplay {
@@ -307,14 +308,35 @@ public final class OneiOSDisplay {
                     specs.getClass().getField(prefix + "Max").setFloat(specs, (float) hz);
                 }
             }
-            Object set = SC.getMethod("setDesiredDisplayModeSpecs", binder, specs.getClass()).invoke(null, token, specs);
-            if (set instanceof Boolean && !((Boolean) set)) throw new IllegalStateException("surfaceflinger refused the mode specs");
-            log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz)");
+            boolean arrayApi = applyModeSpecs(SC, binder, token, specs);
+            log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz"
+                    + (arrayApi ? ", array api" : "") + ")");
             return true;
         } catch (Throwable refused) {
             log("the native mode could not be asked for (" + refused + ")");
             return false;
         }
+    }
+
+    static boolean applyModeSpecs(Class<?> sc, Class<?> binder, Object token, Object specs)
+            throws ReflectiveOperationException {
+        boolean arrayApi = false;
+        Object set;
+        try {
+            set = sc.getMethod("setDesiredDisplayModeSpecs", binder, specs.getClass()).invoke(null, token, specs);
+        } catch (NoSuchMethodException arrayOverload) {
+            Object arr = Array.newInstance(specs.getClass(), 1);
+            Array.set(arr, 0, specs);
+            try {
+                specs.getClass().getField("displayToken").set(specs, token);
+            } catch (NoSuchFieldException ignored) { /* Android 11-16 specs have no displayToken */ }
+            set = sc.getMethod("setDesiredDisplayModeSpecs", binder, arr.getClass()).invoke(null, token, arr);
+            arrayApi = true;
+        }
+        if (set instanceof Boolean && !((Boolean) set)) {
+            throw new IllegalStateException("surfaceflinger refused the mode specs");
+        }
+        return arrayApi;
     }
 
     /** The built-in display: {Long id, IBinder token}. */

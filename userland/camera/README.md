@@ -225,15 +225,10 @@ sensor raw), then hits `-12780` at `BWMultiStreamCameraSourceNode.m:15630` (`_ve
   - `_verifyColorSpacePropertiesForOutputID:matchVideoOutputsColorInfo:`, `_colorSpacePropertiesForOuputID:`, and
     `_bringStreamUpToDate` are compiled `objc_direct` (Boot 15i/15l: `class_respondsToSelector` returned `NO` for
     `_colorSpacePropertiesForOuputID:`).
-- **Fix (`OneiOSCamera.c`, `OneiOSCamera.h`, `OneiOSCaptureDevice.c`, built + host-tested as CDHash
-  `dd503111c64dea78aab828c2f82f8130c0002a12`, NOT yet phone-booted):**
-  - Wrap `-[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:]` (standard `objc_msgSend`) to
-    capture the active source node on the calling thread, and query the **public** ObjC getter
-    `-[BWMultiStreamCameraSourceNode colorSpaceProperties]` (plus `configuration` still-image 10-bit rule) inside
-    `oneios_camera_node_colour_info()` to report `VideoOutputsColorInfo` and tag delivered `CVPixelBuffer`s via
-    `tag_learned_colour()`.
-  - Host-tested (`userland/camera/tests/host.sh`: 154/154 passed; `oneios-tool build guest camera --build 24B156`
-    succeeded and packed into `out/boot15m-stage/kernel.kc.gpuaddon`). Not booted yet.
+- **Fix (`OneiOSCamera.c`, `OneiOSCamera.h`, `OneiOSCaptureDevice.c`, host-tested; `H9ISP.mediacapture` needs rebuild for `24B156`, not yet phone-booted):**
+  - Wrap `-[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:]` (`int` return, matching `"i24@0:8@16"`) plus `prepareForCurrentConfigurationToBecomeLive` and `makeCurrentConfigurationLive` (`"v16@0:8"`) to capture the active source node on the calling thread, and query the **public** ObjC getter `-[BWMultiStreamCameraSourceNode colorSpaceProperties]` (plus `configuration` still-image 10-bit rule) inside `oneios_camera_node_colour_info_for_node()` to report `VideoOutputsColorInfo` and tag delivered `CVPixelBuffer`s via `tag_learned_colour()`.
+  - **S25 Ultra Boot 1 `-12780` fix (2026-12-07):** when a non-color-managed source node (`FrontVirtualWide Camera` in Boot 1 `ioslog.txt`) reports `colorSpaceProperties == 0`, `CMCapture`'s `_verifyColorSpacePropertiesForAllOutputs` does **not** skip verification — `colorInfoForNonColorManagedDevicesForOutputID:` expects `+[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:1]` (`ITU_R_709_2` / `ITU_R_709_2` / `ITU_R_601_4`). Returning `NULL` caused a 20 Hz graph rebuild loop (`-12780` at `BWMultiStreamCameraSourceNode.m:15630`, 47% `cameracaptured` sys CPU, `DeviceAvailabilityChanged` spam, and 2 jetsams). `oneios_camera_node_colour_info_for_node()` now resolves `node_props == 0` via `+[BWVideoFormat colorSpacePropertiesWithSourceColorSpace:0 sourcePixelFormat:'420f' sourceDimensions:0 requestedPixelFormat:'420f']` (default `1`), and `OneiOSCaptureDevice.c`'s `node_colour_info()` supplies `709/709/601` defaults when called unhooked before any properties are learned (without overwriting `learned_colour`).
+  - Host-tested (`userland/camera/tests/host.sh` + `host-mac.sh`: 29 reader, 126 format/pool/scaler, 93 Mac CMCapture checks, 0 failed). Not phone-booted yet.
 
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 
@@ -587,9 +582,12 @@ arguments: the kernel logs each exception's pc, lr, far and return addresses (gi
   - Control Center & Camera torch plumbing: `TorchLevel` -> `TorchActive` (global rear torch state), `TorchOverheated` (`false`), transient `AppleH9CamIn` `ONEIOS_CAMERA_TORCH` without locking the active stream (plus cross-stream fallback queue when using `/dev/oneios-camera`).
   - iOS 27.2.1 3A/exposure/focus/zoom/still-bracket fixes: added `ImagerUnlockAWBNow` (matching macOS/iOS 27 `CMCaptureCore` `kFigCaptureStreamProperty_UnlockAWBNow`), `AEEnabled`/`AWBEnabled` (synced with Lock/Unlock commands), `MinIntegrationTime`, `ExposureMode`, readback state for all advertised `ReadWrite` stream & device properties (`ExposureBias`, `AEMinGain`/`AEMaxGain`, `MaxIntegrationTime`, `AutoFocusMode`, `ColorSpace`, `DeviceOrientation`, `ZoomFactor`, `ClientIsActive`, `MemoryPoolID`, ROI/AF/FD dictionaries), `StreamStopped` notification when preempting an active stream, and `StillImageCaptureNow` bracket count parsing (`BracketedCaptureOverrides`, `UnifiedBracketedCaptureParams`, `PreBracketFrameCaptureParams`/`ProvidePreBracketedFrame` with `PreBracketingFrame` and `BracketedCaptureSequenceNumber` metadata attachments). Verified on Mac (`tests/host.sh`: 29 reader, 126 format/pool/scaler, 88 Mac CMCapture checks, 0 failed).
 
+- **2026-12-07 non-color-managed source-node & unhooked `VideoOutputsColorInfo` fix (`tests/host.sh`):**
+  - Fixed `hook_allocate_pools` signature (`int` instead of `void *`), added `prepareForCurrentConfigurationToBecomeLive` / `makeCurrentConfigurationLive` source-node wrappers, resolved `colorSpaceProperties == 0` to `BWVideoFormat`'s non-color-managed `props = 1` (`ITU_R_709_2` / `ITU_R_709_2` / `ITU_R_601_4`), and added `default_colour_info()` fallback in `OneiOSCaptureDevice.c` before any node is learned. Verified on Mac (`tests/host.sh`: 29 reader, 126 format/pool/scaler, 93 Mac CMCapture checks, 0 failed).
+
 ## Not done
 
-1. Run the 2026-12-06 torch, 3A state, IOSurface use-count, and NRF bracket fixes in iOS on the phone (host-tested only against macOS 27 CMCapture).
+1. Run the 2026-12-06 / 2026-12-07 color-space, torch, 3A state, IOSurface use-count, and NRF bracket fixes in iOS on the phone (host-tested only against macOS 27 CMCapture; rebuild `H9ISP.mediacapture` for `24B156`).
 2. The front camera: since 2026-11-23 the port `PortTypeFrontSuperWide` and the formats of V54's three front devices
    with their device info bases (4896x4896 sensor formats of a square sensor; the phone's front camera gives 4:3 pictures
    up to 1920x1080, scaled). Not run with the bases (boot-jobs ran it with the 8 session formats only: no front format).

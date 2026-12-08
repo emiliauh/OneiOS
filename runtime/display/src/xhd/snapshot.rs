@@ -74,6 +74,8 @@ impl Snapshot {
         let height = k.s.height.min(self.height);
         let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
         let mut result = Ok(());
+        #[cfg(target_arch = "aarch64")]
+        let use_aes = std::arch::is_aarch64_feature_detected!("aes");
         'rows: for row in 0..height {
             // Fast path: view the row directly in guest RAM without copying 18 MiB/frame into `self.row`, falling back
             // to `row_into` only when a row crosses a non-contiguous segment boundary. Do not publish a partial row if
@@ -94,27 +96,47 @@ impl Snapshot {
                     break 'rows;
                 }
             };
-            for t in 0..self.tiles_x {
-                let x = t * self.tile;
-                let w = if x >= width { 0 } else { (width - x).min(self.tile) };
-                if w == 0 {
-                    continue;
+            let hash_base = row as usize * self.tiles_x as usize;
+            let pix_base = row as usize * self.stride;
+            #[cfg(target_arch = "aarch64")]
+            let updated = if use_aes {
+                // SAFETY: `read` covers `row_bytes`, `self.pixels[pix_base..]` covers `row_bytes`,
+                // `self.hash[hash_base..]` covers `tiles_x`, and `aes`/`neon` support was verified above.
+                unsafe {
+                    update_row_aes(
+                        read,
+                        &mut self.pixels[pix_base..pix_base + row_bytes],
+                        &mut self.hash[hash_base..hash_base + self.tiles_x as usize],
+                        width,
+                        self.tile,
+                        self.tiles_x,
+                        zero_copy,
+                    )
                 }
-                let at = x as usize * 4;
-                let tile_bytes = &read[at..at + w as usize * 4];
-                let h = hash_tile(tile_bytes, w);
-                let slot = &mut self.hash[row as usize * self.tiles_x as usize + t as usize];
-                if *slot == h {
-                    continue;
-                }
-                let to = row as usize * self.stride + at;
-                let dst = &mut self.pixels[to..to + tile_bytes.len()];
-                dst.copy_from_slice(tile_bytes);
-                // When reading directly from shared guest RAM, re-hash the copied bytes so the stored hash always
-                // matches `self.pixels` even if the guest mutated the tile concurrently.
-                *slot = if zero_copy { hash_tile(dst, w) } else { h };
-                x0 = x0.min(x);
-                x1 = x1.max(x + w);
+            } else {
+                update_row_scalar(
+                    read,
+                    &mut self.pixels[pix_base..pix_base + row_bytes],
+                    &mut self.hash[hash_base..hash_base + self.tiles_x as usize],
+                    width,
+                    self.tile,
+                    self.tiles_x,
+                    zero_copy,
+                )
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let updated = update_row_scalar(
+                read,
+                &mut self.pixels[pix_base..pix_base + row_bytes],
+                &mut self.hash[hash_base..hash_base + self.tiles_x as usize],
+                width,
+                self.tile,
+                self.tiles_x,
+                zero_copy,
+            );
+            if let Some((rx0, rx1)) = updated {
+                x0 = x0.min(rx0);
+                x1 = x1.max(rx1);
                 y0 = y0.min(row);
                 y1 = row + 1;
             }
@@ -162,9 +184,8 @@ fn hash_step(lane: u64, w: u64) -> u64 {
     lane.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-/// The hash of a tile of `pixels` B,G,R,X pixels at the start of p. Never 0 (0: no hash, a tile xnuhost drew or not
-/// read yet).
-pub fn hash_tile(p: &[u8], pixels: u32) -> u64 {
+/// Scalar tile hashing (masking the `X` byte) used on non-AArch64 hosts or AArch64 cores without AES instructions.
+fn hash_tile_scalar(p: &[u8], pixels: u32) -> u64 {
     let (mut a, mut b, mut c, mut e) = (1u64, 2u64, 3u64, 4u64);
     let pixels = pixels as usize;
     let mut i = 0;
@@ -188,6 +209,224 @@ pub fn hash_tile(p: &[u8], pixels: u32) -> u64 {
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 29;
     h | 1
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct AesKeys {
+    mask: core::arch::aarch64::uint8x16_t,
+    k0: core::arch::aarch64::uint8x16_t,
+    k1: core::arch::aarch64::uint8x16_t,
+    k2: core::arch::aarch64::uint8x16_t,
+    k3: core::arch::aarch64::uint8x16_t,
+    k_mix: core::arch::aarch64::uint8x16_t,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+#[inline]
+unsafe fn aes_keys() -> AesKeys {
+    use core::arch::aarch64::vld1q_u8;
+    const MASK: [u8; 16] =
+        [0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00];
+    // SAFETY: static 16-byte slices are valid for unaligned `vld1q_u8` reads; `neon` is enabled.
+    unsafe {
+        AesKeys {
+            mask: vld1q_u8(MASK.as_ptr()),
+            k0: vld1q_u8(b"OneiOS_TileHsh00".as_ptr()),
+            k1: vld1q_u8(b"OneiOS_TileHsh11".as_ptr()),
+            k2: vld1q_u8(b"OneiOS_TileHsh22".as_ptr()),
+            k3: vld1q_u8(b"OneiOS_TileHsh33".as_ptr()),
+            k_mix: vld1q_u8(b"OneiOS_FinalMix!".as_ptr()),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+#[inline]
+unsafe fn hash_tile_aes_with(p: *const u8, pixels: u32, keys: AesKeys) -> u64 {
+    use core::arch::aarch64::*;
+    // SAFETY: callers guarantee `p` is valid for reading `pixels * 4` bytes and `neon,aes` are enabled.
+    unsafe {
+        let mask = keys.mask;
+        let len_vec = vreinterpretq_u8_u32(vdupq_n_u32(pixels));
+        let mut s0 = veorq_u8(keys.k0, len_vec);
+        let mut s1 = keys.k1;
+        let mut s2 = keys.k2;
+        let mut s3 = keys.k3;
+
+        if pixels == 60 {
+            // Fast path for 1440px-wide 24-tile rows (`1440 / 24 = 60` px = 240 bytes): straight-line 15x 16B loads.
+            for chunk in 0..3 {
+                let ptr = p.add(chunk * 64);
+                let d0 = vandq_u8(vld1q_u8(ptr), mask);
+                let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
+                let d2 = vandq_u8(vld1q_u8(ptr.add(32)), mask);
+                let d3 = vandq_u8(vld1q_u8(ptr.add(48)), mask);
+                s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
+                s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
+                s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
+                s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
+            }
+            let ptr = p.add(192);
+            let d0 = vandq_u8(vld1q_u8(ptr), mask);
+            let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
+            let d2 = vandq_u8(vld1q_u8(ptr.add(32)), mask);
+            s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
+            s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
+            s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
+        } else {
+            let n = pixels as usize;
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let ptr = p.add(i * 4);
+                let d0 = vandq_u8(vld1q_u8(ptr), mask);
+                let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
+                let d2 = vandq_u8(vld1q_u8(ptr.add(32)), mask);
+                let d3 = vandq_u8(vld1q_u8(ptr.add(48)), mask);
+                s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
+                s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
+                s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
+                s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
+                i += 16;
+            }
+            if i + 8 <= n {
+                let ptr = p.add(i * 4);
+                let d0 = vandq_u8(vld1q_u8(ptr), mask);
+                let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
+                s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
+                s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
+                i += 8;
+            }
+            if i + 4 <= n {
+                let d2 = vandq_u8(vld1q_u8(p.add(i * 4)), mask);
+                s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
+                i += 4;
+            }
+            if i < n {
+                let mut tail = [0u8; 16];
+                core::ptr::copy_nonoverlapping(p.add(i * 4), tail.as_mut_ptr(), (n - i) * 4);
+                let d3 = vandq_u8(vld1q_u8(tail.as_ptr()), mask);
+                s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
+            }
+        }
+        // Shift lanes by distinct byte offsets before one final AES MixColumns step so equal deltas across
+        // lanes never cancel while avoiding serial multi-round chains at the end of every tile.
+        let s1r = vextq_u8::<3>(s1, s1);
+        let s2r = vextq_u8::<5>(s2, s2);
+        let s3r = vextq_u8::<7>(s3, s3);
+        let left = veorq_u8(s0, s1r);
+        let right = veorq_u8(veorq_u8(s2r, s3r), keys.k_mix);
+        let m = vaesmcq_u8(vaeseq_u8(left, right));
+        let u = vreinterpretq_u64_u8(m);
+        (vgetq_lane_u64::<0>(u) ^ vgetq_lane_u64::<1>(u)) | 1
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+#[inline]
+unsafe fn hash_tile_aes(p: *const u8, pixels: u32) -> u64 {
+    // SAFETY: callers guarantee `p` is valid for reading `pixels * 4` bytes and `neon,aes` are enabled.
+    unsafe { hash_tile_aes_with(p, pixels, aes_keys()) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+unsafe fn update_row_aes(
+    read: &[u8],
+    pixels_row: &mut [u8],
+    hash_row: &mut [u64],
+    width: u32,
+    tile: u32,
+    tiles_x: u32,
+    zero_copy: bool,
+) -> Option<(u32, u32)> {
+    debug_assert!(read.len() >= width as usize * 4);
+    debug_assert!(pixels_row.len() >= width as usize * 4);
+    debug_assert!(hash_row.len() >= tiles_x as usize);
+    // SAFETY: `neon,aes` are enabled on this function.
+    let keys = unsafe { aes_keys() };
+    let (mut x0, mut x1) = (u32::MAX, 0u32);
+    for t in 0..tiles_x {
+        let x = t * tile;
+        if x >= width {
+            break;
+        }
+        let w = (width - x).min(tile);
+        if w == 0 {
+            continue;
+        }
+        let at = x as usize * 4;
+        let len = w as usize * 4;
+        // SAFETY: `at + len <= width * 4 <= read.len()`, `t < tiles_x <= hash_row.len()`, and `neon,aes` are enabled.
+        unsafe {
+            let h = hash_tile_aes_with(read.as_ptr().add(at), w, keys);
+            let slot = hash_row.get_unchecked_mut(t as usize);
+            if *slot == h {
+                continue;
+            }
+            let dst = &mut pixels_row[at..at + len];
+            dst.copy_from_slice(&read[at..at + len]);
+            *slot = if zero_copy { hash_tile_aes_with(dst.as_ptr(), w, keys) } else { h };
+        }
+        x0 = x0.min(x);
+        x1 = x1.max(x + w);
+    }
+    (x0 < x1).then_some((x0, x1))
+}
+
+fn update_row_scalar(
+    read: &[u8],
+    pixels_row: &mut [u8],
+    hash_row: &mut [u64],
+    width: u32,
+    tile: u32,
+    tiles_x: u32,
+    zero_copy: bool,
+) -> Option<(u32, u32)> {
+    let (mut x0, mut x1) = (u32::MAX, 0u32);
+    for t in 0..tiles_x {
+        let x = t * tile;
+        if x >= width {
+            break;
+        }
+        let w = (width - x).min(tile);
+        if w == 0 {
+            continue;
+        }
+        let at = x as usize * 4;
+        let tile_bytes = &read[at..at + w as usize * 4];
+        let h = hash_tile_scalar(tile_bytes, w);
+        let slot = &mut hash_row[t as usize];
+        if *slot == h {
+            continue;
+        }
+        let dst = &mut pixels_row[at..at + tile_bytes.len()];
+        dst.copy_from_slice(tile_bytes);
+        *slot = if zero_copy { hash_tile_scalar(dst, w) } else { h };
+        x0 = x0.min(x);
+        x1 = x1.max(x + w);
+    }
+    (x0 < x1).then_some((x0, x1))
+}
+
+/// The hash of a tile of `pixels` B,G,R,X pixels at the start of p. Never 0 (0: no hash, a tile xnuhost drew or not
+/// read yet).
+pub fn hash_tile(p: &[u8], pixels: u32) -> u64 {
+    assert!(
+        pixels.checked_mul(4).is_some_and(|bytes| p.len() >= bytes as usize),
+        "tile slice too small for {pixels} pixels"
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            // SAFETY: checked above that `p.len() >= pixels * 4` and `aes`/`neon` support is detected.
+            return unsafe { hash_tile_aes(p.as_ptr(), pixels) };
+        }
+    }
+    hash_tile_scalar(p, pixels)
 }
 
 #[cfg(test)]
@@ -378,5 +617,35 @@ mod tests {
             "BENCH bench_snapshot_update_1440x3120: {FRAMES} frames (1440x3120, 5% dirty) in {ms:.2} ms \
              ({ms_per_frame:.2} ms/frame, {mb_s:.1} MB/s)"
         );
+    }
+
+    #[test]
+    fn hash_invariants_across_tile_widths() {
+        for &w in &[1u32, 3, 4, 7, 15, 16, 45, 60, 64, 120] {
+            let mut p: Vec<u8> = (0..w as usize * 4).map(|i| (i * 11 + 5) as u8).collect();
+            let h = hash_tile(&p, w);
+            assert_ne!(h, 0);
+            assert_eq!(hash_tile(&p, w), h);
+            let hs = super::hash_tile_scalar(&p, w);
+            assert_ne!(hs, 0);
+            for i in (3..p.len()).step_by(4) {
+                p[i] ^= 0xff;
+            }
+            assert_eq!(hash_tile(&p, w), h, "X byte affected width {w}");
+            assert_eq!(super::hash_tile_scalar(&p, w), hs);
+            let limit = w.min(60) as usize;
+            for i in 0..limit {
+                p[i * 4] ^= 1;
+                assert_ne!(hash_tile(&p, w), h, "single bit failed width {w} px {i}");
+                p[i * 4] ^= 1;
+                if i + 1 < limit {
+                    p[i * 4 + 2] ^= 0x80;
+                    p[(i + 1) * 4 + 2] ^= 0x80;
+                    assert_ne!(hash_tile(&p, w), h, "pair flip cancelled width {w} px {i}");
+                    p[i * 4 + 2] ^= 0x80;
+                    p[(i + 1) * 4 + 2] ^= 0x80;
+                }
+            }
+        }
     }
 }

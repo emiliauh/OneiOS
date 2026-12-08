@@ -687,10 +687,8 @@ impl ArbitratorCtx {
                                 && c.primary_app().is_some_and(|a| a.app_state == AppState::Ready)
                         });
                         let reg_rat = st.data_reg.as_ref().filter(|r| r.reg_state.is_registered()).map(|r| r.rat);
-                        let is_roaming = st
-                            .data_reg
-                            .as_ref()
-                            .is_some_and(|r| r.reg_state == onecell::iradio::RegState::RegRoaming);
+                        let is_roaming =
+                            st.data_reg.as_ref().is_some_and(|r| r.reg_state == onecell::iradio::RegState::RegRoaming);
                         let cooldown_ok =
                             self.last_setup_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
                         if radio_off {
@@ -705,11 +703,8 @@ impl ArbitratorCtx {
                                 self.last_setup_attempt = Some(Instant::now());
                                 let an = AccessNetwork::from_radio_tech(rat);
                                 let eff_profile = self.sim_manager.resolve_effective_profile(&self.data_profile);
-                                let apn_display = if eff_profile.apn.is_empty() {
-                                    "<empty>"
-                                } else {
-                                    eff_profile.apn.as_str()
-                                };
+                                let apn_display =
+                                    if eff_profile.apn.is_empty() { "<empty>" } else { eff_profile.apn.as_str() };
                                 logi!("cell: en1 arbitrator attempting setupDataCall (apn={apn_display}, an={an:?})");
                                 let prep = client.prepare_data_call(&eff_profile, Duration::from_millis(1500));
                                 if let Err(e) = prep.preferred_modem {
@@ -1955,10 +1950,8 @@ impl Bridges {
                     })));
 
                     let eff_profile = self.cell_sim_manager.resolve_effective_profile(&profile);
-                    let is_roaming = st
-                        .data_reg
-                        .as_ref()
-                        .is_some_and(|r| r.reg_state == onecell::iradio::RegState::RegRoaming);
+                    let is_roaming =
+                        st.data_reg.as_ref().is_some_and(|r| r.reg_state == onecell::iradio::RegState::RegRoaming);
                     let ims_cid = *self.cell_ims_cid.lock().unwrap_or_else(PoisonError::into_inner);
                     if activate_data
                         && self.cell_data_enabled.load(Acquire)
@@ -2157,8 +2150,7 @@ impl Bridges {
         let ims_sim_mgr = Arc::clone(&self.cell_sim_manager);
         let ims_probes = Arc::clone(&self.cell_slot_probes);
         let ims_props = Arc::clone(&self.cell_props_map);
-        let ims_auto_prof =
-            self.cell_profile.clone().unwrap_or_else(|| onecell::iradio::DataProfileInfo::internet(""));
+        let ims_auto_prof = self.cell_profile.clone().unwrap_or_else(|| onecell::iradio::DataProfileInfo::internet(""));
         let ims_client = self.cell.clone();
 
         if let Some(voice_arc) = self.cell_voice_bridge.clone() {
@@ -2318,6 +2310,64 @@ impl Bridges {
             self.cell_voice_thread = handle;
         }
     }
+
+    fn install_cell_ipc_handler(&self, cell_status: &Arc<bridge_dev::CellStatus>) {
+        let sms_cb = self.cell_sms_bridge.clone();
+        let voice_cb = self.cell_voice_bridge.clone();
+        let sim_mgr = Arc::clone(&self.cell_sim_manager);
+        let cell_cb = self.cell.clone();
+        let status_cb = Arc::clone(cell_status);
+        let arb_tx = Arc::clone(&self.cell_arbitrator_tx);
+        let probes_cb = Arc::clone(&self.cell_slot_probes);
+        let props_cb = Arc::clone(&self.cell_props_map);
+        let ims_cb = Arc::clone(&self.cell_ims_reg_state);
+        let auto_prof = self.cell_profile.clone().unwrap_or_else(|| onecell::iradio::DataProfileInfo::internet(""));
+        cell_status.set_ipc_handler(Some(Arc::new(move |msg_type, payload| {
+            use onebridges::proto::{OB_CELL_SET_APN, OB_CELL_SET_DATA_SLOT, OB_CELL_SET_ROAMING};
+            if matches!(msg_type, OB_CELL_SET_APN | OB_CELL_SET_DATA_SLOT | OB_CELL_SET_ROAMING) {
+                if let Some(cmd) = sim_mgr.apply_guest_command(msg_type, payload) {
+                    match &cmd {
+                        onecell::sim_manager::SimControlCommand::SetDataSlot { slot } => {
+                            if let Some(c) = &cell_cb {
+                                c.set_preferred_data_modem(slot.index());
+                            }
+                        }
+                        onecell::sim_manager::SimControlCommand::SetApn { .. } => {
+                            if let Some(c) = &cell_cb {
+                                let eff = sim_mgr.resolve_effective_profile(&auto_prof);
+                                let _ = c.set_data_profile(std::slice::from_ref(&eff), Duration::from_millis(1200));
+                            }
+                            if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                                let _ = tx.send(CellArbMsg::RadioChanged);
+                            }
+                        }
+                        onecell::sim_manager::SimControlCommand::SetRoaming { .. } => {
+                            if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                                let _ = tx.send(CellArbMsg::RadioChanged);
+                            }
+                        }
+                    }
+                    if let Some(st) = status_cb.get() {
+                        let radio_opt = cell_cb.as_ref().map(|c| c.state());
+                        let props = props_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                        let probes = probes_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                        publish_cell_manager_and_rf(
+                            &status_cb,
+                            &st,
+                            radio_opt.as_ref(),
+                            &sim_mgr,
+                            &props,
+                            &probes,
+                            &auto_prof,
+                            ims_cb.load(Acquire),
+                        );
+                    }
+                }
+                return;
+            }
+            dispatch_cell_ipc_frame(sms_cb.as_deref(), voice_cb.as_deref(), msg_type, payload);
+        })));
+    }
 }
 
 struct VoiceImsSmsAdapter {
@@ -2388,65 +2438,6 @@ fn cell_ipc_opts_in(
 ) -> bool {
     let env_val = std::env::var(env_key).ok();
     cell_ipc_opts_in_with(conf_val, given_in_conf, boot_args, enable_arg, disable_arg, env_val.as_deref())
-}
-
-    fn install_cell_ipc_handler(&self, cell_status: &Arc<bridge_dev::CellStatus>) {
-        let sms_cb = self.cell_sms_bridge.clone();
-        let voice_cb = self.cell_voice_bridge.clone();
-        let sim_mgr = Arc::clone(&self.cell_sim_manager);
-        let cell_cb = self.cell.clone();
-        let status_cb = Arc::clone(cell_status);
-        let arb_tx = Arc::clone(&self.cell_arbitrator_tx);
-        let probes_cb = Arc::clone(&self.cell_slot_probes);
-        let props_cb = Arc::clone(&self.cell_props_map);
-        let ims_cb = Arc::clone(&self.cell_ims_reg_state);
-        let auto_prof = self.cell_profile.clone().unwrap_or_else(|| onecell::iradio::DataProfileInfo::internet(""));
-        cell_status.set_ipc_handler(Some(Arc::new(move |msg_type, payload| {
-            use onebridges::proto::{OB_CELL_SET_APN, OB_CELL_SET_DATA_SLOT, OB_CELL_SET_ROAMING};
-            if matches!(msg_type, OB_CELL_SET_APN | OB_CELL_SET_DATA_SLOT | OB_CELL_SET_ROAMING) {
-                if let Some(cmd) = sim_mgr.apply_guest_command(msg_type, payload) {
-                    match &cmd {
-                        onecell::sim_manager::SimControlCommand::SetDataSlot { slot } => {
-                            if let Some(c) = &cell_cb {
-                                c.set_preferred_data_modem(slot.index());
-                            }
-                        }
-                        onecell::sim_manager::SimControlCommand::SetApn { .. } => {
-                            if let Some(c) = &cell_cb {
-                                let eff = sim_mgr.resolve_effective_profile(&auto_prof);
-                                let _ = c.set_data_profile(std::slice::from_ref(&eff), Duration::from_millis(1200));
-                            }
-                            if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-                                let _ = tx.send(CellArbMsg::RadioChanged);
-                            }
-                        }
-                        onecell::sim_manager::SimControlCommand::SetRoaming { .. } => {
-                            if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-                                let _ = tx.send(CellArbMsg::RadioChanged);
-                            }
-                        }
-                    }
-                    if let Some(st) = status_cb.get() {
-                        let radio_opt = cell_cb.as_ref().map(|c| c.state());
-                        let props = props_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                        let probes = probes_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                        publish_cell_manager_and_rf(
-                            &status_cb,
-                            &st,
-                            radio_opt.as_ref(),
-                            &sim_mgr,
-                            &props,
-                            &probes,
-                            &auto_prof,
-                            ims_cb.load(Acquire),
-                        );
-                    }
-                }
-                return;
-            }
-            dispatch_cell_ipc_frame(sms_cb.as_deref(), voice_cb.as_deref(), msg_type, payload);
-        })));
-    }
 }
 
 fn dispatch_cell_ipc_frame(

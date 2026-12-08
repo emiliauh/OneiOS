@@ -194,9 +194,12 @@ pub fn rat_wire_from_radio_tech(rat: RadioTech) -> u8 {
     match rat {
         RadioTech::Gsm | RadioTech::Gprs => OB_CELL_RAT_GSM,
         RadioTech::Edge => OB_CELL_RAT_EDGE,
-        RadioTech::Umts | RadioTech::Hsdpa | RadioTech::Hsupa | RadioTech::Hspa | RadioTech::Hspap | RadioTech::TdScdma => {
-            OB_CELL_RAT_3G
-        }
+        RadioTech::Umts
+        | RadioTech::Hsdpa
+        | RadioTech::Hsupa
+        | RadioTech::Hspa
+        | RadioTech::Hspap
+        | RadioTech::TdScdma => OB_CELL_RAT_3G,
         RadioTech::Lte => OB_CELL_RAT_LTE,
         RadioTech::LteCa => OB_CELL_RAT_LTE_CA,
         RadioTech::Nr => OB_CELL_RAT_5G_NR,
@@ -251,7 +254,9 @@ impl CellRfSnapshot {
         let nr_identity = rf_id.as_ref().is_some_and(|id| id.is_nr);
         if reg_rat == RadioTech::Nr && (nr_identity || !has_lte_signal) {
             flags |= OB_CELL_RF_FLAG_NR_SA;
-        } else if (reg_rat == RadioTech::Nr || reg_rat == RadioTech::Lte || reg_rat == RadioTech::LteCa) && has_nr_signal {
+        } else if (reg_rat == RadioTech::Nr || reg_rat == RadioTech::Lte || reg_rat == RadioTech::LteCa)
+            && has_nr_signal
+        {
             flags |= OB_CELL_RF_FLAG_NR_NSA;
         }
         if ims_registered {
@@ -265,11 +270,8 @@ impl CellRfSnapshot {
             flags |= OB_CELL_RF_FLAG_ROAMING;
         }
 
-        let pdp_proto = radio
-            .data_calls
-            .iter()
-            .find(|dc| dc.active.is_up())
-            .map_or(OB_CELL_RF_PDP_NONE, |dc| match dc.protocol {
+        let pdp_proto =
+            radio.data_calls.iter().find(|dc| dc.active.is_up()).map_or(OB_CELL_RF_PDP_NONE, |dc| match dc.protocol {
                 PdpProtocolType::Ip => OB_CELL_RF_PDP_IPV4,
                 PdpProtocolType::Ipv6 => OB_CELL_RF_PDP_IPV6,
                 PdpProtocolType::Ipv4v6 => OB_CELL_RF_PDP_IPV4V6,
@@ -575,10 +577,7 @@ mod tests {
         let snap = CellRfSnapshot::from_radio_slot_state(&radio, true);
         assert!(snap.valid);
         assert_eq!(snap.rat, OB_CELL_RAT_5G_NR);
-        assert_eq!(
-            snap.flags,
-            OB_CELL_RF_FLAG_NR_SA | OB_CELL_RF_FLAG_IMS_REGISTERED
-        );
+        assert_eq!(snap.flags, OB_CELL_RF_FLAG_NR_SA | OB_CELL_RF_FLAG_IMS_REGISTERED);
         assert_eq!(snap.pdp_proto, OB_CELL_RF_PDP_IPV4V6);
         assert_eq!(snap.signal.nr_ss_rsrp, -84);
         assert_eq!(snap.signal.nr_ss_rsrq, -9);
@@ -647,10 +646,7 @@ mod tests {
             ..Default::default()
         };
         let snap = CellRfSnapshot::from_radio_slot_state(&radio, false);
-        assert_eq!(
-            snap.flags,
-            OB_CELL_RF_FLAG_NR_NSA | OB_CELL_RF_FLAG_CA_ACTIVE | OB_CELL_RF_FLAG_ROAMING
-        );
+        assert_eq!(snap.flags, OB_CELL_RF_FLAG_NR_NSA | OB_CELL_RF_FLAG_CA_ACTIVE | OB_CELL_RF_FLAG_ROAMING);
         assert_eq!(snap.ca_count, 2);
         let wire = snap.to_wire(1);
         assert_eq!(&wire.mcc, b"310\0");

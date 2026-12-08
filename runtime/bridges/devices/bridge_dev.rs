@@ -698,9 +698,7 @@ pub struct BioBridge {
 
 impl BioBridge {
     pub fn new(active: bool) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Mutex::new(BioBridgeInner { active, handler: None, sender: None }),
-        })
+        Arc::new(Self { inner: Mutex::new(BioBridgeInner { active, handler: None, sender: None }) })
     }
 
     pub fn is_active(&self) -> bool {
@@ -1658,15 +1656,10 @@ mod gnss_bridge_tests {
 
         // OB_CELL_QUERY replays OB_CELL_STATE + OB_CELL_MANAGER_STATE + OB_CELL_RF_STATE.
         let reg = virtio::Registry::new();
-        let dev = create_in(
-            &reg,
-            0,
-            52,
-            BridgeConfig { cell: Some(Arc::clone(&cell)), ..BridgeConfig::default() },
-            false,
-        )
-        .unwrap();
-        let ram = GuestRam::new(BUF + 0x1_0000);
+        let dev =
+            create_in(&reg, 0, 52, BridgeConfig { cell: Some(Arc::clone(&cell)), ..BridgeConfig::default() }, false)
+                .unwrap();
+        let ram = GuestRam::new(BUF + 0x20000);
         let mut drv = Driver::up(dev, 0, 2, QN, ram.pa(0)).unwrap();
         for slot in 1..=4 {
             drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
@@ -1677,10 +1670,7 @@ mod gnss_bridge_tests {
         assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
 
         assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObCellState::SIZE) as u32));
-        assert_eq!(
-            drv.reap(OB_QUEUE_RX).map(|(_, l)| l),
-            Some((ObHeader::SIZE + OB_CELL_MANAGER_STATE_SIZE) as u32)
-        );
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_MANAGER_STATE_SIZE) as u32));
         assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_RF_STATE_SIZE) as u32));
         let h_mgr = ObHeader::read_from(&ram.read(BUF + 2 * 0x2000, ObHeader::SIZE));
         let h_rf = ObHeader::read_from(&ram.read(BUF + 3 * 0x2000, ObHeader::SIZE));
@@ -1690,23 +1680,19 @@ mod gnss_bridge_tests {
 
     #[test]
     fn biometric_bridge_hello_dispatch_and_reset() {
+        type RxEvents = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
         let bio = BioBridge::new(true);
-        let rx_events: Arc<Mutex<Vec<(u16, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rx_events: RxEvents = Arc::new(Mutex::new(Vec::new()));
         let rx_cb = Arc::clone(&rx_events);
         bio.set_handler(Some(Arc::new(move |kind, payload| {
             rx_cb.lock().unwrap().push((kind, payload.to_vec()));
         })));
 
         let reg = virtio::Registry::new();
-        let dev = create_in(
-            &reg,
-            0,
-            53,
-            BridgeConfig { bio: Some(Arc::clone(&bio)), ..BridgeConfig::default() },
-            false,
-        )
-        .unwrap();
-        let ram = GuestRam::new(BUF + 0x1_0000);
+        let dev =
+            create_in(&reg, 0, 53, BridgeConfig { bio: Some(Arc::clone(&bio)), ..BridgeConfig::default() }, false)
+                .unwrap();
+        let ram = GuestRam::new(BUF + 0x20000);
         let mut drv = Driver::up(dev.clone(), 0, 2, QN, ram.pa(0)).unwrap();
         for slot in 1..=4 {
             drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
@@ -1730,9 +1716,6 @@ mod gnss_bridge_tests {
 
         dev.lock().reset(&dev);
         assert!(!bio.push(OB_BIO_STATE, &[1u8; 20]));
-        assert_eq!(
-            *rx_events.lock().unwrap(),
-            vec![(OB_BIO_QUERY, vec![]), (OB_BIO_AUTH_CANCEL, vec![])]
-        );
+        assert_eq!(*rx_events.lock().unwrap(), vec![(OB_BIO_QUERY, vec![]), (OB_BIO_AUTH_CANCEL, vec![])]);
     }
 }

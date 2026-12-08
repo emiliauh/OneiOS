@@ -1284,8 +1284,8 @@ fn parse_anisette_url(value: &str) -> Result<Option<String>, BadSetting> {
     if value == "off" || value.is_empty() {
         return Ok(None);
     }
-    let has_scheme = (value.starts_with("http://") && value.len() > 7)
-        || (value.starts_with("https://") && value.len() > 8);
+    let has_scheme =
+        (value.starts_with("http://") && value.len() > 7) || (value.starts_with("https://") && value.len() > 8);
     if !has_scheme || value.len() > 255 || !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(BadSetting);
     }

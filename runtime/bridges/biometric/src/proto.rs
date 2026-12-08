@@ -98,13 +98,7 @@ impl ObBioAuthStart {
         }
         let mut acm_ctx_id = [0u8; 16];
         acm_ctx_id.copy_from_slice(&bytes[8..24]);
-        Some(Self {
-            op_id: get_u32(bytes, 0),
-            purpose: bytes[4],
-            flags: bytes[5],
-            pad: get_u16(bytes, 6),
-            acm_ctx_id,
-        })
+        Some(Self { op_id: get_u32(bytes, 0), purpose: bytes[4], flags: bytes[5], pad: get_u16(bytes, 6), acm_ctx_id })
     }
 }
 
@@ -349,7 +343,8 @@ mod tests {
         assert_eq!(ObBioError::SIZE, 12);
 
         let ctx = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01];
-        let auth = ObBioAuthStart { op_id: 0x1234_5678, purpose: OB_BIO_PURPOSE_UNLOCK, flags: 0x03, pad: 0, acm_ctx_id: ctx };
+        let auth =
+            ObBioAuthStart { op_id: 0x1234_5678, purpose: OB_BIO_PURPOSE_UNLOCK, flags: 0x03, pad: 0, acm_ctx_id: ctx };
         let auth_bytes = auth.to_bytes();
         assert_eq!(auth_bytes.len(), 24);
         assert_eq!(&auth_bytes[0..4], &0x1234_5678u32.to_le_bytes());

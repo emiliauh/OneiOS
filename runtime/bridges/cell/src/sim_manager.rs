@@ -230,10 +230,7 @@ impl SimManagerSnapshot {
             flags: buf[11],
             active_apn: read_cstr(&buf[12..12 + OB_CELL_APN_MAX]),
             preferred_rat: read_cstr(&buf[76..76 + OB_CELL_RAT_LABEL_MAX]),
-            slots: [
-                SimSlotInfo::from_wire_bytes(&buf[92..132])?,
-                SimSlotInfo::from_wire_bytes(&buf[132..172])?,
-            ],
+            slots: [SimSlotInfo::from_wire_bytes(&buf[92..132])?, SimSlotInfo::from_wire_bytes(&buf[132..172])?],
         })
     }
 }
@@ -353,11 +350,7 @@ impl SimManagerController {
     }
 
     pub fn data_roaming_allowed(&self, snapshot_roaming: bool) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .data_roaming
-            .unwrap_or(snapshot_roaming)
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_roaming.unwrap_or(snapshot_roaming)
     }
 
     pub fn custom_apn(&self) -> Option<CustomApnOverride> {
@@ -391,10 +384,7 @@ impl SimManagerController {
         ims_reg_state: u8,
     ) -> SimManagerSnapshot {
         let g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active_data_slot = g
-            .preferred_data_slot
-            .map(RadioSlot::number)
-            .unwrap_or(active.active_slot.clamp(1, 2));
+        let active_data_slot = g.preferred_data_slot.map(RadioSlot::number).unwrap_or(active.active_slot.clamp(1, 2));
         let active_voice_slot = active.active_slot.clamp(1, 2);
 
         let sim_states = split_comma_prop(props_map, "gsm.sim.state");
@@ -447,10 +437,8 @@ impl SimManagerController {
         };
 
         let custom = g.custom_apn.as_ref();
-        let active_apn = custom
-            .map(|c| c.apn.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| auto_profile.apn.clone());
+        let active_apn =
+            custom.map(|c| c.apn.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| auto_profile.apn.clone());
         let pdp_proto = custom.map(|c| c.pdp_proto).unwrap_or_else(|| PdpProtoWire::from_aidl(auto_profile.protocol));
 
         let data_roaming = g.data_roaming.unwrap_or(active.roaming || android_data_roaming_prop(props_map));
@@ -511,8 +499,7 @@ fn build_slot_info(
     let (probe_present, probe_ready, probe_esim) = match probe.and_then(|p| p.card.as_ref()) {
         Some(card) => (
             card.card_state == CardState::Present,
-            card.card_state == CardState::Present
-                && card.primary_app().is_some_and(|a| a.app_state == AppState::Ready),
+            card.card_state == CardState::Present && card.primary_app().is_some_and(|a| a.app_state == AppState::Ready),
             card.has_eid,
         ),
         None => (false, false, false),
@@ -591,10 +578,7 @@ fn parse_rat_name(raw: &str) -> u8 {
 }
 
 fn split_comma_prop(props_map: &BTreeMap<String, String>, key: &str) -> Vec<String> {
-    props_map
-        .get(key)
-        .map(|v| v.split(',').map(|s| s.trim().to_owned()).collect())
-        .unwrap_or_default()
+    props_map.get(key).map(|v| v.split(',').map(|s| s.trim().to_owned()).collect()).unwrap_or_default()
 }
 
 fn slot_is_esim_from_props(idx: usize, props_map: &BTreeMap<String, String>) -> bool {
@@ -848,11 +832,7 @@ mod tests {
                 short_name: String::new(),
                 plmn: "310260".to_owned(),
             }),
-            data_reg: Some(RegStateResult {
-                reg_state: RegState::RegHome,
-                rat: RadioTech::Lte,
-                ..Default::default()
-            }),
+            data_reg: Some(RegStateResult { reg_state: RegState::RegHome, rat: RadioTech::Lte, ..Default::default() }),
             signal: Some(SignalStrength { gsm_rssi: Some(-80), ..Default::default() }),
             ..Default::default()
         };

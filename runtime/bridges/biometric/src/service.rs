@@ -4,11 +4,10 @@
 
 use crate::ifingerprint::{FingerprintBackend, SessionCallbackEvent};
 use crate::proto::{
-    ObBioAcquired, ObBioAuthStart, ObBioError, ObBioLockout, ObBioMatchFail, ObBioMatchOk, ObBioState,
-    OB_BIO_ACQUIRED, OB_BIO_AUTH_CANCEL, OB_BIO_AUTH_START, OB_BIO_ENUMERATE, OB_BIO_ERROR, OB_BIO_LOCKOUT,
-    OB_BIO_LOCKOUT_NONE, OB_BIO_LOCKOUT_PERMANENT, OB_BIO_LOCKOUT_TIMED, OB_BIO_MATCH_FAIL,
-    OB_BIO_MATCH_FLAG_HAS_HAT, OB_BIO_MATCH_OK, OB_BIO_PROTO_VERSION, OB_BIO_QUERY, OB_BIO_SENSOR_ULTRASONIC_FP,
-    OB_BIO_STATE,
+    ObBioAcquired, ObBioAuthStart, ObBioError, ObBioLockout, ObBioMatchFail, ObBioMatchOk, ObBioState, OB_BIO_ACQUIRED,
+    OB_BIO_AUTH_CANCEL, OB_BIO_AUTH_START, OB_BIO_ENUMERATE, OB_BIO_ERROR, OB_BIO_LOCKOUT, OB_BIO_LOCKOUT_NONE,
+    OB_BIO_LOCKOUT_PERMANENT, OB_BIO_LOCKOUT_TIMED, OB_BIO_MATCH_FAIL, OB_BIO_MATCH_FLAG_HAS_HAT, OB_BIO_MATCH_OK,
+    OB_BIO_PROTO_VERSION, OB_BIO_QUERY, OB_BIO_SENSOR_ULTRASONIC_FP, OB_BIO_STATE,
 };
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -338,13 +337,8 @@ mod tests {
         assert_eq!(st.enrolled_count, 2);
 
         // Start auth op 10; deliver Acquired + AuthenticationSucceeded.
-        let req1 = ObBioAuthStart {
-            op_id: 10,
-            purpose: OB_BIO_PURPOSE_UNLOCK,
-            flags: 0,
-            pad: 0,
-            acm_ctx_id: [0xaa; 16],
-        };
+        let req1 =
+            ObBioAuthStart { op_id: 10, purpose: OB_BIO_PURPOSE_UNLOCK, flags: 0, pad: 0, acm_ctx_id: [0xaa; 16] };
         svc.handle_guest_message(OB_BIO_AUTH_START, &req1.to_bytes());
         assert_eq!(svc.state().active, 1);
         assert_eq!(backend.active_cancel_id(), Some(1));
@@ -382,8 +376,7 @@ mod tests {
         }));
         assert!(msgs.iter().any(|(k, b)| {
             *k == OB_BIO_MATCH_OK
-                && ObBioMatchOk::parse(b)
-                    .is_some_and(|m| m.op_id == 10 && (m.flags & OB_BIO_MATCH_FLAG_HAS_HAT) != 0)
+                && ObBioMatchOk::parse(b).is_some_and(|m| m.op_id == 10 && (m.flags & OB_BIO_MATCH_FLAG_HAS_HAT) != 0)
         }));
     }
 
@@ -425,12 +418,11 @@ mod tests {
         let msgs = log.lock().unwrap();
         assert!(msgs.iter().any(|(k, b)| *k == OB_BIO_MATCH_FAIL && ObBioMatchFail::parse(b).is_some()));
         assert!(msgs.iter().any(|(k, b)| {
-            *k == OB_BIO_LOCKOUT
-                && ObBioLockout::parse(b).is_some_and(|l| l.permanent == 0 && l.duration_ms == 30_000)
+            *k == OB_BIO_LOCKOUT && ObBioLockout::parse(b).is_some_and(|l| l.permanent == 0 && l.duration_ms == 30_000)
         }));
-        assert!(msgs.iter().any(|(k, b)| {
-            *k == OB_BIO_LOCKOUT && ObBioLockout::parse(b).is_some_and(|l| l.permanent == 1)
-        }));
+        assert!(msgs
+            .iter()
+            .any(|(k, b)| { *k == OB_BIO_LOCKOUT && ObBioLockout::parse(b).is_some_and(|l| l.permanent == 1) }));
         assert!(msgs.iter().any(|(k, b)| {
             *k == OB_BIO_ERROR && ObBioError::parse(b).is_some_and(|e| e.op_id == 22 && e.error == ERR_CANCELED)
         }));

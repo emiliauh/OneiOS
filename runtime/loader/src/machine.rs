@@ -744,8 +744,7 @@ impl Machine {
             return Err(Error("disable-jobs-add must be a non-empty NUL-free string of at most 512 bytes"));
         }
         if self.anisette_url.as_deref().is_some_and(|u| {
-            let has_scheme =
-                (u.starts_with("http://") && u.len() > 7) || (u.starts_with("https://") && u.len() > 8);
+            let has_scheme = (u.starts_with("http://") && u.len() > 7) || (u.starts_with("https://") && u.len() > 8);
             !has_scheme || u.len() > 255 || !u.bytes().all(|b| (0x21..=0x7e).contains(&b))
         }) {
             return Err(Error("anisette-url must be an http:// or https:// ASCII URL of at most 255 bytes"));
@@ -1242,7 +1241,7 @@ impl Machine {
         // the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity tree's
         // /product keeps its own.
         if self.bio && product.get("supports-pearl-motion-detection").is_none() {
-            product.put("supports-pearl-motion-detection", &[]);
+            product.put("supports-pearl-motion-detection", []);
         }
         if cameras != 0 {
             let cam = product.add("camera");

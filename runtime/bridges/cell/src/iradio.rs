@@ -939,11 +939,7 @@ fn decode_cell_identity_lte(r: &mut Reader<'_>) -> Result<CellRfIdentity, i32> {
     }
     skip_nullable_parcelable_within(r, end)?; // csgInfo
     let band = if r.position() + 4 <= end {
-        r.i32s(32)
-            .ok_or(-libc::EPROTO)?
-            .into_iter()
-            .find(|&b| b > 0 && b <= i32::from(u16::MAX))
-            .map(|b| b as u16)
+        r.i32s(32).ok_or(-libc::EPROTO)?.into_iter().find(|&b| b > 0 && b <= i32::from(u16::MAX)).map(|b| b as u16)
     } else {
         None
     };
@@ -974,11 +970,7 @@ fn decode_cell_identity_nr(r: &mut Reader<'_>) -> Result<CellRfIdentity, i32> {
         let _additional_plmns = read_strings(r, 32, 16)?;
     }
     let band = if r.position() + 4 <= end {
-        r.i32s(32)
-            .ok_or(-libc::EPROTO)?
-            .into_iter()
-            .find(|&b| b > 0 && b <= i32::from(u16::MAX))
-            .map(|b| b as u16)
+        r.i32s(32).ok_or(-libc::EPROTO)?.into_iter().find(|&b| b > 0 && b <= i32::from(u16::MAX)).map(|b| b as u16)
     } else {
         None
     };
@@ -1062,7 +1054,14 @@ impl RegStateResult {
         });
     }
 
-    pub fn encode_with_rf_for_test(&self, p: &mut Parcel, rf: Option<&CellRfIdentity>, cell_id: i64, pci: i32, tac: i32) {
+    pub fn encode_with_rf_for_test(
+        &self,
+        p: &mut Parcel,
+        rf: Option<&CellRfIdentity>,
+        cell_id: i64,
+        pci: i32,
+        tac: i32,
+    ) {
         p.put_parcelable(|p| {
             p.put_i32(self.reg_state.to_i32());
             p.put_i32(self.rat.to_i32());

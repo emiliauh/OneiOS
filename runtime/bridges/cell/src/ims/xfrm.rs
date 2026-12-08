@@ -851,7 +851,11 @@ mod tests {
                 let kind = u16::from_ne_bytes(m[4..6].try_into().unwrap());
                 let seq = u32::from_ne_bytes(m[8..12].try_into().unwrap());
                 sa_msgs.push((kind, seq));
-                if sa_msgs.len() == 1 { Err(-libc::EEXIST) } else { Ok(()) }
+                if sa_msgs.len() == 1 {
+                    Err(-libc::EEXIST)
+                } else {
+                    Ok(())
+                }
             })
             .unwrap();
         assert_eq!(sa_msgs.len(), 3);
@@ -865,7 +869,11 @@ mod tests {
             .add_policy_with(&bundle.policies[0], |m| {
                 let kind = u16::from_ne_bytes(m[4..6].try_into().unwrap());
                 pol_msgs.push(kind);
-                if pol_msgs.len() == 1 { Err(-libc::EEXIST) } else { Ok(()) }
+                if pol_msgs.len() == 1 {
+                    Err(-libc::EEXIST)
+                } else {
+                    Ok(())
+                }
             })
             .unwrap();
         assert_eq!(pol_msgs, vec![XFRM_MSG_NEWPOLICY, XFRM_MSG_UPDPOLICY]);

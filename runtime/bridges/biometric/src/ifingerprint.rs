@@ -460,11 +460,7 @@ fn decode_hat_present(r: &mut impl ParcelCursor) -> Result<bool, i32> {
             r.set_position(ts_end);
         }
     }
-    let has_mac = if r.position() + 4 <= hat_end {
-        r.bytes().is_some_and(|b| !b.is_empty())
-    } else {
-        false
-    };
+    let has_mac = if r.position() + 4 <= hat_end { r.bytes().is_some_and(|b| !b.is_empty()) } else { false };
     if r.is_bad() || r.position() > hat_end || hat_end <= pos_before {
         r.mark_bad();
         return Err(-2_147_483_647);
@@ -924,7 +920,8 @@ mod live {
         }
 
         fn enumerate_enrollments(&self) -> Result<(), i32> {
-            let session_h = (*self.session_handle.lock().unwrap_or_else(PoisonError::into_inner)).ok_or(-libc::ENODEV)?;
+            let session_h =
+                (*self.session_handle.lock().unwrap_or_else(PoisonError::into_inner)).ok_or(-libc::ENODEV)?;
             self.conn
                 .call_void(session_h, SESSION_ENUMERATE_ENROLLMENTS, &hal::parcel(ISESSION_DESCRIPTOR))
                 .map_err(|e| e.rc)
@@ -932,7 +929,8 @@ mod live {
 
         fn authenticate(&self, operation_id: i64) -> Result<(), i32> {
             let _ = self.cancel_auth();
-            let session_h = (*self.session_handle.lock().unwrap_or_else(PoisonError::into_inner)).ok_or(-libc::ENODEV)?;
+            let session_h =
+                (*self.session_handle.lock().unwrap_or_else(PoisonError::into_inner)).ok_or(-libc::ENODEV)?;
             let mut p = aidl::Parcel::with_token(ISESSION_DESCRIPTOR);
             p.put_i64(operation_id);
             let cancel_h = self
@@ -949,7 +947,8 @@ mod live {
 
         fn detect_interaction(&self) -> Result<(), i32> {
             let _ = self.cancel_auth();
-            let session_h = (*self.session_handle.lock().unwrap_or_else(PoisonError::into_inner)).ok_or(-libc::ENODEV)?;
+            let session_h =
+                (*self.session_handle.lock().unwrap_or_else(PoisonError::into_inner)).ok_or(-libc::ENODEV)?;
             let cancel_h = self
                 .conn
                 .call(session_h, SESSION_DETECT_INTERACTION, &hal::parcel(ISESSION_DESCRIPTOR), |r| match r.binder() {

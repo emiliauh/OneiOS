@@ -1166,6 +1166,11 @@ impl RadioClient {
         self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).contains(&cid)
     }
 
+    /// Removes `cid` from this client's teardown ownership set (used when querying a pre-existing CID).
+    pub fn disown_cid(&self, cid: i32) {
+        self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).remove(&cid);
+    }
+
     fn ensure_config_bound(&self) -> Result<u32, RadioClientError> {
         if let Some(h) = self.handles.lock().unwrap_or_else(PoisonError::into_inner).config {
             return Ok(h);

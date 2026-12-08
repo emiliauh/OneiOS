@@ -888,39 +888,52 @@ without touching S24 Ultra (`S24U` defaults and non-matching screen geometries r
   `s25u_ui_clock_fallback_enabled`):** Fallback clock rendering (`leftClockLabel`) is **off by default** in
   v0.1.61-s25u.7 because `SpringBoard` and foreground apps already draw iOS's native left-ear clock (showing both caused
   doubled time digits in Boot 4 when `nativeTime=0`); set `oneios-s25u-ui-clock=1` only if debugging without native
-  time. The fallback pill (`120x34 pt` at `y = 8 pt`) renders via a cached `UIGraphicsImageRenderer`/`UIBezierPath`
-  `UIImageView` (`r = 17 pt` pure black capsule) instead of a `CALayer` `cornerRadius` that showed square corners under
-  `metal2vulkan-rt`, and hides immediately on foreground app landscape rotation (via `activeInterfaceOrientation`, scene
-  traits, and status-bar orientation observers).
+  time. The fallback pill (`120x34 pt` at `y = 8 pt`) renders into a transparent `UIImageView` (`opaque = NO`,
+  `layer.contentsFormat = kCAContentsFormatRGBA8Uint`) via an explicit 32-bit RGBA `CGBitmapContextCreate`
+  (`#030303` RGB fill `(0.01, 0.01, 0.01, 1.0)` + `CGPathCreateWithRoundedRect`, `r = 17 pt`) replacing
+  `UIGraphicsImageRenderer` so CoreAnimation/Metal keeps full 4-channel alpha without dropping into an un-rounded path
+  that showed square pill corners in Boot 5, and hides immediately on foreground app landscape rotation (via
+  `activeInterfaceOrientation`, scene traits, and status-bar orientation observers).
 - **Proof & test status:** Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and on `(isLandscape, showPill,
   showClock, nativeAperture, nativeTime, coverSheet)` transitions for `ioslog`. Host C11 geometry + visibility tests and
-  macOS `arm64e` iOS dylib build/sign pass via `userland/s25u-ui/tests/host.sh`; initial `safeAreaInsets`/notch/corner
-  radius proved in Boot 4 (`1440x3120`), while capsule bitmap + landscape hide + default-off fallback clock are **host-tested
-  only (pending Boot 5)**.
+  macOS `arm64e` iOS dylib build/sign pass via `userland/s25u-ui/tests/host.sh`; Boot 5 (`1440x3120`) proved
+  `safeAreaInsets` (`safeTop=51.0`), `corner=19.0`, single crisp left-ear clock (`nativeTime=1`), and landscape island
+  hiding in `MobileSafari`, while the RGBA8888 `CGBitmapContextCreate` (`kCAContentsFormatRGBA8Uint`) rounded-pill fix is
+  **host-tested only (pending Boot 6)**.
 
 ### 7.6 Cellular UI & Settings About hook (`userland/cellui`)
 
 `liboneios-cellui.dylib` (`userland/cellui/`, see [userland/cellui/README.md](../userland/cellui/README.md)) reads
 `kern.oneios_cell_state` via `OB_CH_CELL` (`drivers/cell/`) to drive `SpringBoard` cellular status bars (`5G`/`LTE` +
 bars + operator name + bidirectional Cellular Data toggle) and `Settings -> General -> About` (`Carrier` / `Modem Firmware`).
-Boot 4 proved Settings Cellular/Carrier/5G NR live, while tapping `About` crashed `Preferences` (`SIGABRT`) because
-`hook_aboutDataSource_specifiers` returned a detached `mutableCopy` array instead of updating `PSGAboutDataSource`'s
-internal specifiers in place and called `[sp performGetter]` prematurely. `inject_about_specifiers` now locates the
-`WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` anchor via `cellui_plan_about_injection`, creates read-only string
-specifiers once without calling getters, and mutates `PSGAboutDataSource`'s own `NSMutableArray` in place (**host-tested,
-pending Boot 5**).
+Boot 4 proved Settings Cellular/Carrier/5G NR live while tapping `About` crashed `Preferences` (`SIGABRT`); Boot 5
+proved `Preferences -> General -> About` opened without crashing (mutating `PSGAboutDataSource`'s `NSMutableArray` in
+place without premature `[sp performGetter]`) and displayed `Modem Firmware: S938USQUDDZJB`, while leaving the stock
+`"Not Available"` `CARRIER` row in place. `inject_about_specifiers` + `cellui_about_plan` (`carrier_index`,
+`CELLUI_CARRIER_ACTION_REPLACE`, `cellui_about_carrier_action`) now replace that stock `"Not Available"` `CARRIER` row
+in place when cellular state is active (**host-tested, pending Boot 6**).
 
-### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`)
+### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`) & Boot 5 storage note
 
 Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{cell-sms,cell-voice}=1`,
-`oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**, **host-tested only /
-not yet booted**):
+`oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**):
 - `liboneios-cellsms.dylib` (`userland/cellsms/`, `ONEIOS_INJECT_CELL_SMS`): injected into `imagent` and `MobileSMS`,
   speaking non-blocking `struct ob_cell_ipc_frame` (`2056 B`) `read()`/`write()` + `poll()` over `/dev/oneios-cell-sms`
   for `IMServiceImpl`/`IMDMessageServicesCenter` MO/MT SMS routing (keeping Phone/SMS contents unlogged).
 - `liboneios-cellvoice.dylib` (`userland/cellvoice/`, `ONEIOS_INJECT_CELL_VOICE`): injected into `callservicesd` and
   `MobilePhone`, speaking the same `ob_cell_ipc_frame` `read()`/`write()` + `poll()` transport over
   `/dev/oneios-cell-voice` to bridge `CXProvider`/`TUCallCenter`/dial URLs with host `VoiceBridge` (`IRadioVoice` + IMS).
+- **Boot 5 findings & Boot 6 fixes (pending Boot 6):** Boot 5 (`R5CXC3LHCEZ`) showed `liboneios-cellsms.dylib` injected
+  into `imagent` (`active role=imagent dt=1 hooks=0x1F`) and `liboneios-cellvoice.dylib` injected into `callservicesd`
+  (`CallKit CXProvider ready`), while revealing two blockers: (1) `imagent` crashed because `getActiveContexts:`
+  expects `CTXPCContexts` (`subscriptions`, `existingUserSubscriptions`, `voicePreferred`, `dataPreferred`) rather than
+  `CTXPCServiceSubscriptionInfo` (fixed via `synthetic_active_contexts` + `cellsms_ct_class_is_contexts` in
+  `userland/cellsms/`); and (2) `Sandbox` returned `EPERM` (`errno=1`) on `/dev/oneios-cell-{sms,voice}` and
+  `kern.oneios_cell_state` inside sandboxed `imagent`/`callservicesd` (fixed via opt-in kernel
+  `0131-hosted-cell-ipc-sandbox.patch`, pending Boot 6). Boot 5 also showed `0130-host-storage-statfs.patch` projecting
+  `131107 MiB` total over a `32 GiB` (`apfs_avail=27484 MiB`) `data.img`; `0130-host-storage-statfs.patch` is fixed to
+  avoid capacity inflation above the APFS container alongside offline `oneios-tool phone grow-data SIZE|host` expansion
+  ([image-format.md](image-format.md)).
 
 ## 8. What launchd, backboardd and SpringBoard need
 

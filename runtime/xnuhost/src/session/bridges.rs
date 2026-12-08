@@ -1784,9 +1784,10 @@ impl Bridges {
                         ) {
                             Ok(probe) => {
                                 logi!(
-                                    "cell: ims: pdn_up={} ifname={} volte_capable={}",
+                                    "cell: ims: pdn_up={} ifname={} pcscf_count={} volte_capable={}",
                                     probe.ims_pdn_up,
                                     probe.ifname.as_deref().unwrap_or("none"),
+                                    probe.pcscf_addrs.len(),
                                     probe.is_volte_capable()
                                 );
                                 if probe.is_volte_capable() && !is_stopped() {

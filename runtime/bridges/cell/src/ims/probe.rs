@@ -129,9 +129,10 @@ pub fn ims_default_profile(apn_name: &str) -> DataProfileInfo {
     }
 }
 
-/// Parses a P-CSCF address string from `SetupDataCallResult.pcscf` (`addr`, `addr/prefix`, `[v6]:port`, or `v4:port`).
+/// Parses a P-CSCF address string from `SetupDataCallResult.pcscf` or `dumpsys connectivity` (`addr`, `/addr`,
+/// `addr/prefix`, `[v6]:port`, or `v4:port`).
 pub fn parse_pcscf_ip(raw: &str) -> Option<IpAddr> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('/').trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -149,6 +150,82 @@ pub fn parse_pcscf_ip(raw: &str) -> Option<IpAddr> {
         IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
     };
     usable.then_some(ip)
+}
+
+fn line_has_interface(line: &str, ifname: &str) -> bool {
+    if ifname.is_empty() {
+        return false;
+    }
+    let mut rest = line;
+    while let Some(pos) = rest.find("InterfaceName:") {
+        let after = rest[pos + "InterfaceName:".len()..].trim_start();
+        if let Some(tail) = after.strip_prefix(ifname) {
+            if tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace() || matches!(c, '}' | ']' | ',' | ';')) {
+                return true;
+            }
+        }
+        rest = &rest[pos + "InterfaceName:".len()..];
+    }
+    false
+}
+
+fn merge_pcscf_ips(dst: &mut Vec<IpAddr>, ips: impl IntoIterator<Item = IpAddr>) {
+    for ip in ips {
+        if !dst.contains(&ip) {
+            dst.push(ip);
+        }
+    }
+}
+
+fn merge_pcscf_raw(dst: &mut Vec<IpAddr>, raw_items: &[String]) {
+    merge_pcscf_ips(dst, raw_items.iter().filter_map(|raw| parse_pcscf_ip(raw)));
+}
+
+/// Parses `PcscfAddresses: [ ... ]` from Android `dumpsys connectivity` lines matching `InterfaceName: <ifname>`.
+pub fn parse_connectivity_pcscf(dumpsys_text: &str, ifname: &str) -> Vec<IpAddr> {
+    if ifname.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in dumpsys_text.lines() {
+        if !line_has_interface(line, ifname) {
+            continue;
+        }
+        let mut scan = line;
+        while let Some(pos) = scan.find("PcscfAddresses:") {
+            let after_key = scan[pos + "PcscfAddresses:".len()..].trim_start();
+            let Some(inner_start) = after_key.strip_prefix('[') else {
+                scan = &scan[pos + "PcscfAddresses:".len()..];
+                continue;
+            };
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (i, ch) in inner_start.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = end_idx {
+                let list_body = &inner_start[..end];
+                merge_pcscf_ips(
+                    &mut out,
+                    list_body.split(|c: char| c == ',' || c.is_whitespace()).filter_map(parse_pcscf_ip),
+                );
+                scan = &inner_start[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn parse_link_ipv6(raw: &str) -> Option<Ipv6Addr> {
@@ -261,13 +338,7 @@ pub fn probe_result_from_data_call(
         }
     }
     let mut pcscf_addrs = Vec::new();
-    for raw in &dc.pcscf {
-        if let Some(ip) = parse_pcscf_ip(raw) {
-            if !pcscf_addrs.contains(&ip) {
-                pcscf_addrs.push(ip);
-            }
-        }
-    }
+    merge_pcscf_raw(&mut pcscf_addrs, &dc.pcscf);
     ImsProbeResult {
         ims_pdn_up: dc.active.is_up() && dc.cause == 0,
         cid: Some(dc.cid),
@@ -284,6 +355,21 @@ pub fn probe_result_from_data_call(
     }
 }
 
+fn ims_setup_params(
+    client: &RadioClient,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+) -> (AccessNetwork, DataProfileInfo) {
+    let (profile, _src) = apn::resolve_ims_profile(sim_imsi_prefix, registered_plmn)
+        .unwrap_or_else(|| (ims_default_profile("ims"), "default (ims)".to_owned()));
+    let rat = client.state().data_reg.map_or(RadioTech::Lte, |r| r.rat);
+    let an = match AccessNetwork::from_radio_tech(rat) {
+        AccessNetwork::Unknown => AccessNetwork::Eutran,
+        other => other,
+    };
+    (an, profile)
+}
+
 /// Probes or establishes the `ims` PDN on a live [`RadioClient`], extracts `rmnet_data*` IPv6 + P-CSCF addresses,
 /// checks `/dev/socket/imsd`, reads carrier VoNR/VoLTE props, and optionally resolves ISIM/USIM identity.
 pub fn probe_ims_pdn(
@@ -295,22 +381,44 @@ pub fn probe_ims_pdn(
 ) -> Result<ImsProbeResult, RadioClientError> {
     let imsd_exists = Path::new(IMSD_SOCKET_PATH).exists();
     let existing = client.get_data_call_list(timeout).unwrap_or_default();
-    let (dc, owned_cid) = if let Some(hit) = find_existing_ims_call(&existing) {
-        (hit.clone(), client.owns_cid(hit.cid))
+    let existing_cids: Vec<i32> = existing.iter().map(|c| c.cid).collect();
+    let (dc, owned_cid, found_existing) = if let Some(hit) = find_existing_ims_call(&existing) {
+        (hit.clone(), client.owns_cid(hit.cid), true)
     } else {
-        let (profile, _src) = apn::resolve_ims_profile(sim_imsi_prefix, registered_plmn)
-            .unwrap_or_else(|| (ims_default_profile("ims"), "default (ims)".to_owned()));
-        let rat = client.state().data_reg.map_or(RadioTech::Lte, |r| r.rat);
-        let an = match AccessNetwork::from_radio_tech(rat) {
-            AccessNetwork::Unknown => AccessNetwork::Eutran,
-            other => other,
-        };
+        let (an, profile) = ims_setup_params(client, sim_imsi_prefix, registered_plmn);
         let created = client.setup_data_call(an, &profile, true, DataRequestReason::Normal, timeout)?;
-        (created, true)
+        (created, true, false)
     };
 
     let proc_v6 = std::fs::read_to_string(PROC_IF_INET6_PATH).ok();
     let mut res = probe_result_from_data_call(&dc, owned_cid, proc_v6.as_deref(), imsd_exists);
+
+    if found_existing && res.ims_pdn_up && res.pcscf_addrs.is_empty() {
+        if let Some(ifname) = res.ifname.as_deref() {
+            if let Ok(out) = std::process::Command::new("dumpsys").args(["-t", "2", "connectivity"]).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    merge_pcscf_ips(&mut res.pcscf_addrs, parse_connectivity_pcscf(&text, ifname));
+                }
+            }
+        }
+        if res.pcscf_addrs.is_empty() {
+            let (an, ims_profile) = ims_setup_params(client, sim_imsi_prefix, registered_plmn);
+            let was_owned = client.owns_cid(dc.cid);
+            if let Ok(created) = client.setup_data_call(an, &ims_profile, true, DataRequestReason::Normal, timeout) {
+                if created.cause == 0 && created.cid >= 0 {
+                    if existing_cids.contains(&created.cid) {
+                        if !was_owned {
+                            client.disown_cid(created.cid);
+                        }
+                    } else {
+                        res.owned_cid = true;
+                    }
+                }
+                merge_pcscf_raw(&mut res.pcscf_addrs, &created.pcscf);
+            }
+        }
+    }
 
     if let Ok(out) = std::process::Command::new("getprop").output() {
         if out.status.success() {
@@ -386,5 +494,74 @@ mod tests {
 [gsm.sim.operator.numeric]: [310280,]\n";
         assert_eq!(parse_ims_props(gp, 0), (Some(true), Some(true), Some(true)));
         assert_eq!(parse_ims_props(gp, 1), (Some(true), Some(true), Some(false)));
+    }
+
+    #[test]
+    fn parses_pcscf_with_leading_slash_and_port() {
+        assert_eq!(parse_pcscf_ip("/2001:1890:1f8:3015::b"), Some("2001:1890:1f8:3015::b".parse::<IpAddr>().unwrap()));
+        assert_eq!(parse_pcscf_ip("/10.0.0.1:5060"), Some("10.0.0.1".parse::<IpAddr>().unwrap()));
+        assert_eq!(
+            parse_pcscf_ip("/[2001:1890:1001:2::1]:5060"),
+            Some("2001:1890:1001:2::1".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            parse_pcscf_ip("/2001:1890:1f8:3015::b/128"),
+            Some("2001:1890:1f8:3015::b".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(parse_pcscf_ip("/0.0.0.0"), None);
+        assert_eq!(parse_pcscf_ip("/::1"), None);
+        assert_eq!(parse_pcscf_ip("ff02::1"), None);
+        assert_eq!(parse_pcscf_ip("/"), None);
+        assert_eq!(parse_pcscf_ip(""), None);
+    }
+
+    #[test]
+    fn parses_connectivity_pcscf_from_s25u_network_agent_info() {
+        let dumpsys = "\
+NetworkAgentInfo{network{100} ni{MOBILE[LTE], CONNECTED/CONNECTED, reason: (unspecified), extra: nrphone} lp{{InterfaceName: rmnet_data0 LinkAddresses: [ 100.64.10.2/30 ] DnsAddresses: [ /10.0.0.2 ] PcscfAddresses: [ /10.99.99.1 ] Domains: null MTU: 1430}}}\n\
+NetworkAgentInfo{network{101} ni{MOBILE[IMS], CONNECTED/CONNECTED} lp{{InterfaceName: rmnet_data10 LinkAddresses: [ 2600:387::9/64 ] PcscfAddresses: [ /2001:1890:dead::1 ]}}}\n\
+NetworkAgentInfo{network{102} ni{MOBILE[IMS], CONNECTED/CONNECTED, reason: (unspecified), extra: ims} lp{{InterfaceName: rmnet_data1 LinkAddresses: [ 2600:387:1:2::5/64 ] DnsAddresses: [ ] PcscfAddresses: [ /2001:1890:1f8:3015::b,/2001:1890:1f8:3215::c ] Domains: null MTU: 1500}}}\n\
+NetworkAgentInfo{network{102} lp{{InterfaceName: rmnet_data1 PcscfAddresses: [ /2001:1890:1f8:3215::c, /2001:1890:1f8:2a02::c ]}}}\n";
+
+        let addrs = parse_connectivity_pcscf(dumpsys, "rmnet_data1");
+        assert_eq!(
+            addrs,
+            vec![
+                "2001:1890:1f8:3015::b".parse::<IpAddr>().unwrap(),
+                "2001:1890:1f8:3215::c".parse::<IpAddr>().unwrap(),
+                "2001:1890:1f8:2a02::c".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert!(parse_connectivity_pcscf(dumpsys, "rmnet_data2").is_empty());
+        assert!(parse_connectivity_pcscf(dumpsys, "").is_empty());
+    }
+
+    #[test]
+    fn recovers_volte_capability_from_connectivity_dump_without_owning_existing_cid() {
+        let ims_call = SetupDataCallResult {
+            cause: 0,
+            cid: 1,
+            active: DataCallActive::Active,
+            protocol: PdpProtocolType::Ipv6,
+            ifname: "rmnet_data1".into(),
+            addresses: vec![LinkAddress { address: "fe80::1/64".into(), ..Default::default() }],
+            pcscf: Vec::new(),
+            ..Default::default()
+        };
+        let proc_inet6 = "26000387000100020000000000000005 22 40 00 80 rmnet_data1\n";
+        let mut res = probe_result_from_data_call(&ims_call, false, Some(proc_inet6), true);
+        assert!(res.ims_pdn_up);
+        assert!(!res.owned_cid);
+        assert!(res.pcscf_addrs.is_empty());
+        assert!(!res.is_volte_capable());
+
+        let dumpsys = "NetworkAgentInfo{network{102} lp{{InterfaceName: rmnet_data1 PcscfAddresses: [ /2001:1890:1f8:3015::b,/2001:1890:1f8:3215::c ]}}}\n";
+        merge_pcscf_ips(&mut res.pcscf_addrs, parse_connectivity_pcscf(dumpsys, "rmnet_data1"));
+        merge_pcscf_raw(&mut res.pcscf_addrs, &["/2001:1890:1f8:3015::b".into(), "/2001:1890:1f8:2a02::c".into()]);
+
+        assert!(!res.owned_cid);
+        assert!(res.is_volte_capable());
+        assert_eq!(res.primary_pcscf(), Some("2001:1890:1f8:3015::b".parse::<IpAddr>().unwrap()));
+        assert_eq!(res.pcscf_addrs.len(), 3);
     }
 }

@@ -953,6 +953,8 @@ mod tests {
     use crate::sys::Map;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    type ChooseGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
     struct TestZcLayer {
         w: u32,
         h: u32,
@@ -961,11 +963,11 @@ mod tests {
         pool: Mutex<Option<PoolBuffers>>,
         zc_posts: Mutex<Vec<(usize, bool, Rect)>>,
         rel_queue: Mutex<Option<Arc<ReleaseQueue>>>,
-        choose_gate: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>,
+        choose_gate: Option<ChooseGate>,
     }
 
     impl TestZcLayer {
-        fn new(w: u32, h: u32, choose_gate: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>) -> Self {
+        fn new(w: u32, h: u32, choose_gate: Option<ChooseGate>) -> Self {
             Self {
                 w,
                 h,

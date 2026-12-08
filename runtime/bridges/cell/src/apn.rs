@@ -185,24 +185,24 @@ pub fn parse_shared_prefs_xml(xml: &str) -> BTreeMap<String, String> {
         let lt = pos + rel_lt;
         let rest = &xml[lt..];
 
-        if rest.starts_with("<!--") {
-            if let Some(end) = rest[4..].find("-->") {
+        if let Some(after) = rest.strip_prefix("<!--") {
+            if let Some(end) = after.find("-->") {
                 pos = lt + 4 + end + 3;
             } else {
                 break;
             }
             continue;
         }
-        if rest.starts_with("<?") {
-            if let Some(end) = rest[2..].find("?>") {
+        if let Some(after) = rest.strip_prefix("<?") {
+            if let Some(end) = after.find("?>") {
                 pos = lt + 2 + end + 2;
             } else {
                 break;
             }
             continue;
         }
-        if rest.starts_with("<![CDATA[") {
-            if let Some(end) = rest[9..].find("]]>") {
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            if let Some(end) = after.find("]]>") {
                 pos = lt + 9 + end + 3;
             } else {
                 break;
@@ -249,9 +249,9 @@ pub fn parse_shared_prefs_xml(xml: &str) -> BTreeMap<String, String> {
         let mut cur = pos;
         while cur < len {
             let chunk = &xml[cur..];
-            if chunk.starts_with("<![CDATA[") {
-                if let Some(end) = chunk[9..].find("]]>") {
-                    body.push_str(&chunk[9..9 + end]);
+            if let Some(after) = chunk.strip_prefix("<![CDATA[") {
+                if let Some(end) = after.find("]]>") {
+                    body.push_str(&after[..end]);
                     cur += 9 + end + 3;
                     continue;
                 }
@@ -276,12 +276,11 @@ pub fn parse_shared_prefs_xml(xml: &str) -> BTreeMap<String, String> {
                 if let Some(skip_gt) = find_tag_end(&xml[cur + 1..]) {
                     cur += 1 + skip_gt + 1;
                 } else {
-                    cur = len;
+                    pos = len;
                     break;
                 }
             } else {
                 body.push_str(&unescape_xml(chunk));
-                cur = len;
                 pos = len;
                 break;
             }
@@ -554,7 +553,7 @@ pub fn resolve_data_profile_from_xml(
     }
 
     // Highest preferred tier, exact numeric match, highest numeric subId first.
-    candidates.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+    candidates.sort_by_key(|a| std::cmp::Reverse((a.0, a.1, a.2)));
 
     if let Some((pref_tier, _, _, profile, sub_id)) = candidates.into_iter().next() {
         let source = match (sub_id, pref_tier == 2) {

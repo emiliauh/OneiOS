@@ -88,6 +88,20 @@ bool s25u_ui_should_activate(const char *bootargs, bool dt_flag, const char *env
     return false;
 }
 
+bool s25u_ui_island_enabled(const char *bootargs, bool dt_has_island) {
+    const char *val = NULL;
+    size_t len = 0;
+    if (find_bootarg_token(bootargs, "oneios-s25u-ui-island", &val, &len) && len == 1) {
+        if (val[0] == '0') {
+            return false;
+        }
+        if (val[0] == '1') {
+            return true;
+        }
+    }
+    return dt_has_island;
+}
+
 s25u_process_role_t s25u_ui_process_role(const char *progname) {
     if (!progname || !*progname) {
         return S25U_ROLE_NONE;
@@ -171,7 +185,7 @@ double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *b
     if (s25u_ui_parse_jindo_dy_override(bootargs, &ov)) {
         return ov;
     }
-    return (screen_w >= 420.0) ? 7.5 : 6.0;
+    return (screen_w >= 420.0) ? 5.5 : 6.0;
 }
 
 bool s25u_ui_is_island_rect(double x, double y, double w, double h, double screen_w, double screen_h) {
@@ -191,6 +205,13 @@ bool s25u_ui_is_island_rect(double x, double y, double w, double h, double scree
     double center_x = x + w * 0.5;
     double screen_center_x = screen_w * 0.5;
     return fabs(center_x - screen_center_x) <= screen_w * 0.25;
+}
+
+bool s25u_ui_is_idle_aperture_size(double w, double h) {
+    if (!isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0) {
+        return false;
+    }
+    return w <= 132.0 && h <= 42.0;
 }
 
 double s25u_ui_pill_corner_radius(double w, double h) {
@@ -390,10 +411,11 @@ void s25u_ui_overlay_visibility(bool show_island,
                                 bool status_bar_hidden,
                                 bool cover_sheet_visible,
                                 bool enable_fallback_clock,
+                                bool enable_island,
                                 bool *show_pill,
                                 bool *show_clock) {
     if (show_pill) {
-        *show_pill = show_island && !native_aperture;
+        *show_pill = enable_island && show_island && !native_aperture;
     }
     if (show_clock) {
         *show_clock = enable_fallback_clock && show_island &&

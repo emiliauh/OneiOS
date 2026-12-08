@@ -939,7 +939,15 @@ impl Session {
         }
         machine.mlb_serial_number = config.identity_mlb.clone();
         machine.imei = config.identity_imei.clone();
-        machine.model_number = config.identity_model.clone();
+        if let Some(m) = &config.identity_model {
+            if let Some((model, region)) = oneios_switches::identity::split_model_region(m) {
+                machine.model_number = Some(model.to_owned());
+                machine.region_info = Some(region.to_owned());
+            } else {
+                machine.model_number = Some(m.clone());
+            }
+        }
+        machine.regulatory_model_number = config.identity_regulatory_model.clone();
         machine.udid_version = config.identity_udid_version;
         logi!("{identity}");
         let is_iphone18_2 = machine.model.as_deref() == Some("iPhone18,2");
@@ -962,6 +970,8 @@ impl Session {
         machine.aks_passcode = config.aks_passcode;
         machine.cell_sms = config.cell_sms;
         machine.cell_voice = config.cell_voice;
+        machine.gnss = config.gnss;
+        machine.disable_jobs_add = config.disable_jobs_add.clone();
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;

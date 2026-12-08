@@ -1,26 +1,29 @@
-# Opt-in Sandbox allowlist for Stage 4 cellular IPC (imagent/MobileSMS for
-# /dev/oneios-cell-sms, callservicesd/MobilePhone for /dev/oneios-cell-voice,
-# and read-only sysctl kern.oneios_cell_state for those four processes).
+# Opt-in Sandbox allowlist for Stage 4 cellular IPC & GNSS bridge IPC (imagent/MobileSMS for
+# /dev/oneios-cell-sms, callservicesd/MobilePhone for /dev/oneios-cell-voice, read-only sysctl
+# kern.oneios_cell_state for those four processes, and locationd for /dev/oneios-gnss).
 # Gated on oneios_cell_ipc_sandbox_mask() (oneios-cell-sms=1 / DT cell-sms=1,
-# oneios-cell-voice=1 / DT cell-voice=1; disabled by oneios-cell=0 or per-lane
-# =0; default 0 leaves S24 Ultra and default boots completely unchanged).
+# oneios-cell-voice=1 / DT cell-voice=1, disabled by oneios-cell=0 or per-lane =0;
+# oneios-gnss=1 / DT gnss=1, disabled by oneios-gnss=0; default 0 leaves S24 Ultra and
+# default boots completely unchanged).
 # Gate is checked before dereferencing vnode, vnode_getname, proc, or namestring.
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -848,6 +848,124 @@
+@@ -848,6 +848,141 @@
  #define HOSTED_MAC_WRAP(m, v, e) (e)
  #endif /* XNU_HOSTED */
  
 +#if XNU_HOSTED
 +/*
-+ * OneiOS hosted (0131): Opt-in Sandbox allowlist for Stage 4 cellular IPC
-+ * (/dev/oneios-cell-sms, /dev/oneios-cell-voice, read-only sysctl kern.oneios_cell_state).
-+ * Default 0 preserves S24 Ultra and default boots completely unchanged.
++ * OneiOS hosted (0131): Opt-in Sandbox allowlist for Stage 4 cellular & GNSS IPC
++ * (/dev/oneios-cell-sms, /dev/oneios-cell-voice, read-only sysctl kern.oneios_cell_state,
++ * and /dev/oneios-gnss for locationd). Default 0 preserves S24 Ultra and default boots
++ * completely unchanged.
 + */
 +enum {
 +	ONEIOS_CELL_IPC_SMS_BIT   = 1u << 0,
 +	ONEIOS_CELL_IPC_VOICE_BIT = 1u << 1,
++	ONEIOS_CELL_IPC_GNSS_BIT  = 1u << 2,
 +};
 +
 +struct proc;
@@ -59,6 +62,13 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +			mask |= (int)ONEIOS_CELL_IPC_VOICE_BIT;
 +		}
 +	}
++	uint32_t gnss = 0;
++	if (!PE_parse_boot_argn("oneios-gnss", &gnss, sizeof(gnss))) {
++		gnss = oneios_dt_xnuhost_flag("gnss") ? 1u : 0u;
++	}
++	if (gnss == 1u) {
++		mask |= (int)ONEIOS_CELL_IPC_GNSS_BIT;
++	}
 +	__atomic_store_n(&cached_mask, mask, __ATOMIC_RELAXED);
 +	return mask;
 +}
@@ -77,6 +87,10 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	    (strcmp(pname, "callservicesd") == 0 || strcmp(pname, "MobilePhone") == 0)) {
 +		return true;
 +	}
++	if ((mask & lane_bits & ONEIOS_CELL_IPC_GNSS_BIT) != 0 &&
++	    strcmp(pname, "locationd") == 0) {
++		return true;
++	}
 +	return false;
 +}
 +
@@ -92,7 +106,8 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		return false;
 +	}
 +	const char *pname = proc_best_name(p);
-+	if (!oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT)) {
++	if (!oneios_cell_ipc_proc_allowed(pname, mask,
++	    ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT | ONEIOS_CELL_IPC_GNSS_BIT)) {
 +		return false;
 +	}
 +	const char *name = vnode_getname(vp);
@@ -105,6 +120,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		allow = true;
 +	} else if ((strcmp(name, "oneios-cell-voice") == 0 || strcmp(name, "/dev/oneios-cell-voice") == 0) &&
 +	    oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_VOICE_BIT)) {
++		allow = true;
++	} else if ((strcmp(name, "oneios-gnss") == 0 || strcmp(name, "/dev/oneios-gnss") == 0) &&
++	    oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_GNSS_BIT)) {
 +		allow = true;
 +	}
 +	vnode_putname(name);
@@ -133,7 +151,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  void
  mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp, off_t offset,
      struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl, u_int *csflags,
-@@ -1766,6 +1884,12 @@
+@@ -1766,6 +1901,12 @@
  	if ((acc_mode & FWRITE) == 0 && droidvm_owner_debug_vnode_read()) {
  		return 0;
  	}

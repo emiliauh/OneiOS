@@ -721,29 +721,29 @@
 # Booted 2026-12-06 on S24 Ultra (Weather forecasts, App Store Today/catalog, and Music browse signed live via sapd).
 0124-sapd-dyld-inject.patch
 # 0125 (2026-12-06, ported from DriftCore647/OneiOS-S25-Ultra@2c07baaf's 0116): oneios-disable-jobs-add=LABEL[,...]
-# adds labels to 0053's disable list (the default, 0096's loops-only list, or an explicit oneios-disable-jobs=) instead
-# of replacing it: the default is 0.6 KiB, too long to repeat in a boot-arg beside the others. Default off (absent or
-# empty: nothing added). README.md, "0125". Not booted.
+# and optional DT /chosen/xnuhost disable-jobs-add add labels to 0053's disable list (the default, 0096's loops-only
+# list, or an explicit oneios-disable-jobs=) instead of replacing it. Default off (absent or empty: nothing added).
 0125-disable-jobs-add.patch
 # Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
 # and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0126".
 0126-reusable-keep-mapped.patch
 
 # 0127: Opt-in container mapping & MNT_CPROTECT visibility fix (oneios-container-fix=1, oneios-cf=1, or
-# /chosen/xnuhost container-fix=1) + bounded __mac_syscall ENOTSUP diagnostics
+# /chosen/xnuhost container-fix=1) + bounded __mac_syscall ENOTSUP diagnostics (filters cfprefsd Sandbox op 4)
 0127-container-map-and-dataprotect.patch
 # 0128: Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection (Stage 4 liboneios-cell{ui,sms,voice}.dylib + S25U UI
-# liboneios-s25u-ui.dylib) with zero-bootarg DT/marker gating, missing-dylib guard, and colon-concatenation.
+# liboneios-s25u-ui.dylib + GNSS liboneios-gnss.dylib for locationd) with DT/marker gating & missing-dylib guard.
 0128-hosted-dyld-inject-multi.patch
-# 0129: Skip duplicate bindfs mounts in oneios_cryptex_views when native_cryptex_os_view already mounted /private/preboot.
+# 0129: Skip duplicate bindfs mounts in oneios_cryptex_views only when both f_mntonname and f_mntfromname match
+# (so UniXNU's bare /private/preboot bindfs mount never skips /private/var/oneios/preboot AppCryptex/jetsam).
 0129-cryptex-bindfs-dedup.patch
 # 0130: Opt-in host-available statfs clamping on /private/var (oneios-host-storage-statfs=1 or DT
 # /chosen/xnuhost host-storage-statfs=1; default 0 preserves S24 Ultra behavior), backing OneiOSHostedDisk
 # VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Clamps f_bfree/f_bavail to
 # safe_blocks (host_avail - reserve) without ever inflating real APFS container capacity (f_blocks).
 0130-host-storage-statfs.patch
-# 0131: Opt-in Sandbox allowlist for Stage 4 cellular IPC (oneios-cell-sms=1 / DT cell-sms=1 for
+# 0131: Opt-in Sandbox allowlist for Stage 4 cellular IPC & GNSS IPC (oneios-cell-sms=1 / DT cell-sms=1 for
 # imagent/MobileSMS on /dev/oneios-cell-sms; oneios-cell-voice=1 / DT cell-voice=1 for
 # callservicesd/MobilePhone on /dev/oneios-cell-voice; read-only sysctl kern.oneios_cell_state for those
-# four processes; disabled by oneios-cell=0 or per-lane =0; default 0 leaves S24 Ultra unchanged).
+# four processes; oneios-gnss=1 / DT gnss=1 for locationd on /dev/oneios-gnss; default 0 leaves S24U unchanged).
 0131-hosted-cell-ipc-sandbox.patch

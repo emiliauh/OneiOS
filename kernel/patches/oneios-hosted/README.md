@@ -3083,12 +3083,13 @@ loaded Today/catalog with zero crashes.
 0.6 KiB: a phone's host row cannot repeat it beside the other boot-args (1024 bytes in all), so it could not turn off
 a job of its own without turning the default's back on.
 
-**What.** `oneios-disable-jobs-add=LABEL[,LABEL...]` (512 bytes) is appended to whichever list 0053 took (the default,
-0096's loops-only one, or an explicit `oneios-disable-jobs=`); `-` or an empty list takes the added labels alone; empty
-names are skipped; a label that would not fit whole is left out with the rest (`oneios_jobs_list_add`). Absent or empty
-(the default): nothing is added. One console line: `oneios-jobs: oneios-disable-jobs-add: N labels added to the disable
-list (...)`, then 0053's usual `oneios-jobs: LABEL: disabled in disabled.plist` lines. The S25 Ultra's host row adds
-mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices.
+**What.** `oneios-disable-jobs-add=LABEL[,LABEL...]` (1024 bytes) and optional `/chosen/xnuhost` DT string property
+`disable-jobs-add` (read with `SecureDTLookupEntry`/`SecureDTGetProperty` and explicitly NUL-terminated) are appended to
+whichever list 0053 took (the default, 0096's loops-only one, or an explicit `oneios-disable-jobs=`); `-` or an empty
+list takes the added labels alone; empty names are skipped; a label that would not fit whole is left out with the rest
+(`oneios_jobs_list_add`). Absent or empty (the default): nothing is added. Console lines: `oneios-jobs: dt
+disable-jobs-add: N labels added ...` / `oneios-jobs: oneios-disable-jobs-add: N labels added ...`, then 0053's usual
+`oneios-jobs: LABEL: disabled in disabled.plist` lines.
 
 **Tested:** `kernel/tests/host.sh` builds `oneios_jobs_list_add` from the patch with `tests/test_jobs_add.c` (7 cases)
 and `git apply --check` applies cleanly on top of 0001-0124. **Not booted.**
@@ -3115,26 +3116,26 @@ workload with the option on and off. The backport requires a phone boot and memo
 - Marks the verified rw APFS `/private/var` mount with `vfs_setmntsystem` + `vfs_setmntsystemdata` (`MNTK_SYSTEM | MNTK_SYSTEMDATA`, exposing `MNT_EXT_ROOT_DATA_VOL` `0x1` in `f_flags_ext` and `ATTR_VOL_MOUNTEXTFLAGS`).
 - Exposes `MNT_CPROTECT` via `oneios_cp_emul_visflags()` on all userland flag readbacks (`vfs_get_statfs64`, `munge_statfs` 64/32, `VFS_CTL_STATFS64` 64/32, `ATTR_VOL_MOUNTFLAGS`) when `oneios_container_fix_enabled()` and `owner-dataprotect != 0` hold, while leaving `mp->mnt_flag` itself clear so `apfs.kext` never attempts SEP key wrapping.
 - Runs `oneios_container_dirs()` before `launchd` to idempotently ensure `/private/var/tmp` (`0:0 01777`), `/private/var/mobile`, `/private/var/mobile/tmp`, `/private/var/containers/{Bundle,Data,Data/System,Shared,Shared/SystemGroup,Temp}`, and `/private/var/keybags` exist without altering existing container ownership or contents.
-- Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, capped at 32 lines per boot, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
+- Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, capped at 32 lines per boot, filtering benign `cfprefsd` `__mac_syscall("Sandbox", 4)` calls before consuming the cap, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
 
 **Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c`, 8 cases, + invariants), `.github/scripts/check-invariants.sh`, and zero-fuzz `git apply` against XNU `12377.121.6` + `0001..0126`. **Not booted.**
 
-## 0128-hosted-dyld-inject-multi.patch (Multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cell UI/SMS/voice and S25U UI overlays, 2026-12-07)
+## 0128-hosted-dyld-inject-multi.patch (Multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cell UI/SMS/voice, S25U UI, and GNSS overlays, 2026-12-08)
 
-**Why.** `0124-sapd-dyld-inject.patch` injects a single dylib for `sapd`, whereas S25 Ultra brings four independent optional overlays in `/System/Library/Extensions/` (mounted via 0031 addons): `liboneios-cellui.dylib` (`SpringBoard`, `Preferences`), `liboneios-s25u-ui.dylib` (`SpringBoard`, `Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`), `liboneios-cellsms.dylib` (`imagent`, `MobileSMS`), and `liboneios-cellvoice.dylib` (`callservicesd`, `MobilePhone`). With `boot-args` on S25U already near the `BOOT_ARGS_SIZE = 1024` byte cap (983 B in Boot 1), enabling overlays cannot afford new long boot-arg strings.
+**Why.** `0124-sapd-dyld-inject.patch` injects a single dylib for `sapd`, whereas S25 Ultra brings five independent optional overlays in `/System/Library/Extensions/` (mounted via 0031 addons): `liboneios-cellui.dylib` (`SpringBoard`, `Preferences`), `liboneios-s25u-ui.dylib` (`SpringBoard`, `Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`), `liboneios-cellsms.dylib` (`imagent`, `MobileSMS`), `liboneios-cellvoice.dylib` (`callservicesd`, `MobilePhone`), and `liboneios-gnss.dylib` (`locationd`). With `boot-args` on S25U already near the `BOOT_ARGS_SIZE = 1024` byte cap (983 B in Boot 1), enabling overlays cannot afford new long boot-arg strings.
 
 **What 0128 changes:**
-- Keeps `0124-sapd-dyld-inject.patch` intact and hooks into `exec_add_env_procs()` (or beside `0124` in `kern_exec.c`) so an exec checks kill-switch gates (`oneios-cell != 0 && oneios-cell-ui != 0` for `cellui`; `oneios-s25u-ui != 0` for `s25u-ui`; `oneios-cell != 0 && oneios-cell-sms != 0` for `cellsms`; `oneios-cell != 0 && oneios-cell-voice != 0` for `cellvoice`) **before** calling `oneios_exec_leaf(imgp)` or dereferencing `imgp` fields.
-- Resolves enablement via boot-arg `=1`, zero-bootarg DT property under `/chosen/xnuhost` (`cell-ui`, `s25u-ui`, `cell-sms`, `cell-voice`, via `oneios_dt_xnuhost_flag`), or `/private/var/oneios/enabled/{cellui,s25u-ui,cellsms,cellvoice}` marker, plus a non-negative `vnode_lookup` guard verifying the dylib actually exists in `/System/Library/Extensions/` before touching `CS_GET_TASK_ALLOW`, clearing `CS_RESTRICT`, or setting `DYLD_INSERT_LIBRARIES`.
+- Keeps `0124-sapd-dyld-inject.patch` intact and hooks into `exec_add_env_procs()` (or beside `0124` in `kern_exec.c`) so an exec checks kill-switch gates (`oneios-cell != 0 && oneios-cell-ui != 0` for `cellui`; `oneios-s25u-ui != 0` for `s25u-ui`; `oneios-cell != 0 && oneios-cell-sms != 0` for `cellsms`; `oneios-cell != 0 && oneios-cell-voice != 0` for `cellvoice`; `oneios-gnss != 0` for `gnss`) **before** calling `oneios_exec_leaf(imgp)` or dereferencing `imgp` fields.
+- Resolves enablement via boot-arg `=1`, zero-bootarg DT property under `/chosen/xnuhost` (`cell-ui`, `s25u-ui`, `cell-sms`, `cell-voice`, `gnss`, via `oneios_dt_xnuhost_flag`), or `/private/var/oneios/enabled/{cellui,s25u-ui,cellsms,cellvoice,gnss}` marker, plus a non-negative `vnode_lookup` guard verifying the dylib actually exists in `/System/Library/Extensions/` before touching `CS_GET_TASK_ALLOW`, clearing `CS_RESTRICT`, or setting `DYLD_INSERT_LIBRARIES`.
 - Concatenates multiple active dylibs cleanly with `:` into a single `DYLD_INSERT_LIBRARIES=` entry (renaming any earlier `DYLD_INSERT_LIBRARIES=` string in `imgp` env to `ONEIOS_PRIOR_DYLD_INS=`), and injects `ONEIOS_S25U_UI=1` when `liboneios-s25u-ui.dylib` activates. Inert when absent.
 
 **Tested:** `kernel/tests/host.sh` (`tests/test_dyld_inject.c`, 8 cases) and `.github/scripts/check-invariants.sh`. **Not booted.**
 
-## 0129-cryptex-bindfs-dedup.patch (Deduplicate preboot/OS cryptex bindfs mounts in oneios_cryptex_views, 2026-12-07)
+## 0129-cryptex-bindfs-dedup.patch (Deduplicate preboot/OS cryptex bindfs mounts by path and source in oneios_cryptex_views, 2026-12-08)
 
-**Why.** On Boot 1 (`xnuhost.log`), `native_cryptex_os_view` (0047) and `oneios_cryptex_views` (0004) both mounted `bindfs` instances over `/private/preboot`, `/private/preboot/Cryptexes/OS/System`, and `/private/preboot/Cryptexes/OS/usr`, appearing as two stacked unmount passes during shutdown prior to `vnode_rele_ext: usecount -ve : -1`.
+**Why.** On Boot 1 (`xnuhost.log`), `native_cryptex_os_view` (0047) and `oneios_cryptex_views` (0004) mounted `bindfs` instances over `/private/preboot`, `/private/preboot/Cryptexes/OS/System`, and `/private/preboot/Cryptexes/OS/usr`; on Boot 7 (`xnuhost-final.log`), checking only `f_mntonname == "/private/preboot"` and `"bindfs"` skipped mounting `/private/var/oneios/preboot` when `native_cryptex_os_view` had already mounted `/private/var/ngpu/preboot` at `/private/preboot`, breaking `AppCryptex` (`stage 3, status 2`) and Supplemental `JetsamProperties` overlays.
 
-**What 0129 changes:** Adds `oneios_is_bindfs_mount(const char *path)` in `bsd/kern/oneios_hosted_root.c` checking `vfsp->vfs_vfc->vfc_name == "bindfs"` on the lookup vnode's mount before each `oneios_cryptex_views` mount; when `native_cryptex_os_view` already mounted `bindfs` there, `oneios_cryptex_views` logs and skips the duplicate mount (preserving separate paths/errors intact).
+**What 0129 changes:** `oneios_is_bindfs_mount(const char *path, const char *from, vfs_context_t ctx)` in `bsd/kern/oneios_hosted_root.c` checks `f_mntonname == path`, `f_mntfromname == from`, and `f_fstypename == "bindfs"` on the lookup vnode's mount before each `oneios_cryptex_views` mount (`/private/var/oneios/preboot` -> `/private/preboot`, `/System` -> `/private/preboot/Cryptexes/OS/System`, `/usr` -> `/private/preboot/Cryptexes/OS/usr`), skipping only true duplicates.
 
 **Tested:** `kernel/tests/host.sh` + synthetic `git apply --check` on post-0047/0127 `oneios_hosted_root.c`. **Not booted.**
 
@@ -3153,13 +3154,13 @@ workload with the option on and off. The backport requires a phone boot and memo
 
 **Tested:** Note `0115` DT `cpufreq-classes=0x3c8` (`oneios-cpufreq: classes on the P cluster and boosted 0x3c8 (was 0x188; /chosen/xnuhost cpufreq-classes)`) and `VIRTIO_BLK_F_DISCARD` ran on Boot 4 (`v0.1.61-s25u.5`) before the unencrypted role `0x40` panic; Boot 5 confirmed `oneios-host-statfs` fired on `/private/var` (logging `apfs_avail=27484 MiB ... projected_total=131107 MiB`, revealing the negative `iPhone Storage` delta from inflating `f_blocks` above the 32 GiB container). The no-inflate clamp fix is host-tested in `kernel/tests/host.sh` and awaiting the next phone boot.
 
-## 0131-hosted-cell-ipc-sandbox.patch (Opt-in Sandbox allowlist for Stage 4 cellular IPC, 2026-12-08)
+## 0131-hosted-cell-ipc-sandbox.patch (Opt-in Sandbox allowlist for Stage 4 cellular & GNSS IPC, 2026-12-08)
 
-**Why.** In Boot 5 (`out/session-logs/2026-12-08-s25u-boot5/ioslog.txt`), `imagent(71)`, `MobileSMS(823)`, `callservicesd(129)`, and `MobilePhone(875)` loaded `liboneios-cellsms.dylib` / `liboneios-cellvoice.dylib`, but Darwin's Sandbox policy denied `open()` on `/dev/oneios-cell-sms` / `/dev/oneios-cell-voice` (`file-read-data`, `errno = 1` EPERM) and `sysctlbyname("kern.oneios_cell_state")` (`sysctl-read`, `errno = 1`).
+**Why.** In Boot 5 (`out/session-logs/2026-12-08-s25u-boot5/ioslog.txt`), `imagent(71)`, `MobileSMS(823)`, `callservicesd(129)`, and `MobilePhone(875)` loaded `liboneios-cellsms.dylib` / `liboneios-cellvoice.dylib`, but Darwin's Sandbox policy denied `open()` on `/dev/oneios-cell-sms` / `/dev/oneios-cell-voice` (`file-read-data`, `errno = 1` EPERM) and `sysctlbyname("kern.oneios_cell_state")` (`sysctl-read`, `errno = 1`). Opt-in GNSS injection similarly injects `liboneios-gnss.dylib` into `locationd`, which opens `/dev/oneios-gnss` under Sandbox.
 
-**What 0131 changes (opt-in via `oneios-cell-sms=1` / DT `/chosen/xnuhost/cell-sms=1` and `oneios-cell-voice=1` / DT `/chosen/xnuhost/cell-voice=1`, killed by `oneios-cell=0` or per-lane `=0`; default `0` keeps S24 Ultra and default boots completely unchanged):**
-- Adds `oneios_cell_ipc_sandbox_mask()` in `security/mac_vfs.c`, caching the active lane mask (`bit 0` SMS, `bit 1` voice) once via atomics and checking the enablement mask **before** dereferencing `vp`, `ctx`, `vnode_getname()`, `proc_best_name()`, or `namestring`.
-- In `mac_vnode_check_open` (`security/mac_vfs.c`): when active, permits `VCHR` character-device opens of `oneios-cell-sms` / `/dev/oneios-cell-sms` only for `imagent` and `MobileSMS` (with `bit 0`), and `oneios-cell-voice` / `/dev/oneios-cell-voice` only for `callservicesd` and `MobilePhone` (with `bit 1`), always balancing `vnode_getname()` with `vnode_putname()`.
-- In `mac_system_check_sysctlbyname` (`security/mac_system.c`): when active, permits read-only (`newctl == 0 && newlen == 0`) queries of `kern.oneios_cell_state` only for those four processes matching an enabled lane.
+**What 0131 changes (opt-in via `oneios-cell-sms=1` / DT `/chosen/xnuhost/cell-sms=1`, `oneios-cell-voice=1` / DT `/chosen/xnuhost/cell-voice=1`, killed by `oneios-cell=0` or per-lane `=0`; and `oneios-gnss=1` / DT `/chosen/xnuhost/gnss=1`, killed by `oneios-gnss=0`; default `0` keeps S24 Ultra and default boots completely unchanged):**
+- Adds `oneios_cell_ipc_sandbox_mask()` in `security/mac_vfs.c`, caching the active lane mask (`bit 0` SMS, `bit 1` voice, `bit 2` GNSS) once via atomics and checking the enablement mask **before** dereferencing `vp`, `ctx`, `vnode_getname()`, `proc_best_name()`, or `namestring`.
+- In `mac_vnode_check_open` (`security/mac_vfs.c`): when active, permits `VCHR` character-device opens of `oneios-cell-sms` / `/dev/oneios-cell-sms` only for `imagent` and `MobileSMS` (`bit 0`), `oneios-cell-voice` / `/dev/oneios-cell-voice` only for `callservicesd` and `MobilePhone` (`bit 1`), and `oneios-gnss` / `/dev/oneios-gnss` only for `locationd` (`bit 2`), always balancing `vnode_getname()` with `vnode_putname()`.
+- In `mac_system_check_sysctlbyname` (`security/mac_system.c`): when active, permits read-only (`newctl == 0 && newlen == 0`) queries of `kern.oneios_cell_state` only for the four cellular processes matching an enabled cellular lane (zero coordinate sysctls).
 
 **Tested:** `kernel/tests/host.sh` (`ok 38`, compiling extracted helpers under `-Wall -Wextra -Werror` and testing off-gate, per-lane/per-process isolation, `VCHR` enforcement, `vnode_putname` balance, read-only sysctl enforcement, and DT/kill-switch precedence), `.github/scripts/check-invariants.sh`, and synthetic `git apply --check` against post-`0073` `security/mac_vfs.c` and `security/mac_system.c`. **Not booted.**

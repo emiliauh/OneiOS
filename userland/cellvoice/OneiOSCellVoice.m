@@ -33,6 +33,12 @@
 static int g_proc_kind = CELLVOICE_PROCESS_IGNORE;
 static bool g_silent_test_flag = false;
 
+static inline BOOL
+cellvoice_is_daemon(void)
+{
+	return g_proc_kind == CELLVOICE_PROCESS_CALLSERVICESD;
+}
+
 static bool
 read_bootargs(char *buf, size_t cap)
 {
@@ -227,6 +233,10 @@ static void *voice_reader_entry(void *ctx);
 
 - (int)ensureDeviceOpenLocked
 {
+	if (!cellvoice_is_daemon()) {
+		errno = EPERM;
+		return -1;
+	}
 	if (_stopping) {
 		errno = ENXIO;
 		return -1;
@@ -247,7 +257,7 @@ static void *voice_reader_entry(void *ctx);
 
 - (void)startReaderOnceLocked
 {
-	if (_readerStarted || _stopping || _devFd < 0) {
+	if (!cellvoice_is_daemon() || _readerStarted || _stopping || _devFd < 0) {
 		return;
 	}
 	pthread_t thr;
@@ -323,7 +333,7 @@ static void *voice_reader_entry(void *ctx);
 
 - (BOOL)sendWireCommand:(const struct ob_cell_voice_cmd *)cmd
 {
-	if (!cmd) {
+	if (!cellvoice_is_daemon() || !cmd) {
 		return NO;
 	}
 	struct ob_cell_ipc_frame frame;
@@ -376,6 +386,15 @@ static void *voice_reader_entry(void *ctx);
 
 - (void)start
 {
+	if (!cellvoice_is_daemon()) {
+		static dispatch_once_t logOnce;
+		dispatch_once(&logOnce, ^{
+			os_log(OS_LOG_DEFAULT,
+			       "oneios-cellvoice: client relay mode ready (proc=%d, no duplicate CXProvider or /dev/oneios-cell-voice)",
+			       g_proc_kind);
+		});
+		return;
+	}
 	dispatch_async(_queue, ^{
 		if (self.provider) {
 			return;
@@ -499,6 +518,9 @@ static void *voice_reader_entry(void *ctx);
 
 - (BOOL)requestDialNumber:(NSString *)number
 {
+	if (!cellvoice_is_daemon()) {
+		return NO;
+	}
 	char clean[OB_CELL_VOICE_ADDR_MAX];
 	size_t n = cellvoice_extract_dial_addr(number ? number.UTF8String : "", clean, sizeof(clean));
 	if (n == 0) {
@@ -530,6 +552,9 @@ static void *voice_reader_entry(void *ctx);
 
 - (BOOL)requestHangupAll
 {
+	if (!cellvoice_is_daemon()) {
+		return NO;
+	}
 	dispatch_async(_queue, ^{
 		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
 			CXEndCallAction *act = [[CXEndCallAction alloc] initWithCallUUID:uuid];
@@ -542,6 +567,9 @@ static void *voice_reader_entry(void *ctx);
 
 - (BOOL)requestHold:(BOOL)hold
 {
+	if (!cellvoice_is_daemon()) {
+		return NO;
+	}
 	dispatch_async(_queue, ^{
 		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
 			CXSetHeldCallAction *act = [[CXSetHeldCallAction alloc] initWithCallUUID:uuid onHold:hold];
@@ -554,6 +582,9 @@ static void *voice_reader_entry(void *ctx);
 
 - (BOOL)requestMute:(BOOL)muted
 {
+	if (!cellvoice_is_daemon()) {
+		return NO;
+	}
 	dispatch_async(_queue, ^{
 		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
 			CXSetMutedCallAction *act = [[CXSetMutedCallAction alloc] initWithCallUUID:uuid muted:muted];
@@ -566,6 +597,9 @@ static void *voice_reader_entry(void *ctx);
 
 - (BOOL)requestDtmfDigit:(char)digit
 {
+	if (!cellvoice_is_daemon()) {
+		return NO;
+	}
 	NSString *d = [NSString stringWithFormat:@"%c", digit];
 	dispatch_async(_queue, ^{
 		for (NSUUID *uuid in [self.callsByUUID allKeys]) {
@@ -731,7 +765,9 @@ voice_reader_entry(void *ctx)
 /* ---- Defensive TelephonyUtilities / UIApplication Runtime Hooks -------------------------------------------------- */
 
 typedef id (*DialReqWithCompIMP)(id, SEL, id, id);
+typedef void (*DialReqVoidReplyIMP)(id, SEL, id, id);
 typedef void (*DisconnectCallIMP)(id, SEL, id);
+typedef void (*VoidNoArgIMP)(id, SEL);
 typedef void (*VoidObjIMP)(id, SEL, id);
 typedef void (*OpenURLIMP)(id, SEL, id, id, id);
 
@@ -741,6 +777,140 @@ static DisconnectCallIMP orig_tu_disconnect = NULL;
 static VoidObjIMP orig_tu_hold = NULL;
 static VoidObjIMP orig_tu_unhold = NULL;
 static OpenURLIMP orig_uiapp_open_url = NULL;
+static DialReqVoidReplyIMP orig_csd_dial_reply = NULL;
+static DialReqWithCompIMP orig_csd_dial_display = NULL;
+static VoidObjIMP orig_csd_disconnect = NULL;
+static VoidNoArgIMP orig_csd_disconnect_cur = NULL;
+static VoidNoArgIMP orig_csd_disconnect_all = NULL;
+static VoidObjIMP orig_csd_hold = NULL;
+static VoidObjIMP orig_csd_unhold = NULL;
+
+static id
+build_tu_dial_request_from_number(NSString *number, NSURL *url)
+{
+	@try {
+		Class reqCls = NSClassFromString(@"TUDialRequest");
+		if (!reqCls) {
+			return nil;
+		}
+		if (url) {
+			SEL initUrlSel = NSSelectorFromString(@"initWithURL:");
+			if ([reqCls instancesRespondToSelector:initUrlSel]) {
+				id allocReq = [reqCls alloc];
+				id req = ((id(*)(id, SEL, id))objc_msgSend)(allocReq, initUrlSel, url);
+				if (req) {
+					return req;
+				}
+			}
+		}
+		char clean[OB_CELL_VOICE_ADDR_MAX];
+		size_t n = cellvoice_extract_dial_addr(number ? number.UTF8String : "", clean, sizeof(clean));
+		if (n == 0) {
+			return nil;
+		}
+		NSString *cleanStr = [NSString stringWithUTF8String:clean];
+		memset(clean, 0, sizeof(clean));
+		if (!cleanStr) {
+			return nil;
+		}
+		id provider = nil;
+		Class mgrCls = NSClassFromString(@"TUCallProviderManager");
+		if (mgrCls) {
+			id mgr = [[mgrCls alloc] init];
+			SEL byIdSel = NSSelectorFromString(@"providerWithIdentifier:");
+			if ([mgr respondsToSelector:byIdSel]) {
+				provider = ((id(*)(id, SEL, id))objc_msgSend)(mgr, byIdSel, @"com.oneios.cellvoice");
+			}
+			if (!provider) {
+				SEL defSel = NSSelectorFromString(@"defaultProvider");
+				if ([mgr respondsToSelector:defSel]) {
+					provider = ((id(*)(id, SEL))objc_msgSend)(mgr, defSel);
+				}
+			}
+			if (!provider) {
+				SEL telSel = NSSelectorFromString(@"telephonyProvider");
+				if ([mgr respondsToSelector:telSel]) {
+					provider = ((id(*)(id, SEL))objc_msgSend)(mgr, telSel);
+				}
+			}
+		}
+		if (!provider) {
+			Class provCls = NSClassFromString(@"TUCallProvider");
+			SEL provInitSel = NSSelectorFromString(@"initWithIdentifier:");
+			if (provCls && [provCls instancesRespondToSelector:provInitSel]) {
+				provider = ((id(*)(id, SEL, id))objc_msgSend)([provCls alloc], provInitSel, @"com.apple.coretelephony");
+			}
+		}
+		SEL initProvSel = NSSelectorFromString(@"initWithProvider:");
+		if (provider && [reqCls instancesRespondToSelector:initProvSel]) {
+			id req = ((id(*)(id, SEL, id))objc_msgSend)([reqCls alloc], initProvSel, provider);
+			Class handleCls = NSClassFromString(@"TUHandle");
+			SEL hInitSel = NSSelectorFromString(@"handleWithType:value:");
+			SEL setHSel = NSSelectorFromString(@"setHandle:");
+			if (req && handleCls && [handleCls respondsToSelector:hInitSel] && [req respondsToSelector:setHSel]) {
+				id handle = ((id(*)(id, SEL, NSInteger, id))objc_msgSend)(handleCls, hInitSel, (NSInteger)2, cleanStr);
+				if (handle) {
+					((void (*)(id, SEL, id))objc_msgSend)(req, setHSel, handle);
+					return req;
+				}
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return nil;
+}
+
+static BOOL
+forward_tu_dial_over_xpc(id tuCenter, id req, void (^onError)(NSError *))
+{
+	@try {
+		if (!tuCenter) {
+			Class centerCls = NSClassFromString(@"TUCallCenter");
+			SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+			if (centerCls && [centerCls respondsToSelector:sharedSel]) {
+				tuCenter = ((id(*)(id, SEL))objc_msgSend)(centerCls, sharedSel);
+			}
+		}
+		if (!tuCenter || !req) {
+			return NO;
+		}
+		SEL ifaceSel = NSSelectorFromString(@"callServicesInterface");
+		SEL xpcDialSel = NSSelectorFromString(@"dialWithRequest:reply:");
+		if ([tuCenter respondsToSelector:ifaceSel]) {
+			id iface = ((id(*)(id, SEL))objc_msgSend)(tuCenter, ifaceSel);
+			if (iface && [iface respondsToSelector:xpcDialSel]) {
+				void (^replyBlock)(id, id, NSError *) = ^(
+				    __unused id call, __unused id calls, NSError *err) {
+					if (onError) {
+						onError(err);
+					}
+				};
+				((void (*)(id, SEL, id, id))objc_msgSend)(iface, xpcDialSel, req, replyBlock);
+				return YES;
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return NO;
+}
+
+static void
+complete_dial_reply_success(id replyBlock)
+{
+	if (replyBlock) {
+		((void (^)(id, id, NSError *))replyBlock)(nil, @[], nil);
+	}
+}
+
+static void
+complete_dial_comp_success(id compBlock)
+{
+	if (compBlock) {
+		((void (^)(NSError *))compBlock)(nil);
+	}
+}
 
 static NSString *
 extract_handle_from_dial_request(id req)
@@ -771,8 +941,21 @@ hook_tu_dial_with_comp(id self_obj, SEL _cmd, id req, id comp)
 {
 	NSString *num = extract_handle_from_dial_request(req);
 	if (num && num.length > 0) {
-		os_log(OS_LOG_DEFAULT, "oneios-cellvoice: intercepted TUCallCenter dialWithRequest (len=%lu)", (unsigned long)num.length);
-		[[OneiOSCallVoiceBridge sharedBridge] requestDialNumber:num];
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellvoice: intercepted TUCallCenter dialWithRequest (proc=%d len=%lu)",
+		       g_proc_kind,
+		       (unsigned long)num.length);
+		if (cellvoice_is_daemon()) {
+			if ([[OneiOSCallVoiceBridge sharedBridge] requestDialNumber:num]) {
+				complete_dial_comp_success(comp);
+				return nil;
+			}
+		} else {
+			void (^onErr)(NSError *) = comp ? ^(NSError *err) { ((void (^)(NSError *))comp)(err); } : nil;
+			if (forward_tu_dial_over_xpc(self_obj, req, onErr)) {
+				return nil;
+			}
+		}
 	}
 	if (orig_tu_dial_comp) {
 		return orig_tu_dial_comp(self_obj, _cmd, req, comp);
@@ -785,8 +968,23 @@ hook_tu_dial_with_reply(id self_obj, SEL _cmd, id req, id reply)
 {
 	NSString *num = extract_handle_from_dial_request(req);
 	if (num && num.length > 0) {
-		os_log(OS_LOG_DEFAULT, "oneios-cellvoice: intercepted TUCallCenter dialWithRequest:reply: (len=%lu)", (unsigned long)num.length);
-		[[OneiOSCallVoiceBridge sharedBridge] requestDialNumber:num];
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellvoice: intercepted TUCallCenter dialWithRequest:reply: (proc=%d len=%lu)",
+		       g_proc_kind,
+		       (unsigned long)num.length);
+		if (cellvoice_is_daemon()) {
+			if ([[OneiOSCallVoiceBridge sharedBridge] requestDialNumber:num]) {
+				complete_dial_reply_success(reply);
+				return nil;
+			}
+		} else {
+			void (^onErr)(NSError *) = reply
+			    ? ^(NSError *err) { ((void (^)(id, id, NSError *))reply)(nil, @[], err); }
+			    : nil;
+			if (forward_tu_dial_over_xpc(self_obj, req, onErr)) {
+				return nil;
+			}
+		}
 	}
 	if (orig_tu_dial_reply) {
 		return orig_tu_dial_reply(self_obj, _cmd, req, reply);
@@ -797,7 +995,9 @@ hook_tu_dial_with_reply(id self_obj, SEL _cmd, id req, id reply)
 static void
 hook_tu_disconnect(id self_obj, SEL _cmd, id call)
 {
-	[[OneiOSCallVoiceBridge sharedBridge] requestHangupAll];
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
+		return;
+	}
 	if (orig_tu_disconnect) {
 		orig_tu_disconnect(self_obj, _cmd, call);
 	}
@@ -806,7 +1006,9 @@ hook_tu_disconnect(id self_obj, SEL _cmd, id call)
 static void
 hook_tu_hold(id self_obj, SEL _cmd, id call)
 {
-	[[OneiOSCallVoiceBridge sharedBridge] requestHold:YES];
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:YES]) {
+		return;
+	}
 	if (orig_tu_hold) {
 		orig_tu_hold(self_obj, _cmd, call);
 	}
@@ -815,26 +1017,131 @@ hook_tu_hold(id self_obj, SEL _cmd, id call)
 static void
 hook_tu_unhold(id self_obj, SEL _cmd, id call)
 {
-	[[OneiOSCallVoiceBridge sharedBridge] requestHold:NO];
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:NO]) {
+		return;
+	}
 	if (orig_tu_unhold) {
 		orig_tu_unhold(self_obj, _cmd, call);
 	}
 }
 
 static void
+hook_csd_dial_with_reply(id self_obj, SEL _cmd, id req, id reply)
+{
+	NSString *num = extract_handle_from_dial_request(req);
+	if (num && num.length > 0) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellvoice: intercepted CSDCallStateController dialWithRequest:reply: (len=%lu)",
+		       (unsigned long)num.length);
+		if ([[OneiOSCallVoiceBridge sharedBridge] requestDialNumber:num]) {
+			complete_dial_reply_success(reply);
+			return;
+		}
+	}
+	if (orig_csd_dial_reply) {
+		orig_csd_dial_reply(self_obj, _cmd, req, reply);
+	}
+}
+
+static id
+hook_csd_dial_display(id self_obj, SEL _cmd, id req, id ctx)
+{
+	NSString *num = extract_handle_from_dial_request(req);
+	if (num && num.length > 0) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellvoice: intercepted CSDCallStateController dialWithRequest:displayContext: (len=%lu)",
+		       (unsigned long)num.length);
+		if ([[OneiOSCallVoiceBridge sharedBridge] requestDialNumber:num]) {
+			return nil;
+		}
+	}
+	if (orig_csd_dial_display) {
+		return orig_csd_dial_display(self_obj, _cmd, req, ctx);
+	}
+	return nil;
+}
+
+static void
+hook_csd_disconnect(id self_obj, SEL _cmd, id upi)
+{
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
+		return;
+	}
+	if (orig_csd_disconnect) {
+		orig_csd_disconnect(self_obj, _cmd, upi);
+	}
+}
+
+static void
+hook_csd_disconnect_cur(id self_obj, SEL _cmd)
+{
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
+		return;
+	}
+	if (orig_csd_disconnect_cur) {
+		orig_csd_disconnect_cur(self_obj, _cmd);
+	}
+}
+
+static void
+hook_csd_disconnect_all(id self_obj, SEL _cmd)
+{
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHangupAll]) {
+		return;
+	}
+	if (orig_csd_disconnect_all) {
+		orig_csd_disconnect_all(self_obj, _cmd);
+	}
+}
+
+static void
+hook_csd_hold(id self_obj, SEL _cmd, id upi)
+{
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:YES]) {
+		return;
+	}
+	if (orig_csd_hold) {
+		orig_csd_hold(self_obj, _cmd, upi);
+	}
+}
+
+static void
+hook_csd_unhold(id self_obj, SEL _cmd, id upi)
+{
+	if ([[OneiOSCallVoiceBridge sharedBridge] requestHold:NO]) {
+		return;
+	}
+	if (orig_csd_unhold) {
+		orig_csd_unhold(self_obj, _cmd, upi);
+	}
+}
+
+static void
 hook_uiapp_open_url(id self_obj, SEL _cmd, id url, id opts, id comp)
 {
+	BOOL handled = NO;
 	@try {
 		if ([url isKindOfClass:[NSURL class]]) {
 			NSURL *nsurl = (NSURL *)url;
 			NSString *scheme = nsurl.scheme.lowercaseString;
 			if ([scheme isEqualToString:@"tel"] || [scheme isEqualToString:@"telprompt"]) {
 				os_log(OS_LOG_DEFAULT, "oneios-cellvoice: intercepted MobilePhone tel: URL open");
-				[[OneiOSCallVoiceBridge sharedBridge] requestDialNumber:nsurl.absoluteString];
+				id req = build_tu_dial_request_from_number(nsurl.absoluteString, nsurl);
+				if (req && forward_tu_dial_over_xpc(nil, req, nil)) {
+					handled = YES;
+				}
 			}
 		}
 	} @catch (NSException *ex) {
 		(void)ex;
+	}
+	if (handled) {
+		if (comp) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				((void (^)(BOOL))comp)(YES);
+			});
+		}
+		return;
 	}
 	if (orig_uiapp_open_url) {
 		orig_uiapp_open_url(self_obj, _cmd, url, opts, comp);
@@ -870,6 +1177,28 @@ install_telephony_hooks(void)
 		    tuCenter, NSSelectorFromString(@"holdCall:"), (IMP)hook_tu_hold, (IMP *)&orig_tu_hold);
 		(void)swizzle_if_present(
 		    tuCenter, NSSelectorFromString(@"unholdCall:"), (IMP)hook_tu_unhold, (IMP *)&orig_tu_unhold);
+	}
+	if (cellvoice_is_daemon()) {
+		Class csdCtrl = NSClassFromString(@"CSDCallStateController");
+		if (csdCtrl) {
+			(void)swizzle_if_present(
+			    csdCtrl, NSSelectorFromString(@"dialWithRequest:reply:"), (IMP)hook_csd_dial_with_reply, (IMP *)&orig_csd_dial_reply);
+			(void)swizzle_if_present(
+			    csdCtrl, NSSelectorFromString(@"dialWithRequest:displayContext:"), (IMP)hook_csd_dial_display, (IMP *)&orig_csd_dial_display);
+			(void)swizzle_if_present(
+			    csdCtrl,
+			    NSSelectorFromString(@"disconnectCallWithUniqueProxyIdentifier:"),
+			    (IMP)hook_csd_disconnect,
+			    (IMP *)&orig_csd_disconnect);
+			(void)swizzle_if_present(
+			    csdCtrl, NSSelectorFromString(@"disconnectCurrentCall"), (IMP)hook_csd_disconnect_cur, (IMP *)&orig_csd_disconnect_cur);
+			(void)swizzle_if_present(
+			    csdCtrl, NSSelectorFromString(@"disconnectAllCalls"), (IMP)hook_csd_disconnect_all, (IMP *)&orig_csd_disconnect_all);
+			(void)swizzle_if_present(
+			    csdCtrl, NSSelectorFromString(@"holdCallWithUniqueProxyIdentifier:"), (IMP)hook_csd_hold, (IMP *)&orig_csd_hold);
+			(void)swizzle_if_present(
+			    csdCtrl, NSSelectorFromString(@"unholdCallWithUniqueProxyIdentifier:"), (IMP)hook_csd_unhold, (IMP *)&orig_csd_unhold);
+		}
 	}
 	if (g_proc_kind == CELLVOICE_PROCESS_MOBILEPHONE) {
 		Class uiApp = NSClassFromString(@"UIApplication");
@@ -913,5 +1242,7 @@ oneios_cellvoice_init(void)
 	       g_silent_test_flag ? 1 : 0);
 
 	install_telephony_hooks();
-	[[OneiOSCallVoiceBridge sharedBridge] start];
+	if (cellvoice_is_daemon()) {
+		[[OneiOSCallVoiceBridge sharedBridge] start];
+	}
 }

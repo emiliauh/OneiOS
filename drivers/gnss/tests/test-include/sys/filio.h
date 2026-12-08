@@ -1,0 +1,6 @@
+#ifndef ONEIOS_GNSS_TEST_FILIO_H
+#define ONEIOS_GNSS_TEST_FILIO_H
+#ifndef FIONREAD
+#define FIONREAD 0x4004667fUL
+#endif
+#endif

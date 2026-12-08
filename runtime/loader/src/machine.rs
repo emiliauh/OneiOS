@@ -269,10 +269,16 @@ pub struct Machine {
     pub aks_passcode: bool,
     pub cell_sms: bool,
     pub cell_voice: bool,
-    /// The root's model-number (the part number, e.g. `MXYZ3HN/A`): MobileGestalt answers ModelNumber and the region
-    /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
-    /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
+    pub gnss: bool,
+    pub disable_jobs_add: Option<String>,
+    /// The root's model-number (the part number, e.g. `MX9K4` or legacy `MXYZ3HN/A`): MobileGestalt answers
+    /// ModelNumber from it (paired with `region-info` when split), and Settings > General > About shows it as
+    /// "Model Number". None: no property, as before. (xnuhost's identity-model=.)
     pub model_number: Option<String>,
+    /// The root's region-info (e.g. `LL/A`): MobileGestalt answers RegionInfo from it. None: omitted.
+    pub region_info: Option<String>,
+    /// The root's regulatory-model-number (e.g. `A3942`): MobileGestalt answers RegulatoryModelNumber from it.
+    pub regulatory_model_number: Option<String>,
     /// /product unique-model with the cameras (xnuhost's camera-model=): None gives an identity tree's own, else
     /// [`CAMERA_MODEL`]. A name that AVFCapture's AVGestalt knows ("V54AP") makes VirtualAudio build a webcam subport
     /// it has no DSP chain for, and audio never starts (2026-11-23); [`CAMERA_MODEL`] is in no such table, and the
@@ -372,7 +378,11 @@ impl Default for Machine {
             aks_passcode: false,
             cell_sms: false,
             cell_voice: false,
+            gnss: false,
+            disable_jobs_add: None,
             model_number: None,
+            region_info: None,
+            regulatory_model_number: None,
             text_fixups: None,
             host_vector: 0,
             host_io_base: 0,
@@ -581,16 +591,41 @@ pub fn mlb_property(mlb: &str) -> Option<[u8; 32]> {
     text_field(mlb, 12)
 }
 
-/// The root's model-number for `model`, 6 to 15 of A-Z, 0-9 and `/`, starting `M` and ending `/A`, NUL-padded to 32
-/// bytes (None for any other text). MobileGestalt reads ModelNumber and the RegionInfo region from it.
+/// The root's model-number for `model`, either a split 5-character Apple part number (`M` + 4 of A-Z/0-9, e.g.
+/// `MX9K4`) paired with `region-info`, or legacy combined 6 to 15 of A-Z, 0-9 and `/` starting `M` and ending `/A`
+/// (e.g. `MXYZ3HN/A`), NUL-padded to 32 bytes (None for any other text).
 pub fn model_number_property(model: &str) -> Option<[u8; 32]> {
     let s = model.as_bytes();
-    if !(6..=15).contains(&s.len())
-        || !model.starts_with('M')
-        || !model.ends_with("/A")
-        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
-        || s.iter().filter(|c| **c == b'/').count() != 1
-    {
+    let is_split =
+        s.len() == 5 && model.starts_with('M') && s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let is_combined = (6..=15).contains(&s.len())
+        && model.starts_with('M')
+        && model.ends_with("/A")
+        && s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
+        && s.iter().filter(|c| **c == b'/').count() == 1;
+    if !is_split && !is_combined {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..s.len()].copy_from_slice(s);
+    Some(p)
+}
+
+/// The root's region-info for `region` (`<1-2 uppercase ASCII letters>/A`, e.g. `LL/A`), NUL-padded to 32 bytes.
+pub fn region_info_property(region: &str) -> Option<[u8; 32]> {
+    let s = region.as_bytes();
+    if !(3..=4).contains(&s.len()) || !region.ends_with("/A") || !s[..s.len() - 2].iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..s.len()].copy_from_slice(s);
+    Some(p)
+}
+
+/// The root's regulatory-model-number for `reg` (`A` followed by 4 ASCII digits, e.g. `A3942`), NUL-padded to 32 bytes.
+pub fn regulatory_model_property(reg: &str) -> Option<[u8; 32]> {
+    let s = reg.as_bytes();
+    if s.len() != 5 || s[0] != b'A' || !s[1..].iter().all(u8::is_ascii_digit) {
         return None;
     }
     let mut p = [0u8; 32];
@@ -690,6 +725,18 @@ impl Machine {
         if self.imei.as_deref().is_some_and(|s| imei_property(s).is_none()) {
             return Err(Error("the IMEI must be 15 digits"));
         }
+        if self.model_number.as_deref().is_some_and(|s| model_number_property(s).is_none()) {
+            return Err(Error("the model number must be M<4 chars> or M...<region>/A"));
+        }
+        if self.region_info.as_deref().is_some_and(|s| region_info_property(s).is_none()) {
+            return Err(Error("the region-info must be <1-2 uppercase letters>/A"));
+        }
+        if self.regulatory_model_number.as_deref().is_some_and(|s| regulatory_model_property(s).is_none()) {
+            return Err(Error("the regulatory model number must be A followed by 4 digits"));
+        }
+        if self.disable_jobs_add.as_deref().is_some_and(|s| s.is_empty() || s.len() > 512 || s.contains('\0')) {
+            return Err(Error("disable-jobs-add must be a non-empty NUL-free string of at most 512 bytes"));
+        }
         for field in [
             self.product_name.as_deref(),
             self.product_description.as_deref(),
@@ -781,9 +828,15 @@ impl Machine {
         if let Some(p) = self.mlb_serial_number.as_deref().and_then(mlb_property) {
             root.put("mlb-serial-number", p);
         }
-        // identity-model=: the root's model-number (MobileGestalt ModelNumber/RegionInfo, About "Model Number").
+        // identity-model=: the root's model-number (+ region-info when split), MobileGestalt ModelNumber/RegionInfo.
         if let Some(p) = self.model_number.as_deref().and_then(model_number_property) {
             root.put("model-number", p);
+        }
+        if let Some(p) = self.region_info.as_deref().and_then(region_info_property) {
+            root.put("region-info", p);
+        }
+        if let Some(p) = self.regulatory_model_number.as_deref().and_then(regulatory_model_property) {
+            root.put("regulatory-model-number", p);
         }
         root.put_u32("#address-cells", 2);
         root.put_u32("#size-cells", 2);
@@ -959,6 +1012,12 @@ impl Machine {
             }
             if self.cell_voice {
                 host.put_u32("cell-voice", 1);
+            }
+            if self.gnss {
+                host.put_u32("gnss", 1);
+            }
+            if let Some(jobs) = self.disable_jobs_add.as_deref().filter(|s| !s.is_empty()) {
+                host.put_str("disable-jobs-add", jobs);
             }
         }
         Ok(())

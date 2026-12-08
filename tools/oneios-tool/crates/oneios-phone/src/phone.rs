@@ -544,6 +544,231 @@ fn restore_display_mode(adb: &Adb) -> Result<bool> {
     Ok(reset_ok)
 }
 
+const IMS_PCSCF_CACHE: &str = "/data/local/tmp/oneios/config/ims_pcscf.cache";
+
+fn parse_ifname_token(after_if: &str) -> Option<String> {
+    let trimmed = after_if.trim_start();
+    let token: String = trimmed
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '}' | ']' | ',' | ';'))
+        .collect();
+    if token.is_empty() || token == "null" {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn is_rmnet_data_ifname(ifname: &str) -> bool {
+    ifname.starts_with("rmnet_data")
+        && ifname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_pcscf_ip_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('/').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_cidr = trimmed.split('/').next()?.trim();
+    let host_port = if let Some(after_open) = no_cidr.strip_prefix('[') {
+        after_open.split(']').next()?.trim()
+    } else if no_cidr.matches(':').count() == 1 {
+        no_cidr.split(':').next()?.trim()
+    } else {
+        no_cidr
+    };
+    let host = host_port.split('%').next()?.trim();
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    let usable = !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast();
+    usable.then(|| ip.to_string())
+}
+
+fn parse_pcscf_bracket_list(after_pc: &str) -> Option<(Vec<String>, usize)> {
+    let ws = after_pc.len() - after_pc.trim_start().len();
+    let trimmed = &after_pc[ws..];
+    let inner = trimmed.strip_prefix('[')?;
+    let mut depth = 1usize;
+    let mut end_idx = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = end_idx?;
+    let body = &inner[..end];
+    let ips = body
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(parse_pcscf_ip_str)
+        .collect();
+    Some((ips, ws + 1 + end + 1))
+}
+
+fn push_iface_pcscfs(entries: &mut Vec<(String, Vec<String>)>, ifname: &str, ips: Vec<String>) {
+    let dst = match entries.iter_mut().find(|(name, _)| name == ifname) {
+        Some((_, list)) => list,
+        None => {
+            entries.push((ifname.to_owned(), Vec::new()));
+            &mut entries.last_mut().expect("pushed entry").1
+        }
+    };
+    for ip in ips {
+        if !dst.contains(&ip) {
+            dst.push(ip);
+        }
+    }
+}
+
+/// Extracts ONLY `rmnet_data*` interface blocks with non-empty `PcscfAddresses: [ ... ]` from `dumpsys connectivity`,
+/// stripping leading `'/'` and ignoring Wi-Fi/VPN interfaces, SSIDs, MACs, routes, and subscriber metadata.
+fn parse_connectivity_rmnet_pcscf(dumpsys_text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut active_ifname: Option<String> = None;
+    for line in dumpsys_text.lines() {
+        let trimmed = line.trim_start();
+        if (!trimmed.is_empty() && line.len() == trimmed.len())
+            || trimmed.starts_with("NetworkAgentInfo")
+            || trimmed.starts_with("LinkProperties")
+        {
+            active_ifname = None;
+        }
+        let mut cursor = line;
+        while !cursor.is_empty() {
+            let next_if = cursor.find("InterfaceName:");
+            let next_pc = cursor.find("PcscfAddresses:");
+            match (next_if, next_pc) {
+                (Some(if_pos), Some(pc_pos)) if if_pos < pc_pos => {
+                    let after_if = &cursor[if_pos + "InterfaceName:".len()..];
+                    active_ifname = parse_ifname_token(after_if);
+                    cursor = after_if;
+                }
+                (Some(if_pos), None) => {
+                    let after_if = &cursor[if_pos + "InterfaceName:".len()..];
+                    active_ifname = parse_ifname_token(after_if);
+                    cursor = after_if;
+                }
+                (_, Some(pc_pos)) => {
+                    let after_pc = &cursor[pc_pos + "PcscfAddresses:".len()..];
+                    if let Some((ips, consumed)) = parse_pcscf_bracket_list(after_pc) {
+                        if let Some(ref ifname) = active_ifname {
+                            if is_rmnet_data_ifname(ifname) && !ips.is_empty() {
+                                push_iface_pcscfs(&mut out, ifname, ips);
+                            }
+                        }
+                        cursor = &after_pc[consumed..];
+                    } else {
+                        cursor = after_pc;
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+    out
+}
+
+fn format_ims_pcscf_cache(epoch: u64, entries: &[(String, Vec<String>)]) -> Option<String> {
+    let mut body = String::new();
+    for (ifname, ips) in entries {
+        if !ips.is_empty() {
+            body.push_str(ifname);
+            body.push(' ');
+            body.push_str(&ips.join(","));
+            body.push('\n');
+        }
+    }
+    if body.is_empty() {
+        return None;
+    }
+    Some(format!("epoch={epoch}\n{body}"))
+}
+
+fn format_prestop_pcscf_log(count: usize) -> String {
+    format!("cell: pre-stop captured {count} P-CSCF addr(s)")
+}
+
+fn install_ims_pcscf_cache_script(cache_text: &str) -> String {
+    format!(
+        "set -e\n\
+         mkdir -p {STAGE}/config && chown root:root {STAGE}/config && chmod 0700 {STAGE}/config\n\
+         cat <<'EOF' > {IMS_PCSCF_CACHE}.part\n\
+         {cache_text}EOF\n\
+         chown root:root {IMS_PCSCF_CACHE}.part && chmod 0600 {IMS_PCSCF_CACHE}.part && mv -f {IMS_PCSCF_CACHE}.part {IMS_PCSCF_CACHE}\n"
+    )
+}
+
+fn clear_prestop_ims_pcscf(adb: &Adb) {
+    let _ = adb.root(&format!("rm -f {IMS_PCSCF_CACHE}\n"));
+}
+
+fn fallback_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Before `oneios_root.sh switch` stops `system_server`, capture active `rmnet_data*` IMS P-CSCF addresses from
+/// `dumpsys -t 2 connectivity` into `STAGE/config/ims_pcscf.cache` (mode 0600, outside `image/`/`manifest.json`).
+/// Non-fatal if no IMS PDN / P-CSCF is active; never logs raw carrier IP addresses.
+fn capture_prestop_ims_pcscf(adb: &Adb) {
+    let r = match adb
+        .root("printf '@@EPOCH %s\\n' \"$(date +%s)\"; dumpsys -t 2 connectivity 2>/dev/null\n")
+    {
+        Ok(r) => r,
+        Err(_) => {
+            clear_prestop_ims_pcscf(adb);
+            eprintln!("cell: pre-stop P-CSCF capture skipped (dumpsys connectivity unavailable)");
+            return;
+        }
+    };
+    if !r.ok() {
+        clear_prestop_ims_pcscf(adb);
+        eprintln!(
+            "cell: pre-stop P-CSCF capture skipped (dumpsys connectivity status {})",
+            r.status
+        );
+        return;
+    }
+    let epoch = r
+        .out
+        .lines()
+        .find_map(|l| l.strip_prefix("@@EPOCH "))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or_else(fallback_epoch_secs);
+    let entries = parse_connectivity_rmnet_pcscf(&r.out);
+    let count: usize = entries.iter().map(|(_, ips)| ips.len()).sum();
+    if let Some(cache_text) = format_ims_pcscf_cache(epoch, &entries) {
+        let script = install_ims_pcscf_cache_script(&cache_text);
+        match adb.root(&script) {
+            Ok(w) if w.ok() => println!("{}", format_prestop_pcscf_log(count)),
+            _ => {
+                clear_prestop_ims_pcscf(adb);
+                eprintln!("cell: pre-stop P-CSCF cache write skipped");
+            }
+        }
+    } else {
+        clear_prestop_ims_pcscf(adb);
+        println!("{}", format_prestop_pcscf_log(0));
+    }
+}
+
+fn cleanup_failed_switch(adb: &Adb, switched_display_mode: bool) {
+    if switched_display_mode {
+        let _ = restore_display_mode(adb);
+    }
+    clear_prestop_ims_pcscf(adb);
+}
+
 /// Start a session as the app does: the root script's preflight, then the switch, detached.
 pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     adb.need_root()?;
@@ -558,23 +783,41 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
             .0,
     };
     let switched_display_mode = pre_switch_native_display_mode(adb)?;
-    let before = phone_epoch(adb)?;
-    let r = adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1")))?;
+    capture_prestop_ims_pcscf(adb);
+    let before = match phone_epoch(adb) {
+        Ok(t) => t,
+        Err(e) => {
+            cleanup_failed_switch(adb, switched_display_mode);
+            return Err(e);
+        }
+    };
+    let r =
+        match adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1"))) {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_failed_switch(adb, switched_display_mode);
+                return Err(e);
+            }
+        };
     let said = format!("{}{}", r.out, r.err);
     print!("{}", r.out);
     if let Some(why) = said.lines().find(|l| {
         l.starts_with("@@REFUSED") || l.starts_with("@@ERROR") || l.starts_with("@@USAGE")
     }) {
-        if switched_display_mode {
-            let _ = restore_display_mode(adb);
-        }
+        cleanup_failed_switch(adb, switched_display_mode);
         bail!("the switch did not start: {why}");
     }
     if !said.lines().any(|l| l.trim() == "@@OK switch") {
         // setsid may have let adb go before the script answered: the switch's own log says whether it started
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let log = adb.root(&format!("grep epoch {STAGE}/switch.log | tail -n 1\n"))?;
+            let log = match adb.root(&format!("grep epoch {STAGE}/switch.log | tail -n 1\n")) {
+                Ok(l) => l,
+                Err(e) => {
+                    cleanup_failed_switch(adb, switched_display_mode);
+                    return Err(e);
+                }
+            };
             let epoch = log
                 .out
                 .split_whitespace()
@@ -585,9 +828,7 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
                 break;
             }
             if Instant::now() > deadline {
-                if switched_display_mode {
-                    let _ = restore_display_mode(adb);
-                }
+                cleanup_failed_switch(adb, switched_display_mode);
                 bail!(
                     "the switch gave no answer and switch.log has no new start line: {}",
                     last_lines(&said, 3)
@@ -644,6 +885,7 @@ pub fn return_to_one_ui(adb: &Adb, note: &str, timeout: u64) -> Result<Returned>
         )) {
             Ok(r) if r.ok() && !r.out.trim().is_empty() => {
                 let _ = restore_display_mode(adb);
+                clear_prestop_ims_pcscf(adb);
                 return Ok(Returned::Restored(waited, r.out.trim().to_string()));
             }
             Ok(r) if r.ok() || r.status == 1 => dropped = 0,
@@ -674,6 +916,7 @@ pub fn do_return(adb: &Adb, note: &str, timeout: u64) -> Result<()> {
     match return_to_one_ui(adb, note, timeout)? {
         Returned::Nothing => {
             let _ = restore_display_mode(adb);
+            clear_prestop_ims_pcscf(adb);
             println!("no session is open: nothing to return from");
         }
         Returned::Restored(seconds, line) => println!("{line} ({seconds} s)"),
@@ -2296,5 +2539,124 @@ DISPLAY MANAGER (dumpsys display)
             "Can't find service: display"
         ));
         assert!(super::cmd_display_succeeded(true, "", ""));
+    }
+}
+
+#[cfg(test)]
+mod ims_pcscf_tests {
+    use super::{
+        format_ims_pcscf_cache, format_prestop_pcscf_log, install_ims_pcscf_cache_script,
+        parse_connectivity_rmnet_pcscf,
+    };
+
+    #[test]
+    fn parses_multi_interface_rmnet_and_strips_leading_slash() {
+        let dumpsys = "\
+@@EPOCH 1796000000
+Current Networks:
+  NetworkAgentInfo{network{100} ni{MOBILE[LTE], extra: phone} lp{{InterfaceName: rmnet_data0 LinkAddresses: [ 100.64.10.2/30 ] DnsAddresses: [ /10.0.0.2 ] PcscfAddresses: [ ] Domains: null MTU: 1430}}}
+  NetworkAgentInfo{network{101} ni{WIFI[], extra: \"HomeSSID-Private\"} lp{{InterfaceName: wlan0 LinkAddresses: [ 192.168.1.42/24 ] DnsAddresses: [ /192.168.1.1 ] PcscfAddresses: [ /192.168.1.99 ] MAC: 02:11:22:33:44:55}}}
+  NetworkAgentInfo{network{102} ni{MOBILE[IMS], extra: ims} lp{{InterfaceName: rmnet_data1 LinkAddresses: [ 2001:db8:1:2::5/64 ] DnsAddresses: [ ] PcscfAddresses: [ /fe80::1%rmnet_data1, /2001:db8:1f8:3015::b,/2001:db8:1f8:3215::c ] Domains: null MTU: 1500 StackedLinks: [[{InterfaceName: v4-rmnet_data1 PcscfAddresses: [ /192.0.0.4 ]}]]}}}
+  NetworkAgentInfo{network{102} lp{{InterfaceName: rmnet_data1 PcscfAddresses: [ /2001:db8:1f8:3215::c, /[2001:db8:1f8:2a02::c]:5060 ]}}}
+  NetworkAgentInfo{network{103} lp{{InterfaceName: tun0 PcscfAddresses: [ /10.8.0.1 ]}}}
+  NetworkAgentInfo{network{104}
+    lp{{InterfaceName: rmnet_data2
+      LinkAddresses: [ /10.20.30.40/24 ]
+      PcscfAddresses: [ /10.99.99.1/32, /0.0.0.0, /::1, /ff02::1 ]
+    }}
+  }
+Subscriber IMSI=001010123456789 ICCID=8901012345678901234F MSISDN=+15550100
+";
+        let entries = parse_connectivity_rmnet_pcscf(dumpsys);
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "rmnet_data1".to_owned(),
+                    vec![
+                        "fe80::1".to_owned(),
+                        "2001:db8:1f8:3015::b".to_owned(),
+                        "2001:db8:1f8:3215::c".to_owned(),
+                        "2001:db8:1f8:2a02::c".to_owned(),
+                    ]
+                ),
+                ("rmnet_data2".to_owned(), vec!["10.99.99.1".to_owned()]),
+            ]
+        );
+
+        let cache = format_ims_pcscf_cache(1_796_000_000, &entries).expect("non-empty cache");
+        assert_eq!(
+            cache,
+            "epoch=1796000000\n\
+             rmnet_data1 fe80::1,2001:db8:1f8:3015::b,2001:db8:1f8:3215::c,2001:db8:1f8:2a02::c\n\
+             rmnet_data2 10.99.99.1\n"
+        );
+        // Zero Wi-Fi SSID, MAC, non-rmnet IP, or subscriber PII leaks into the cache.
+        for forbidden in [
+            "HomeSSID-Private",
+            "wlan0",
+            "192.168.1.99",
+            "02:11:22:33:44:55",
+            "192.0.0.4",
+            "10.8.0.1",
+            "001010123456789",
+            "8901012345678901234F",
+            "+15550100",
+        ] {
+            assert!(!cache.contains(forbidden), "{forbidden} leaked into cache");
+        }
+
+        let script = install_ims_pcscf_cache_script(&cache);
+        assert!(script.contains("chmod 0600 /data/local/tmp/oneios/config/ims_pcscf.cache.part"));
+        assert!(script.contains("\nEOF\n"));
+        assert!(!script.contains("image/"));
+        assert!(!script.contains("manifest.json"));
+
+        let addr_count: usize = entries.iter().map(|(_, ips)| ips.len()).sum();
+        let summary = format_prestop_pcscf_log(addr_count);
+        assert_eq!(summary, "cell: pre-stop captured 5 P-CSCF addr(s)");
+        for ip in [
+            "fe80::1",
+            "2001:db8:1f8:3015::b",
+            "2001:db8:1f8:3215::c",
+            "2001:db8:1f8:2a02::c",
+            "10.99.99.1",
+        ] {
+            assert!(!summary.contains(ip), "{ip} leaked into summary");
+        }
+    }
+
+    #[test]
+    fn skips_empty_pcscf_and_non_rmnet_interfaces() {
+        let empty = "\
+NetworkAgentInfo{network{100} lp{{InterfaceName: rmnet_data0 PcscfAddresses: [ ]}}}
+NetworkAgentInfo{network{101} lp{{InterfaceName: rmnet_data1 PcscfAddresses: []}}}
+NetworkAgentInfo{network{102} lp{{InterfaceName: wlan0 PcscfAddresses: [ /192.168.1.1 ]}}}
+NetworkAgentInfo{network{103} lp{{InterfaceName: v4-rmnet_data0 PcscfAddresses: [ /192.0.0.4 ]}}}
+NetworkAgentInfo{network{104} lp{null}}
+";
+        let entries = parse_connectivity_rmnet_pcscf(empty);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert_eq!(format_ims_pcscf_cache(1_796_000_000, &entries), None);
+        assert_eq!(
+            format_prestop_pcscf_log(0),
+            "cell: pre-stop captured 0 P-CSCF addr(s)"
+        );
+    }
+
+    #[test]
+    fn multiline_rmnet_does_not_bleed_into_subsequent_interface() {
+        let sample = "\
+  NetworkAgentInfo{network{102}
+    lp{{InterfaceName: rmnet_data1
+      LinkAddresses: [ /2001:db8::5/64 ]
+    }}
+  }
+  NetworkAgentInfo{network{103}
+    lp{null}
+    PcscfAddresses: [ /192.168.50.1 ]
+  }
+";
+        assert!(parse_connectivity_rmnet_pcscf(sample).is_empty());
     }
 }

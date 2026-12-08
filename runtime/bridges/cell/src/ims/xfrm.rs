@@ -21,6 +21,7 @@ pub const NLM_F_REQUEST: u16 = 0x0001;
 pub const NLM_F_ACK: u16 = 0x0004;
 pub const NLM_F_CREATE: u16 = 0x0400;
 pub const NLM_F_EXCL: u16 = 0x0200;
+pub const NLM_F_REPLACE: u16 = 0x0100;
 
 pub const NLMSG_ERROR: u16 = 0x0002;
 
@@ -28,6 +29,8 @@ pub const XFRM_MSG_NEWSA: u16 = 0x0010;
 pub const XFRM_MSG_DELSA: u16 = 0x0011;
 pub const XFRM_MSG_NEWPOLICY: u16 = 0x0013;
 pub const XFRM_MSG_DELPOLICY: u16 = 0x0014;
+pub const XFRM_MSG_UPDPOLICY: u16 = 0x0019;
+pub const XFRM_MSG_UPDSA: u16 = 0x001a;
 
 pub const XFRMA_ALG_AUTH: u16 = 1;
 pub const XFRMA_ALG_CRYPT: u16 = 2;
@@ -122,11 +125,19 @@ pub struct IpsecSaSpec {
     pub replay_window: u8,
 }
 
+fn ip_family_tag(ip: IpAddr) -> &'static str {
+    if ip.is_ipv6() {
+        "v6"
+    } else {
+        "v4"
+    }
+}
+
 impl fmt::Debug for IpsecSaSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IpsecSaSpec")
-            .field("saddr", &self.saddr)
-            .field("daddr", &self.daddr)
+            .field("saddr_family", &ip_family_tag(self.saddr))
+            .field("daddr_family", &ip_family_tag(self.daddr))
             .field("sport", &self.sport)
             .field("dport", &self.dport)
             .field("spi", &format_args!("0x{:08x}", self.spi))
@@ -146,7 +157,7 @@ impl Drop for IpsecSaSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IpsecPolicySpec {
     pub saddr: IpAddr,
     pub daddr: IpAddr,
@@ -156,6 +167,21 @@ pub struct IpsecPolicySpec {
     pub spi: u32,
     pub reqid: u32,
     pub priority: u32,
+}
+
+impl fmt::Debug for IpsecPolicySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpsecPolicySpec")
+            .field("saddr_family", &ip_family_tag(self.saddr))
+            .field("daddr_family", &ip_family_tag(self.daddr))
+            .field("sport", &self.sport)
+            .field("dport", &self.dport)
+            .field("dir", &self.dir)
+            .field("spi", &format_args!("0x{:08x}", self.spi))
+            .field("reqid", &self.reqid)
+            .field("priority", &self.priority)
+            .finish()
+    }
 }
 
 /// The 4 bidirectional ESP transport-mode SAs + 4 policies negotiated via SIP `Security-Client`/`Security-Server`.
@@ -282,8 +308,7 @@ fn encode_algo_auth_trunc(name: &str, trunc_bits: u32, key: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Serializes `XFRM_MSG_NEWSA` (`nlmsghdr` + `xfrm_usersa_info` (224B) + `XFRMA_ALG_AUTH_TRUNC` + `XFRMA_ALG_CRYPT`).
-pub fn build_newsa_msg(seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
+fn build_sa_msg_with(msg_type: u16, flags: u16, seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
     let mut body = vec![0u8; XFRM_USERSA_INFO_SIZE];
     let sel =
         XfrmSelectorSpec { saddr: sa.saddr, daddr: sa.daddr, sport: sa.sport, dport: sa.dport, proto: 0 }.to_bytes();
@@ -316,9 +341,19 @@ pub fn build_newsa_msg(seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
     append_nlattr(&mut body, XFRMA_ALG_CRYPT, &crypt_buf);
     zeroize_bytes(&mut crypt_buf);
 
-    let msg = append_nlmsghdr(XFRM_MSG_NEWSA, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq, &body);
+    let msg = append_nlmsghdr(msg_type, flags, seq, &body);
     zeroize_bytes(&mut body);
     msg
+}
+
+/// Serializes `XFRM_MSG_NEWSA` (`nlmsghdr` + `xfrm_usersa_info` (224B) + `XFRMA_ALG_AUTH_TRUNC` + `XFRMA_ALG_CRYPT`).
+pub fn build_newsa_msg(seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
+    build_sa_msg_with(XFRM_MSG_NEWSA, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq, sa)
+}
+
+/// Serializes `XFRM_MSG_UPDSA` so restarting IMS sessions replace stale kernel SAs cleanly without `-EEXIST`.
+pub fn build_updsa_msg(seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
+    build_sa_msg_with(XFRM_MSG_UPDSA, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, seq, sa)
 }
 
 /// Serializes `XFRM_MSG_DELSA` (`nlmsghdr` + `xfrm_usersa_id` (24B)).
@@ -333,8 +368,7 @@ pub fn build_delsa_msg(seq: u32, saddr_ignored: IpAddr, daddr: IpAddr, spi: u32)
     append_nlmsghdr(XFRM_MSG_DELSA, NLM_F_REQUEST | NLM_F_ACK, seq, &body)
 }
 
-/// Serializes `XFRM_MSG_NEWPOLICY` (`nlmsghdr` + `xfrm_userpolicy_info` (168B) + `XFRMA_TMPL` (64B)).
-pub fn build_newpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
+fn build_policy_msg_with(msg_type: u16, flags: u16, seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
     let mut body = vec![0u8; XFRM_USERPOLICY_INFO_SIZE];
     let sel = XfrmSelectorSpec { saddr: pol.saddr, daddr: pol.daddr, sport: pol.sport, dport: pol.dport, proto: 0 }
         .to_bytes();
@@ -347,13 +381,6 @@ pub fn build_newpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
     body[162] = 0; // flags
     body[163] = XFRM_SHARE_ANY;
 
-    // xfrm_user_tmpl (64 bytes):
-    //   id (24: daddr 16, spi 4, proto 1, pad 3)
-    //   family (2) + pad (2)
-    //   saddr (16)
-    //   reqid (4)
-    //   mode (1), share (1), optional (1), pad (1)
-    //   aalgos (4), ealgos (4), calgos (4)
     let mut tmpl = [0u8; XFRM_USER_TMPL_SIZE];
     let (daddr_b, family, _) = encode_xfrm_addr(pol.daddr);
     let (saddr_b, _, _) = encode_xfrm_addr(pol.saddr);
@@ -371,7 +398,17 @@ pub fn build_newpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
     tmpl[60..64].copy_from_slice(&u32::MAX.to_ne_bytes());
     append_nlattr(&mut body, XFRMA_TMPL, &tmpl);
 
-    append_nlmsghdr(XFRM_MSG_NEWPOLICY, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq, &body)
+    append_nlmsghdr(msg_type, flags, seq, &body)
+}
+
+/// Serializes `XFRM_MSG_NEWPOLICY` (`nlmsghdr` + `xfrm_userpolicy_info` (168B) + `XFRMA_TMPL` (64B)).
+pub fn build_newpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
+    build_policy_msg_with(XFRM_MSG_NEWPOLICY, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq, pol)
+}
+
+/// Serializes `XFRM_MSG_UPDPOLICY` so restarting IMS sessions replace stale policies cleanly without `-EEXIST`.
+pub fn build_updpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
+    build_policy_msg_with(XFRM_MSG_UPDPOLICY, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, seq, pol)
 }
 
 /// Serializes `XFRM_MSG_DELPOLICY` (`nlmsghdr` + `xfrm_userpolicy_id` (64B)).
@@ -488,7 +525,8 @@ impl NetlinkXfrmClient {
 
 impl XfrmBackend for NetlinkXfrmClient {
     fn add_sa(&self, sa: &IpsecSaSpec) -> Result<(), i32> {
-        let msg = build_newsa_msg(self.next_seq(), sa);
+        let _ = self.del_sa(sa.daddr, sa.spi);
+        let msg = build_updsa_msg(self.next_seq(), sa);
         self.send_and_ack(msg)
     }
 
@@ -498,7 +536,8 @@ impl XfrmBackend for NetlinkXfrmClient {
     }
 
     fn add_policy(&self, pol: &IpsecPolicySpec) -> Result<(), i32> {
-        let msg = build_newpolicy_msg(self.next_seq(), pol);
+        let _ = self.del_policy(pol);
+        let msg = build_updpolicy_msg(self.next_seq(), pol);
         self.send_and_ack(msg)
     }
 
@@ -626,9 +665,25 @@ mod tests {
         assert_eq!(delpol.len(), 16 + 64);
         assert_eq!(u16::from_ne_bytes(delpol[4..6].try_into().unwrap()), XFRM_MSG_DELPOLICY);
 
-        // Redacted Debug check on SA
-        let dbg = format!("{:?}", bundle.sas[0]);
-        assert!(!dbg.contains("121212"), "{dbg}");
+        let updsa = build_updsa_msg(7, &bundle.sas[0]);
+        assert_eq!(updsa.len(), 408);
+        assert_eq!(u16::from_ne_bytes(updsa[4..6].try_into().unwrap()), XFRM_MSG_UPDSA);
+        assert_eq!(
+            u16::from_ne_bytes(updsa[6..8].try_into().unwrap()),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
+
+        let updpol = build_updpolicy_msg(9, &bundle.policies[0]);
+        assert_eq!(updpol.len(), 252);
+        assert_eq!(u16::from_ne_bytes(updpol[4..6].try_into().unwrap()), XFRM_MSG_UPDPOLICY);
+        assert_eq!(
+            u16::from_ne_bytes(updpol[6..8].try_into().unwrap()),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
+
+        // Redacted Debug check on SA and bundle (no keys or raw carrier/P-CSCF IPs)
+        let dbg = format!("{bundle:?}");
+        assert!(!dbg.contains("121212") && !dbg.contains("2600:387") && !dbg.contains("1890:1001"), "{dbg}");
     }
 
     #[derive(Default)]

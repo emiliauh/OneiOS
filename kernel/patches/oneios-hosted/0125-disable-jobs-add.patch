@@ -54,10 +54,27 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static void
  oneios_jobs_disable(void)
  {
-@@ -9655,6 +9701,14 @@ oneios_jobs_disable(void)
+@@ -9655,6 +9701,31 @@ oneios_jobs_disable(void)
  	}
  	vfs_context_t ctx = vfs_context_current();
  	(void)PE_parse_boot_argn("oneios-disable-jobs", labels, sizeof(labels));
++	{
++		DTEntry dt_entry;                                               /* 0125 */
++		const void *dt_val = NULL;
++		unsigned int dt_len = 0;
++		static char dt_more[1024];
++		if (SecureDTLookupEntry(NULL, "/chosen/xnuhost", &dt_entry) == kSuccess &&
++		    SecureDTGetProperty(dt_entry, "disable-jobs-add", &dt_val, &dt_len) == kSuccess &&
++		    dt_val != NULL && dt_len > 0) {
++			size_t copy = dt_len < sizeof(dt_more) ? (size_t)dt_len : sizeof(dt_more) - 1;
++			memcpy(dt_more, dt_val, copy);
++			dt_more[copy] = '\0';
++			if (dt_more[0] != '\0') {
++				unsigned n = oneios_jobs_list_add(labels, sizeof(labels), dt_more);
++				printf("oneios-jobs: dt disable-jobs-add: %u labels added to the disable list (%s)\n", n, dt_more);
++			}
++		}
++	}
 +	{
 +		static char more[1024];                                         /* 0125 */
 +		more[0] = '\0';

@@ -258,13 +258,28 @@ impl RtpMediaSession {
         self.audio_hook = hook;
     }
 
-    pub fn bind_udp(&mut self, local_ip: IpAddr, local_port: u16, remote_addr: SocketAddr) -> std::io::Result<u16> {
+    /// Binds a non-blocking RTP UDP socket to `local_ip:local_port`, optionally sets `SO_BINDTODEVICE(ifname)`,
+    /// and records `remote_addr`.
+    pub fn bind_udp_on_ifname(
+        &mut self,
+        local_ip: IpAddr,
+        local_port: u16,
+        remote_addr: Option<SocketAddr>,
+        ifname: Option<&str>,
+    ) -> std::io::Result<u16> {
         let sock = UdpSocket::bind(SocketAddr::new(local_ip, local_port))?;
         sock.set_nonblocking(true)?;
+        if let Some(ifn) = ifname {
+            crate::ims::bind_socket_to_device(&sock, ifn);
+        }
         let bound_port = sock.local_addr()?.port();
         self.socket = Some(sock);
-        self.remote_addr = Some(remote_addr);
+        self.remote_addr = remote_addr;
         Ok(bound_port)
+    }
+
+    pub fn bind_udp(&mut self, local_ip: IpAddr, local_port: u16, remote_addr: SocketAddr) -> std::io::Result<u16> {
+        self.bind_udp_on_ifname(local_ip, local_port, Some(remote_addr), None)
     }
 
     /// Generates and (if socket bound) sends one 20 ms RTP packet (silence/comfort-noise when `silent_test`, `muted`, or `hold`).

@@ -5,8 +5,8 @@
 //! SDP connection details, and SMS payloads are never emitted in `fmt::Debug`.
 
 use crate::ims::aka::{
-    build_authorization_header, format_security_client, format_security_verify, parse_security_server,
-    parse_www_authenticate, AkaError, IpsecEncAlg, IpsecIntegrityAlg, SecurityAgreement,
+    build_authorization_header, build_authorization_header_with_keys, format_security_client, format_security_verify,
+    parse_security_server, parse_www_authenticate, AkaError, IpsecEncAlg, IpsecIntegrityAlg, SecurityAgreement,
 };
 use crate::ims::xfrm::ImsIpsecBundle;
 use crate::iradio::zeroize_string;
@@ -565,9 +565,10 @@ pub struct SipUaConfig {
 
 impl fmt::Debug for SipUaConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let family = |ip: IpAddr| if ip.is_ipv6() { "v6" } else { "v4" };
         f.debug_struct("SipUaConfig")
-            .field("ue_ip", &self.ue_ip)
-            .field("pcscf_ip", &self.pcscf_ip)
+            .field("ue_ip_family", &family(self.ue_ip))
+            .field("pcscf_ip_family", &family(self.pcscf_ip))
             .field("pcscf_port", &self.pcscf_port)
             .field("port_c", &self.port_c)
             .field("port_s", &self.port_s)
@@ -786,6 +787,10 @@ impl SipUa {
         format_security_client(&offers)
     }
 
+    fn pcscf_route_header(&self) -> String {
+        format!("<sip:{}:{};lr>", format_sip_host(self.cfg.pcscf_ip), self.cfg.pcscf_port)
+    }
+
     /// Builds initial unprotected TS 24.229 `REGISTER` with `Security-Client` IPsec offer.
     pub fn build_initial_register(&mut self) -> SipMessage {
         self.reg_cseq += 1;
@@ -799,6 +804,7 @@ impl SipUa {
             format!("SIP/2.0/{} {host}:{};branch={branch};rport", self.cfg.transport.via_proto(), self.cfg.port_c),
         );
         msg.push_header("Max-Forwards", "70");
+        msg.push_header("Route", self.pcscf_route_header());
         msg.push_header("From", format!("<{}>;tag={}", self.cfg.impu, self.reg_from_tag));
         msg.push_header("To", format!("<{}>", self.cfg.impu));
         msg.push_header("Call-ID", self.reg_call_id.clone());
@@ -877,6 +883,7 @@ impl SipUa {
                 format!("SIP/2.0/{} {host}:{};branch={branch};rport", self.cfg.transport.via_proto(), self.cfg.port_c),
             );
             msg.push_header("Max-Forwards", "70");
+            msg.push_header("Route", self.pcscf_route_header());
             msg.push_header("From", format!("<{}>;tag={}", self.cfg.impu, self.reg_from_tag));
             msg.push_header("To", format!("<{}>", self.cfg.impu));
             msg.push_header("Call-ID", self.reg_call_id.clone());
@@ -905,7 +912,7 @@ impl SipUa {
                     return Ok(RegisterStep::SendAuthRetry { register_msg: msg });
                 }
                 SimAuthResult::Success(keys) => {
-                    let auth = build_authorization_header(
+                    let auth = build_authorization_header_with_keys(
                         &ch,
                         &self.cfg.impi,
                         "REGISTER",
@@ -913,6 +920,7 @@ impl SipUa {
                         "00000001",
                         "oneios01",
                         Some(&keys.res),
+                        Some((&keys.ik, &keys.ck)),
                         None,
                     );
                     msg.push_header("Authorization", auth.value.clone());
@@ -950,6 +958,10 @@ impl SipUa {
         self.negotiated_sec.as_ref().map_or(self.cfg.pcscf_port, |s| s.port_s)
     }
 
+    pub fn active_pcscf_port_c(&self) -> u16 {
+        self.negotiated_sec.as_ref().map_or(self.cfg.pcscf_port, |s| s.port_c)
+    }
+
     pub fn dialog(&self, call_id: u32) -> Option<&SipCallDialog> {
         self.dialogs.get(&call_id)
     }
@@ -978,7 +990,7 @@ impl SipUa {
         msg.push_header("Call-ID", sip_call_id.clone());
         msg.push_header("CSeq", "1 INVITE");
         msg.push_header("Contact", self.contact_header(self.cfg.port_s, false));
-        msg.push_header("Supported", "100rel, precondition");
+        msg.push_header("Supported", "100rel");
         msg.push_header("Allow", "INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, MESSAGE");
         msg.push_header("Accept-Contact", "*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"");
         if let Some(sv) = &self.security_verify {
@@ -1485,10 +1497,14 @@ mod tests {
         let parsed_reg = SipMessage::parse(&raw_reg).unwrap();
         assert_eq!(parsed_reg.cseq(), Some((1, "REGISTER")));
         assert!(parsed_reg.header("Security-Client").unwrap().contains("port-c=6100"));
+        assert_eq!(parsed_reg.header("Route"), Some("<sip:[2001:1890:1001:2::1]:5060;lr>"));
 
-        // Redacted Debug check: IMPI/IMPU must never leak
+        // Redacted Debug check: IMPI/IMPU and raw carrier/P-CSCF IPs must never leak
         let ua_dbg = format!("{ua:?} {init_reg:?}");
-        assert!(!ua_dbg.contains("310280123456789"), "{ua_dbg}");
+        assert!(
+            !ua_dbg.contains("310280123456789") && !ua_dbg.contains("2600:387") && !ua_dbg.contains("1890:1001"),
+            "{ua_dbg}"
+        );
 
         let sim = MockSimAka { autn_calls: Mutex::new(0), force_auts_first: true };
         let nonce_b64 = base64_encode(&[0x5au8; 32]);

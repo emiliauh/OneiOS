@@ -1516,13 +1516,15 @@ fn host_device() {
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
             && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
-            && c.boot_args.contains("oneios-disable-jobs-add=.mediaanalysisd,")
+            && !c.boot_args.contains("oneios-disable-jobs-add=")
             && !c.boot_args.contains("oneios-cpufreq-classes=")
     );
+    assert!(c.disable_jobs_add.as_deref().is_some_and(|s| s.starts_with(".mediaanalysisd,") && s.contains(".gpsd")));
     assert!(
         c.host_line.contains(
             "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
-        ) && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
+        ) && c.host_line.contains("disable-jobs-add=.mediaanalysisd,")
+            && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
             && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2550")
             && c.host_line.contains("ONEIOS_AUDIO_PROBE_PREFILL=1"),
@@ -1570,6 +1572,7 @@ fn host_device() {
     c.s25u_ui = false;
     c.cell_ui = false;
     c.container_fix = false;
+    c.disable_jobs_add = None;
     c.ram_fit = off.ram_fit;
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
@@ -2498,7 +2501,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 22] = [
+    const LOOSE: [&str; 23] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2520,6 +2523,7 @@ fn the_catalog() {
         "identity-mlb",
         "identity-imei",
         "identity-model",
+        "identity-regulatory-model",
         "identity-ecid",
         "identity-udid-version",
     ];

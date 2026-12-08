@@ -454,15 +454,26 @@ struct AcmCtx {
     uint64_t passAtNs;
     uint64_t bioAtNs;
     uint32_t creds;
+    uint32_t flags;
     AcmDataSlot data[kAcmCtxDataSlots];
     bool pwOk;
     uint32_t pwLen;
     uint8_t pw[kPasscodeMaxBytes];
 };
 
+constexpr uint32_t kAcmEnvSlots = 16;
+constexpr uint32_t kAcmEnvMaxBytes = 64;
+struct AcmEnvSlot {
+    bool used;
+    uint32_t key;
+    uint32_t len;
+    uint8_t v[kAcmEnvMaxBytes];
+};
+
 IOLock *gAcmLock = nullptr;
 AcmCtx gAcmCtx[kAcmCtxMax] = {};
 AcmCtx gAcmGlobal = {};
+AcmEnvSlot gAcmEnv[kAcmEnvSlots] = {};
 uint64_t gAcmSerial = 0;
 uint64_t gAcmBioArmedAtNs = 0;
 uint8_t gAcmKey13[32] = {};
@@ -576,6 +587,18 @@ IOReturn acmHandleCommand(uint32_t cmd, uint32_t arg, const uint8_t *p, uint32_t
         if (ocap < kAcmIdBytes + 1) return kAcmErr;
         IOLockLock(gAcmLock);
         AcmCtx *c = acmCtxNew();
+        memcpy(o, c->id, kAcmIdBytes);
+        o[kAcmIdBytes] = 0;
+        IOLockUnlock(gAcmLock);
+        *olen = kAcmIdBytes + 1;
+        return kIOReturnSuccess;
+    }
+    case kAcmCmdContextCreate2: {
+        if ((n > 0 && !p) || ocap < kAcmIdBytes + 1) return kAcmErr;
+        const uint32_t flags = (n >= 4) ? acmLe32(p) : (n >= 1 ? p[0] : 0u);
+        IOLockLock(gAcmLock);
+        AcmCtx *c = acmCtxNew();
+        c->flags = flags;
         memcpy(o, c->id, kAcmIdBytes);
         o[kAcmIdBytes] = 0;
         IOLockUnlock(gAcmLock);
@@ -820,7 +843,10 @@ IOReturn acmHandleCommand(uint32_t cmd, uint32_t arg, const uint8_t *p, uint32_t
         return kIOReturnSuccess;
     }
     case kAcmCmdGetEnvironmentVariable: {
-        if (n >= 4 && acmLe32(p) == 0x45u && ocap >= 26) {
+        if (n < 4 || !p) return kAcmErr;
+        const uint32_t key = acmLe32(p);
+        if (key == 0x45u) {
+            if (ocap < 26) return kAcmErr;
             uint32_t used = 0;
             IOLockLock(gAcmLock);
             for (uint32_t i = 0; i < kAcmCtxMax; ++i) {
@@ -834,12 +860,62 @@ IOReturn acmHandleCommand(uint32_t cmd, uint32_t arg, const uint8_t *p, uint32_t
             *olen = 26;
             return kIOReturnSuccess;
         }
+        IOLockLock(gAcmLock);
+        for (uint32_t i = 0; i < kAcmEnvSlots; ++i) {
+            if (gAcmEnv[i].used && gAcmEnv[i].key == key) {
+                if (ocap < gAcmEnv[i].len) {
+                    IOLockUnlock(gAcmLock);
+                    return kAcmErr;
+                }
+                if (gAcmEnv[i].len) memcpy(o, gAcmEnv[i].v, gAcmEnv[i].len);
+                *olen = gAcmEnv[i].len;
+                IOLockUnlock(gAcmLock);
+                return kIOReturnSuccess;
+            }
+        }
+        IOLockUnlock(gAcmLock);
         return kAcmNotFound;
     }
     case kAcmCmdKernelControl:
     case kAcmCmdKernDoubleClickNotify:
-    case kAcmCmdSetEnvironmentVariable:
         return kIOReturnSuccess;
+    case kAcmCmdSetEnvironmentVariable: {
+        if (n < 4 || !p) return kAcmErr;
+        const uint32_t key = acmLe32(p);
+        const uint32_t vlen = n - 4;
+        if (vlen > kAcmEnvMaxBytes) return kAcmErr;
+        IOLockLock(gAcmLock);
+        int slot = -1;
+        int freeSlot = -1;
+        for (uint32_t i = 0; i < kAcmEnvSlots; ++i) {
+            if (gAcmEnv[i].used && gAcmEnv[i].key == key) {
+                slot = static_cast<int>(i);
+            } else if (!gAcmEnv[i].used && freeSlot < 0) {
+                freeSlot = static_cast<int>(i);
+            }
+        }
+        if (vlen == 0) {
+            if (slot >= 0) passcodeWipe(&gAcmEnv[slot], sizeof(gAcmEnv[slot]));
+            IOLockUnlock(gAcmLock);
+            return kIOReturnSuccess;
+        }
+        if (slot < 0) slot = (freeSlot >= 0) ? freeSlot : 0;
+        passcodeWipe(&gAcmEnv[slot], sizeof(gAcmEnv[slot]));
+        gAcmEnv[slot].used = true;
+        gAcmEnv[slot].key = key;
+        gAcmEnv[slot].len = vlen;
+        memcpy(gAcmEnv[slot].v, p + 4, vlen);
+        IOLockUnlock(gAcmLock);
+        return kIOReturnSuccess;
+    }
+    case kAcmCmdTRMLoadState: {
+        if (n > 0 && !p) return kAcmErr;
+        // Unlocked / unrestricted TRM state: zeroed state bytes up to caller struct (max 64B).
+        const uint32_t rspLen = (ocap <= 64u) ? ocap : 16u;
+        if (rspLen) memset(o, 0, rspLen);
+        *olen = rspLen;
+        return kIOReturnSuccess;
+    }
     case kAcmCmdSEPControl: {
         const uint32_t dl = (n >= 24) ? acmLe32(p + 20) : 0;
         const uint32_t w0 = (n >= 28) ? acmLe32(p + 24) : 0;
@@ -852,12 +928,10 @@ IOReturn acmHandleCommand(uint32_t cmd, uint32_t arg, const uint8_t *p, uint32_t
         }
         return kAcmErr;
     }
-    case kAcmCmdContextCreate2:
     case kAcmCmdGetAclAuthMethod:
     case kAcmCmdGlobalContextCredentialGetProperty:
     case kAcmCmdContextCredentialGetProperty:
     case kAcmCmdContextGetInfo:
-    case kAcmCmdTRMLoadState:
     case kAcmCmdPublishTrustedAccessories:
     case kAcmCmdContextLoadFromImage:
     case kAcmCmdContextUnloadToImage:
@@ -1019,6 +1093,7 @@ bool acmInitState(void)
     IOLockLock(gAcmLock);
     passcodeWipe(gAcmCtx, sizeof(gAcmCtx));
     passcodeWipe(&gAcmGlobal, sizeof(gAcmGlobal));
+    passcodeWipe(gAcmEnv, sizeof(gAcmEnv));
     passcodeWipe(gAcmGone, sizeof(gAcmGone));
     passcodeWipe(gAcmKey13, sizeof(gAcmKey13));
     gAcmSerial = 0;

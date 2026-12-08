@@ -26,8 +26,11 @@
 //! ...): the frames and their spacing (the touch IC's report rate), how long after the scan the reader got each frame,
 //! and, for a touch on a still screen, how long until the guest showed its next frame ([`frame_shown`], called from
 //! the display).
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+/// Hold duration (ms) for deferring non-emergency `task_trim` background unmaps on touch activity (`0` = off).
+pub static UI_TRIM_HOLD_MS: AtomicU64 = AtomicU64::new(0);
 
 use xh_core::logi;
 
@@ -340,6 +343,10 @@ impl<S: EventSink> Source<S> {
         }
         crate::frame_path::touch(scan_ns.max(0) as u64 / 1000); // the frame line's touch -> next flush
         crate::gpu3d_kgsl::touch_activity(self.timing.frames == 0);
+        let trim_hold = UI_TRIM_HOLD_MS.load(Ordering::Relaxed);
+        if trim_hold > 0 {
+            crate::task::notify_ui_activity(trim_hold);
+        }
         let read = if now_ns > scan_ns { now_ns - scan_ns } else { 0 };
         let merged_now = self.sink.merged();
         if self.timing.frames == 0 {

@@ -182,7 +182,8 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["sun"],
         config: &[
             "panel-fallback=1440x3120@120",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",

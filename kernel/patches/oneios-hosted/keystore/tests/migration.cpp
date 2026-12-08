@@ -64,4 +64,42 @@ int main()
     info.structureInputSize--;
     assert(keystoreMigrationReply(93, &info) == kIOReturnBadArgument);
     assert(keystoreMigrationReply(93, nullptr) == kIOReturnBadArgument);
+
+    // Selector 65: aks_set_keybag_for_volume_with_cookie (2 scalars in, 48B volume/cookie struct in).
+    uint64_t volIn[2] = {0, 0};
+    uint8_t cookie[48] = {};
+    IOExternalMethodArguments vol;
+    vol.scalarInput = volIn;
+    vol.scalarInputCount = 2;
+    vol.structureInput = cookie;
+    vol.structureInputSize = sizeof(cookie);
+    assert(keystoreMigrationReply(65, &vol) == kIOReturnSuccess);
+    vol.structureInput = nullptr;
+    vol.structureInputSize = 0;
+    vol.structureInputDescriptor = cookie;
+    assert(keystoreMigrationReply(65, &vol) == kIOReturnSuccess);
+    vol.structureInputDescriptor = nullptr;
+    vol.structureInput = cookie;
+    vol.structureInputSize = 47;
+    assert(keystoreMigrationReply(65, &vol) == kIOReturnBadArgument);
+    vol.structureInputSize = 48;
+    vol.scalarInputCount = 1;
+    assert(keystoreMigrationReply(65, &vol) == kIOReturnBadArgument);
+    vol.scalarInputCount = 2;
+    vol.scalarOutputCount = 1;
+    assert(keystoreMigrationReply(65, &vol) == kIOReturnBadArgument);
+
+    // Selector 107: seshat_sep_rm_init (0 inputs, 1 scalar out = 0 unlocked).
+    uint64_t trmOut = 1;
+    IOExternalMethodArguments trm;
+    trm.scalarOutput = &trmOut;
+    trm.scalarOutputCount = 1;
+    assert(keystoreMigrationReply(107, &trm) == kIOReturnSuccess && trmOut == 0);
+    trm.scalarInput = volIn;
+    trm.scalarInputCount = 1;
+    assert(keystoreMigrationReply(107, &trm) == kIOReturnBadArgument);
+    trm.scalarInput = nullptr;
+    trm.scalarInputCount = 0;
+    trm.scalarOutputCount = 0;
+    assert(keystoreMigrationReply(107, &trm) == kIOReturnBadArgument);
 }

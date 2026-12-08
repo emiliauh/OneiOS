@@ -42,6 +42,21 @@ static void test_bootarg_gates(void) {
     assert(s25u_ui_clock_fallback_enabled("console=tty0 oneios-s25u-ui-clock=1"));
     assert(!s25u_ui_clock_fallback_enabled("oneios-s25u-ui-clock=1 oneios-s25u-ui-clock=0"));
     assert(s25u_ui_clock_fallback_enabled("oneios-s25u-ui-clock=0 oneios-s25u-ui-clock=1"));
+
+    // Dynamic Island enablement follows DT /product/island-notch-location unless overridden
+    // via `oneios-s25u-ui-island=0|1` (last token wins).
+    assert(!s25u_ui_island_enabled(NULL, false));
+    assert(s25u_ui_island_enabled(NULL, true));
+    assert(!s25u_ui_island_enabled("", false));
+    assert(s25u_ui_island_enabled("", true));
+    assert(!s25u_ui_island_enabled("oneios-s25u-ui-island=0", true));
+    assert(!s25u_ui_island_enabled("console=tty0 oneios-s25u-ui=1 oneios-s25u-ui-island=0", true));
+    assert(s25u_ui_island_enabled("oneios-s25u-ui-island=1", false));
+    assert(!s25u_ui_island_enabled("oneios-s25u-ui-island=1 oneios-s25u-ui-island=0", true));
+    assert(s25u_ui_island_enabled("oneios-s25u-ui-island=0 oneios-s25u-ui-island=1", false));
+    assert(s25u_ui_island_enabled("foooneios-s25u-ui-island=0", true));
+    assert(s25u_ui_island_enabled("oneios-s25u-ui-island=12", true));
+    assert(!s25u_ui_island_enabled("oneios-s25u-ui-island=off", false));
 }
 
 static void test_process_roles(void) {
@@ -82,7 +97,16 @@ static void test_qhd_portrait_geometry(void) {
     assert(approx(l.safe_area.bottom, 26.0));
     assert(approx(l.safe_area.left, 0.0));
     assert(approx(l.safe_area.right, 0.0));
-    assert(approx(l.jindo_dy, 7.5));
+    assert(approx(l.jindo_dy, 5.5));
+
+    // When `oneios-s25u-ui-island=0` is set, safe areas and corner radius remain active
+    // while `s25u_ui_island_enabled` disables island drawing.
+    const char *island_off_args = "oneios-s25u-ui=1 oneios-s25u-ui-island=0";
+    s25u_ui_layout_t l_off = s25u_ui_compute_layout(480.0, 1040.0, 3.0, island_off_args);
+    assert(l_off.valid);
+    assert(approx(l_off.corner_radius, 19.0));
+    assert(approx(l_off.safe_area.top, 51.0));
+    assert(!s25u_ui_island_enabled(island_off_args, true));
 }
 
 static void test_fhd_fallback_and_landscape(void) {
@@ -196,45 +220,54 @@ static void test_overlay_visibility(void) {
     bool clock = false;
 
     // Landscape disables both pill and clock (even when fallback clock opt-in is set).
-    s25u_ui_overlay_visibility(false, false, false, false, false, false, &pill, &clock);
+    s25u_ui_overlay_visibility(false, false, false, false, false, false, true, &pill, &clock);
     assert(!pill && !clock);
-    s25u_ui_overlay_visibility(false, false, false, false, false, true, &pill, &clock);
+    s25u_ui_overlay_visibility(false, false, false, false, false, true, true, &pill, &clock);
     assert(!pill && !clock);
 
+    // Island disabled (island-notch-location=off or oneios-s25u-ui-island=0):
+    // never draw the fallback black pill even in portrait without native aperture.
+    s25u_ui_overlay_visibility(true, false, false, false, false, false, false, &pill, &clock);
+    assert(!pill && !clock);
+    s25u_ui_overlay_visibility(true, false, true, false, false, true, false, &pill, &clock);
+    assert(!pill && !clock);
+    s25u_ui_overlay_visibility(true, false, false, false, false, true, false, &pill, &clock);
+    assert(!pill && clock);
+
     // Default (enable_fallback_clock = false): never draw a duplicate clock over foreground apps' native status bars.
-    s25u_ui_overlay_visibility(true, false, false, false, false, false, &pill, &clock);
+    s25u_ui_overlay_visibility(true, false, false, false, false, false, true, &pill, &clock);
     assert(pill && !clock);
-    s25u_ui_overlay_visibility(true, true, false, false, false, false, &pill, &clock);
+    s25u_ui_overlay_visibility(true, true, false, false, false, false, true, &pill, &clock);
     assert(!pill && !clock);
 
     // Opt-in fallback clock (oneios-s25u-ui-clock=1):
     // Native SBSystemAperture suppresses fallback pill (never duplicate Dynamic Island).
-    s25u_ui_overlay_visibility(true, true, true, false, false, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, true, true, false, false, true, true, &pill, &clock);
     assert(!pill && !clock);
 
-    s25u_ui_overlay_visibility(true, true, false, false, false, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, true, false, false, false, true, true, &pill, &clock);
     assert(!pill && clock);
 
     // Cover Sheet / Lock Screen suppresses fallback clock even when SystemStatusUI omits left-ear time.
-    s25u_ui_overlay_visibility(true, true, false, false, true, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, true, false, false, true, true, true, &pill, &clock);
     assert(!pill && !clock);
 
-    s25u_ui_overlay_visibility(true, false, false, false, true, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, false, false, false, true, true, true, &pill, &clock);
     assert(pill && !clock);
 
     // Hidden status bar suppresses clock; absent native aperture allows fallback pill.
-    s25u_ui_overlay_visibility(true, false, false, true, false, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, false, false, true, false, true, true, &pill, &clock);
     assert(pill && !clock);
 
-    s25u_ui_overlay_visibility(true, false, false, false, false, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, false, false, false, false, true, true, &pill, &clock);
     assert(pill && clock);
 
     // NULL output pointers are guarded.
-    s25u_ui_overlay_visibility(true, false, false, false, false, false, &pill, NULL);
+    s25u_ui_overlay_visibility(true, false, false, false, false, false, true, &pill, NULL);
     assert(pill);
-    s25u_ui_overlay_visibility(true, true, false, false, false, true, NULL, &clock);
+    s25u_ui_overlay_visibility(true, true, false, false, false, true, true, NULL, &clock);
     assert(clock);
-    s25u_ui_overlay_visibility(true, false, false, false, false, false, NULL, NULL);
+    s25u_ui_overlay_visibility(true, false, false, false, false, false, true, NULL, NULL);
 }
 
 static void test_jindo_dy_and_fallback_clock_collision(void) {
@@ -249,9 +282,9 @@ static void test_jindo_dy_and_fallback_clock_collision(void) {
     assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=abc", &dy));
     assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=5pt", &dy));
 
-    // Portrait defaults: 7.5 pt for width >= 420 (QHD+), 6.0 pt for width < 420 (FHD+), 0.0 in landscape.
-    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, ""), 7.5));
-    assert(approx(s25u_ui_jindo_portrait_dy(420.0, 900.0, NULL), 7.5));
+    // Portrait defaults: 5.5 pt for width >= 420 (QHD+), 6.0 pt for width < 420 (FHD+), 0.0 in landscape.
+    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, ""), 5.5));
+    assert(approx(s25u_ui_jindo_portrait_dy(420.0, 900.0, NULL), 5.5));
     assert(approx(s25u_ui_jindo_portrait_dy(360.0, 780.0, ""), 6.0));
     assert(approx(s25u_ui_jindo_portrait_dy(1040.0, 480.0, "oneios-s25u-ui-jindo-dy=8"), 0.0));
     assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, "oneios-s25u-ui-jindo-dy=6.5"), 6.5));
@@ -328,6 +361,22 @@ static void test_island_rect_and_corner_radius(void) {
     assert(approx(s25u_ui_pill_corner_radius(120.0, -4.0), 0.0));
     assert(approx(s25u_ui_pill_corner_radius(NAN, 36.0), 0.0));
     assert(approx(s25u_ui_pill_corner_radius(120.0, INFINITY), 0.0));
+
+    // Idle vs expanded aperture size classifier (prevents transparent 145.3x52 wrapper false positives).
+    assert(s25u_ui_is_idle_aperture_size(125.3333, 36.6667));
+    assert(s25u_ui_is_idle_aperture_size(120.0, 34.0));
+    assert(s25u_ui_is_idle_aperture_size(132.0, 42.0));
+    assert(!s25u_ui_is_idle_aperture_size(132.01, 42.0));
+    assert(!s25u_ui_is_idle_aperture_size(125.3333, 42.01));
+    assert(!s25u_ui_is_idle_aperture_size(145.3, 52.0));
+    assert(!s25u_ui_is_idle_aperture_size(220.0, 36.7));
+    assert(!s25u_ui_is_idle_aperture_size(370.0, 160.0));
+    assert(!s25u_ui_is_idle_aperture_size(0.0, 36.0));
+    assert(!s25u_ui_is_idle_aperture_size(120.0, 0.0));
+    assert(!s25u_ui_is_idle_aperture_size(-125.0, 36.0));
+    assert(!s25u_ui_is_idle_aperture_size(NAN, 36.0));
+    assert(!s25u_ui_is_idle_aperture_size(125.0, INFINITY));
+    assert(!s25u_ui_is_idle_aperture_size(-INFINITY, 36.0));
 }
 
 int main(void) {

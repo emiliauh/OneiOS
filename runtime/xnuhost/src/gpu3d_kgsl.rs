@@ -619,6 +619,9 @@ struct Kgsl {
     /// resource are kept here, by resource id, for a second context that attaches it (drm2kgsl imports every chunk
     /// again). Only the device's lanes come here.
     chunked: Mutex<HashMap<u32, Vec<Chunk>>>,
+    /// Serializes slow KGSL blob import registration (`set_guest_blob_chunks` + `get_blob` / `resource_dmabuf`)
+    /// without blocking Virtio GPU's `gpu_op` lock used by fast-lane submissions and fence checks.
+    blob_import: Mutex<()>,
 }
 
 impl Kgsl {
@@ -638,6 +641,7 @@ impl Kgsl {
         entries: &[Entry],
         mut chunks: Vec<Chunk>,
     ) -> Result<(), Errno> {
+        let _import = self.blob_import.lock().unwrap_or_else(|e| e.into_inner());
         if res == 0 || d2k::resource_exists(res) {
             return Err(Errno(libc::EINVAL));
         }
@@ -655,9 +659,15 @@ impl Kgsl {
             } else {
                 return Err(Errno(libc::ENOMEM));
             };
-            d2k::resource_dmabuf(res, first, size).map_err(|_| Errno(libc::ENOMEM))?;
-            if chunks.len() > 1 {
+            let multi = chunks.len() > 1;
+            if multi {
                 self.chunked().insert(res, chunks);
+            }
+            if d2k::resource_dmabuf(res, first, size).is_err() {
+                if multi {
+                    self.chunked().remove(&res);
+                }
+                return Err(Errno(libc::ENOMEM));
             }
             return Ok(());
         }
@@ -675,9 +685,15 @@ impl Kgsl {
             let copies = copies.map_err(|_| Errno(libc::EINVAL))?;
             d2k::set_guest_blob_chunks(id, blob_id, copies).map_err(|_| Errno(libc::EINVAL))?;
         }
-        d2k::get_blob(id, res, blob_id, size, flags & !gpu3d::BLOB_FLAG_GUEST_HANDLE)?;
-        if chunks.len() > 1 {
+        let multi = chunks.len() > 1;
+        if multi {
             self.chunked().insert(res, chunks);
+        }
+        if let Err(e) = d2k::get_blob(id, res, blob_id, size, flags & !gpu3d::BLOB_FLAG_GUEST_HANDLE) {
+            if multi {
+                self.chunked().remove(&res);
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -1344,6 +1360,7 @@ pub fn open(
         pool_host: pool_host as usize,
         pool_size,
         chunked: Mutex::new(HashMap::new()),
+        blob_import: Mutex::new(()),
     }))
 }
 

@@ -9,6 +9,8 @@
 #   (oneios-cell-sms=1 boot-arg, /chosen/xnuhost cell-sms=1, or /private/var/oneios/enabled/cellsms) + dylib vnode present.
 # - Gates liboneios-cellvoice.dylib (callservicesd, MobilePhone) on oneios-cell != 0 && oneios-cell-voice != 0 and
 #   (oneios-cell-voice=1 boot-arg, /chosen/xnuhost cell-voice=1, or /private/var/oneios/enabled/cellvoice) + dylib vnode present.
+# - Gates liboneios-gnss.dylib (locationd) on oneios-gnss != 0 and
+#   (oneios-gnss=1 boot-arg, /chosen/xnuhost gnss=1, or /private/var/oneios/enabled/gnss) + dylib vnode present.
 # - Gates are evaluated strictly BEFORE any imgp->ip_strings / oneios_exec_leaf(imgp) dereference.
 # - Colon-concatenates all matching dylibs (plus any caller DYLD_INSERT_LIBRARIES, renaming any prior key to
 #   ONEIOS_PRIOR_DYLD_INS=) into ONE DYLD_INSERT_LIBRARIES=... entry so overlapping targets (SpringBoard, Preferences)
@@ -36,7 +38,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif /* XNU_HOSTED */
  
  #if __has_feature(ptrauth_calls) && defined(XNU_TARGET_OS_OSX)
-@@ -6990,7 +6995,319 @@
+@@ -6990,7 +6995,337 @@
  	vnode_put(vp);
  	marker_present = 1;
  	return kind;
@@ -45,14 +47,16 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +/*
 + * OneiOS hosted (0128): opt-in multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cellular UI
 + * (liboneios-cellui.dylib), S25 Ultra Dynamic Island/UI scaling (liboneios-s25u-ui.dylib), Stage 4 SMS
-+ * bridge (liboneios-cellsms.dylib), and Stage 4 voice bridge (liboneios-cellvoice.dylib), inert unless
-+ * explicitly enabled via boot-arg, /chosen/xnuhost DT flag, or enabled marker AND the dylib vnode is present.
++ * bridge (liboneios-cellsms.dylib), Stage 4 voice bridge (liboneios-cellvoice.dylib), and GNSS bridge
++ * (liboneios-gnss.dylib), inert unless explicitly enabled via boot-arg, /chosen/xnuhost DT flag, or
++ * enabled marker AND the dylib vnode is present.
 + */
 +enum {
 +	ONEIOS_INJECT_CELL_UI    = 1u << 0,
 +	ONEIOS_INJECT_S25U_UI    = 1u << 1,
 +	ONEIOS_INJECT_CELL_SMS   = 1u << 2,
 +	ONEIOS_INJECT_CELL_VOICE = 1u << 3,
++	ONEIOS_INJECT_GNSS       = 1u << 4,
 +};
 +
 +static TUNABLE(int, oneios_cell_arg, "oneios-cell", 1);
@@ -60,6 +64,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static TUNABLE(int, oneios_s25u_ui_arg, "oneios-s25u-ui", -1);
 +static TUNABLE(int, oneios_cell_sms_arg, "oneios-cell-sms", -1);
 +static TUNABLE(int, oneios_cell_voice_arg, "oneios-cell-voice", -1);
++static TUNABLE(int, oneios_gnss_arg, "oneios-gnss", -1);
 +
 +static const char * const oneios_cellui_targets[] = {
 +	"SpringBoard", "Preferences",
@@ -73,15 +78,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static const char * const oneios_cellvoice_targets[] = {
 +	"callservicesd", "MobilePhone",
 +};
++static const char * const oneios_gnss_targets[] = {
++	"locationd",
++};
 +
 +#define ONEIOS_CELLUI_DYLIB       "/System/Library/Extensions/liboneios-cellui.dylib"
 +#define ONEIOS_S25U_UI_DYLIB      "/System/Library/Extensions/liboneios-s25u-ui.dylib"
 +#define ONEIOS_CELLSMS_DYLIB      "/System/Library/Extensions/liboneios-cellsms.dylib"
 +#define ONEIOS_CELLVOICE_DYLIB    "/System/Library/Extensions/liboneios-cellvoice.dylib"
++#define ONEIOS_GNSS_DYLIB         "/System/Library/Extensions/liboneios-gnss.dylib"
 +#define ONEIOS_CELLUI_MARKER      "/private/var/oneios/enabled/cellui"
 +#define ONEIOS_S25U_UI_MARKER     "/private/var/oneios/enabled/s25u-ui"
 +#define ONEIOS_CELLSMS_MARKER     "/private/var/oneios/enabled/cellsms"
 +#define ONEIOS_CELLVOICE_MARKER   "/private/var/oneios/enabled/cellvoice"
++#define ONEIOS_GNSS_MARKER        "/private/var/oneios/enabled/gnss"
 +
 +struct oneios_inject_lane {
 +	unsigned bit;
@@ -135,9 +145,19 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		.targets = oneios_cellvoice_targets,
 +		.target_count = sizeof(oneios_cellvoice_targets) / sizeof(oneios_cellvoice_targets[0]),
 +	},
++	{
++		.bit = ONEIOS_INJECT_GNSS,
++		.boot_arg = &oneios_gnss_arg,
++		.gated_on_cell = false,
++		.dt_prop = "gnss",
++		.marker_path = ONEIOS_GNSS_MARKER,
++		.dylib_path = ONEIOS_GNSS_DYLIB,
++		.targets = oneios_gnss_targets,
++		.target_count = sizeof(oneios_gnss_targets) / sizeof(oneios_gnss_targets[0]),
++	},
 +};
 +
-+_Static_assert(sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]) == 4, "lane cache count");
++_Static_assert(sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]) == 5, "lane cache count");
 +
 +static bool
 +oneios_leaf_in(const char *leaf, const char * const *list, size_t count)
@@ -193,9 +213,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static unsigned
 +oneios_extra_inject_mask(struct image_params *imgp)
 +{
-+	static int dt_cache[4] = { -1, -1, -1, -1 };
-+	static int marker_cache[4] = { 0, 0, 0, 0 };
-+	static int dylib_cache[4] = { 0, 0, 0, 0 };
++	static int dt_cache[5] = { -1, -1, -1, -1, -1 };
++	static int marker_cache[5] = { 0, 0, 0, 0, 0 };
++	static int dylib_cache[5] = { 0, 0, 0, 0, 0 };
 +	unsigned allowed_mask = 0;
 +
 +	for (size_t i = 0; i < sizeof(oneios_inject_lanes) / sizeof(oneios_inject_lanes[0]); ++i) {
@@ -356,7 +376,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif /* XNU_HOSTED */
  
  /*
-@@ -7211,17 +7528,10 @@
+@@ -7211,17 +7546,10 @@
  	int sapd_kind = oneios_sapd_inject_target(imgp);
 -	if (sapd_kind) {
 -		const char *env = (sapd_kind == 2) ? ONEIOS_FAIRPLAY_INJECT_ENV : ONEIOS_SAPD_INJECT_ENV;

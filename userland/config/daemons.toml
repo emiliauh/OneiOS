@@ -158,8 +158,10 @@ labels = ["com.apple.appleidsetupd", "com.apple.followupd"]
 
 [group.hardware]
 default = true
-source = "hardware this host has no stand-in for. aned: iOSPlus10 ios26-root-spec.py DROP_N104 ('no Neural Engine on this SoC'; read on 26.5.2, label [U] on 27.0.1). The NFC, Secure Element and UWB jobs are in base already"
-labels = ["com.apple.aned"]
+source = "hardware this host has no stand-in for. aned: iOSPlus10 ios26-root-spec.py DROP_N104 ('no Neural Engine on this SoC'; read on 26.5.2, label [U] on 27.0.1). The NFC, Secure Element and UWB jobs are in base already. gpsd: crashes with SIGABRT in GnssHalCommSpi::createIoPlugin() when SPI GNSS hardware is absent; OneiOS GNSS bridges Android IGnss directly to locationd via oneios-gnss rather than Apple's SPI hardware daemon"
+# com.apple.gpsd: crashes with SIGABRT in GnssHalCommSpi::createIoPlugin() when SPI GNSS hardware is absent;
+# OneiOS GNSS bridges Android IGnss directly into locationd via liboneios-gnss.dylib (oneios-gnss) instead.
+labels = ["com.apple.aned", "com.apple.gpsd"]
 # fairplayd.H2 (the iPhone's; the iPad's is fairplayd.A2) was in this group's labels until 95889eee (2026-11-23) took it
 # out; it is in no group today and has no [job] entry: it RUNS because its LaunchDaemon job in the compiled cache
 # (System/Library/xpc/launchd.plist, read out of out/image/24A446/os.img, the same in 24B156) carries no `Disabled` key

@@ -66,6 +66,11 @@ bool s25u_ui_clock_fallback_enabled(const char *bootargs);
 // naming `liboneios-s25u-ui.dylib`) and `oneios-s25u-ui=0` is not set.
 bool s25u_ui_should_activate(const char *bootargs, bool dt_flag, const char *env_flag, const char *dyld_insert);
 
+// Returns false if `oneios-s25u-ui-island=0` is in `bootargs`, true if
+// `oneios-s25u-ui-island=1` is in `bootargs`, otherwise `dt_has_island`
+// (from DT `/product/island-notch-location`).
+bool s25u_ui_island_enabled(const char *bootargs, bool dt_has_island);
+
 // Identifies the current guest process role so SpringBoard-only UI overlays
 // (Dynamic Island pill window, ZStack/SystemAperture hooks) never run inside apps.
 s25u_process_role_t s25u_ui_process_role(const char *progname);
@@ -80,7 +85,7 @@ bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out);
 
 // Computes the portrait-only upward vertical shift in UIKit points (>= 0.0, applied as -dy)
 // for SBSystemApertureWindow so Apple's Dynamic Island pill covers S25U's top camera lens:
-// 0.0 in landscape or invalid bounds, otherwise 7.5 pt for width >= 420 pt (QHD+ 480 pt)
+// 0.0 in landscape or invalid bounds, otherwise 5.5 pt for width >= 420 pt (QHD+ 480 pt)
 // or 6.0 pt for width < 420 pt (FHD+ 360 pt), overridable via `oneios-s25u-ui-jindo-dy=<0..12>`.
 double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs);
 
@@ -88,6 +93,11 @@ double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *b
 // 30 <= w <= 440, 20 <= h <= 220, -20 <= y <= 100, and horizontal center (x + w * 0.5)
 // is within screen_w * 0.25 of screen_w * 0.5 (excludes full-screen containers and off-center icons).
 bool s25u_ui_is_island_rect(double x, double y, double w, double h, double screen_w, double screen_h);
+
+// Returns true iff (w, h) are finite positive dimensions fitting the idle Dynamic Island
+// pill (w <= 132.0 && h <= 42.0), distinguishing idle pills (e.g. 125.3 x 36.7 pt) from
+// expanded Live Activities or alerts.
+bool s25u_ui_is_idle_aperture_size(double w, double h);
 
 // Returns the Dynamic Island pill corner radius in UIKit points: min(min(w, h) * 0.5, 44.0)
 // (18.33 pt semicircle capsule for 125.33 x 36.67 idle pill, <= 44 pt for tall expanded cards).
@@ -106,7 +116,7 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
 void s25u_ui_strip_ampm(const char *in, char *out, size_t out_cap);
 
 // Computes overlay pill and fallback left-ear clock visibility:
-// - `*show_pill = show_island && !native_aperture` (never duplicate SBSystemAperture)
+// - `*show_pill = enable_island && show_island && !native_aperture` (never duplicate SBSystemAperture)
 // - `*show_clock = enable_fallback_clock && show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible`
 // Guards NULL output pointers safely.
 void s25u_ui_overlay_visibility(bool show_island,
@@ -115,6 +125,7 @@ void s25u_ui_overlay_visibility(bool show_island,
                                 bool status_bar_hidden,
                                 bool cover_sheet_visible,
                                 bool enable_fallback_clock,
+                                bool enable_island,
                                 bool *show_pill,
                                 bool *show_clock);
 

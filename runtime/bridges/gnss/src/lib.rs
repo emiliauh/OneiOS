@@ -4,5 +4,9 @@
 pub mod ignss;
 pub mod wire;
 
+pub use ignss::{
+    CallbackState, EventListenerSlot, GnssEvent, GnssEventListener, GnssLocation, GnssSession, PositionModeOptions,
+};
+
 #[cfg(test)]
 mod tests;

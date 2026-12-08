@@ -213,6 +213,7 @@ static IOReturn aksPasscodeTeeOpenMaster(const uint8_t *env, uint32_t envLen,
 
 #include "../OneiOSKeyStorePasscode.inc"
 #include "../OneiOSCredentialManager.inc"
+#include "../OneiOSKeyStoreMigration.inc"
 
 static uint32_t parseDerField(const uint8_t *der, size_t len, const char *key)
 {
@@ -568,9 +569,18 @@ static void testAcmAndAks27(void)
     assert(acmDispatchExternalMethod(2, &selArgs, nullptr) == kIOReturnSuccess && selOut == 0);
     assert(acmDispatchExternalMethod(3, &selArgs, nullptr) == kIOReturnUnsupported);
 
-    uint8_t ctx1[17] = {}, ctx2[17] = {}, out[600] = {};
+    uint8_t ctx1[17] = {}, ctx2[17] = {}, ctxOpt[17] = {}, out[600] = {};
     uint32_t olen = 0;
-    assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, out, sizeof(out), &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, out, 16, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, ctxOpt, sizeof(ctxOpt), &olen, false) == kIOReturnSuccess);
+    assert(olen == 17 && (ctxOpt[0] & 1) == 1);
+    uint8_t createFlags[4] = {1, 0, 0, 0};
+    assert(acmCallCmd(kAcmCmdContextCreate2, createFlags, sizeof(createFlags), out, sizeof(out), &olen, true) == kIOReturnSuccess && olen == 17);
+    assert(memcmp(ctxOpt, out, 16) != 0);
+    assert(acmCallCmd(kAcmCmdContextGetExternalForm, out, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdContextDelete, out, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdContextDelete, ctxOpt, 16, ctx1, 0, &olen, false) == kIOReturnSuccess);
+
     assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctx1, sizeof(ctx1), &olen, true) == kIOReturnSuccess);
     assert(olen == 17 && (ctx1[0] & 1) == 1);
     assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctx2, sizeof(ctx2), &olen, false) == kIOReturnSuccess);
@@ -583,13 +593,33 @@ static void testAcmAndAks27(void)
     assert(acmCallCmd(kAcmCmdContextCreateWithExternalForm2, ctx2, 16, out, 9, &olen, true) == kIOReturnSuccess && olen == 9);
     assert(acmCallCmd(kAcmCmdContextCreateWithExternalForm2, badId, 16, out, 9, &olen, false) == kAcmErr);
 
-    // Env var 0x45 (context pool) and unknown var -> -7.
-    uint8_t varReq[4];
+    // Env var 0x45 (context pool), Set/Get custom var, malformed <4B -> -3, and unknown var -> -7.
+    uint8_t varReq[12] = {};
+    assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 2, out, 26, &olen, false) == kAcmErr);
     acmPut32(varReq, 0x45u);
+    assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 25, &olen, false) == kAcmErr);
     assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 26, &olen, false) == kIOReturnSuccess && olen == 26);
     assert(out[0] == kAcmCtxMax && out[2] == 16 && out[6] == 2);
     acmPut32(varReq, 0x2bu);
     assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 26, &olen, false) == kAcmNotFound);
+    acmPut32(varReq, 0x71u);
+    acmPut32(varReq + 4, 0x12345678u);
+    assert(acmCallCmd(kAcmCmdSetEnvironmentVariable, varReq, 8, out, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 2, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 8, &olen, false) == kIOReturnSuccess &&
+           olen == 4 && acmLe32(out) == 0x12345678u);
+    assert(acmCallCmd(kAcmCmdSetEnvironmentVariable, varReq, 4, out, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 8, &olen, false) == kAcmNotFound);
+
+    // TRMLoadState (38) returns clean unlocked/unrestricted zero state across caller buffer sizes.
+    memset(out, 0xa5, 32);
+    assert(acmCallCmd(kAcmCmdTRMLoadState, nullptr, 0, out, 0, &olen, false) == kIOReturnSuccess && olen == 0);
+    assert(acmCallCmd(kAcmCmdTRMLoadState, nullptr, 0, out, 4, &olen, false) == kIOReturnSuccess && olen == 4);
+    for (int i = 0; i < 4; ++i) assert(out[i] == 0);
+    memset(out, 0xa5, 32);
+    assert(acmCallCmd(kAcmCmdTRMLoadState, nullptr, 0, out, 16, &olen, true) == kIOReturnSuccess && olen == 16);
+    for (int i = 0; i < 16; ++i) assert(out[i] == 0);
+    assert(acmCallCmd(kAcmCmdTRMLoadState, nullptr, 0, out, sizeof(out), &olen, false) == kIOReturnSuccess && olen == 16);
 
     // SEPControl ratchet query {1, 2, 0} -> 4 + 512 zero bytes.
     uint8_t sepReq[36] = {};
@@ -603,8 +633,10 @@ static void testAcmAndAks27(void)
     // Accepted no-ops & unsupported property cmds.
     assert(strcmp(acmCmdName(kAcmCmdContextCreate), "ContextCreate") == 0);
     assert(strcmp(acmCmdName(kAcmCmdContextCreate2), "ContextCreate2") == 0);
+    assert(strcmp(acmCmdName(kAcmCmdTRMLoadState), "TRMLoadState") == 0);
     assert(strcmp(acmCmdName(kAcmCmdSEPControl), "SEPControl") == 0);
     assert(acmCallCmd(kAcmCmdKernelControl, ctx1, 16, out, 0, &olen, false) == kIOReturnSuccess);
+    acmPut32(varReq, 0x2bu);
     assert(acmCallCmd(kAcmCmdSetEnvironmentVariable, varReq, 4, out, 0, &olen, false) == kIOReturnSuccess);
     assert(acmCallCmd(kAcmCmdContextGetInfo, ctx1, 16, out, 64, &olen, false) == kAcmErr);
     assert(acmCallCmd(kAcmCmdContextCredentialGetProperty, ctx1, 16, out, 64, &olen, false) == kAcmErr);
@@ -875,6 +907,41 @@ int main()
     assert(assertHold() == kIOReturnSuccess);
     checkDeviceState(kAksSelDeviceState, 4, 3, 0, 0);
     assert(gNotifyCount == 0);
+
+    // Off-gate S24U invariance: ACM commands (36/38/25) return kIOReturnNotPermitted even before args deref.
+    assert(!acmInitState());
+    assert(acmDispatchExternalMethod(0, nullptr, nullptr) == kIOReturnNotPermitted);
+    {
+        uint8_t dummyOut[32] = {};
+        uint32_t dummyLen = 0;
+        assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, dummyOut, sizeof(dummyOut), &dummyLen, false) == kIOReturnNotPermitted);
+        assert(acmCallCmd(kAcmCmdTRMLoadState, nullptr, 0, dummyOut, 16, &dummyLen, false) == kIOReturnNotPermitted);
+        uint8_t varReq[4] = {0x45, 0, 0, 0};
+        assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, dummyOut, sizeof(dummyOut), &dummyLen, false) == kIOReturnNotPermitted);
+    }
+
+    // Software keystore volume mapping (65) and TRM status (107) work even with oneios-aks-passcode = 0.
+    {
+        uint64_t volIn[2] = {0, 0};
+        uint8_t volCookie[48] = {};
+        IOExternalMethodArguments volArgs;
+        volArgs.scalarInput = volIn;
+        volArgs.scalarInputCount = 2;
+        volArgs.structureInput = volCookie;
+        volArgs.structureInputSize = sizeof(volCookie);
+        assert(keystoreMigrationReply(65, &volArgs) == kIOReturnSuccess);
+        volArgs.structureInputSize = 12;
+        assert(keystoreMigrationReply(65, &volArgs) == kIOReturnBadArgument);
+
+        uint64_t trmStatus = 9;
+        IOExternalMethodArguments trmArgs;
+        trmArgs.scalarOutput = &trmStatus;
+        trmArgs.scalarOutputCount = 1;
+        assert(keystoreMigrationReply(107, &trmArgs) == kIOReturnSuccess && trmStatus == 0);
+        trmArgs.scalarInput = volIn;
+        trmArgs.scalarInputCount = 1;
+        assert(keystoreMigrationReply(107, &trmArgs) == kIOReturnBadArgument);
+    }
 
     // 2. Opt-in passcode + TEE master key enabled (oneios-aks-passcode = 1).
     gBootArgPasscode = 1;

@@ -111,6 +111,7 @@ dependencies = [
  "onecamera",
  "onecell",
  "oneencoder",
+ "onegnss",
  "oneios-display",
  "oneios-switches",
  "xh-core",

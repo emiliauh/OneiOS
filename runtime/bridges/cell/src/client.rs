@@ -11,9 +11,16 @@
 //!   detaches (`setResponseFunctions(null, null)`) on drop so One UI's `com.android.phone` recovers cleanly at return.
 
 use crate::iradio::*;
+use crate::iradio_voice::{
+    derive_imsi_fallback_and_zeroize, encode_icc_io_for_app, encode_request_icc_sim_authentication,
+    isim_authenticate_aka, isim_resolve_identity, IccIo, IccIoResult, IsimIdentity, SimAkaBackend, SimAkaRpc,
+    SimAuthResult, SIM_ICC_IO_FOR_APP, SIM_REQUEST_ICC_SIM_AUTHENTICATION, SIM_RESP_ICC_IO_FOR_APP,
+    SIM_RESP_REQUEST_ICC_SIM_AUTHENTICATION,
+};
 use onebridges::hal::aidl::{self, Connection, Parcel, Reader};
 use onebridges::hal::{self, SERVICE_MANAGER, SM_GET_SERVICE};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -201,6 +208,8 @@ pub enum ResponsePayload {
     ModemStackStatus(bool),
     CardStatus(CardStatus),
     ImsiPrefix(Option<String>),
+    IsimFallback(Option<IsimIdentity>),
+    IccIo(IccIoResult),
     Operator(OperatorInfo),
     DataRegState(RegStateResult),
     SignalStrength(SignalStrength),
@@ -220,6 +229,8 @@ impl std::fmt::Debug for ResponsePayload {
             ResponsePayload::ImsiPrefix(p) => {
                 f.debug_tuple("ImsiPrefix").field(&format_args!("digits={}", p.as_deref().map_or(0, str::len))).finish()
             }
+            ResponsePayload::IsimFallback(id) => f.debug_tuple("IsimFallback").field(id).finish(),
+            ResponsePayload::IccIo(io) => f.debug_tuple("IccIo").field(io).finish(),
             ResponsePayload::Operator(o) => f.debug_tuple("Operator").field(o).finish(),
             ResponsePayload::DataRegState(r) => f.debug_tuple("DataRegState").field(r).finish(),
             ResponsePayload::SignalStrength(s) => f.debug_tuple("SignalStrength").field(s).finish(),
@@ -321,6 +332,8 @@ struct DispatcherInner {
     domain_versions: [i32; 6],
     on_change: Option<StateChangeFn>,
     sms_rx_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    pco_pcscf: BTreeMap<i32, Vec<IpAddr>>,
+    imsi_fallback_serials: BTreeMap<i32, Option<usize>>,
 }
 
 impl RadioDispatcher {
@@ -339,9 +352,28 @@ impl RadioDispatcher {
                 domain_versions: [ver; 6],
                 on_change: None,
                 sms_rx_tx: None,
+                pco_pcscf: BTreeMap::new(),
+                imsi_fallback_serials: BTreeMap::new(),
             }),
             wake: Condvar::new(),
         })
+    }
+
+    /// Returns P-CSCF addresses decoded from unsolicited `IRadioDataIndication.pcoData` for `cid`.
+    pub fn pco_pcscf(&self, cid: i32) -> Vec<IpAddr> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).pco_pcscf.get(&cid).cloned().unwrap_or_default()
+    }
+
+    fn clear_pco_pcscf(&self, cid: i32) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).pco_pcscf.remove(&cid);
+    }
+
+    fn expect_imsi_fallback(&self, serial: i32, mnc_len_hint: Option<usize>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).imsi_fallback_serials.insert(serial, mnc_len_hint);
+    }
+
+    fn clear_imsi_fallback(&self, serial: i32) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).imsi_fallback_serials.remove(&serial);
     }
 
     pub fn on_state_change(&self, cb: Option<StateChangeFn>) {
@@ -560,13 +592,36 @@ impl RadioDispatcher {
                 SIM_RESP_GET_IMSI_FOR_APP => {
                     let info = RadioResponseInfo::decode(r)?;
                     let mut raw_imsi = r.string(64).ok_or(aidl::BAD_TYPE)?;
-                    let prefix = extract_imsi_prefix_and_zeroize(&mut raw_imsi);
                     if info.response_type.needs_ack() {
                         ack_domain = Some(RadioDomain::Sim);
                     }
                     let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.replies
-                        .insert(info.serial, SolicitedReply { info, payload: ResponsePayload::ImsiPrefix(prefix) });
+                    let payload = if let Some(hint) = g.imsi_fallback_serials.remove(&info.serial) {
+                        ResponsePayload::IsimFallback(derive_imsi_fallback_and_zeroize(&mut raw_imsi, hint))
+                    } else {
+                        ResponsePayload::ImsiPrefix(extract_imsi_prefix_and_zeroize(&mut raw_imsi))
+                    };
+                    g.replies.insert(info.serial, SolicitedReply { info, payload });
+                    self.wake.notify_all();
+                }
+                SIM_RESP_ICC_IO_FOR_APP => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let io = IccIoResult::decode(r)?;
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Sim);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::IccIo(io) });
+                    self.wake.notify_all();
+                }
+                SIM_RESP_REQUEST_ICC_SIM_AUTHENTICATION => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let auth = IccIoResult::decode(r)?;
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Sim);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::IccIo(auth) });
                     self.wake.notify_all();
                 }
                 _ => return Err(aidl::UNKNOWN_TRANSACTION),
@@ -705,9 +760,41 @@ impl RadioDispatcher {
             if ind_type.needs_ack() {
                 ack_domain = Some(RadioDomain::Data);
             }
-            if code == DATA_IND_DATA_CALL_LIST_CHANGED {
-                let list = SetupDataCallResult::decode_list(r)?;
-                self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.data_calls = list;
+            match code {
+                DATA_IND_DATA_CALL_LIST_CHANGED => {
+                    let list = SetupDataCallResult::decode_list(r)?;
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    for dc in &list {
+                        if !dc.active.is_up() {
+                            g.pco_pcscf.remove(&dc.cid);
+                        }
+                    }
+                    g.state.data_calls = list;
+                }
+                DATA_IND_PCO_DATA => {
+                    let pco = PcoDataInfo::decode(r)?;
+                    let addrs = pco.pcscf_addrs();
+                    if !addrs.is_empty() {
+                        let count = {
+                            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                            let entry = g.pco_pcscf.entry(pco.cid).or_default();
+                            for ip in addrs {
+                                if !entry.contains(&ip) {
+                                    entry.push(ip);
+                                }
+                            }
+                            entry.len()
+                        };
+                        onebridges::log::log(
+                            onebridges::log::Level::Info,
+                            &format!(
+                                "cell: iradio: pcoData cid={} pco_id=0x{:04x} cached pcscf_count={}",
+                                pco.cid, pco.pco_id, count
+                            ),
+                        );
+                    }
+                }
+                _ => {} // keepaliveStatus / unthrottleApn / slicingConfigChanged while still honouring ACK_EXP
             }
         } else if object == obj_msg_resp {
             match code {
@@ -1161,6 +1248,49 @@ impl RadioClient {
         self.get_imsi_prefix_for_app(&app.aid, timeout)
     }
 
+    /// Queries `IRadioSim.iccIOForApp` reusing this client's bound `IRadioSim/slotN` handle and callback dispatcher.
+    pub fn icc_io_for_app(&self, io: &IccIo, timeout: Duration) -> Result<IccIoResult, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_icc_io_for_app(s, io);
+        match self.request(RadioDomain::Sim, SIM_ICC_IO_FOR_APP, &p, s, timeout)? {
+            ResponsePayload::IccIo(res) => Ok(res),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    /// Queries `IRadioSim.requestIccSimAuthentication` reusing this client's bound `IRadioSim/slotN` handle.
+    pub fn request_icc_sim_authentication(
+        &self,
+        auth_context: i32,
+        auth_data: &str,
+        aid: &str,
+        timeout: Duration,
+    ) -> Result<IccIoResult, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_request_icc_sim_authentication(s, auth_context, auth_data, aid);
+        match self.request(RadioDomain::Sim, SIM_REQUEST_ICC_SIM_AUTHENTICATION, &p, s, timeout)? {
+            ResponsePayload::IccIo(res) => Ok(res),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    /// Returns P-CSCF addresses decoded from unsolicited `IRadioDataIndication.pcoData` indications for `cid`.
+    pub fn pco_pcscf(&self, cid: i32) -> Vec<IpAddr> {
+        self.dispatcher.pco_pcscf(cid)
+    }
+
+    fn imsi_fallback_identity(&self, aid: &str, timeout: Duration) -> Result<IsimIdentity, RadioClientError> {
+        let s = self.next_serial();
+        self.dispatcher.expect_imsi_fallback(s, None);
+        let p = encode_get_imsi_for_app(s, aid);
+        let res = self.request(RadioDomain::Sim, SIM_GET_IMSI_FOR_APP, &p, s, timeout);
+        self.dispatcher.clear_imsi_fallback(s);
+        match res? {
+            ResponsePayload::IsimFallback(Some(ident)) => Ok(ident),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
     /// Returns `true` if `cid` was created by this client via `setup_data_call`.
     pub fn owns_cid(&self, cid: i32) -> bool {
         self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).contains(&cid)
@@ -1320,6 +1450,7 @@ impl RadioClient {
         let p = encode_deactivate_data_call(s, cid, reason);
         let res = self.request(RadioDomain::Data, DATA_DEACTIVATE_DATA_CALL, &p, s, timeout);
         self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).remove(&cid);
+        self.dispatcher.clear_pco_pcscf(cid);
         res.map(|_| ())
     }
 
@@ -1373,8 +1504,113 @@ impl RadioClient {
     }
 }
 
+impl SimAkaRpc for RadioClient {
+    fn sim_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError> {
+        self.get_icc_card_status(timeout)
+    }
+
+    fn sim_icc_io_for_app(&self, io: &IccIo, timeout: Duration) -> Result<IccIoResult, RadioClientError> {
+        self.icc_io_for_app(io, timeout)
+    }
+
+    fn sim_request_icc_auth(
+        &self,
+        auth_context: i32,
+        auth_data: &str,
+        aid: &str,
+        timeout: Duration,
+    ) -> Result<IccIoResult, RadioClientError> {
+        self.request_icc_sim_authentication(auth_context, auth_data, aid, timeout)
+    }
+
+    fn sim_imsi_fallback_identity(&self, aid: &str, timeout: Duration) -> Result<IsimIdentity, RadioClientError> {
+        self.imsi_fallback_identity(aid, timeout)
+    }
+}
+
+impl SimAkaBackend for RadioClient {
+    fn resolve_ims_identity(&self, timeout: Duration) -> Result<IsimIdentity, RadioClientError> {
+        isim_resolve_identity(self, timeout)
+    }
+
+    fn authenticate_aka(
+        &self,
+        rand: &[u8; 16],
+        autn: &[u8; 16],
+        timeout: Duration,
+    ) -> Result<SimAuthResult, RadioClientError> {
+        isim_authenticate_aka(self, rand, autn, timeout)
+    }
+}
+
 impl Drop for RadioClient {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn dispatcher_caches_pco_pcscf_and_handles_sim_icc_io_and_imsi_fallback() {
+        let disp = RadioDispatcher::new_with_version(RadioSlot::Slot1, RADIO_AIDL_VERSION_V3);
+        let obj_data_ind = slot_obj(RadioSlot::Slot1, OBJ_DATA_IND);
+        let obj_sim_resp = slot_obj(RadioSlot::Slot1, OBJ_SIM_RESP);
+
+        // Unsolicited IRadioDataIndication.pcoData (IPv6 0x0001 + IPv4 0x000C)
+        let v6: Ipv6Addr = "2001:db8:1234::5".parse().unwrap();
+        let v4 = Ipv4Addr::new(10, 20, 30, 40);
+        for (pco_id, proto, contents) in
+            [(PCO_ID_PCSCF_IPV6, "IPV4V6", v6.octets().to_vec()), (PCO_ID_PCSCF_IPV4, "IPV4V6", v4.octets().to_vec())]
+        {
+            let mut p = Parcel::with_token(RADIO_DATA_INDICATION);
+            p.put_i32(RadioIndicationType::UnsolicitedAckExp as i32);
+            PcoDataInfo { cid: 2, bearer_proto: proto.into(), pco_id, contents }.encode(&mut p);
+            let mut r = p.reader();
+            let (_reply, ack) = disp.dispatch(obj_data_ind, DATA_IND_PCO_DATA, &mut r).unwrap();
+            assert_eq!(ack, Some(RadioDomain::Data));
+        }
+        assert_eq!(disp.pco_pcscf(2), vec![IpAddr::V6(v6), IpAddr::V4(v4)]);
+
+        // Solicited SIM_RESP_ICC_IO_FOR_APP & SIM_RESP_REQUEST_ICC_SIM_AUTHENTICATION
+        let mut io_p = Parcel::with_token(RADIO_SIM_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 11, error: 0 }.encode(&mut io_p);
+        IccIoResult { sw1: 0x90, sw2: 0x00, sim_response: "8004dead".into() }.encode(&mut io_p);
+        disp.dispatch(obj_sim_resp, SIM_RESP_ICC_IO_FOR_APP, &mut io_p.reader()).unwrap();
+        let io_reply = disp.wait_reply(11, Duration::from_millis(50)).unwrap();
+        match io_reply.payload {
+            ResponsePayload::IccIo(ref r) => assert_eq!(r.sim_response, "8004dead"),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let mut auth_p = Parcel::with_token(RADIO_SIM_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::SolicitedAckExp, serial: 12, error: 0 }
+            .encode(&mut auth_p);
+        IccIoResult { sw1: 0x90, sw2: 0x00, sim_response: "db04aabb".into() }.encode(&mut auth_p);
+        let (_rep, ack) =
+            disp.dispatch(obj_sim_resp, SIM_RESP_REQUEST_ICC_SIM_AUTHENTICATION, &mut auth_p.reader()).unwrap();
+        assert_eq!(ack, Some(RadioDomain::Sim));
+        let auth_reply = disp.wait_reply(12, Duration::from_millis(50)).unwrap();
+        assert!(matches!(auth_reply.payload, ResponsePayload::IccIo(_)));
+
+        // IMSI fallback derives IsimIdentity inside dispatch() without retaining raw IMSI in Debug
+        disp.expect_imsi_fallback(13, Some(3));
+        let mut imsi_p = Parcel::with_token(RADIO_SIM_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 13, error: 0 }.encode(&mut imsi_p);
+        imsi_p.put_str("310260123456789");
+        disp.dispatch(obj_sim_resp, SIM_RESP_GET_IMSI_FOR_APP, &mut imsi_p.reader()).unwrap();
+        let imsi_reply = disp.wait_reply(13, Duration::from_millis(50)).unwrap();
+        let dbg = format!("{imsi_reply:?}");
+        assert!(!dbg.contains("310260123456789"), "{dbg}");
+        match imsi_reply.payload {
+            ResponsePayload::IsimFallback(Some(id)) => {
+                assert_eq!(id.domain, "ims.mnc260.mcc310.3gppnetwork.org");
+                assert!(!id.from_isim);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
     }
 }

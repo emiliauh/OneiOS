@@ -569,7 +569,8 @@ if command -v "${CC:-cc}" > /dev/null; then
 int main(void) {
     assert(OB_CH_OSLOG == 8);
     assert(OB_CH_CELL == 9);
-    assert(OB_CH_COUNT == 10);
+    assert(OB_CH_GNSS == 10);
+    assert(OB_CH_COUNT == 11);
     assert(OB_OSLOG_DATA == 1);
     assert(OB_OSLOG_MAX_CHUNK == 3840);
     assert(OB_OSLOG_MAX_CHUNK + sizeof(struct ob_header) <= OB_MAX_MESSAGE);
@@ -745,9 +746,9 @@ fi
 
 p0129=kernel/patches/oneios-hosted/0129-cryptex-bindfs-dedup.patch
 grep -qFx '0129-cryptex-bindfs-dedup.patch' kernel/patches/oneios-hosted/series || fail "0129: missing from series"
-grep -qF 'oneios_is_bindfs_mount("/private/preboot", ctx)' "$p0129" &&
-  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/System", ctx)' "$p0129" &&
-  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", ctx)' "$p0129" ||
+grep -qF 'oneios_is_bindfs_mount("/private/preboot", "/private/var/oneios/preboot", ctx)' "$p0129" &&
+  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/System", "/System", ctx)' "$p0129" &&
+  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", "/usr", ctx)' "$p0129" ||
   fail "0129: preboot bindfs deduplication checks missing"
 ok "0129: oneios_cryptex_views avoids duplicate preboot/OS bindfs mounts"
 
@@ -755,10 +756,11 @@ p0131=kernel/patches/oneios-hosted/0131-hosted-cell-ipc-sandbox.patch
 grep -qFx '0131-hosted-cell-ipc-sandbox.patch' kernel/patches/oneios-hosted/series || fail "0131: missing from series"
 grep -qF 'oneios-cell-sms' "$p0131" &&
   grep -qF 'oneios-cell-voice' "$p0131" &&
+  grep -qF 'oneios-gnss' "$p0131" &&
   grep -qF 'kern.oneios_cell_state' "$p0131" &&
   grep -qF 'vnode_putname(name);' "$p0131" ||
   fail "0131: missing device/sysctl names or vnode_putname cleanup"
-for proc_name in '"imagent"' '"MobileSMS"' '"callservicesd"' '"MobilePhone"'; do
+for proc_name in '"imagent"' '"MobileSMS"' '"callservicesd"' '"MobilePhone"' '"locationd"'; do
   grep -qF "$proc_name" "$p0131" || fail "0131: missing allowlisted process $proc_name"
 done
 awk '
@@ -817,8 +819,10 @@ typedef struct vfs_context *vfs_context_t;
 static int g_has_cell = 0; static uint32_t g_cell = 1;
 static int g_has_sms = 0; static uint32_t g_sms = 0;
 static int g_has_voice = 0; static uint32_t g_voice = 0;
+static int g_has_gnss = 0; static uint32_t g_gnss = 0;
 static bool g_dt_sms = false;
 static bool g_dt_voice = false;
+static bool g_dt_gnss = false;
 static struct proc *g_cur_proc = NULL;
 static int g_getname_calls = 0;
 static int g_putname_calls = 0;
@@ -828,6 +832,7 @@ bool oneios_dt_xnuhost_flag(const char *prop) {
     if (prop == NULL) return false;
     if (strcmp(prop, "cell-sms") == 0) return g_dt_sms;
     if (strcmp(prop, "cell-voice") == 0) return g_dt_voice;
+    if (strcmp(prop, "gnss") == 0) return g_dt_gnss;
     return false;
 }
 static int PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
@@ -836,6 +841,7 @@ static int PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
     if (strcmp(arg, "oneios-cell") == 0 && g_has_cell) { *out = g_cell; return 1; }
     if (strcmp(arg, "oneios-cell-sms") == 0 && g_has_sms) { *out = g_sms; return 1; }
     if (strcmp(arg, "oneios-cell-voice") == 0 && g_has_voice) { *out = g_voice; return 1; }
+    if (strcmp(arg, "oneios-gnss") == 0 && g_has_gnss) { *out = g_gnss; return 1; }
     return 0;
 }
 struct proc *current_proc(void) { return g_cur_proc; }
@@ -904,15 +910,35 @@ static void case_voice_dt_and_kill(void) {
 }
 
 static void case_cell_zero_overrides_dt(void) {
-    g_dt_sms = true; g_dt_voice = true;
+    g_dt_sms = true; g_dt_voice = true; g_dt_gnss = true;
     g_has_cell = 1; g_cell = 0;
-    assert(oneios_cell_ipc_sandbox_mask() == 0);
-    struct proc imagent = { "imagent" };
-    struct vnode sms = { VCHR, "oneios-cell-sms" };
-    struct vfs_context ctx = { &imagent };
+    assert(oneios_cell_ipc_sandbox_mask() == (int)ONEIOS_CELL_IPC_GNSS_BIT);
+    struct proc imagent = { "imagent" }, loc = { "locationd" };
+    struct vnode sms = { VCHR, "oneios-cell-sms" }, gnss = { VCHR, "oneios-gnss" };
+    struct vfs_context ctx = { &imagent }, ctx_loc = { &loc };
     g_cur_proc = &imagent;
     assert(!oneios_cell_ipc_allow_vnode_open(&ctx, &sms));
     assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+    assert(oneios_cell_ipc_allow_vnode_open(&ctx_loc, &gnss));
+    g_cur_proc = &loc;
+    assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
+}
+
+static void case_gnss_only(void) {
+    g_has_gnss = 1; g_gnss = 1;
+    struct proc loc = { "locationd" }, sb = { "SpringBoard" }, gpsd = { "gpsd" };
+    struct vnode g1 = { VCHR, "oneios-gnss" }, g2 = { VCHR, "/dev/oneios-gnss" };
+    struct vnode greg = { VREG, "oneios-gnss" }, vsms = { VCHR, "oneios-cell-sms" };
+    struct vfs_context c_loc = { &loc }, c_sb = { &sb }, c_gpsd = { &gpsd };
+    assert(oneios_cell_ipc_sandbox_mask() == (int)ONEIOS_CELL_IPC_GNSS_BIT);
+    assert(oneios_cell_ipc_allow_vnode_open(&c_loc, &g1));
+    assert(oneios_cell_ipc_allow_vnode_open(&c_loc, &g2));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_loc, &greg));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_loc, &vsms));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_sb, &g1));
+    assert(!oneios_cell_ipc_allow_vnode_open(&c_gpsd, &g1));
+    assert(g_getname_calls == g_putname_calls);
+    g_cur_proc = &loc; assert(oneios_cell_ipc_allow_sysctl_read("kern.oneios_cell_state", 0) == 0);
 }
 
 int main(void) {
@@ -920,6 +946,7 @@ int main(void) {
     run_case(case_sms_only);
     run_case(case_voice_dt_and_kill);
     run_case(case_cell_zero_overrides_dt);
+    run_case(case_gnss_only);
     return 0;
 }
 EOF

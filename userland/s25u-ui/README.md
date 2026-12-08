@@ -10,37 +10,49 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
   `0124`/loader), `DYLD_INSERT_LIBRARIES` containing `liboneios-s25u-ui.dylib`, `ONEIOS_S25U_UI=1`, or `kern.bootargs`
   `oneios-s25u-ui=1` (and always disabled by `oneios-s25u-ui=0`). Unrecognized screen geometries (`440x956` iPhone 17
   Pro Max, S24 Ultra without opt-in) remain untouched.
+  - **Dynamic Island DT auto-detect & kill switch (`s25u_ui_island_enabled`):** Reads `IODeviceTree:/product`
+    `island-notch-location` (`dt_has_island`), overridable via `oneios-s25u-ui-island=0|1`. When
+    `island-notch-location=off` (property omitted from `/product`) or `oneios-s25u-ui-island=0`, no fallback black pill
+    is drawn and native `SBSystemApertureWindow`s stay hidden (`alpha = 0.0`) while `corner-radius` (`19 pt` / `14 pt`)
+    and `safeAreaInsets` (`safeTop = 51.0 pt`) stay active.
 - **Physical punch-hole & Dynamic Island alignment:** Measured from S25 Ultra `dumpsys display` (`insets.top = 96 px` =
   `32.0 pt @3x`, `boundingRect = Rect(695, 0 - 747, 96)` at QHD+) and physical camera ring captures (`~21-23 pt` dia
   centered at `(240.0, ~22.0) pt`, `y ≈ 11..34 pt`):
   - Portrait-locked (`OneiOSS25URootViewController` returns `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`);
-    `installOrUpdate` immediately hides the pill, clock, and overlay window whenever `scene.effectiveGeometry.interfaceOrientation`,
+    `installOrUpdate` immediately hides the fallback overlay pill, clock, and window whenever `scene.effectiveGeometry.interfaceOrientation`,
     `scene.interfaceOrientation`, `[UIApplication sharedApplication]` `activeInterfaceOrientation`, any active/visible
     foreground non-aperture scene or window (`bounds.size.width > bounds.size.height` / landscape interface orientation),
     or `bounds.size.width > bounds.size.height` indicates landscape, and observes
     `UIApplicationWillChangeStatusBarOrientationNotification` / `UIApplicationDidChangeStatusBarOrientationNotification`
-    in addition to scene/window/device notifications so landscape apps hide the portrait capsule immediately.
+    in addition to scene/window/device notifications so landscape apps react immediately.
   - Multi-scene aware: `activeMainWindowScene` iterates `connectedScenes`, skipping `SystemAperture`/`systemAperture`
     scenes and preferring the scene owning `SBStatusBarWindow`, while `installOrUpdate` inspects windows across all
     `connectedScenes` (`SBStatusBarWindow`, `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`).
-  - Covers the top physical punch hole under Apple's native Dynamic Island: in portrait (`jindo_dy`: `7.5 pt` at QHD+
-    `width >= 420 pt`, `6.0 pt` at FHD+ `< 420 pt`, overridable via `oneios-s25u-ui-jindo-dy=<0..12>`, `0.0` in
+  - Covers the top physical punch hole under Apple's native Dynamic Island: in portrait (`jindo_dy`: `5.5 pt` at QHD+
+    `width >= 420 pt` placing the `125.3 x 36.7 pt` idle pill at `y = 8.5..45.2 pt`, center `26.8 pt` inline with the
+    status-bar ears; `6.0 pt` at FHD+ `< 420 pt`; overridable via `oneios-s25u-ui-jindo-dy=<0..12>`, `0.0` in
     landscape via `s25u_ui_jindo_portrait_dy`), `apply_aperture_windows_state` translates `SBSystemApertureWindow`
-    upward by `-jindo_dy` and hooks both `-[SBSystemApertureWindow setTransform:]` and
-    `-[SBSystemApertureWindow layoutSubviews]` (installed strictly on concrete `SBSystemApertureWindow`, never
-    `UIWindow`) so SpringBoard resets cannot restore `CGAffineTransformIdentity` in portrait and layout passes retain
-    smooth capsule rounding (no polling; restores identity in landscape).
-  - Rounds native Jindo / SystemAperture curtain rectangles and hides the curtain in landscape:
-    `is_system_aperture_curtain_window` detects `SBSystemApertureCurtainWindowScene` / `Super High Level` curtain
-    windows and sets `alpha = 0.0` in landscape (`1.0` in portrait) so no black rectangle floats over landscape apps.
-    `round_system_aperture_window` walks up to depth `12` (`budget = 2048`) across visible `UIView`s, `CALayer`
+    upward by `-jindo_dy` and hooks `-[SBSystemApertureWindow setTransform:]`, `-[SBSystemApertureWindow setAlpha:]`
+    (with `g_applying_aperture_alpha` re-entrancy guard + `g_desired_aperture_alpha` so SpringBoard cannot silently
+    restore `alpha = 1.0` when hidden), and `-[SBSystemApertureWindow layoutSubviews]` (all installed strictly on
+    concrete `SBSystemApertureWindow`, never `UIWindow`).
+  - Rounds native Jindo / SystemAperture rectangles and hides BOTH aperture windows when landscape idle or disabled:
+    `apply_aperture_windows_state` and `hook_aperture_layout_subviews` hide **both** `Jindo Super High Level Window`
+    (`is_system_aperture_curtain_window == YES`) **and** `Jindo Window` (`isCurtain == NO`) with `w.alpha = 0.0` whenever
+    `!g_island_enabled || (isLandscape && !isExpanded)`. If an active Live Activity or alert expands in landscape
+    (`isLandscape && isExpanded`), both windows stay visible (`w.alpha = 1.0`) and preserve
+    `CGAffineTransformMakeTranslation(0.0, -shiftPt)` while `w.bounds.size.width <= w.bounds.size.height`.
+    `scan_system_aperture_window` walks up to depth `12` (`budget = 2048`) across visible `UIView`s, `CALayer`
     sublayers, `layer.mask`, and `CAShapeLayer` paths, matching centered pill bounds via `s25u_ui_is_island_rect`,
     applying `s25u_ui_pill_corner_radius` (`kCACornerCurveCircular` + `masksToBounds`/`clipsToBounds` or rounded-rect
-    `CGPath`), reporting `nativeApertureActive` accurately, and emitting a one-time capped (`<= 16`) `aperture-node`
-    `os_log` summary per unique `(curtain, cls, width, height)`.
+    `CGPath`), detecting `isExpanded` via `s25u_ui_is_idle_aperture_size` (`w <= 132.0 && h <= 42.0`) **only** on
+    `SBSystemApertureContainerView` or opaque (`bgA > 0.01`) island nodes (ignoring transparent `bgA = 0.00` wrapper
+    views such as `145.3 x 52.0 pt`), reporting `nativeApertureActive` accurately, and emitting a one-time capped
+    (`<= 16`) `aperture-node` `os_log` summary per unique `(curtain, cls, width, height)`.
   - Suppresses duplication and clock overlap (`s25u_ui_clock_fallback_enabled`, `s25u_ui_overlay_visibility`,
-    `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Apple's native `SBSystemAperture` Dynamic Island
-    pill is active (`!native_aperture`); disables the fallback left-ear clock **by default** (`showClock=0`, opt-in via
+    `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Dynamic Island is disabled (`!enable_island`) or
+    Apple's native `SBSystemAperture` Dynamic Island pill is active (`!native_aperture`); disables the fallback left-ear
+    clock **by default** (`showClock=0`, opt-in via
     `oneios-s25u-ui-clock=1`) so SpringBoard's overlay never draws a second clock over foreground apps' native status
     bars, and even when opted in hides it whenever `SystemStatusUI` renders native time, Cover Sheet / Lock Screen is
     active, an expanded aperture pill is present, or fewer than `46 pt` remain beside left-ear items (`CARRIER`). When
@@ -55,11 +67,12 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
     end-caps without dropping into an un-rounded 1-channel/XR10 path, and
     `s25u_ui_strip_ampm` strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F narrow no-break space
     (`\xE2\x80\xAF`), and AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
-  - Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and whenever `(isLandscape, showPill, showClock, nativeAperture, nativeTime, coverSheet)` transitions.
+  - Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and whenever `(isLandscape, showPill, showClock, nativeAperture, expandedAperture, nativeTime, coverSheet, islandEnabled, jindoDy)` transitions.
   - Defensively clamps full-screen `UIWindow.safeAreaInsets` (`top >= 51.0 pt`, `bottom >= 26.0 pt` in QHD+ portrait;
     `left/right >= 46.0 pt`, `bottom >= 21.0 pt` in landscape) and `UIScreen._displayCornerRadius` (`19.0 pt` QHD+ /
     `14.0 pt` FHD+ when missing/44/62 fallback) after verifying method type encodings.
-  - `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-ui-jindo-dy=<0..12>`, and `oneios-s25u-ui-clock=1` allow runtime tuning.
+  - `oneios-s25u-ui-island=0|1`, `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-ui-jindo-dy=<0..12>`, and
+    `oneios-s25u-ui-clock=1` allow runtime tuning.
 
 ## Build & Test
 

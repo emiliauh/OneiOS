@@ -191,8 +191,13 @@ pub const DATA_RESP_SET_DATA_ALLOWED: u32 = 8;
 pub const DATA_RESP_SET_DATA_PROFILE: u32 = 9;
 pub const DATA_RESP_SET_INITIAL_ATTACH_APN: u32 = 11;
 pub const DATA_RESP_SETUP_DATA_CALL: u32 = 12;
-// IRadioDataIndication
+// IRadioDataIndication (v1/v2/v3: dataCallListChanged=1, keepaliveStatus=2, pcoData=3)
 pub const DATA_IND_DATA_CALL_LIST_CHANGED: u32 = 1;
+pub const DATA_IND_KEEPALIVE_STATUS: u32 = 2;
+pub const DATA_IND_PCO_DATA: u32 = 3;
+
+pub const PCO_ID_PCSCF_IPV6: i32 = 0x0001;
+pub const PCO_ID_PCSCF_IPV4: i32 = 0x000C;
 
 // IRadioConfig (v2 & v3 share ordinals 1..=8; no ack method)
 pub const CONFIG_SET_PREFERRED_DATA_MODEM: u32 = 6;
@@ -1764,6 +1769,85 @@ impl SetupDataCallResult {
     }
 }
 
+/// Returns `true` if `ip` is a valid non-unspecified, non-loopback, non-multicast P-CSCF address.
+pub fn is_usable_pcscf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_loopback() && !v4.is_multicast(),
+        std::net::IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
+    }
+}
+
+/// `android.hardware.radio.data.PcoDataInfo` (v1/v2/v3). Redacts `contents` in `Debug` to avoid logging carrier IPs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PcoDataInfo {
+    pub cid: i32,
+    pub bearer_proto: String,
+    pub pco_id: i32,
+    pub contents: Vec<u8>,
+}
+
+impl std::fmt::Debug for PcoDataInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PcoDataInfo")
+            .field("cid", &self.cid)
+            .field("bearer_proto", &self.bearer_proto)
+            .field("pco_id", &format_args!("0x{:04x}", self.pco_id))
+            .field("contents_len", &self.contents.len())
+            .finish()
+    }
+}
+
+impl PcoDataInfo {
+    pub fn encode(&self, p: &mut Parcel) {
+        p.put_parcelable(|p| {
+            p.put_i32(self.cid);
+            p.put_str(&self.bearer_proto);
+            p.put_i32(self.pco_id);
+            p.put_bytes(&self.contents);
+        });
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<PcoDataInfo, i32> {
+        let end = r.parcelable().ok_or(-libc::EPROTO)?;
+        let cid = r.i32();
+        let bearer_proto = r.string(64).ok_or(-libc::EPROTO)?;
+        let pco_id = r.i32();
+        let contents = r.bytes().ok_or(-libc::EPROTO)?.to_vec();
+        if r.is_bad() || r.position() > end {
+            return Err(-libc::EPROTO);
+        }
+        r.set_position(end);
+        Ok(PcoDataInfo { cid, bearer_proto, pco_id, contents })
+    }
+
+    /// Extracts deduplicated valid P-CSCF addresses from TS 24.008 PCO `0x0001` (IPv6) or `0x000C` (IPv4) payloads.
+    pub fn pcscf_addrs(&self) -> Vec<std::net::IpAddr> {
+        let mut out = Vec::new();
+        match self.pco_id {
+            PCO_ID_PCSCF_IPV6 if !self.contents.is_empty() && self.contents.len() % 16 == 0 => {
+                for chunk in self.contents.chunks_exact(16) {
+                    let octets: [u8; 16] = chunk.try_into().expect("16 bytes");
+                    let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets));
+                    if is_usable_pcscf_ip(ip) && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+            PCO_ID_PCSCF_IPV4 if !self.contents.is_empty() && self.contents.len() % 4 == 0 => {
+                for chunk in self.contents.chunks_exact(4) {
+                    let octets: [u8; 4] = chunk.try_into().expect("4 bytes");
+                    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets));
+                    if is_usable_pcscf_ip(ip) && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
 fn parse_unicast_ipv4(raw: &str) -> Option<std::net::Ipv4Addr> {
     let host = raw.trim().split('/').next()?.trim();
     let ip: std::net::Ipv4Addr = host.parse().ok()?;
@@ -2143,4 +2227,41 @@ pub fn encode_get_smsc_address(serial: i32) -> Parcel {
 /// Decodes the `String smsc` payload of `IRadioMessagingResponse.getSmscAddressResponse(info, smsc)`.
 pub fn decode_get_smsc_address_response(r: &mut Reader<'_>) -> Result<String, i32> {
     r.string(128).ok_or(-libc::EPROTO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn pco_data_info_roundtrips_and_extracts_pcscf_v6_v4_with_redacted_debug() {
+        let v6: Ipv6Addr = "2001:db8:cafe::10".parse().unwrap();
+        let pco_v6 = PcoDataInfo {
+            cid: 2,
+            bearer_proto: "IPV4V6".into(),
+            pco_id: PCO_ID_PCSCF_IPV6,
+            contents: v6.octets().to_vec(),
+        };
+        let mut p = Parcel::new();
+        pco_v6.encode(&mut p);
+        let dec = PcoDataInfo::decode(&mut p.reader()).unwrap();
+        assert_eq!(dec, pco_v6);
+        assert_eq!(dec.pcscf_addrs(), vec![IpAddr::V6(v6)]);
+        let dbg = format!("{dec:?}");
+        assert!(dbg.contains("0x0001") && !dbg.contains("cafe"), "{dbg}");
+
+        let v4 = Ipv4Addr::new(10, 44, 55, 66);
+        let pco_v4 = PcoDataInfo {
+            cid: 2,
+            bearer_proto: "IP".into(),
+            pco_id: PCO_ID_PCSCF_IPV4,
+            contents: v4.octets().to_vec(),
+        };
+        assert_eq!(pco_v4.pcscf_addrs(), vec![IpAddr::V4(v4)]);
+
+        let bad_len =
+            PcoDataInfo { cid: 2, bearer_proto: "IPV6".into(), pco_id: PCO_ID_PCSCF_IPV6, contents: vec![1; 15] };
+        assert!(bad_len.pcscf_addrs().is_empty());
+    }
 }

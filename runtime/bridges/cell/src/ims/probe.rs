@@ -7,19 +7,20 @@
 use crate::apn;
 use crate::client::{RadioClient, RadioClientError};
 use crate::iradio::{
-    AccessNetwork, DataProfileInfo, DataRequestReason, PdpProtocolType, RadioTech, SetupDataCallResult,
-    INFRASTRUCTURE_CELLULAR,
+    is_usable_pcscf_ip, AccessNetwork, DataProfileInfo, DataRequestReason, PdpProtocolType, RadioTech,
+    SetupDataCallResult, INFRASTRUCTURE_CELLULAR, INFRASTRUCTURE_SATELLITE,
 };
 use crate::iradio_voice::{IsimIdentity, SimAkaBackend};
 use onecell_parse::props::parse_getprop;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const IMS_APN_TYPE_BIT: i32 = 64; // Telephony.Carriers.ApnTypes.IMS
 pub const IMSD_SOCKET_PATH: &str = "/dev/socket/imsd";
 pub const PROC_IF_INET6_PATH: &str = "/proc/net/if_inet6";
+pub const PRESTOP_PCSCF_MAX_AGE_SECS: u64 = 300;
 
 pub const IMS_STATUS_FLAG_PDN_UP: u32 = 1 << 0;
 pub const IMS_STATUS_FLAG_IPSEC_READY: u32 = 1 << 1;
@@ -36,6 +37,7 @@ pub struct ImsProbeResult {
     pub local_ipv6: Vec<Ipv6Addr>,
     pub local_ipv4: Vec<Ipv4Addr>,
     pub pcscf_addrs: Vec<IpAddr>,
+    pub pcscf_source: Option<&'static str>,
     pub imsd_socket_present: bool,
     pub isim_identity: Option<IsimIdentity>,
     pub vonr_enabled: Option<bool>,
@@ -52,7 +54,8 @@ impl fmt::Debug for ImsProbeResult {
             .field("ifname", &self.ifname)
             .field("local_ipv6_count", &self.local_ipv6.len())
             .field("local_ipv4_count", &self.local_ipv4.len())
-            .field("pcscf_addrs", &self.pcscf_addrs)
+            .field("pcscf_count", &self.pcscf_addrs.len())
+            .field("pcscf_source", &self.pcscf_source)
             .field("imsd_socket_present", &self.imsd_socket_present)
             .field("isim_identity", &self.isim_identity)
             .field("vonr_enabled", &self.vonr_enabled)
@@ -103,10 +106,10 @@ impl ImsProbeResult {
     }
 }
 
-/// Builds a fallback IMS [`DataProfileInfo`] (`ApnTypes.IMS = 64`, `IPV4V6`).
+/// Builds a fallback IMS [`DataProfileInfo`] (`ID_IMS = 2`, `ApnTypes.IMS = 64`, `IPV4V6`, `CELLULAR | IWLAN`).
 pub fn ims_default_profile(apn_name: &str) -> DataProfileInfo {
     DataProfileInfo {
-        profile_id: 0,
+        profile_id: 2,
         apn: apn_name.to_owned(),
         protocol: PdpProtocolType::Ipv4v6,
         roaming_protocol: PdpProtocolType::Ipv4v6,
@@ -125,7 +128,7 @@ pub fn ims_default_profile(apn_name: &str) -> DataProfileInfo {
         preferred: true,
         persistent: false,
         always_on: false,
-        infrastructure_bitmap: INFRASTRUCTURE_CELLULAR,
+        infrastructure_bitmap: INFRASTRUCTURE_CELLULAR | INFRASTRUCTURE_SATELLITE,
     }
 }
 
@@ -145,11 +148,7 @@ pub fn parse_pcscf_ip(raw: &str) -> Option<IpAddr> {
         no_cidr
     };
     let ip: IpAddr = host.parse().ok()?;
-    let usable = match ip {
-        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_loopback() && !v4.is_multicast(),
-        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
-    };
-    usable.then_some(ip)
+    is_usable_pcscf_ip(ip).then_some(ip)
 }
 
 fn line_has_interface(line: &str, ifname: &str) -> bool {
@@ -339,6 +338,7 @@ pub fn probe_result_from_data_call(
     }
     let mut pcscf_addrs = Vec::new();
     merge_pcscf_raw(&mut pcscf_addrs, &dc.pcscf);
+    let pcscf_source = (!pcscf_addrs.is_empty()).then_some("iradio");
     ImsProbeResult {
         ims_pdn_up: dc.active.is_up() && dc.cause == 0,
         cid: Some(dc.cid),
@@ -347,12 +347,66 @@ pub fn probe_result_from_data_call(
         local_ipv6,
         local_ipv4,
         pcscf_addrs,
+        pcscf_source,
         imsd_socket_present: imsd_exists,
         isim_identity: None,
         vonr_enabled: None,
         mmtel_supported: None,
         lte_voice_supported: None,
     }
+}
+
+/// Parses a pre-stop P-CSCF snapshot (`epoch=<ts>\n<ifname> <ip1>,<ip2>\n`) captured before Android services stopped.
+///
+/// Rejects snapshots older than [`PRESTOP_PCSCF_MAX_AGE_SECS`] (300 s). Matches `target_ifname` first, otherwise falls
+/// back to the first valid `rmnet_data*` entry.
+pub fn parse_prestop_pcscf_cache(content: &str, target_ifname: Option<&str>, now_epoch: u64) -> Vec<IpAddr> {
+    let mut ts: Option<u64> = None;
+    let mut entries: Vec<(&str, Vec<IpAddr>)> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(raw_ts) = trimmed.strip_prefix("epoch=") {
+            ts = raw_ts.trim().parse::<u64>().ok();
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(iface) = parts.next() else {
+            continue;
+        };
+        let Some(ip_list) = parts.next() else {
+            continue;
+        };
+        let mut ips = Vec::new();
+        merge_pcscf_ips(&mut ips, ip_list.split(',').filter_map(parse_pcscf_ip));
+        if !ips.is_empty() {
+            entries.push((iface, ips));
+        }
+    }
+    let Some(epoch) = ts else {
+        return Vec::new();
+    };
+    if epoch == 0 || now_epoch.saturating_sub(epoch) > PRESTOP_PCSCF_MAX_AGE_SECS {
+        return Vec::new();
+    }
+    if let Some(target) = target_ifname.filter(|s| !s.is_empty()) {
+        if let Some((_, ips)) = entries.iter().find(|(iface, _)| *iface == target) {
+            return ips.clone();
+        }
+    }
+    entries.into_iter().find(|(iface, _)| iface.starts_with("rmnet_data")).map(|(_, ips)| ips).unwrap_or_default()
+}
+
+/// Reads and unlinks a pre-stop P-CSCF cache file so stale snapshots are never reused across later boots.
+pub fn read_prestop_pcscf_cache(path: &Path, target_ifname: Option<&str>) -> Vec<IpAddr> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(path);
+    let now_epoch = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    parse_prestop_pcscf_cache(&content, target_ifname, now_epoch)
 }
 
 fn ims_setup_params(
@@ -370,13 +424,15 @@ fn ims_setup_params(
     (an, profile)
 }
 
-/// Probes or establishes the `ims` PDN on a live [`RadioClient`], extracts `rmnet_data*` IPv6 + P-CSCF addresses,
+/// Probes or establishes the `ims` PDN on a live [`RadioClient`], extracts `rmnet_data*` IPv6 + P-CSCF addresses
+/// (across `iradio`, `pcoData`, optional `prestop_cache`, `dumpsys connectivity`, and existing-CID `setup_fallback`),
 /// checks `/dev/socket/imsd`, reads carrier VoNR/VoLTE props, and optionally resolves ISIM/USIM identity.
-pub fn probe_ims_pdn(
+pub fn probe_ims_pdn_with_cache(
     client: &RadioClient,
     sim_imsi_prefix: Option<&str>,
     registered_plmn: Option<&str>,
     sim_aka: Option<&dyn SimAkaBackend>,
+    prestop_cache: Option<&Path>,
     timeout: Duration,
 ) -> Result<ImsProbeResult, RadioClientError> {
     let imsd_exists = Path::new(IMSD_SOCKET_PATH).exists();
@@ -393,32 +449,73 @@ pub fn probe_ims_pdn(
     let proc_v6 = std::fs::read_to_string(PROC_IF_INET6_PATH).ok();
     let mut res = probe_result_from_data_call(&dc, owned_cid, proc_v6.as_deref(), imsd_exists);
 
-    if found_existing && res.ims_pdn_up && res.pcscf_addrs.is_empty() {
+    if res.ims_pdn_up && res.pcscf_addrs.is_empty() {
+        // 2. Unsolicited IRadioDataIndication.pcoData for this CID
+        if let Some(cid) = res.cid {
+            merge_pcscf_ips(&mut res.pcscf_addrs, client.pco_pcscf(cid));
+            if !res.pcscf_addrs.is_empty() {
+                res.pcscf_source = Some("pco");
+            }
+        }
+    }
+    if res.ims_pdn_up && res.pcscf_addrs.is_empty() {
+        // 3. Pre-stop snapshot captured before Android framework services stopped
+        if let Some(cache_path) = prestop_cache {
+            merge_pcscf_ips(&mut res.pcscf_addrs, read_prestop_pcscf_cache(cache_path, res.ifname.as_deref()));
+            if !res.pcscf_addrs.is_empty() {
+                res.pcscf_source = Some("prestop");
+            }
+        }
+    }
+    if res.ims_pdn_up && res.pcscf_addrs.is_empty() {
+        // 4. Live dumpsys connectivity (e.g., before framework clears LinkProperties)
         if let Some(ifname) = res.ifname.as_deref() {
             if let Ok(out) = std::process::Command::new("dumpsys").args(["-t", "2", "connectivity"]).output() {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout);
                     merge_pcscf_ips(&mut res.pcscf_addrs, parse_connectivity_pcscf(&text, ifname));
-                }
-            }
-        }
-        if res.pcscf_addrs.is_empty() {
-            let (an, ims_profile) = ims_setup_params(client, sim_imsi_prefix, registered_plmn);
-            let was_owned = client.owns_cid(dc.cid);
-            if let Ok(created) = client.setup_data_call(an, &ims_profile, true, DataRequestReason::Normal, timeout) {
-                if created.cause == 0 && created.cid >= 0 {
-                    if existing_cids.contains(&created.cid) {
-                        if !was_owned {
-                            client.disown_cid(created.cid);
-                        }
-                    } else {
-                        res.owned_cid = true;
+                    if !res.pcscf_addrs.is_empty() {
+                        res.pcscf_source = Some("dumpsys");
                     }
                 }
-                merge_pcscf_raw(&mut res.pcscf_addrs, &created.pcscf);
             }
         }
     }
+    if found_existing && res.ims_pdn_up && res.pcscf_addrs.is_empty() {
+        // 5. Secondary setupDataCall only when reusing an existing PDN whose getDataCallList omitted P-CSCF
+        let (an, ims_profile) = ims_setup_params(client, sim_imsi_prefix, registered_plmn);
+        let was_owned = client.owns_cid(dc.cid);
+        if let Ok(created) = client.setup_data_call(an, &ims_profile, true, DataRequestReason::Normal, timeout) {
+            if created.cause == 0 && created.cid >= 0 {
+                if existing_cids.contains(&created.cid) {
+                    if !was_owned {
+                        client.disown_cid(created.cid);
+                    }
+                } else {
+                    res.owned_cid = true;
+                }
+            }
+            merge_pcscf_raw(&mut res.pcscf_addrs, &created.pcscf);
+            if res.pcscf_addrs.is_empty() && created.cid >= 0 {
+                merge_pcscf_ips(&mut res.pcscf_addrs, client.pco_pcscf(created.cid));
+            }
+            if !res.pcscf_addrs.is_empty() {
+                res.pcscf_source = Some("setup_fallback");
+            }
+        }
+    }
+
+    onebridges::log::log(
+        onebridges::log::Level::Info,
+        &format!(
+            "cell: ims probe: pdn_up={} cid={:?} ifname={} pcscf_count={} source={}",
+            res.ims_pdn_up,
+            res.cid,
+            res.ifname.as_deref().unwrap_or("-"),
+            res.pcscf_addrs.len(),
+            res.pcscf_source.unwrap_or("none"),
+        ),
+    );
 
     if let Ok(out) = std::process::Command::new("getprop").output() {
         if out.status.success() {
@@ -436,6 +533,17 @@ pub fn probe_ims_pdn(
     }
 
     Ok(res)
+}
+
+/// Probes or establishes the `ims` PDN without a pre-stop snapshot cache (see [`probe_ims_pdn_with_cache`]).
+pub fn probe_ims_pdn(
+    client: &RadioClient,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+    sim_aka: Option<&dyn SimAkaBackend>,
+    timeout: Duration,
+) -> Result<ImsProbeResult, RadioClientError> {
+    probe_ims_pdn_with_cache(client, sim_imsi_prefix, registered_plmn, sim_aka, None, timeout)
 }
 
 #[cfg(test)]
@@ -563,5 +671,40 @@ NetworkAgentInfo{network{102} lp{{InterfaceName: rmnet_data1 PcscfAddresses: [ /
         assert!(res.is_volte_capable());
         assert_eq!(res.primary_pcscf(), Some("2001:1890:1f8:3015::b".parse::<IpAddr>().unwrap()));
         assert_eq!(res.pcscf_addrs.len(), 3);
+        let dbg = format!("{res:?}");
+        assert!(!dbg.contains("1890:1f8:3015"), "raw P-CSCF must stay redacted: {dbg}");
+        assert!(dbg.contains("pcscf_count: 3"), "{dbg}");
+    }
+
+    #[test]
+    fn default_profile_and_prestop_pcscf_cache_matching_expiry_and_unlink() {
+        let def = ims_default_profile("ims");
+        assert_eq!(def.profile_id, 2);
+        assert_eq!(def.infrastructure_bitmap, 3);
+
+        let now = 1_760_000_000u64;
+        let fresh =
+            format!("epoch={}\nrmnet_data0 10.1.2.3\nrmnet_data1 2001:1890:1f8:3015::b,10.20.30.40\n", now - 120);
+        // Exact ifname match wins over earlier rmnet_data0 entry
+        assert_eq!(
+            parse_prestop_pcscf_cache(&fresh, Some("rmnet_data1"), now),
+            vec!["2001:1890:1f8:3015::b".parse::<IpAddr>().unwrap(), "10.20.30.40".parse::<IpAddr>().unwrap(),]
+        );
+        // Unknown/absent ifname falls back to first rmnet_data* entry
+        assert_eq!(
+            parse_prestop_pcscf_cache(&fresh, Some("rmnet_data9"), now),
+            vec!["10.1.2.3".parse::<IpAddr>().unwrap()]
+        );
+        // >300s stale cache is rejected
+        let stale = format!("epoch={}\nrmnet_data1 2001:1890:1f8:3015::b\n", now - 301);
+        assert!(parse_prestop_pcscf_cache(&stale, Some("rmnet_data1"), now).is_empty());
+
+        // File read unlinks pre-stop snapshot after reading
+        let tmp = std::env::temp_dir().join(format!("oneios-prestop-test-{}.cache", std::process::id()));
+        let cur_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        std::fs::write(&tmp, format!("epoch={cur_now}\nrmnet_data1 10.99.88.77\n")).unwrap();
+        let read_back = read_prestop_pcscf_cache(&tmp, Some("rmnet_data1"));
+        assert_eq!(read_back, vec!["10.99.88.77".parse::<IpAddr>().unwrap()]);
+        assert!(!tmp.exists(), "pre-stop cache file should be unlinked after reading");
     }
 }

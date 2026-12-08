@@ -24,6 +24,7 @@ xnuloader.workspace = true
 onebridges.workspace = true
 onecamera.workspace = true
 onecell.workspace = true
+onegnss.workspace = true
 oneencoder.workspace = true
 oneios-display.workspace = true
 drm2kgsl-sys.workspace = true

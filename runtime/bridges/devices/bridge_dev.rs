@@ -417,6 +417,228 @@ impl CellStatus {
     }
 }
 
+/// Demand-activation hook invoked by [`GnssBridge`] on guest `OB_GNSS_START` / `OB_GNSS_STOP` and reset.
+///
+/// Always invoked **outside** [`GnssBridge`] locks so synchronous state/fix pushes inside callbacks never deadlock.
+pub trait GnssBackend: Send + Sync {
+    fn start(&self, min_interval_ms: u32, mode: u32);
+    fn stop(&self);
+}
+
+pub type GnssSenderFn = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
+pub type GnssStartFn = Arc<dyn Fn(u32, u32) + Send + Sync>;
+pub type GnssStopFn = Arc<dyn Fn() + Send + Sync>;
+
+struct ClosureGnssBackend {
+    on_start: Option<GnssStartFn>,
+    on_stop: Option<GnssStopFn>,
+}
+
+impl GnssBackend for ClosureGnssBackend {
+    fn start(&self, min_interval_ms: u32, mode: u32) {
+        if let Some(f) = &self.on_start {
+            f(min_interval_ms, mode);
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(f) = &self.on_stop {
+            f();
+        }
+    }
+}
+
+struct GnssBridgeInner {
+    active: bool,
+    running: bool,
+    state: Option<ObGnssState>,
+    last_fix: Option<ObGnssFix>,
+    next_seq: u32,
+    start_req: Option<ObGnssStart>,
+    backend: Option<Arc<dyn GnssBackend>>,
+    sender: Option<GnssSenderFn>,
+}
+
+/// Host-side GNSS / GPS bridge state and push transport for `OB_CH_GNSS` (`drivers/gnss/oneios_gnss_proto.h`).
+///
+/// Privacy invariant: never logs raw latitude, longitude, or altitude (relies on [`ObGnssFix::fmt`] redaction).
+pub struct GnssBridge {
+    inner: Mutex<GnssBridgeInner>,
+}
+
+impl GnssBridge {
+    /// Creates a new GNSS bridge. When `initial` is `None`, `OB_CH_GNSS` remains unadvertised in `OB_CTL_HELLO`
+    /// until [`GnssBridge::push_state`] or [`GnssBridge::set_active`] activates it.
+    pub fn new(initial: Option<ObGnssState>) -> Self {
+        let active = initial.is_some();
+        let state = initial.map(|mut s| {
+            if s.version == 0 {
+                s.version = OB_GNSS_PROTO_VERSION;
+            }
+            s
+        });
+        Self {
+            inner: Mutex::new(GnssBridgeInner {
+                active,
+                running: false,
+                state,
+                last_fix: None,
+                next_seq: 1,
+                start_req: None,
+                backend: None,
+                sender: None,
+            }),
+        }
+    }
+
+    /// Returns `true` when `OB_CH_GNSS` should be advertised in `OB_CTL_HELLO`.
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).active
+    }
+
+    /// Explicitly marks the GNSS channel active or inactive for `OB_CTL_HELLO`.
+    pub fn set_active(&self, active: bool) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).active = active;
+    }
+
+    /// Returns `true` while a guest `OB_GNSS_START` demand session is currently active.
+    pub fn is_running(&self) -> bool {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).running
+    }
+
+    /// Returns the latest cached [`ObGnssState`], if populated.
+    pub fn state(&self) -> Option<ObGnssState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).state
+    }
+
+    /// Returns the latest cached [`ObGnssFix`], if any.
+    pub fn last_fix(&self) -> Option<ObGnssFix> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).last_fix
+    }
+
+    /// Returns the parameters of the most recent `OB_GNSS_START` request.
+    pub fn start_request(&self) -> Option<ObGnssStart> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).start_req
+    }
+
+    /// Installs or clears the [`GnssBackend`] invoked on guest `OB_GNSS_START` / `OB_GNSS_STOP` / device reset.
+    pub fn set_backend(&self, backend: Option<Arc<dyn GnssBackend>>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).backend = backend;
+    }
+
+    /// Convenience wrapper installing closure-based start/stop callbacks via [`GnssBridge::set_backend`].
+    pub fn set_handlers(&self, on_start: Option<GnssStartFn>, on_stop: Option<GnssStopFn>) {
+        let backend = if on_start.is_none() && on_stop.is_none() {
+            None
+        } else {
+            Some(Arc::new(ClosureGnssBackend { on_start, on_stop }) as Arc<dyn GnssBackend>)
+        };
+        self.set_backend(backend);
+    }
+
+    /// Installs or clears the host -> guest message sender on `OB_CH_GNSS`.
+    pub fn set_sender(&self, sender: Option<GnssSenderFn>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).sender = sender;
+    }
+
+    /// Updates cached [`ObGnssState`], activates the channel, and pushes `OB_GNSS_STATE` to the guest if attached.
+    pub fn push_state(&self, mut state: ObGnssState) -> bool {
+        if state.version == 0 {
+            state.version = OB_GNSS_PROTO_VERSION;
+        }
+        let sender = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.active = true;
+            if inner.running {
+                state.flags |= OB_GNSS_STATE_RUNNING;
+            }
+            inner.state = Some(state);
+            inner.sender.clone()
+        };
+        if let Some(tx) = sender {
+            tx(OB_CH_GNSS_STATE_MSG_KIND, &state.to_bytes());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Caches and pushes an 80-byte little-endian [`ObGnssFix`] (`OB_GNSS_FIX`) to the guest without logging coords.
+    pub fn push_fix(&self, mut fix: ObGnssFix) -> bool {
+        if fix.version == 0 {
+            fix.version = OB_GNSS_PROTO_VERSION;
+        }
+        let sender = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if fix.seq == 0 {
+                fix.seq = inner.next_seq;
+                inner.next_seq = inner.next_seq.wrapping_add(1).max(1);
+            } else if fix.seq >= inner.next_seq {
+                inner.next_seq = fix.seq.wrapping_add(1).max(1);
+            }
+            inner.last_fix = Some(fix);
+            inner.sender.clone()
+        };
+        if let Some(tx) = sender {
+            tx(OB_GNSS_FIX, &fix.to_bytes());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records guest `OB_GNSS_START` demand and invokes `GnssBackend::start` outside the bridge lock.
+    pub fn handle_guest_start(&self, min_interval_ms: u32, mode: u32) {
+        let backend = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.running = true;
+            inner.start_req = Some(ObGnssStart { min_interval_ms, mode });
+            if let Some(st) = inner.state.as_mut() {
+                st.flags |= OB_GNSS_STATE_RUNNING;
+            }
+            inner.backend.clone()
+        };
+        if let Some(b) = backend {
+            b.start(min_interval_ms, mode);
+        }
+    }
+
+    /// Records guest `OB_GNSS_STOP` demand and invokes `GnssBackend::stop` outside the bridge lock.
+    pub fn handle_guest_stop(&self) {
+        let backend = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.running = false;
+            if let Some(st) = inner.state.as_mut() {
+                st.flags &= !OB_GNSS_STATE_RUNNING;
+            }
+            inner.backend.clone()
+        };
+        if let Some(b) = backend {
+            b.stop();
+        }
+    }
+
+    /// Stops the active backend only if a demand session is currently running (used on virtio device reset).
+    pub fn stop_if_running(&self) {
+        let backend = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !inner.running {
+                return;
+            }
+            inner.running = false;
+            if let Some(st) = inner.state.as_mut() {
+                st.flags &= !OB_GNSS_STATE_RUNNING;
+            }
+            inner.backend.clone()
+        };
+        if let Some(b) = backend {
+            b.stop();
+        }
+    }
+}
+
+const OB_CH_GNSS_STATE_MSG_KIND: u16 = OB_GNSS_STATE;
+
 /// What makes the HCI controller when the guest first opens it (bt::hci_hidl::open_hidl on the phone).
 pub type HciFactory = Box<dyn Fn(RxFn, StateFn) -> Option<Arc<Hci>> + Send + Sync>;
 
@@ -433,6 +655,7 @@ pub struct BridgeConfig {
     pub keystore: Option<Endpoint>,
     pub oslog: Option<Arc<OsLogSink>>,
     pub cell: Option<Arc<CellStatus>>,
+    pub gnss: Option<Arc<GnssBridge>>,
 }
 
 /// The device's state.
@@ -497,6 +720,13 @@ fn attach_cell_ipc_sender(dev: &Virtio<BridgeDevice>, cell: &CellStatus) {
     let send = sender(dev);
     cell.set_ipc_sender(Some(Arc::new(move |kind, payload| {
         send(OB_CH_CELL, kind, payload);
+    })));
+}
+
+fn attach_gnss_sender(dev: &Virtio<BridgeDevice>, gnss: &GnssBridge) {
+    let send = sender(dev);
+    gnss.set_sender(Some(Arc::new(move |kind, payload| {
+        send(OB_CH_GNSS, kind, payload);
     })));
 }
 
@@ -581,10 +811,16 @@ impl BridgeDevice {
             | bit(c.thermal.is_some(), OB_CH_THERMAL)
             | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE)
             | bit(c.oslog.is_some(), OB_CH_OSLOG)
-            | bit(c.cell.as_ref().is_some_and(|cell| cell.is_active()), OB_CH_CELL);
+            | bit(c.cell.as_ref().is_some_and(|cell| cell.is_active()), OB_CH_CELL)
+            | bit(c.gnss.as_ref().is_some_and(|gnss| gnss.is_active()), OB_CH_GNSS);
         if let Some(cell) = &c.cell {
             if cell.is_active() {
                 attach_cell_ipc_sender(dev, cell);
+            }
+        }
+        if let Some(gnss) = &c.gnss {
+            if gnss.is_active() {
+                attach_gnss_sender(dev, gnss);
             }
         }
         let reply = if c.haptic.as_ref().is_some_and(|h| h.impacts_available()) {
@@ -792,6 +1028,32 @@ impl BridgeDevice {
                     cell.handle_guest_ipc(h.kind, payload);
                 }
             }
+            OB_CH_GNSS if h.kind == OB_GNSS_QUERY => {
+                if let Some(gnss) = &self.config.gnss {
+                    if gnss.is_active() {
+                        attach_gnss_sender(dev, gnss);
+                        if let Some(state) = gnss.state() {
+                            to_guest(dev, OB_CH_GNSS, OB_GNSS_STATE, &state.to_bytes());
+                        }
+                    }
+                }
+            }
+            OB_CH_GNSS if h.kind == OB_GNSS_START && payload.len() >= ObGnssStart::SIZE => {
+                let req = ObGnssStart::read_from(&payload[..ObGnssStart::SIZE]);
+                if let Some(gnss) = &self.config.gnss {
+                    if gnss.is_active() {
+                        attach_gnss_sender(dev, gnss);
+                        gnss.handle_guest_start(req.min_interval_ms, req.mode);
+                    }
+                }
+            }
+            OB_CH_GNSS if h.kind == OB_GNSS_STOP => {
+                if let Some(gnss) = &self.config.gnss {
+                    if gnss.is_active() {
+                        gnss.handle_guest_stop();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -848,6 +1110,10 @@ impl Device for BridgeDevice {
             cell.listen(None);
             cell.set_ipc_sender(None);
         }
+        if let Some(gnss) = &self.config.gnss {
+            gnss.set_sender(None);
+            gnss.stop_if_running();
+        }
     }
 
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, _size: u32) -> u32 {
@@ -861,6 +1127,16 @@ impl Device for BridgeDevice {
 
 /// "oneios,bridge": the message channel of drivers/bridge. None when the device cannot be made.
 pub fn create(base: u64, spi: u32, config: BridgeConfig) -> Option<Arc<Virtio<BridgeDevice>>> {
+    create_in(virtio::Registry::global(), base, spi, config, true)
+}
+
+fn create_in(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    config: BridgeConfig,
+    register_active: bool,
+) -> Option<Arc<Virtio<BridgeDevice>>> {
     let info = Info { device_id: OB_VIRTIO_DEVICE_ID, nqueues: 2, manual: 1 << OB_QUEUE_RX, ..Info::default() };
     let device = BridgeDevice {
         config,
@@ -870,12 +1146,19 @@ pub fn create(base: u64, spi: u32, config: BridgeConfig) -> Option<Arc<Virtio<Br
         generation: Cell::new(0),
         me: RefCell::new(Weak::new()),
     };
-    let dev = Virtio::create(base, spi, info, device, "oneios-bridge").ok()?;
+    let dev = Virtio::create_in(registry, base, spi, info, device, "oneios-bridge").ok()?;
     *dev.lock().me.borrow_mut() = Arc::downgrade(&dev);
     if let Some(cell) = dev.lock().config.cell.clone() {
         attach_cell_ipc_sender(&dev, &cell);
     }
-    *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&dev));
+    if let Some(gnss) = dev.lock().config.gnss.clone() {
+        if gnss.is_active() {
+            attach_gnss_sender(&dev, &gnss);
+        }
+    }
+    if register_active {
+        *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&dev));
+    }
     Some(dev)
 }
 
@@ -991,6 +1274,184 @@ mod cell_toggle_tests {
         assert_eq!(
             guest_seen.lock().unwrap().as_slice(),
             &[(OB_CELL_VOICE_CMD, cmd.to_bytes()), (OB_CELL_SMS_RX_ACK, ack.to_bytes())]
+        );
+    }
+}
+
+#[cfg(test)]
+mod gnss_bridge_tests {
+    use super::*;
+    use xh_core::virtio::testing::{install, Driver, GuestRam, RING_BYTES};
+
+    const QN: u16 = 16;
+    const BUF: usize = 0x10000;
+
+    fn frame(channel: u16, kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = ObHeader { channel, kind, length: payload.len() as u32 }.to_bytes();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn gnss_bridge_hello_mask_demand_push_and_reset() {
+        install();
+
+        // 1. Default BridgeConfig leaves S24U HELLO channel mask untouched (OB_CH_GNSS bit 10 clear).
+        let reg_default = virtio::Registry::new();
+        let dev_default = create_in(&reg_default, 0, 50, BridgeConfig::default(), false).unwrap();
+        let ram0 = GuestRam::new(BUF + 0x10000);
+        let mut drv0 = Driver::up(dev_default, 0, 2, QN, ram0.pa(0)).unwrap();
+        assert!(4 * RING_BYTES as usize <= BUF);
+        drv0.post(OB_QUEUE_RX, &[(ram0.pa(BUF + 0x4000), OB_MAX_MESSAGE, true)]);
+        let hello =
+            frame(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());
+        ram0.write(BUF, &hello);
+        drv0.post(OB_QUEUE_TX, &[(ram0.pa(BUF), hello.len() as u32, false)]);
+        assert_eq!(drv0.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert_eq!(drv0.reap(OB_QUEUE_RX).map(|(_, l)| l), Some(16));
+        let reply0 = ObCtlHello::read_from(&ram0.read(BUF + 0x4000 + ObHeader::SIZE, ObCtlHello::SIZE));
+        assert_eq!(reply0.channels, 1 << OB_CH_CONTROL);
+        assert_eq!(reply0.channels & (1 << OB_CH_GNSS), 0);
+
+        // 2. Inactive GnssBridge also leaves OB_CH_GNSS clear in OB_CTL_HELLO.
+        let inactive = Arc::new(GnssBridge::new(None));
+        assert!(!inactive.is_active());
+        let reg_inact = virtio::Registry::new();
+        let dev_inact = create_in(
+            &reg_inact,
+            0,
+            51,
+            BridgeConfig { gnss: Some(Arc::clone(&inactive)), ..BridgeConfig::default() },
+            false,
+        )
+        .unwrap();
+        let ram1 = GuestRam::new(BUF + 0x10000);
+        let mut drv1 = Driver::up(dev_inact, 0, 2, QN, ram1.pa(0)).unwrap();
+        drv1.post(OB_QUEUE_RX, &[(ram1.pa(BUF + 0x4000), OB_MAX_MESSAGE, true)]);
+        ram1.write(BUF, &hello);
+        drv1.post(OB_QUEUE_TX, &[(ram1.pa(BUF), hello.len() as u32, false)]);
+        assert_eq!(drv1.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert_eq!(drv1.reap(OB_QUEUE_RX).map(|(_, l)| l), Some(16));
+        let reply1 = ObCtlHello::read_from(&ram1.read(BUF + 0x4000 + ObHeader::SIZE, ObCtlHello::SIZE));
+        assert_eq!(reply1.channels & (1 << OB_CH_GNSS), 0);
+
+        // 3. Active GnssBridge advertises 1 << OB_CH_GNSS, handles QUERY/START/STOP, pushes STATE/FIX, and stops on reset.
+        let gnss = Arc::new(GnssBridge::new(Some(ObGnssState {
+            version: OB_GNSS_PROTO_VERSION,
+            flags: OB_GNSS_STATE_AVAILABLE,
+            status: 1,
+            capabilities: 0x1f,
+        })));
+        let events = Arc::new(Mutex::new(Vec::<(&'static str, u32, u32)>::new()));
+        let gnss_in_cb = Arc::clone(&gnss);
+        let events_start = Arc::clone(&events);
+        let events_stop = Arc::clone(&events);
+        gnss.set_handlers(
+            Some(Arc::new(move |min_interval_ms, mode| {
+                // Must run outside GnssBridge mutex so re-entrant push_state never deadlocks.
+                assert!(gnss_in_cb.is_running());
+                events_start.lock().unwrap().push(("start", min_interval_ms, mode));
+                let _ = gnss_in_cb.push_state(ObGnssState {
+                    version: OB_GNSS_PROTO_VERSION,
+                    flags: OB_GNSS_STATE_AVAILABLE,
+                    status: 3,
+                    capabilities: 0x1f,
+                });
+            })),
+            Some(Arc::new(move || {
+                events_stop.lock().unwrap().push(("stop", 0, 0));
+            })),
+        );
+
+        let reg = virtio::Registry::new();
+        let dev =
+            create_in(&reg, 0, 52, BridgeConfig { gnss: Some(Arc::clone(&gnss)), ..BridgeConfig::default() }, false)
+                .unwrap();
+        let ram = GuestRam::new(BUF + 0x20000);
+        let mut drv = Driver::up(dev.clone(), 0, 2, QN, ram.pa(0)).unwrap();
+
+        let post_rx = |drv: &mut Driver, slot: usize| {
+            drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
+        };
+        let send_tx = |drv: &mut Driver, ch: u16, kind: u16, payload: &[u8]| {
+            let m = frame(ch, kind, payload);
+            ram.write(BUF, &m);
+            drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), m.len() as u32, false)]);
+            assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+        };
+
+        for slot in 1..=6 {
+            post_rx(&mut drv, slot);
+        }
+
+        // HELLO advertises OB_CH_GNSS.
+        send_tx(
+            &mut drv,
+            OB_CH_CONTROL,
+            OB_CTL_HELLO,
+            &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes(),
+        );
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some(16));
+        let hello2 = ObCtlHello::read_from(&ram.read(BUF + 0x2000 + ObHeader::SIZE, ObCtlHello::SIZE));
+        assert_eq!(hello2.channels, (1 << OB_CH_CONTROL) | (1 << OB_CH_GNSS));
+
+        // QUERY returns current 16-byte OB_GNSS_STATE.
+        send_tx(&mut drv, OB_CH_GNSS, OB_GNSS_QUERY, &[]);
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObGnssState::SIZE) as u32));
+        let h_q = ObHeader::read_from(&ram.read(BUF + 2 * 0x2000, ObHeader::SIZE));
+        assert_eq!((h_q.channel, h_q.kind, h_q.length), (OB_CH_GNSS, OB_GNSS_STATE, 16));
+        let st_q = ObGnssState::read_from(&ram.read(BUF + 2 * 0x2000 + ObHeader::SIZE, ObGnssState::SIZE));
+        assert_eq!(st_q.status, 1);
+
+        // START invokes backend.start and emits state update from callback without deadlock.
+        send_tx(&mut drv, OB_CH_GNSS, OB_GNSS_START, &ObGnssStart { min_interval_ms: 1000, mode: 2 }.to_bytes());
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObGnssState::SIZE) as u32));
+        let st_s = ObGnssState::read_from(&ram.read(BUF + 3 * 0x2000 + ObHeader::SIZE, ObGnssState::SIZE));
+        assert_eq!((st_s.status, st_s.flags), (3, OB_GNSS_STATE_AVAILABLE | OB_GNSS_STATE_RUNNING));
+        assert_eq!(gnss.start_request(), Some(ObGnssStart { min_interval_ms: 1000, mode: 2 }));
+
+        // Host pushes 80-byte OB_GNSS_FIX.
+        let fix = ObGnssFix {
+            version: OB_GNSS_PROTO_VERSION,
+            seq: 0,
+            flags: OB_GNSS_FIX_HAS_LAT_LON | OB_GNSS_FIX_HAS_ALTITUDE | OB_GNSS_FIX_HAS_H_ACC,
+            sv_used: 9,
+            sv_total: 18,
+            timestamp_ms: 1_700_000_005_000,
+            elapsed_ns: 444_555_666,
+            lat_deg: 12.345678,
+            lon_deg: -98.765432,
+            alt_m: 88.5,
+            speed_mps: 1.25,
+            bearing_deg: 90.0,
+            h_acc_m: 3.5,
+            v_acc_m: 5.0,
+            speed_acc_mps: 0.5,
+            bearing_acc_deg: 4.0,
+        };
+        assert!(gnss.push_fix(fix));
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObGnssFix::SIZE) as u32));
+        let h_f = ObHeader::read_from(&ram.read(BUF + 4 * 0x2000, ObHeader::SIZE));
+        assert_eq!((h_f.channel, h_f.kind, h_f.length), (OB_CH_GNSS, OB_GNSS_FIX, 80));
+        let got_fix = ObGnssFix::read_from(&ram.read(BUF + 4 * 0x2000 + ObHeader::SIZE, ObGnssFix::SIZE));
+        assert_eq!(got_fix.seq, 1);
+        assert_eq!((got_fix.lat_deg, got_fix.lon_deg, got_fix.alt_m), (fix.lat_deg, fix.lon_deg, fix.alt_m));
+        assert_eq!((got_fix.sv_used, got_fix.sv_total), (9, 18));
+
+        // Explicit STOP invokes backend.stop.
+        send_tx(&mut drv, OB_CH_GNSS, OB_GNSS_STOP, &[]);
+        assert!(!gnss.is_running());
+
+        // Start again, then reset device -> stop_if_running automatically invokes backend.stop and clears sender.
+        send_tx(&mut drv, OB_CH_GNSS, OB_GNSS_START, &ObGnssStart { min_interval_ms: 500, mode: 1 }.to_bytes());
+        assert!(gnss.is_running());
+        dev.lock().reset(&dev);
+        assert!(!gnss.is_running());
+        assert!(!gnss.push_fix(fix));
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("start", 1000, 2), ("stop", 0, 0), ("start", 500, 1), ("stop", 0, 0)]
         );
     }
 }

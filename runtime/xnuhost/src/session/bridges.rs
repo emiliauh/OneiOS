@@ -3,6 +3,7 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::mpsc::{self, Sender};
@@ -19,6 +20,7 @@ use onebridges::devices::{self, bridge_dev, virtio_net, virtio_snd, BridgeConfig
 use onebridges::haptics::{self, Haptic};
 use onebridges::hw::{Backend, Bridge};
 use onebridges::net::{Net, NetConfig};
+use onebridges::proto::{ObGnssState, OB_GNSS_PROTO_VERSION, OB_GNSS_STATE_AVAILABLE};
 use onebridges::sensors::{Hub, Kind as SensorKind, LightFn, Listeners, Motion, MotionFn, PressureFn, ProximityFn};
 use onebridges::thermal::{self, Thermal};
 use onecamera::link::Camera;
@@ -475,9 +477,12 @@ pub struct Bridges {
     cell_sms_bridge: Option<Arc<onecell::sms_bridge::SmsBridge>>,
     /// Opt-in VoLTE/IMS + IRadioVoice call bridge (`cell-voice=1`)
     cell_voice_bridge: Option<Arc<Mutex<onecell::voice_bridge::VoiceBridge>>>,
-    cell_voice_sim: Option<Arc<onecell::iradio_voice::SimAkaClient>>,
+    cell_ims_cid: Arc<Mutex<Option<i32>>>,
+    cell_ims_route_cleanup: Arc<Mutex<Option<CellLinkGuard>>>,
     cell_voice_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
     cell_voice_thread: Option<JoinHandle<()>>,
+    /// Demand-activated GNSS / GPS bridge (`gnss=1`, session-mode=takeover only)
+    gnss: Option<Arc<bridge_dev::GnssBridge>>,
     /// Resolved carrier APN profile for IRadioData `setDataProfile` / `setupDataCall`
     cell_profile: Option<onecell::iradio::DataProfileInfo>,
     /// Transient `<=6`-digit SIM home numeric prefix from `getImsiForApp` / `getprop` (zero PII, never logged)
@@ -527,6 +532,7 @@ struct ArbitratorCtx {
     data_profile: onecell::iradio::DataProfileInfo,
     #[allow(dead_code)]
     imsi_prefix: Option<String>,
+    ims_cid: Arc<Mutex<Option<i32>>>,
     cell_prefer: bool,
     user_data_enabled: bool,
     net_up: Arc<AtomicBool>,
@@ -575,6 +581,7 @@ impl ArbitratorCtx {
             radio_off = st.radio_state == RadioState::Off;
             let want_cell = self.cell_prefer || !self.wifi_joined;
 
+            let active_ims_cid = *self.ims_cid.lock().unwrap_or_else(PoisonError::into_inner);
             if !self.user_data_enabled {
                 self.note_skip("user cellular data disabled");
                 if let Some(g) = self.route_cleanup.lock().unwrap_or_else(PoisonError::into_inner).take() {
@@ -584,6 +591,9 @@ impl ArbitratorCtx {
                     self.deactivated_for_user = true;
                     let mut dropped_any = false;
                     for dc in &st.data_calls {
+                        if Some(dc.cid) == active_ims_cid {
+                            continue;
+                        }
                         if dc.active.is_up()
                             && valid_net_ifname(&dc.ifname)
                             && (client.owns_cid(dc.cid) || dc.pcscf.is_empty())
@@ -620,7 +630,8 @@ impl ArbitratorCtx {
                 if want_cell && uplink.is_none() {
                     // Recover Linux route/address if rild already holds an active/dormant internet call (IPv4 or IPv6-only),
                     // or trigger setupDataCall when SIM is ready and data registered (15 s retry cooldown, no spin).
-                    let have_internet_call = select_internet_data_call(&client, &st.data_calls).is_some();
+                    let have_internet_call =
+                        select_internet_data_call(&client, &st.data_calls, active_ims_cid).is_some();
                     if have_internet_call {
                         self.last_skip_reason = None;
                     } else {
@@ -694,7 +705,7 @@ impl ArbitratorCtx {
                     }
                 }
 
-                if let Some(dc) = select_internet_data_call(&client, &st.data_calls) {
+                if let Some(dc) = select_internet_data_call(&client, &st.data_calls, active_ims_cid) {
                     if want_cell && uplink.is_none() {
                         let ipv6 = host_ipv6();
                         let guard = ensure_data_call_link_with_v6(dc, &ipv4, &ipv6);
@@ -846,7 +857,9 @@ struct CellLinkGuard {
     ifname: String,
     v4_cidr: Option<String>,
     v6_cidr: Option<String>,
+    v6_rule_installed: bool,
     table: u32,
+    global_uplink_rule: bool,
 }
 
 impl CellLinkGuard {
@@ -854,14 +867,20 @@ impl CellLinkGuard {
         let tbl = self.table.to_string();
         if let Some(cidr) = &self.v4_cidr {
             let _ = run_ip(&rule_oif_uid0_args("-4", "del", &self.ifname, &tbl));
-            let _ = run_ip(&rule_uid0_uplink_args("-4", "del", &tbl));
+            if self.global_uplink_rule {
+                let _ = run_ip(&rule_uid0_uplink_args("-4", "del", &tbl));
+            }
             let _ = run_ip(&["-4", "route", "del", "default", "dev", &self.ifname, "table", &tbl]);
             let _ = run_ip(&["-4", "addr", "del", cidr, "dev", &self.ifname]);
         }
-        if let Some(cidr6) = &self.v6_cidr {
+        if self.v6_rule_installed || self.v6_cidr.is_some() {
             let _ = run_ip(&rule_oif_uid0_args("-6", "del", &self.ifname, &tbl));
-            let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl));
+            if self.global_uplink_rule {
+                let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl));
+            }
             let _ = run_ip(&["-6", "route", "del", "default", "dev", &self.ifname, "table", &tbl]);
+        }
+        if let Some(cidr6) = &self.v6_cidr {
             let _ = run_ip(&["-6", "addr", "del", cidr6, "dev", &self.ifname]);
         }
     }
@@ -1332,9 +1351,11 @@ fn rule_uid0_uplink_args<'a>(family: &'a str, verb: &'a str, tbl: &'a str) -> [&
 fn select_internet_data_call<'a>(
     client: &onecell::client::RadioClient,
     calls: &'a [onecell::iradio::SetupDataCallResult],
+    exclude_cid: Option<i32>,
 ) -> Option<&'a onecell::iradio::SetupDataCallResult> {
     calls
         .iter()
+        .filter(|d| Some(d.cid) != exclude_cid)
         .filter(|d| d.active.is_up() && valid_net_ifname(&d.ifname) && d.has_any_ip())
         .filter(|d| client.owns_cid(d.cid) || d.pcscf.is_empty() || d.ipv4_addr_cidr().is_some())
         .max_by_key(|d| (client.owns_cid(d.cid), d.ipv4_addr_cidr().is_some(), d.pcscf.is_empty()))
@@ -1347,10 +1368,11 @@ fn configure_rp_filter_zero(ifname: &str) {
     }
 }
 
-fn ensure_data_call_link_with_v6(
+fn ensure_data_call_link_with_flags(
     dc: &onecell::iradio::SetupDataCallResult,
     ipv4: &[(String, String)],
     ipv6: &[(String, String)],
+    install_global_uplink: bool,
 ) -> Option<CellLinkGuard> {
     if !dc.active.is_up() || !valid_net_ifname(&dc.ifname) {
         return None;
@@ -1360,6 +1382,7 @@ fn ensure_data_call_link_with_v6(
     let clat_name = format!("v4-{}", dc.ifname);
     let mut v4_cidr: Option<String> = None;
     let mut v6_cidr: Option<String> = None;
+    let mut v6_rule_installed = false;
 
     let mtu = dc.effective_mtu_v4().or_else(|| dc.effective_mtu_v6());
     let have_v4_on_host = ipv4.iter().any(|(n, _)| n == &dc.ifname || n == &clat_name);
@@ -1387,8 +1410,10 @@ fn ensure_data_call_link_with_v6(
                 }
                 let _ = run_ip(&rule_oif_uid0_args("-4", "del", &dc.ifname, &tbl_str));
                 let _ = run_ip(&rule_oif_uid0_args("-4", "add", &dc.ifname, &tbl_str));
-                let _ = run_ip(&rule_uid0_uplink_args("-4", "del", &tbl_str));
-                let _ = run_ip(&rule_uid0_uplink_args("-4", "add", &tbl_str));
+                if install_global_uplink {
+                    let _ = run_ip(&rule_uid0_uplink_args("-4", "del", &tbl_str));
+                    let _ = run_ip(&rule_uid0_uplink_args("-4", "add", &tbl_str));
+                }
                 logi!(
                     "cell: configured {} IPv4 (table {}{}) from IRadioData",
                     dc.ifname,
@@ -1401,8 +1426,9 @@ fn ensure_data_call_link_with_v6(
     }
 
     let have_v6_on_host = ipv6.iter().any(|(n, _)| n == &dc.ifname);
-    if !have_v6_on_host {
-        if let Some(cidr6) = dc.ipv6_addr_cidr() {
+    if let Some(cidr6) = dc.ipv6_addr_cidr() {
+        let should_add_addr = !have_v6_on_host;
+        if should_add_addr || !install_global_uplink {
             if v4_cidr.is_none() {
                 if let Some(m) = mtu {
                     let mtu_str = m.to_string();
@@ -1411,7 +1437,8 @@ fn ensure_data_call_link_with_v6(
                     let _ = run_ip(&["link", "set", "dev", &dc.ifname, "up"]);
                 }
             }
-            if run_ip(&["-6", "addr", "replace", &cidr6, "dev", &dc.ifname]) {
+            let addr_ok = !should_add_addr || run_ip(&["-6", "addr", "replace", &cidr6, "dev", &dc.ifname]);
+            if addr_ok {
                 let route_ok = if let Some(gw6) = dc.ipv6_gateway() {
                     let gw_str = gw6.to_string();
                     run_ip(&[
@@ -1426,25 +1453,257 @@ fn ensure_data_call_link_with_v6(
                 }
                 let _ = run_ip(&rule_oif_uid0_args("-6", "del", &dc.ifname, &tbl_str));
                 let _ = run_ip(&rule_oif_uid0_args("-6", "add", &dc.ifname, &tbl_str));
-                let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl_str));
-                let _ = run_ip(&rule_uid0_uplink_args("-6", "add", &tbl_str));
+                if install_global_uplink {
+                    let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl_str));
+                    let _ = run_ip(&rule_uid0_uplink_args("-6", "add", &tbl_str));
+                }
                 logi!(
-                    "cell: configured {} IPv6 (table {}{}) from IRadioData",
+                    "cell: configured {} IPv6{} (table {}{}) from IRadioData",
                     dc.ifname,
+                    if install_global_uplink { "" } else { " IMS" },
                     table,
                     mtu.map_or(String::new(), |m| format!(", mtu {m}"))
                 );
-                v6_cidr = Some(cidr6);
+                v6_rule_installed = true;
+                if should_add_addr {
+                    v6_cidr = Some(cidr6);
+                }
             }
         }
     }
 
-    (v4_cidr.is_some() || v6_cidr.is_some()).then_some(CellLinkGuard {
+    (v4_cidr.is_some() || v6_cidr.is_some() || v6_rule_installed).then_some(CellLinkGuard {
         ifname: dc.ifname.clone(),
         v4_cidr,
         v6_cidr,
+        v6_rule_installed,
         table,
+        global_uplink_rule: install_global_uplink,
     })
+}
+
+fn ensure_data_call_link_with_v6(
+    dc: &onecell::iradio::SetupDataCallResult,
+    ipv4: &[(String, String)],
+    ipv6: &[(String, String)],
+) -> Option<CellLinkGuard> {
+    ensure_data_call_link_with_flags(dc, ipv4, ipv6, true)
+}
+
+fn ensure_ims_data_call_link(
+    dc: &onecell::iradio::SetupDataCallResult,
+    ipv4: &[(String, String)],
+    ipv6: &[(String, String)],
+) -> Option<CellLinkGuard> {
+    ensure_data_call_link_with_flags(dc, ipv4, ipv6, false)
+}
+
+fn ims_pcscf_cache_path(image: &str, data: &str) -> PathBuf {
+    if let Some(conf) = cfg::separate_config_path(image, data) {
+        if let Some(dir) = Path::new(&conf).parent() {
+            return dir.join("ims_pcscf.cache");
+        }
+    }
+    PathBuf::from("/data/config/ims_pcscf.cache")
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn install_gnss_backend(bridge: &Arc<bridge_dev::GnssBridge>) {
+    use onebridges::proto::{
+        ObGnssFix, OB_GNSS_FIX_HAS_ALTITUDE, OB_GNSS_FIX_HAS_BEARING, OB_GNSS_FIX_HAS_BEARING_ACC,
+        OB_GNSS_FIX_HAS_ELAPSED_NS, OB_GNSS_FIX_HAS_H_ACC, OB_GNSS_FIX_HAS_LAT_LON, OB_GNSS_FIX_HAS_SPEED,
+        OB_GNSS_FIX_HAS_SPEED_ACC, OB_GNSS_FIX_HAS_V_ACC, OB_GNSS_STATE_HAL_DEAD, OB_GNSS_STATE_RUNNING,
+    };
+    use onegnss::ignss::{
+        BinderGnssTransport, GnssEvent, GnssEventListener, GnssLocation, GnssSession, PositionModeOptions,
+        ELAPSED_HAS_TIMESTAMP_NS, HAS_ALTITUDE, HAS_BEARING, HAS_BEARING_ACCURACY, HAS_HORIZONTAL_ACCURACY,
+        HAS_LAT_LONG, HAS_SPEED, HAS_SPEED_ACCURACY, HAS_VERTICAL_ACCURACY, POS_MODE_MS_ASSISTED, POS_MODE_MS_BASED,
+        POS_MODE_STANDALONE, RECURRENCE_PERIODIC,
+    };
+
+    fn map_mode(mode: u32) -> i32 {
+        match mode {
+            0 => POS_MODE_STANDALONE,
+            2 => POS_MODE_MS_ASSISTED,
+            _ => POS_MODE_MS_BASED,
+        }
+    }
+
+    fn loc_to_fix(loc: GnssLocation, sv_counts: u32) -> ObGnssFix {
+        let mut flags = 0u32;
+        if (loc.flags & HAS_LAT_LONG) != 0 {
+            flags |= OB_GNSS_FIX_HAS_LAT_LON;
+        }
+        if (loc.flags & HAS_ALTITUDE) != 0 {
+            flags |= OB_GNSS_FIX_HAS_ALTITUDE;
+        }
+        if (loc.flags & HAS_SPEED) != 0 {
+            flags |= OB_GNSS_FIX_HAS_SPEED;
+        }
+        if (loc.flags & HAS_BEARING) != 0 {
+            flags |= OB_GNSS_FIX_HAS_BEARING;
+        }
+        if (loc.flags & HAS_HORIZONTAL_ACCURACY) != 0 {
+            flags |= OB_GNSS_FIX_HAS_H_ACC;
+        }
+        if (loc.flags & HAS_VERTICAL_ACCURACY) != 0 {
+            flags |= OB_GNSS_FIX_HAS_V_ACC;
+        }
+        if (loc.flags & HAS_SPEED_ACCURACY) != 0 {
+            flags |= OB_GNSS_FIX_HAS_SPEED_ACC;
+        }
+        if (loc.flags & HAS_BEARING_ACCURACY) != 0 {
+            flags |= OB_GNSS_FIX_HAS_BEARING_ACC;
+        }
+        if (loc.elapsed_realtime.flags & ELAPSED_HAS_TIMESTAMP_NS) != 0 {
+            flags |= OB_GNSS_FIX_HAS_ELAPSED_NS;
+        }
+        ObGnssFix {
+            version: OB_GNSS_PROTO_VERSION,
+            seq: 0,
+            flags,
+            sv_used: (sv_counts >> 16) as u16,
+            sv_total: sv_counts as u16,
+            timestamp_ms: loc.timestamp_ms,
+            elapsed_ns: loc.elapsed_realtime.timestamp_ns,
+            lat_deg: loc.latitude_deg,
+            lon_deg: loc.longitude_deg,
+            alt_m: loc.altitude_m,
+            speed_mps: loc.speed_mps as f32,
+            bearing_deg: loc.bearing_deg as f32,
+            h_acc_m: loc.h_accuracy_m as f32,
+            v_acc_m: loc.v_accuracy_m as f32,
+            speed_acc_mps: loc.speed_accuracy_mps as f32,
+            bearing_acc_deg: loc.bearing_accuracy_deg as f32,
+        }
+    }
+
+    let session_slot: Arc<Mutex<Option<GnssSession<BinderGnssTransport>>>> = Arc::new(Mutex::new(None));
+    let sv_counts = Arc::new(AtomicU32::new(0));
+    let state_slot = Arc::new(Mutex::new(bridge.state().unwrap_or(ObGnssState {
+        version: OB_GNSS_PROTO_VERSION,
+        flags: OB_GNSS_STATE_AVAILABLE,
+        status: 0,
+        capabilities: 0,
+    })));
+
+    let bridge_cb = Arc::clone(bridge);
+    let sv_cb = Arc::clone(&sv_counts);
+    let st_cb = Arc::clone(&state_slot);
+    let listener: GnssEventListener = Arc::new(move |ev| match ev {
+        GnssEvent::Location(loc) => {
+            let fix = loc_to_fix(loc, sv_cb.load(Relaxed));
+            let _ = bridge_cb.push_fix(fix);
+        }
+        GnssEvent::SvStatus { used, total } => {
+            sv_cb.store((u32::from(used) << 16) | u32::from(total), Relaxed);
+        }
+        GnssEvent::Capabilities(caps) => {
+            let next = {
+                let mut st = st_cb.lock().unwrap_or_else(PoisonError::into_inner);
+                st.capabilities = caps as u32;
+                *st
+            };
+            let _ = bridge_cb.push_state(next);
+        }
+        GnssEvent::Status(status) => {
+            let next = {
+                let mut st = st_cb.lock().unwrap_or_else(PoisonError::into_inner);
+                st.status = status;
+                *st
+            };
+            let _ = bridge_cb.push_state(next);
+        }
+        GnssEvent::BinderDied(_) => {
+            let next = {
+                let mut st = st_cb.lock().unwrap_or_else(PoisonError::into_inner);
+                st.flags = OB_GNSS_STATE_HAL_DEAD;
+                *st
+            };
+            let _ = bridge_cb.push_state(next);
+            logi!("gnss: IGnss binder service died");
+        }
+        GnssEvent::Nmea => {}
+    });
+
+    let sess_start = Arc::clone(&session_slot);
+    let bridge_start = Arc::clone(bridge);
+    let st_start = Arc::clone(&state_slot);
+    let start_fn: bridge_dev::GnssStartFn = Arc::new(move |min_interval_ms, mode| {
+        let interval = min_interval_ms.clamp(250, i32::MAX as u32) as i32;
+        let opts = PositionModeOptions {
+            mode: map_mode(mode),
+            recurrence: RECURRENCE_PERIODIC,
+            min_interval_ms: interval,
+            preferred_accuracy_m: 10,
+            preferred_time_ms: 0,
+            low_power_mode: false,
+        };
+        let mut guard = sess_start.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.as_mut() {
+            if !existing.is_dead() {
+                if let Err(rc) = existing.set_position_mode(&opts) {
+                    logi!("gnss: set_position_mode failed ({rc})");
+                }
+                return;
+            }
+            *guard = None;
+        }
+        match BinderGnssTransport::open_with_listener(None, Some(Arc::clone(&listener))) {
+            Ok(tp) => {
+                let ver = tp.version();
+                let mut sess = GnssSession::from_transport(tp);
+                if let Err(rc) = sess.set_callback() {
+                    logi!("gnss: IGnss::setCallback failed ({rc})");
+                    return;
+                }
+                if let Err(rc) = sess.set_position_mode(&opts) {
+                    logi!("gnss: IGnss::setPositionMode failed ({rc})");
+                }
+                if let Err(rc) = sess.start() {
+                    logi!("gnss: IGnss::start failed ({rc})");
+                    return;
+                }
+                let next = {
+                    let mut st = st_start.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.flags = OB_GNSS_STATE_AVAILABLE | OB_GNSS_STATE_RUNNING;
+                    *st
+                };
+                let _ = bridge_start.push_state(next);
+                logi!("gnss: IGnss v{ver} started (min_interval_ms={interval})");
+                *guard = Some(sess);
+            }
+            Err(e) => {
+                logi!("gnss: IGnss open failed: {e}");
+            }
+        }
+    });
+
+    let sess_stop = Arc::clone(&session_slot);
+    let bridge_stop = Arc::clone(bridge);
+    let st_stop = Arc::clone(&state_slot);
+    let stop_fn: bridge_dev::GnssStopFn = Arc::new(move || {
+        let mut taken = sess_stop.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(ref mut sess) = taken {
+            let _ = sess.stop();
+            let _ = sess.close();
+            logi!("gnss: IGnss stopped cleanly");
+        }
+        drop(taken);
+        let next = {
+            let mut st = st_stop.lock().unwrap_or_else(PoisonError::into_inner);
+            st.flags = OB_GNSS_STATE_AVAILABLE;
+            *st
+        };
+        let _ = bridge_stop.push_state(next);
+    });
+
+    bridge.set_handlers(Some(start_fn), Some(stop_fn));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn install_gnss_backend(_bridge: &Arc<bridge_dev::GnssBridge>) {
+    logi!("gnss: host binder HAL unavailable on this OS");
 }
 
 fn ensure_data_call_link(
@@ -1571,10 +1830,11 @@ impl Bridges {
                     self.cell_profile = Some(profile.clone());
                     self.cell_imsi_prefix = imsi_prefix;
 
+                    let ims_cid = *self.cell_ims_cid.lock().unwrap_or_else(PoisonError::into_inner);
                     if activate_data
                         && self.cell_data_enabled.load(Acquire)
                         && !snap.props.airplane
-                        && select_internet_data_call(&client, &st.data_calls).is_none()
+                        && select_internet_data_call(&client, &st.data_calls, ims_cid).is_none()
                     {
                         let sim_ready = st.card.as_ref().is_some_and(|c| {
                             c.card_state == CardState::Present
@@ -1630,7 +1890,7 @@ impl Bridges {
                     cell_status.update(cell_state_merge_radio(&base_cell, &st));
                     logi!("{}", st.summary_line());
                     if activate_data && self.cell_data_enabled.load(Acquire) {
-                        if let Some(dc) = select_internet_data_call(&client, &st.data_calls) {
+                        if let Some(dc) = select_internet_data_call(&client, &st.data_calls, ims_cid) {
                             let ipv4 = host_ipv4();
                             if self.cell_route_cleanup.is_none() {
                                 self.cell_route_cleanup = ensure_data_call_link(dc, &ipv4);
@@ -1714,15 +1974,6 @@ impl Bridges {
                     logi!("cell: voice: IRadioVoice slot{} unavailable ({e}); IMS-only if registered", slot.number());
                 }
             }
-            match onecell::iradio_voice::SimAkaClient::open(None, slot) {
-                Ok(sa) => {
-                    self.cell_voice_sim = Some(Arc::new(sa));
-                    logi!("cell: voice: SimAkaClient slot{} ready", slot.number());
-                }
-                Err(e) => {
-                    logi!("cell: voice: SimAkaClient slot{} unavailable ({e})", slot.number());
-                }
-            }
             vb.emit_ims_status();
             self.cell_voice_bridge = Some(Arc::new(Mutex::new(vb)));
         }
@@ -1764,9 +2015,12 @@ impl Bridges {
             let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
             let stop_worker = Arc::clone(&stop_pair);
             let client = self.cell.clone();
-            let sim_aka = self.cell_voice_sim.clone();
             let imsi_prefix = self.cell_imsi_prefix.clone();
             let sms_rx_fwd = self.cell_sms_bridge.clone();
+            let ims_cid_slot = Arc::clone(&self.cell_ims_cid);
+            let ims_route_slot = Arc::clone(&self.cell_ims_route_cleanup);
+            let ims_cache_path = ims_pcscf_cache_path(&config.image, &config.data);
+            let wait_for_arbitrator = self.cell_arbitrator.is_some();
             let registered_plmn =
                 client.as_ref().and_then(|c| c.state().data_reg.map(|r| r.registered_plmn)).filter(|s| !s.is_empty());
 
@@ -1774,27 +2028,58 @@ impl Bridges {
                 .name("onecell-voice".into())
                 .spawn(move || {
                     let is_stopped = || *stop_worker.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let (Some(rc), Some(sim)) = (client.as_ref(), sim_aka.as_ref()) {
-                        match onecell::ims::probe::probe_ims_pdn(
+                    if wait_for_arbitrator {
+                        let (lock, cv) = &*stop_worker;
+                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !*guard {
+                            let _ = cv.wait_timeout(guard, Duration::from_millis(250));
+                        }
+                    }
+                    if let Some(rc) = client.as_ref().filter(|_| !is_stopped()) {
+                        match onecell::ims::probe::probe_ims_pdn_with_cache(
                             rc,
                             imsi_prefix.as_deref(),
                             registered_plmn.as_deref(),
-                            Some(sim.as_ref()),
+                            Some(rc.as_ref()),
+                            Some(&ims_cache_path),
                             Duration::from_secs(3),
                         ) {
                             Ok(probe) => {
+                                if probe.ims_pdn_up {
+                                    *ims_cid_slot.lock().unwrap_or_else(PoisonError::into_inner) = probe.cid;
+                                    let calls = rc.state().data_calls;
+                                    let ims_dc =
+                                        probe.cid.and_then(|cid| calls.iter().find(|d| d.cid == cid)).or_else(|| {
+                                            probe
+                                                .ifname
+                                                .as_deref()
+                                                .and_then(|ifn| calls.iter().find(|d| d.ifname == ifn))
+                                        });
+                                    if let Some(dc) = ims_dc {
+                                        let ipv4 = host_ipv4();
+                                        let ipv6 = host_ipv6();
+                                        if let Some(guard) = ensure_ims_data_call_link(dc, &ipv4, &ipv6) {
+                                            let mut slot =
+                                                ims_route_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                            if let Some(old) = slot.replace(guard) {
+                                                old.teardown();
+                                            }
+                                        }
+                                    }
+                                }
                                 logi!(
-                                    "cell: ims: pdn_up={} ifname={} pcscf_count={} volte_capable={}",
+                                    "cell: ims: pdn_up={} ifname={} pcscf_count={} source={} volte_capable={}",
                                     probe.ims_pdn_up,
                                     probe.ifname.as_deref().unwrap_or("none"),
                                     probe.pcscf_addrs.len(),
+                                    probe.pcscf_source.unwrap_or("none"),
                                     probe.is_volte_capable()
                                 );
                                 if probe.is_volte_capable() && !is_stopped() {
                                     let reg = voice_arc
                                         .lock()
                                         .unwrap_or_else(PoisonError::into_inner)
-                                        .start_ims_registration(probe, sim.as_ref(), Duration::from_secs(3));
+                                        .start_ims_registration(probe, rc.as_ref(), Duration::from_secs(3));
                                     match reg {
                                         Ok(code) => logi!("cell: ims: REGISTER completed with SIP {code}"),
                                         Err(e) => logi!("cell: ims: REGISTER deferred/failed: {e}"),
@@ -2356,6 +2641,25 @@ impl Bridges {
             }
         })));
         self.cell_status = Some(Arc::clone(&cell_status));
+        let gnss = if config.gnss {
+            if config.session_mode != cfg::SessionMode::Takeover {
+                logi!("gnss: skipped (gnss=1 requires session-mode=takeover so One UI keeps IGnss)");
+                None
+            } else {
+                let g = Arc::new(bridge_dev::GnssBridge::new(Some(ObGnssState {
+                    version: OB_GNSS_PROTO_VERSION,
+                    flags: OB_GNSS_STATE_AVAILABLE,
+                    status: 0,
+                    capabilities: 0,
+                })));
+                install_gnss_backend(&g);
+                logi!("gnss: OB_CH_GNSS demand bridge ready (idle until locationd start)");
+                Some(g)
+            }
+        } else {
+            None
+        };
+        self.gnss = gnss.clone();
         let bridge = BridgeConfig {
             haptic: self.haptic.clone(),
             hci_factory: factory,
@@ -2366,6 +2670,7 @@ impl Bridges {
             keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
             oslog,
             cell: Some(Arc::clone(&cell_status)),
+            gnss,
         };
         let have_bridge = bridge_device(slots, bridge);
         // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
@@ -2615,6 +2920,7 @@ impl Bridges {
                             base_cell,
                             data_profile,
                             imsi_prefix: self.cell_imsi_prefix.clone(),
+                            ims_cid: Arc::clone(&self.cell_ims_cid),
                             cell_prefer: env_or_conf_default(None, "ONEIOS_CELL_PREFER", false),
                             user_data_enabled: self.cell_data_enabled.load(Acquire),
                             net_up: Arc::clone(&self.net_up_dynamic),
@@ -2894,14 +3200,18 @@ impl Bridges {
             sms.core().nack_pending_on_shutdown();
         }
         drop(self.cell_voice_bridge.take());
-        if let Some(sim) = self.cell_voice_sim.take() {
-            sim.close();
+        if let Some(guard) = self.cell_ims_route_cleanup.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            guard.teardown();
         }
         if let Some(guard) = self.cell_route_cleanup.take() {
             guard.teardown();
         }
         if let Some(guard) = self.cell_arb_cleanup.lock().unwrap_or_else(PoisonError::into_inner).take() {
             guard.teardown();
+        }
+        if let Some(gnss) = self.gnss.take() {
+            gnss.stop_if_running();
+            gnss.set_backend(None);
         }
         if let Some(cell) = self.cell.take() {
             cell.on_state_change(None);

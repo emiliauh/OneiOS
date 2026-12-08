@@ -375,7 +375,7 @@ index 9f90247..10a9b9c 100644
  
  #if CONFIG_MACF
  #include <security/mac.h>
-@@ -1545,6 +1549,41 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
+@@ -1545,6 +1549,46 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
  	return error;
  }
  
@@ -402,11 +402,16 @@ index 9f90247..10a9b9c 100644
 +	if (!enabled) {
 +		return;
 +	}
++	const char *pname = p != NULL ? proc_best_name(p) : "?";
++	if (p != NULL && strcmp(pname, "cfprefsd") == 0 &&
++	    target != NULL && strcmp(target, "Sandbox") == 0 && call == 4) {
++		return;
++	}
 +	if (os_atomic_inc_orig(&oneios_mac_enotsup_logged, relaxed) >= ONEIOS_MAC_ENOTSUP_LOG_CAP) {
 +		return;
 +	}
 +	printf("oneios-mac-syscall: %s[%d] __mac_syscall(\"%s\", %d) -> ENOTSUP (%s)\n",
-+	    p != NULL ? proc_best_name(p) : "?",
++	    pname,
 +	    p != NULL ? proc_getpid(p) : -1,
 +	    target != NULL ? target : "?",
 +	    call,
@@ -417,7 +422,7 @@ index 9f90247..10a9b9c 100644
  /*
   * __mac_syscall: Perform a MAC policy system call
   *
-@@ -1568,6 +1607,9 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1568,6 +1612,9 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	int error;
  	u_int i;
  	size_t ulen;

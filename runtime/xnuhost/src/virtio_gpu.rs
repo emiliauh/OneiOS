@@ -1008,6 +1008,9 @@ pub struct Gpu {
     core: Mutex<Core>,
     /// Serializes calls into `self.b` (drm2kgsl's unsynchronized tables) without holding `core` or covering `prepare_blob`.
     gpu_op: Mutex<()>,
+    /// Serializes slow renderer blob imports (`create_blob_prepared`) without holding `gpu_op`, so KGSL
+    /// `MAP_USER_MEM` / IOMMU bind ioctls do not stall fast-lane `CMD_SUBMIT_3D` and `submit_fence`.
+    blob_import: Mutex<()>,
     /// Serializes direct frame buffer / scanout writes outside `core`.
     frame_io: Mutex<()>,
     lanes: Mutex<Lanes>,
@@ -1758,14 +1761,19 @@ impl Gpu {
                 Some(gpu3d::PreparedBlob::default())
             };
             if let Some(prep) = prepared {
-                if self.stopping.load(Ordering::Acquire) {
+                // Serialize slow blob registration on `blob_import` rather than `gpu_op` so fast-lane
+                // `CMD_SUBMIT_3D` / `submit_fence` calls never stall behind KGSL `MAP_USER_MEM` + IOMMU bind.
+                let _import = lock(&self.blob_import);
+                let stale_pre = {
+                    let c = lock(&self.core);
+                    c.reset_gen != reset_gen || self.stopping.load(Ordering::Acquire)
+                };
+                if stale_pre {
                     lock(&self.core).busy_blobs.remove(&res);
                     return RESP_ERR_UNSPEC;
                 }
-                let made = {
-                    let _op = lock(&self.gpu_op);
-                    b.create_blob_prepared(if host { ctx } else { 0 }, res, mem, flags, blob_id, size, &entries, prep)
-                };
+                let made =
+                    b.create_blob_prepared(if host { ctx } else { 0 }, res, mem, flags, blob_id, size, &entries, prep);
                 match made {
                     Ok(()) => made_renderer = true,
                     Err(e) if host => {
@@ -1835,7 +1843,7 @@ impl Gpu {
                     return RESP_ERR_INVALID_PARAMETER;
                 }
                 let (id, format, w, hh) = (a(0), a(1), a(2), a(3));
-                if id == 0 || c.find(id).is_some() || c.blob(id).is_some() {
+                if id == 0 || c.find(id).is_some() || c.blob(id).is_some() || c.busy_blobs.contains(&id) {
                     return RESP_ERR_INVALID_RESOURCE_ID;
                 }
                 if w == 0 || hh == 0 || w > 16384 || hh > 16384 || !format_known(format) {
@@ -2771,6 +2779,7 @@ pub fn create_in(
         board,
         core: Mutex::new(core),
         gpu_op: Mutex::new(()),
+        blob_import: Mutex::new(()),
         frame_io: Mutex::new(()),
         lanes: Mutex::new(Lanes::default()),
         idle: Condvar::new(),
@@ -2855,3 +2864,280 @@ pub fn fast_waiting(dev: &GpuDev) -> u32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod blob_import_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use xh_core::mmio::MmioDevice;
+    use xh_core::virtio::testing::{self, Driver, GuestRam};
+
+    use super::*;
+
+    struct DummyBoard;
+
+    impl Board for DummyBoard {
+        fn frame(&self) -> Option<Frame> {
+            None
+        }
+        fn flush(&self, _x: u32, _y: u32, _w: u32, _h: u32) {}
+        fn direct(&self) -> bool {
+            false
+        }
+        fn post(
+            &self,
+            _entries: &[Entry],
+            _offset: u64,
+            _stride: u32,
+            _width: u32,
+            _height: u32,
+            _rect: [u32; 4],
+            _seq: u64,
+            _done: &Done,
+        ) -> bool {
+            false
+        }
+        fn guest_frame(&self, _lit: bool) -> bool {
+            true
+        }
+        fn boot_framebuffer(&self) -> u64 {
+            0
+        }
+    }
+
+    #[derive(Default)]
+    struct BlockingBlobState {
+        hold: Mutex<bool>,
+        in_blob: Mutex<u32>,
+        cv: Condvar,
+        retire: Mutex<Option<gpu3d::Retire>>,
+        submits: AtomicU32,
+        fences: AtomicU32,
+        unrefs: Mutex<Vec<u32>>,
+    }
+
+    #[derive(Clone, Default)]
+    struct BlockingBlob3d(Arc<BlockingBlobState>);
+
+    impl BlockingBlob3d {
+        fn set_hold(&self, hold: bool) {
+            *self.0.hold.lock().unwrap() = hold;
+            if !hold {
+                self.0.cv.notify_all();
+            }
+        }
+
+        fn wait_in_blob(&self, target_res: u32) {
+            let mut cur = self.0.in_blob.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *cur != target_res {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for create_blob_prepared(res={target_res})");
+                let (next, _) = self.0.cv.wait_timeout(cur, rem).unwrap();
+                cur = next;
+            }
+        }
+    }
+
+    impl gpu3d::Gpu3d for BlockingBlob3d {
+        fn capset_count(&self) -> u32 {
+            1
+        }
+        fn capset_info(&self, index: u32) -> Option<(u32, u32, u32)> {
+            (index == 0).then_some((6, 0, 64))
+        }
+        fn capset(&self, _id: u32, _version: u32, _out: &mut [u8]) -> usize {
+            0
+        }
+        fn ctx_create(&self, _ctx: u32, _capset: u32, _name: &[u8]) -> Result<(), gpu3d::Errno> {
+            Ok(())
+        }
+        fn ctx_destroy(&self, _ctx: u32) {}
+        fn submit(&self, _ctx: u32, _commands: &[u8]) -> Result<(), gpu3d::Errno> {
+            self.0.submits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn submit_fence(&self, ctx: u32, ring: u32, fence: u64) -> Result<(), gpu3d::Errno> {
+            self.0.fences.fetch_add(1, Ordering::Relaxed);
+            if let Some(cb) = self.0.retire.lock().unwrap().clone() {
+                cb(ctx, ring, fence);
+            }
+            Ok(())
+        }
+        fn create_blob(
+            &self,
+            _ctx: u32,
+            _res: u32,
+            _blob_mem: u32,
+            _flags: u32,
+            _blob_id: u64,
+            _size: u64,
+            _entries: &[Entry],
+        ) -> Result<(), gpu3d::Errno> {
+            Ok(())
+        }
+        fn create_blob_prepared(
+            &self,
+            _ctx: u32,
+            res: u32,
+            _blob_mem: u32,
+            _flags: u32,
+            _blob_id: u64,
+            _size: u64,
+            _entries: &[Entry],
+            _prepared: gpu3d::PreparedBlob,
+        ) -> Result<(), gpu3d::Errno> {
+            {
+                let mut cur = self.0.in_blob.lock().unwrap();
+                *cur = res;
+                self.0.cv.notify_all();
+            }
+            let mut hold = self.0.hold.lock().unwrap();
+            while *hold {
+                hold = self.0.cv.wait(hold).unwrap();
+            }
+            Ok(())
+        }
+        fn map_blob(&self, _res: u32) -> Result<(u64, u32), gpu3d::Errno> {
+            Ok((0, 0))
+        }
+        fn attach(&self, _ctx: u32, _res: u32, _attach: bool) -> Result<(), gpu3d::Errno> {
+            Ok(())
+        }
+        fn unref(&self, res: u32) {
+            self.0.unrefs.lock().unwrap().push(res);
+        }
+        fn set_retire(&self, retire: gpu3d::Retire) {
+            *self.0.retire.lock().unwrap() = Some(retire);
+        }
+    }
+
+    fn write_ctx_create(ram: &GuestRam, req: usize, ctx: u32, name: &[u8]) {
+        ram.fill(req, 0, 96);
+        for (i, v) in [(0, CMD_CTX_CREATE), (4, ctx), (6, name.len() as u32), (7, 6)] {
+            ram.set_u32(req + i * 4, v);
+        }
+        for (idx, chunk) in name.chunks(4).enumerate() {
+            let mut bytes = [0u8; 4];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            ram.set_u32(req + (8 + idx) * 4, u32::from_le_bytes(bytes));
+        }
+    }
+
+    #[test]
+    fn fast_submit_and_fence_proceed_while_slow_create_blob_holds() {
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let reg = virtio::Registry::new();
+        let renderer = BlockingBlob3d::default();
+        let dev = create_in(&reg, 0, 50, 8, 4, Some(Box::new(renderer.clone())), Arc::new(DummyBoard)).unwrap();
+        let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+
+        for (head, ctx, name) in [(0u16, 1u32, b"app".as_slice()), (2u16, 2u32, b"xnu:backboardd".as_slice())] {
+            let req = 0x20000 + usize::from(head) * 0x100;
+            let resp = 0x21000 + usize::from(head) * 0x20;
+            ram.fill(resp, 0xee, 32);
+            write_ctx_create(&ram, req, ctx, name);
+            d.send_at(0, head, &[(ram.pa(req), 96, false), (ram.pa(resp), 24, true)], false);
+            d.kick(0);
+            idle(&dev);
+            assert_eq!(ram.u32(resp), RESP_OK_NODATA);
+            while d.reap(0).is_some() {}
+        }
+
+        renderer.set_hold(true);
+        let slow_req = 0x30000;
+        let slow_resp = 0x31000;
+        ram.fill(slow_req, 0, 64);
+        ram.fill(slow_resp, 0xee, 32);
+        for (i, v) in
+            [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 51), (7, gpu3d::BLOB_HOST3D), (8, 1), (10, 0x5205), (12, 4096)]
+        {
+            ram.set_u32(slow_req + i * 4, v);
+        }
+        d.send_at(0, 0, &[(ram.pa(slow_req), 14 * 4, false), (ram.pa(slow_resp), 24, true)], false);
+        d.kick(0);
+        renderer.wait_in_blob(51);
+
+        // Send fast-lane CMD_SUBMIT_3D + fence on `xnu:backboardd` (ctx=2) while slow create_blob_prepared blocks.
+        let sub_req = 0x30400;
+        let sub_resp = 0x31100;
+        ram.fill(sub_req, 0, 64);
+        ram.fill(sub_resp, 0xee, 32);
+        for (i, v) in [(0, CMD_SUBMIT_3D), (1, FLAG_FENCE | FLAG_RING_IDX), (2, 0x77), (4, 2), (6, 4), (8, 0x1234_5678)]
+        {
+            ram.set_u32(sub_req + i * 4, v);
+        }
+        d.send_at(0, 2, &[(ram.pa(sub_req), 9 * 4, false), (ram.pa(sub_resp), 24, true)], false);
+        d.kick(0);
+
+        let mut reaped = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !reaped.contains(&2) && Instant::now() < deadline {
+            if let Some((h, _)) = d.reap(0) {
+                reaped.push(h);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(reaped.contains(&2), "fast submit/submit_fence stalled behind create_blob_prepared: {reaped:?}");
+        assert!(!reaped.contains(&0));
+        assert_eq!(ram.u32(sub_resp), RESP_OK_NODATA);
+        assert_eq!(renderer.0.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(renderer.0.fences.load(Ordering::Relaxed), 1);
+
+        renderer.set_hold(false);
+        idle(&dev);
+        assert_eq!(ram.u32(slow_resp), RESP_OK_NODATA);
+        shutdown(&dev);
+    }
+
+    #[test]
+    fn stale_create_blob_unrefs_when_reset_races_unlocked_import() {
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let reg = virtio::Registry::new();
+        let renderer = BlockingBlob3d::default();
+        let dev = create_in(&reg, 0, 51, 8, 4, Some(Box::new(renderer.clone())), Arc::new(DummyBoard)).unwrap();
+        let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+
+        let ctx_req = 0x20000;
+        let ctx_resp = 0x21000;
+        ram.fill(ctx_resp, 0xee, 32);
+        write_ctx_create(&ram, ctx_req, 1, b"app");
+        d.send_at(0, 0, &[(ram.pa(ctx_req), 96, false), (ram.pa(ctx_resp), 24, true)], false);
+        d.kick(0);
+        idle(&dev);
+        assert_eq!(ram.u32(ctx_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+
+        renderer.set_hold(true);
+        let slow_req = 0x30000;
+        let slow_resp = 0x31000;
+        ram.fill(slow_req, 0, 64);
+        ram.fill(slow_resp, 0xee, 32);
+        for (i, v) in
+            [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 61), (7, gpu3d::BLOB_HOST3D), (8, 1), (10, 0x6101), (12, 4096)]
+        {
+            ram.set_u32(slow_req + i * 4, v);
+        }
+        d.send_at(0, 0, &[(ram.pa(slow_req), 14 * 4, false), (ram.pa(slow_resp), 24, true)], false);
+        d.kick(0);
+        renderer.wait_in_blob(61);
+
+        // Simulate reset teardown racing unlocked `create_blob_prepared`.
+        dev.device().teardown(true);
+        renderer.set_hold(false);
+        idle(&dev);
+
+        assert_eq!(ram.u32(slow_resp), RESP_ERR_UNSPEC);
+        assert!(renderer.0.unrefs.lock().unwrap().contains(&61));
+        let core = lock(&dev.device().core);
+        assert!(core.blob(61).is_none());
+        assert!(!core.busy_blobs.contains(&61));
+        drop(core);
+        shutdown(&dev);
+    }
+}

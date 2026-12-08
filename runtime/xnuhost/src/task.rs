@@ -213,6 +213,59 @@ pub fn trim_poll_sleep_s(base_idle: u32, pressed: bool) -> u32 {
     trim_idle_s(base_idle, pressed).min(cap)
 }
 
+/// Host `MemAvailable` threshold (1536 MiB) at or below which trims run immediately even during UI touch/scroll.
+pub const TRIM_EMERGENCY_MEM_AVAIL_BYTES: u64 = 1536 << 20;
+/// Maximum `XS_OP_UNMAP` trims performed in a single non-critical `trim_main` sweep.
+pub const TRIM_SWEEP_MAX_UNMAPS: u32 = 4;
+/// Maximum wall time budget (ms) spent in a single non-critical `trim_main` sweep.
+pub const TRIM_SWEEP_BUDGET_MS: u64 = 32;
+/// Brief pacing pause (ms) between consecutive non-critical `trim_one` unmaps inside a sweep.
+pub const TRIM_INTER_UNMAP_PAUSE_MS: u64 = 8;
+
+/// Monotonic deadline (`xh_core::time::monotonic_ms()`) until which UI touch/scroll defers non-emergency trims.
+static UI_HOLD_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Advances `ui_hold_until_ms` monotonically to at least `now_ms.saturating_add(hold_ms)`.
+pub fn extend_ui_hold_until_ms(ui_hold_until_ms: &std::sync::atomic::AtomicU64, now_ms: u64, hold_ms: u64) -> u64 {
+    if hold_ms == 0 {
+        return ui_hold_until_ms.load(std::sync::atomic::Ordering::Acquire);
+    }
+    let until = now_ms.saturating_add(hold_ms).max(1);
+    ui_hold_until_ms.fetch_max(until, std::sync::atomic::Ordering::AcqRel).max(until)
+}
+
+/// Returns `true` if `now_ms` is strictly before the UI hold deadline recorded in `ui_hold_until_ms`.
+pub fn ui_hold_active_at(ui_hold_until_ms: &std::sync::atomic::AtomicU64, now_ms: u64) -> bool {
+    let until = ui_hold_until_ms.load(std::sync::atomic::Ordering::Acquire);
+    until != 0 && now_ms < until
+}
+
+/// Records recent UI touch or scrolling activity, deferring non-emergency `trim_main` sweeps for at least
+/// `hold_ms` milliseconds from now.
+pub fn notify_ui_activity(hold_ms: u64) {
+    extend_ui_hold_until_ms(&UI_HOLD_UNTIL_MS, xh_core::time::monotonic_ms(), hold_ms);
+}
+
+/// Returns `true` while an active UI touch/scrolling deferral window (`notify_ui_activity`) has not yet expired.
+pub fn ui_activity_active() -> bool {
+    ui_hold_active_at(&UI_HOLD_UNTIL_MS, xh_core::time::monotonic_ms())
+}
+
+/// Returns `true` when memory pressure is critical (`pressed` asserted or `MemAvailable <= 1536 MiB`).
+pub fn trim_pressure_critical(pressed: bool, mem_available_bytes: Option<u64>) -> bool {
+    pressed || mem_available_bytes.is_some_and(|avail| avail <= TRIM_EMERGENCY_MEM_AVAIL_BYTES)
+}
+
+/// Returns `true` when active UI touch/scrolling should defer a non-emergency `trim_main` trim.
+pub fn trim_should_defer(ui_active: bool, pressure_critical: bool) -> bool {
+    ui_active && !pressure_critical
+}
+
+/// Returns `true` when a non-critical `trim_main` sweep has reached its per-sweep unmap count or time budget.
+pub fn trim_sweep_budget_exhausted(unmaps_done: u32, sweep_elapsed_ms: u64, pressure_critical: bool) -> bool {
+    !pressure_critical && (unmaps_done >= TRIM_SWEEP_MAX_UNMAPS || sweep_elapsed_ms >= TRIM_SWEEP_BUDGET_MS)
+}
+
 /// What the trim did, summed from the session's start (the trim's 60 s line).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrimCounts {
@@ -1373,11 +1426,16 @@ mod machine {
                 return; // the stop
             }
             let pressed = TRIM_PRESSED.load(Relaxed);
+            let mem_avail = crate::config::meminfo("/proc/meminfo").map(|(_, avail)| avail);
+            let critical = trim_pressure_critical(pressed, mem_avail);
+            let mut deferred = trim_should_defer(ui_activity_active(), critical);
             let base_idle_s = TRIM_IDLE_S.load(Relaxed);
             let idle_s = trim_idle_s(base_idle_s, pressed);
             let idle = u64::from(idle_s) * hz;
             let awake_for = u64::from(base_idle_s) * hz;
             let mut look = TrimLook::default();
+            let sweep_began = Instant::now();
+            let mut unmaps_done = 0u32;
             for t in TASKS.iter() {
                 if SOCK.load(Acquire) < 0 {
                     return; // abort scan promptly on session shutdown / return to One UI
@@ -1394,9 +1452,29 @@ mod machine {
                 let last_trim = t.last_trim.load(Relaxed);
                 let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
                 let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
-                if trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown) {
-                    t.trim_streak.store(streak, Relaxed);
-                    trim_one(t, last, (now - last) / hz, pressed);
+                if !deferred
+                    && !trim_sweep_budget_exhausted(unmaps_done, sweep_began.elapsed().as_millis() as u64, critical)
+                    && trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown)
+                {
+                    if trim_should_defer(ui_activity_active(), critical) {
+                        deferred = true;
+                    } else {
+                        if !critical && unmaps_done > 0 {
+                            std::thread::sleep(Duration::from_millis(TRIM_INTER_UNMAP_PAUSE_MS));
+                            if SOCK.load(Acquire) < 0 {
+                                return;
+                            }
+                            if ui_activity_active() {
+                                deferred = true;
+                            }
+                        }
+                        if !deferred {
+                            t.trim_streak.store(streak, Relaxed);
+                            if trim_one(t, last, (now - last) / hz, pressed) {
+                                unmaps_done += 1;
+                            }
+                        }
+                    }
                 }
                 look.trimmed += t.trimmed.load(Relaxed) as u32;
             }
@@ -1410,25 +1488,26 @@ mod machine {
     /// first, then this one undoes them too). Re-checks idle state after reading `/proc/{pid}/status` so a task woken
     /// during that read is not unmapped out from under it; a release that arrives once the order begins runs into
     /// faults and fills, as after any flush, and clears `trimmed` while `last_trim` enforces the re-trim cooldown.
-    fn trim_one(t: &Task, last: u64, idle_s: u64, pressed: bool) {
+    /// Returns `true` when an `XS_OP_UNMAP` order was actually dispatched.
+    fn trim_one(t: &Task, last: u64, idle_s: u64, pressed: bool) -> bool {
         let pid = t.pid();
         let status = format!("/proc/{pid}/status");
         let pte = || xh_core::fs::proc_values(&status, &["VmPTE"])[0].unwrap_or(0);
         let before = pte();
         if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
-            return;
+            return false;
         }
         if before <= TRIM_MIN_PTE_BYTES {
             t.trimmed.store(true, SeqCst);
             if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
                 t.trimmed.store(false, Relaxed);
             }
-            return;
+            return false;
         }
         t.trimmed.store(true, SeqCst);
         if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
             t.trimmed.store(false, Relaxed);
-            return;
+            return false;
         }
         t.last_trim.store(cpu::counter().max(1), Relaxed);
         let began = Instant::now();
@@ -1443,7 +1522,7 @@ mod machine {
                     loge!("tasks: trim: pid {}: the unmap of its iOS range failed: {}", pid, rc);
                 }
             }
-            return;
+            return true;
         }
         drop(s);
         let after = pte();
@@ -1465,6 +1544,7 @@ mod machine {
                 ns / 1000
             );
         }
+        true
     }
 
     /// The iOS tasks alive now (the host's pressure line, session/memory.rs).
@@ -3006,5 +3086,54 @@ mod tests {
         assert_eq!(trim_poll_sleep_s(15, true), 2);
         assert_eq!(trim_poll_sleep_s(1, true), 1);
         assert_eq!(trim_poll_sleep_s(0, true), 1);
+    }
+
+    #[test]
+    fn trim_ui_hold_and_sweep_budget_work() {
+        let deadline = std::sync::atomic::AtomicU64::new(0);
+        assert!(!ui_hold_active_at(&deadline, 0));
+        assert!(!ui_hold_active_at(&deadline, 100));
+
+        // Zero-duration hold does not arm UI deferral.
+        assert_eq!(extend_ui_hold_until_ms(&deadline, 100, 0), 0);
+        assert!(!ui_hold_active_at(&deadline, 100));
+
+        // Monotonic extension: a shorter window must not shrink a longer active deadline.
+        assert_eq!(extend_ui_hold_until_ms(&deadline, 100, 300), 400);
+        assert_eq!(extend_ui_hold_until_ms(&deadline, 150, 50), 400);
+        assert!(ui_hold_active_at(&deadline, 100));
+        assert!(ui_hold_active_at(&deadline, 399));
+        assert!(!ui_hold_active_at(&deadline, 400));
+
+        // Extending past the earlier deadline advances it cleanly.
+        assert_eq!(extend_ui_hold_until_ms(&deadline, 350, 200), 550);
+        assert!(ui_hold_active_at(&deadline, 549));
+        assert!(!ui_hold_active_at(&deadline, 550));
+
+        // Global hook activates immediately and clears cleanly.
+        UI_HOLD_UNTIL_MS.store(0, std::sync::atomic::Ordering::Release);
+        assert!(!ui_activity_active());
+        notify_ui_activity(5_000);
+        assert!(ui_activity_active());
+        UI_HOLD_UNTIL_MS.store(0, std::sync::atomic::Ordering::Release);
+
+        // Deferral only applies when memory pressure is not critical (> 1536 MiB & !pressed).
+        assert!(trim_pressure_critical(true, Some(4096 << 20)));
+        assert!(trim_pressure_critical(false, Some(TRIM_EMERGENCY_MEM_AVAIL_BYTES)));
+        assert!(trim_pressure_critical(false, Some(512 << 20)));
+        assert!(!trim_pressure_critical(false, Some(TRIM_EMERGENCY_MEM_AVAIL_BYTES + 1)));
+        assert!(!trim_pressure_critical(false, None));
+
+        assert!(trim_should_defer(true, false));
+        assert!(!trim_should_defer(true, true));
+        assert!(!trim_should_defer(false, false));
+        assert!(!trim_should_defer(false, true));
+
+        // Non-critical sweeps cap both per-sweep unmaps and wall budget; critical sweeps bypass cap.
+        assert!(!trim_sweep_budget_exhausted(0, 0, false));
+        assert!(!trim_sweep_budget_exhausted(TRIM_SWEEP_MAX_UNMAPS - 1, TRIM_SWEEP_BUDGET_MS - 1, false));
+        assert!(trim_sweep_budget_exhausted(TRIM_SWEEP_MAX_UNMAPS, 0, false));
+        assert!(trim_sweep_budget_exhausted(1, TRIM_SWEEP_BUDGET_MS, false));
+        assert!(!trim_sweep_budget_exhausted(TRIM_SWEEP_MAX_UNMAPS + 10, 500, true));
     }
 }

@@ -114,6 +114,18 @@ pub fn voice_callback_version_and_hash(descriptor: &str, version: i32) -> (i32, 
     }
 }
 
+/// Overwrites `buf` with zeroes using volatile stores so stack key buffers cannot be elided.
+pub fn zeroize_slice(buf: &mut [u8]) {
+    let ptr = buf.as_mut_ptr();
+    // SAFETY: `ptr..ptr.add(buf.len())` spans `buf`; volatile stores prevent compiler dead-store elimination.
+    unsafe {
+        for i in 0..buf.len() {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Overwrites a `Vec<u8>` allocation with zeroes using volatile stores and resets its length.
 pub fn zeroize_bytes(buf: &mut Vec<u8>) {
     let cap = buf.capacity();
@@ -638,9 +650,9 @@ impl IccIo {
             p.put_i32(self.p1);
             p.put_i32(self.p2);
             p.put_i32(self.p3);
-            p.put_string(if self.data.is_empty() { None } else { Some(&self.data) });
-            p.put_string(if self.pin2.is_empty() { None } else { Some(&self.pin2) });
-            p.put_string(if self.aid.is_empty() { None } else { Some(&self.aid) });
+            p.put_str(&self.data);
+            p.put_str(&self.pin2);
+            p.put_str(&self.aid);
         });
     }
 
@@ -994,7 +1006,7 @@ pub trait VoiceRadioBackend: Send + Sync {
     fn switch_waiting_or_holding_and_active(&self, timeout: Duration) -> Result<(), RadioClientError>;
 }
 
-/// Abstract UICC ISIM/AKA interface (implemented by [`SimAkaClient`] and mockable in unit tests).
+/// Abstract UICC ISIM/AKA interface (implemented by [`crate::client::RadioClient`], [`SimAkaClient`], and mocks).
 pub trait SimAkaBackend: Send + Sync {
     fn resolve_ims_identity(&self, timeout: Duration) -> Result<IsimIdentity, RadioClientError>;
     fn authenticate_aka(
@@ -1003,6 +1015,145 @@ pub trait SimAkaBackend: Send + Sync {
         autn: &[u8; 16],
         timeout: Duration,
     ) -> Result<SimAuthResult, RadioClientError>;
+}
+
+impl<T: SimAkaBackend + ?Sized> SimAkaBackend for Arc<T> {
+    fn resolve_ims_identity(&self, timeout: Duration) -> Result<IsimIdentity, RadioClientError> {
+        (**self).resolve_ims_identity(timeout)
+    }
+
+    fn authenticate_aka(
+        &self,
+        rand: &[u8; 16],
+        autn: &[u8; 16],
+        timeout: Duration,
+    ) -> Result<SimAuthResult, RadioClientError> {
+        (**self).authenticate_aka(rand, autn, timeout)
+    }
+}
+
+/// Low-level `IRadioSim` RPC transport shared between [`crate::client::RadioClient`] and [`SimAkaClient`].
+pub(crate) trait SimAkaRpc {
+    fn sim_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError>;
+    fn sim_icc_io_for_app(&self, io: &IccIo, timeout: Duration) -> Result<IccIoResult, RadioClientError>;
+    fn sim_request_icc_auth(
+        &self,
+        auth_context: i32,
+        auth_data: &str,
+        aid: &str,
+        timeout: Duration,
+    ) -> Result<IccIoResult, RadioClientError>;
+    fn sim_imsi_fallback_identity(&self, aid: &str, timeout: Duration) -> Result<IsimIdentity, RadioClientError>;
+}
+
+fn read_transparent_isim_ef<T: SimAkaRpc + ?Sized>(
+    rpc: &T,
+    file_id: i32,
+    aid: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let get_resp = IccIo::read_cmd(ICC_CMD_GET_RESPONSE, file_id, ISIM_EF_PATH, 0, 0, 15, aid);
+    let mut read_len = 64usize;
+    if let Ok(resp) = rpc.sim_icc_io_for_app(&get_resp, timeout) {
+        if let Ok(raw) = hex_decode(&resp.sim_response) {
+            if let Some((sz, _)) = parse_icc_file_size_from_get_response(&raw) {
+                if sz > 0 && sz <= 255 {
+                    read_len = sz;
+                }
+            }
+        }
+    }
+    let read_bin = IccIo::read_cmd(ICC_CMD_READ_BINARY, file_id, ISIM_EF_PATH, 0, 0, read_len as i32, aid);
+    let res = rpc.sim_icc_io_for_app(&read_bin, timeout).ok()?;
+    let mut bytes = hex_decode(&res.sim_response).ok()?;
+    let parsed = parse_isim_tlv_utf8(&bytes);
+    zeroize_bytes(&mut bytes);
+    parsed
+}
+
+fn read_linear_isim_impu<T: SimAkaRpc + ?Sized>(rpc: &T, aid: &str, timeout: Duration) -> Vec<String> {
+    let get_resp = IccIo::read_cmd(ICC_CMD_GET_RESPONSE, EF_IMPU, ISIM_EF_PATH, 0, 0, 15, aid);
+    let mut rec_len = 64usize;
+    let mut num_recs = 3usize;
+    if let Ok(resp) = rpc.sim_icc_io_for_app(&get_resp, timeout) {
+        if let Ok(raw) = hex_decode(&resp.sim_response) {
+            if let Some((total, rec)) = parse_icc_file_size_from_get_response(&raw) {
+                if rec > 0 && rec <= 255 {
+                    rec_len = rec;
+                    num_recs = (total / rec).clamp(1, 8);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for rec_idx in 1..=num_recs {
+        let cmd = IccIo::read_cmd(
+            ICC_CMD_READ_RECORD,
+            EF_IMPU,
+            ISIM_EF_PATH,
+            rec_idx as i32,
+            4, // absolute record mode (TS 11.11 9.2.5)
+            rec_len as i32,
+            aid,
+        );
+        let Ok(res) = rpc.sim_icc_io_for_app(&cmd, timeout) else {
+            break;
+        };
+        let Ok(mut bytes) = hex_decode(&res.sim_response) else {
+            continue;
+        };
+        if let Some(uri) = parse_isim_tlv_utf8(&bytes) {
+            out.push(uri);
+        }
+        zeroize_bytes(&mut bytes);
+    }
+    out
+}
+
+fn select_auth_aid<T: SimAkaRpc + ?Sized>(rpc: &T, timeout: Duration) -> Result<String, RadioClientError> {
+    let card = rpc.sim_card_status(timeout)?;
+    if let Some(isim) = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)) {
+        return Ok(isim.aid.clone());
+    }
+    if let Some(usim) =
+        card.primary_app().or_else(|| card.applications.iter().find(|a| a.aid.starts_with(USIM_AID_PREFIX)))
+    {
+        return Ok(usim.aid.clone());
+    }
+    Ok(String::new())
+}
+
+pub(crate) fn isim_resolve_identity<T: SimAkaRpc + ?Sized>(
+    rpc: &T,
+    timeout: Duration,
+) -> Result<IsimIdentity, RadioClientError> {
+    let card = rpc.sim_card_status(timeout)?;
+    if let Some(isim) = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)) {
+        if let (Some(impi), Some(domain)) = (
+            read_transparent_isim_ef(rpc, EF_IMPI, &isim.aid, timeout),
+            read_transparent_isim_ef(rpc, EF_DOMAIN, &isim.aid, timeout),
+        ) {
+            let impu = read_linear_isim_impu(rpc, &isim.aid, timeout);
+            return Ok(IsimIdentity { impi, domain, impu, from_isim: true });
+        }
+    }
+    let usim_aid = card.primary_app().map(|a| a.aid.clone()).unwrap_or_default();
+    if usim_aid.is_empty() {
+        return Err(RadioClientError::UnexpectedPayload);
+    }
+    rpc.sim_imsi_fallback_identity(&usim_aid, timeout)
+}
+
+pub(crate) fn isim_authenticate_aka<T: SimAkaRpc + ?Sized>(
+    rpc: &T,
+    rand: &[u8; 16],
+    autn: &[u8; 16],
+    timeout: Duration,
+) -> Result<SimAuthResult, RadioClientError> {
+    let aid = select_auth_aid(rpc, timeout)?;
+    let auth_data = encode_aka_auth_data(rand, autn);
+    let res = rpc.sim_request_icc_auth(AUTH_CONTEXT_EAP_AKA, &auth_data, &aid, timeout)?;
+    decode_sim_auth_response(&res.sim_response).map_err(|_| RadioClientError::UnexpectedPayload)
 }
 
 // ---- Voice Dispatcher & Live Binder Client ------------------------------------------------------------------------
@@ -1713,78 +1864,6 @@ impl SimAkaClient {
         }
     }
 
-    fn read_transparent_isim_ef(&self, file_id: i32, aid: &str, timeout: Duration) -> Option<String> {
-        let get_resp = IccIo::read_cmd(ICC_CMD_GET_RESPONSE, file_id, ISIM_EF_PATH, 0, 0, 15, aid);
-        let mut read_len = 64usize;
-        if let Ok(resp) = self.icc_io_for_app(&get_resp, timeout) {
-            if let Ok(raw) = hex_decode(&resp.sim_response) {
-                if let Some((sz, _)) = parse_icc_file_size_from_get_response(&raw) {
-                    if sz > 0 && sz <= 255 {
-                        read_len = sz;
-                    }
-                }
-            }
-        }
-        let read_bin = IccIo::read_cmd(ICC_CMD_READ_BINARY, file_id, ISIM_EF_PATH, 0, 0, read_len as i32, aid);
-        let res = self.icc_io_for_app(&read_bin, timeout).ok()?;
-        let mut bytes = hex_decode(&res.sim_response).ok()?;
-        let parsed = parse_isim_tlv_utf8(&bytes);
-        zeroize_bytes(&mut bytes);
-        parsed
-    }
-
-    fn read_linear_isim_impu(&self, aid: &str, timeout: Duration) -> Vec<String> {
-        let get_resp = IccIo::read_cmd(ICC_CMD_GET_RESPONSE, EF_IMPU, ISIM_EF_PATH, 0, 0, 15, aid);
-        let mut rec_len = 64usize;
-        let mut num_recs = 3usize;
-        if let Ok(resp) = self.icc_io_for_app(&get_resp, timeout) {
-            if let Ok(raw) = hex_decode(&resp.sim_response) {
-                if let Some((total, rec)) = parse_icc_file_size_from_get_response(&raw) {
-                    if rec > 0 && rec <= 255 {
-                        rec_len = rec;
-                        num_recs = (total / rec).clamp(1, 8);
-                    }
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for rec_idx in 1..=num_recs {
-            let cmd = IccIo::read_cmd(
-                ICC_CMD_READ_RECORD,
-                EF_IMPU,
-                ISIM_EF_PATH,
-                rec_idx as i32,
-                4, // absolute record mode (TS 11.11 9.2.5)
-                rec_len as i32,
-                aid,
-            );
-            let Ok(res) = self.icc_io_for_app(&cmd, timeout) else {
-                break;
-            };
-            let Ok(mut bytes) = hex_decode(&res.sim_response) else {
-                continue;
-            };
-            if let Some(uri) = parse_isim_tlv_utf8(&bytes) {
-                out.push(uri);
-            }
-            zeroize_bytes(&mut bytes);
-        }
-        out
-    }
-
-    fn select_auth_aid(&self, timeout: Duration) -> Result<String, RadioClientError> {
-        let card = self.get_card_status(timeout)?;
-        if let Some(isim) = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)) {
-            return Ok(isim.aid.clone());
-        }
-        if let Some(usim) =
-            card.primary_app().or_else(|| card.applications.iter().find(|a| a.aid.starts_with(USIM_AID_PREFIX)))
-        {
-            return Ok(usim.aid.clone());
-        }
-        Ok(String::new())
-    }
-
     pub fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -1798,26 +1877,30 @@ impl SimAkaClient {
     }
 }
 
-impl SimAkaBackend for SimAkaClient {
-    fn resolve_ims_identity(&self, timeout: Duration) -> Result<IsimIdentity, RadioClientError> {
-        let card = self.get_card_status(timeout)?;
-        if let Some(isim) = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)) {
-            if let (Some(impi), Some(domain)) = (
-                self.read_transparent_isim_ef(EF_IMPI, &isim.aid, timeout),
-                self.read_transparent_isim_ef(EF_DOMAIN, &isim.aid, timeout),
-            ) {
-                let impu = self.read_linear_isim_impu(&isim.aid, timeout);
-                return Ok(IsimIdentity { impi, domain, impu, from_isim: true });
-            }
-        }
-        let usim_aid = card.primary_app().map(|a| a.aid.clone()).unwrap_or_default();
-        if usim_aid.is_empty() {
-            return Err(RadioClientError::UnexpectedPayload);
-        }
+impl SimAkaRpc for SimAkaClient {
+    fn sim_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError> {
+        self.get_card_status(timeout)
+    }
+
+    fn sim_icc_io_for_app(&self, io: &IccIo, timeout: Duration) -> Result<IccIoResult, RadioClientError> {
+        self.icc_io_for_app(io, timeout)
+    }
+
+    fn sim_request_icc_auth(
+        &self,
+        auth_context: i32,
+        auth_data: &str,
+        aid: &str,
+        timeout: Duration,
+    ) -> Result<IccIoResult, RadioClientError> {
+        self.request_icc_sim_auth(auth_context, auth_data, aid, timeout)
+    }
+
+    fn sim_imsi_fallback_identity(&self, aid: &str, timeout: Duration) -> Result<IsimIdentity, RadioClientError> {
         let s = self.serial.fetch_add(1, Ordering::Relaxed);
         let mut p = Parcel::with_token(RADIO_SIM);
         p.put_i32(s);
-        p.put_str(&usim_aid);
+        p.put_str(aid);
         let mut resp = self.request(SIM_GET_IMSI_FOR_APP, &p, s, timeout)?;
         match resp {
             SimExtPayload::Imsi(ref mut raw_imsi) => {
@@ -1826,6 +1909,12 @@ impl SimAkaBackend for SimAkaClient {
             _ => Err(RadioClientError::UnexpectedPayload),
         }
     }
+}
+
+impl SimAkaBackend for SimAkaClient {
+    fn resolve_ims_identity(&self, timeout: Duration) -> Result<IsimIdentity, RadioClientError> {
+        isim_resolve_identity(self, timeout)
+    }
 
     fn authenticate_aka(
         &self,
@@ -1833,10 +1922,7 @@ impl SimAkaBackend for SimAkaClient {
         autn: &[u8; 16],
         timeout: Duration,
     ) -> Result<SimAuthResult, RadioClientError> {
-        let aid = self.select_auth_aid(timeout)?;
-        let auth_data = encode_aka_auth_data(rand, autn);
-        let res = self.request_icc_sim_auth(AUTH_CONTEXT_EAP_AKA, &auth_data, &aid, timeout)?;
-        decode_sim_auth_response(&res.sim_response).map_err(|_| RadioClientError::UnexpectedPayload)
+        isim_authenticate_aka(self, rand, autn, timeout)
     }
 }
 
@@ -1961,5 +2047,33 @@ mod tests {
             SimAuthResult::AutsResync(a) => assert_eq!(a, &vec![0x55; 14]),
             _ => panic!("expected AutsResync"),
         }
+    }
+
+    #[test]
+    fn icc_io_encodes_empty_non_nullable_strings_as_empty_not_null() {
+        let io = IccIo::read_cmd(ICC_CMD_READ_BINARY, EF_IMPI, ISIM_EF_PATH, 0, 0, 32, "");
+        let p = encode_icc_io_for_app(7, &io);
+        let mut r = p.reader();
+        assert!(r.token(RADIO_SIM));
+        assert_eq!(r.i32(), 7);
+        let decoded = IccIo::decode(&mut r).expect("non-nullable empty strings must decode cleanly");
+        assert_eq!(decoded, io);
+
+        // Verify on wire that data, pin2, and aid have length prefix 0 (empty String16), never -1 (NULL).
+        let mut raw_r = p.reader();
+        assert!(raw_r.token(RADIO_SIM));
+        assert_eq!(raw_r.i32(), 7);
+        let _end = raw_r.parcelable().unwrap();
+        let _cmd = raw_r.i32();
+        let _fid = raw_r.i32();
+        let _path = raw_r.string(64).unwrap();
+        let _p1 = raw_r.i32();
+        let _p2 = raw_r.i32();
+        let _p3 = raw_r.i32();
+        assert_eq!(raw_r.i32(), 0, "data must be non-null empty string (len=0)");
+        let _data_nul = raw_r.i32();
+        assert_eq!(raw_r.i32(), 0, "pin2 must be non-null empty string (len=0)");
+        let _pin2_nul = raw_r.i32();
+        assert_eq!(raw_r.i32(), 0, "aid must be non-null empty string (len=0)");
     }
 }

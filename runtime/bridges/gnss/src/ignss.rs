@@ -5,7 +5,8 @@
 
 use crate::wire::{self, WireParcel, WireReader};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
 pub const INSTANCE: &str = "android.hardware.gnss.IGnss/default";
 pub const DESCRIPTOR: &str = "android.hardware.gnss.IGnss";
@@ -497,7 +498,72 @@ pub fn summarize_nmea(timestamp_ms: i64, raw: &str) -> NmeaSummary {
     NmeaSummary { timestamp_ms, sentence_type, checksum_valid }
 }
 
-// ---- IGnssCallback dispatcher ---------------------------------------------------------------------------
+// ---- IGnssCallback dispatcher & live push events --------------------------------------------------------
+
+/// Cookie supplied to `aidl::Connection::watch` for `IGnss/default` HAL death notifications.
+pub const GNSS_DEATH_COOKIE: u64 = 0x474E_5353_4445_4154;
+
+/// Live asynchronous event delivered from `IGnssCallback` or binder death notification.
+///
+/// Privacy invariant: `fmt::Debug` relies on [`GnssLocation::fmt`] (redacted coordinates) and [`GnssEvent::Nmea`]
+/// carries no sentence payload.
+#[derive(Clone, PartialEq)]
+pub enum GnssEvent {
+    Location(GnssLocation),
+    SvStatus { used: u16, total: u16 },
+    Nmea,
+    Status(u32),
+    Capabilities(i32),
+    BinderDied(u64),
+}
+
+impl fmt::Debug for GnssEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Location(loc) => f.debug_tuple("Location").field(loc).finish(),
+            Self::SvStatus { used, total } => {
+                f.debug_struct("SvStatus").field("used", used).field("total", total).finish()
+            }
+            Self::Nmea => f.write_str("Nmea"),
+            Self::Status(status) => f.debug_tuple("Status").field(status).finish(),
+            Self::Capabilities(caps) => f.debug_tuple("Capabilities").field(&format_args!("{caps:#x}")).finish(),
+            Self::BinderDied(cookie) => f.debug_tuple("BinderDied").field(cookie).finish(),
+        }
+    }
+}
+
+/// Push listener invoked on live GNSS callback updates or HAL binder death.
+///
+/// Always invoked **outside** [`CallbackState`] locks so callers never deadlock inspecting state or forwarding to
+/// bridge channels.
+pub type GnssEventListener = Arc<dyn Fn(GnssEvent) + Send + Sync>;
+
+/// Shared listener slot updated at runtime via [`GnssSession::set_event_listener`].
+pub type EventListenerSlot = Arc<Mutex<Option<GnssEventListener>>>;
+
+/// Creates an unbounded [`GnssEventListener`] + [`mpsc::Receiver`] pair for consumers preferring channel reads.
+pub fn channel_listener() -> (GnssEventListener, mpsc::Receiver<GnssEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let listener = Arc::new(move |ev: GnssEvent| {
+        if let Ok(guard) = tx.lock() {
+            let _ = guard.send(ev);
+        }
+    });
+    (listener, rx)
+}
+
+/// Marks `dead_flag` (when provided) and invokes the active listener with [`GnssEvent::BinderDied`], dropping the
+/// slot mutex before running the callback.
+pub fn dispatch_death_event(listener: &EventListenerSlot, dead_flag: Option<&AtomicBool>, cookie: u64) {
+    if let Some(flag) = dead_flag {
+        flag.store(true, Ordering::Release);
+    }
+    let cb = listener.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(cb) = cb {
+        cb(GnssEvent::BinderDied(cookie));
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct CallbackState {
@@ -518,6 +584,18 @@ pub struct CallbackState {
 /// Handles one incoming `IGnssCallback` binder transaction and writes the AIDL reply into `WireParcel`.
 pub fn handle_callback(
     state: &Arc<Mutex<CallbackState>>,
+    cookie: u64,
+    code: u32,
+    r: &mut impl ParcelCursor,
+) -> Result<WireParcel, i32> {
+    handle_callback_with_listener(state, None, cookie, code, r)
+}
+
+/// Handles one incoming `IGnssCallback` binder transaction, updates `CallbackState`, drops its mutex, and then
+/// pushes any live [`GnssEvent`] to `listener`.
+pub fn handle_callback_with_listener(
+    state: &Arc<Mutex<CallbackState>>,
+    listener: Option<&EventListenerSlot>,
     cookie: u64,
     code: u32,
     r: &mut impl ParcelCursor,
@@ -549,6 +627,7 @@ pub fn handle_callback(
         return Err(-2_147_483_647);
     }
 
+    let mut event: Option<GnssEvent> = None;
     match code {
         CB_SET_CAPABILITIES => {
             let caps = r.i32();
@@ -556,6 +635,7 @@ pub fn handle_callback(
                 return Err(-2_147_483_647);
             }
             state.lock().unwrap_or_else(PoisonError::into_inner).capabilities = caps;
+            event = Some(GnssEvent::Capabilities(caps));
         }
         CB_STATUS => {
             let status = r.i32();
@@ -563,6 +643,7 @@ pub fn handle_callback(
                 return Err(-2_147_483_647);
             }
             state.lock().unwrap_or_else(PoisonError::into_inner).status = status;
+            event = Some(GnssEvent::Status(status as u32));
         }
         CB_SV_STATUS => {
             let count = r.i32();
@@ -576,21 +657,28 @@ pub fn handle_callback(
                     used += 1;
                 }
             }
-            let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
-            g.sv_count = count as usize;
-            g.sv_used_in_fix = used;
+            {
+                let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
+                g.sv_count = count as usize;
+                g.sv_used_in_fix = used;
+            }
+            event = Some(GnssEvent::SvStatus { used: used as u16, total: count as u16 });
         }
         CB_LOCATION => {
             let loc = GnssLocation::decode(r).ok_or(-2_147_483_647)?;
             state.lock().unwrap_or_else(PoisonError::into_inner).last_location = Some(loc);
+            event = Some(GnssEvent::Location(loc));
         }
         CB_NMEA => {
             let ts = r.i64();
             let sentence = r.string(511).ok_or(-2_147_483_647)?;
             let summary = summarize_nmea(ts, &sentence);
-            let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
-            g.nmea_count += 1;
-            g.last_nmea = Some(summary);
+            {
+                let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
+                g.nmea_count += 1;
+                g.last_nmea = Some(summary);
+            }
+            event = Some(GnssEvent::Nmea);
         }
         CB_ACQUIRE_WAKELOCK => {
             state.lock().unwrap_or_else(PoisonError::into_inner).wakelock_held = true;
@@ -628,6 +716,13 @@ pub fn handle_callback(
             state.lock().unwrap_or_else(PoisonError::into_inner).signal_types = list;
         }
         _ => return Err(-74),
+    }
+
+    if let (Some(slot), Some(ev)) = (listener, event) {
+        let cb = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(cb) = cb {
+            cb(ev);
+        }
     }
 
     reply.put_ok();
@@ -676,6 +771,10 @@ pub trait GnssTransport: Send {
     fn set_callback(&self) -> Result<(), i32>;
     fn probe_extension(&self, ordinal: u32, name: &str) -> Result<Option<ExtensionProbe>, i32>;
     fn callback_state(&self) -> Arc<Mutex<CallbackState>>;
+    fn set_event_listener(&self, _listener: Option<GnssEventListener>) {}
+    fn is_dead(&self) -> bool {
+        false
+    }
 }
 
 /// High-level `IGnss` session client (`Drop` invokes `stop()` and `close()` if activated).
@@ -708,6 +807,16 @@ impl<T: GnssTransport> GnssSession<T> {
 
     pub fn callback_state(&self) -> Arc<Mutex<CallbackState>> {
         self.transport.callback_state()
+    }
+
+    /// Registers or clears the asynchronous push listener (`Location`, `SvStatus`, `Nmea`, `Status`, `BinderDied`).
+    pub fn set_event_listener(&self, listener: Option<GnssEventListener>) {
+        self.transport.set_event_listener(listener);
+    }
+
+    /// Returns `true` if the underlying binder HAL object reported death via `conn.watch`.
+    pub fn is_dead(&self) -> bool {
+        self.transport.is_dead()
     }
 
     /// Read-only extension discovery; safe without `setCallback()` or `start()`.
@@ -858,13 +967,14 @@ mod live {
 
     struct CallbackForwarder {
         state: Arc<Mutex<CallbackState>>,
+        listener: EventListenerSlot,
     }
 
     impl binder::Handler for CallbackForwarder {
         fn transaction(&self, tr: binder::Incoming<'_>) {
             let (data, _offsets) = tr.parts();
             let mut wr = WireReader::new(data);
-            match handle_callback(&self.state, tr.cookie(), tr.code(), &mut wr) {
+            match handle_callback_with_listener(&self.state, Some(&self.listener), tr.cookie(), tr.code(), &mut wr) {
                 Ok(reply) => {
                     let out = RawOut { bytes: reply.bytes(), overflow: reply.is_overflow() };
                     tr.finish(Ok(&out));
@@ -881,17 +991,32 @@ mod live {
         version: i32,
         hash: String,
         cb_state: Arc<Mutex<CallbackState>>,
+        listener: EventListenerSlot,
+        binder_dead: Arc<AtomicBool>,
         lock: Mutex<()>,
     }
 
     impl BinderGnssTransport {
         pub fn open(device: Option<&str>) -> Result<Self, String> {
+            Self::open_with_listener(device, None)
+        }
+
+        pub fn open_with_listener(
+            device: Option<&str>,
+            initial_listener: Option<GnssEventListener>,
+        ) -> Result<Self, String> {
             let cb_state = Arc::new(Mutex::new(CallbackState::default()));
+            let listener: EventListenerSlot = Arc::new(Mutex::new(initial_listener));
+            let binder_dead = Arc::new(AtomicBool::new(false));
             let cb_for_looper = Arc::clone(&cb_state);
+            let listener_for_looper = Arc::clone(&listener);
+            let listener_for_death = Arc::clone(&listener);
+            let dead_for_death = Arc::clone(&binder_dead);
             let conn = aidl::Connection::open(
                 device,
                 Some(Box::new(move |cookie, code, _one_way, r| {
-                    let reply = handle_callback(&cb_for_looper, cookie, code, r)?;
+                    let reply =
+                        handle_callback_with_listener(&cb_for_looper, Some(&listener_for_looper), cookie, code, r)?;
                     if reply.is_overflow() {
                         return Err(-libc::E2BIG);
                     }
@@ -902,7 +1027,9 @@ mod live {
                         p
                     }))
                 })),
-                None,
+                Some(Box::new(move |cookie| {
+                    dispatch_death_event(&listener_for_death, Some(&dead_for_death), cookie);
+                })),
             )
             .map_err(|e| format!("{INSTANCE}: binder open failed ({})", binder::strerror(e.errno())))?;
 
@@ -922,12 +1049,13 @@ mod live {
                 conn.release(handle);
                 return Err(format!("{INSTANCE}: unexpected descriptor {descriptor:?}"));
             }
+            let _ = conn.watch(handle, GNSS_DEATH_COOKIE);
             let version = conn.call(handle, aidl::GET_VERSION, &hal::parcel(DESCRIPTOR), aidl::take_i32).unwrap_or(0);
             let hash = conn
                 .call(handle, aidl::GET_HASH, &hal::parcel(DESCRIPTOR), |r| r.string(128).ok_or(-libc::EPROTO))
                 .unwrap_or_default();
 
-            Ok(Self { conn, handle, descriptor, version, hash, cb_state, lock: Mutex::new(()) })
+            Ok(Self { conn, handle, descriptor, version, hash, cb_state, listener, binder_dead, lock: Mutex::new(()) })
         }
     }
 
@@ -957,7 +1085,7 @@ mod live {
                 return Err(-libc::E2BIG);
             }
             let _g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let fwd = CallbackForwarder { state: Arc::clone(&self.cb_state) };
+            let fwd = CallbackForwarder { state: Arc::clone(&self.cb_state), listener: Arc::clone(&self.listener) };
             let out = RawOut { bytes: payload.bytes(), overflow: false };
             let reply = self.conn.binder().transact(self.handle, code, &out, &fwd)?;
             if let Some(status) = reply.status_code() {
@@ -1023,6 +1151,14 @@ mod live {
 
         fn callback_state(&self) -> Arc<Mutex<CallbackState>> {
             Arc::clone(&self.cb_state)
+        }
+
+        fn set_event_listener(&self, listener: Option<GnssEventListener>) {
+            *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = listener;
+        }
+
+        fn is_dead(&self) -> bool {
+            self.binder_dead.load(Ordering::Acquire)
         }
     }
 

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 use crate::ignss::{
-    classify_version, handle_callback, summarize_nmea, CallbackState, ElapsedRealtime, ExtensionProbe, GnssLocation,
+    channel_listener, classify_version, dispatch_death_event, handle_callback, handle_callback_with_listener,
+    summarize_nmea, CallbackState, ElapsedRealtime, EventListenerSlot, ExtensionProbe, GnssEvent, GnssLocation,
     GnssSession, GnssTransport, PositionModeOptions, VersionCompat, CALLBACK_COOKIE, CALLBACK_DESCRIPTOR, CB_LOCATION,
     CB_NMEA, CB_SET_CAPABILITIES, CB_SET_SIGNAL_TYPE_CAPABILITIES, CB_SET_SYSTEM_INFO, CB_STATUS, CB_SV_STATUS,
-    DESCRIPTOR, ELAPSED_HAS_TIMESTAMP_NS, ELAPSED_HAS_TIME_UNCERTAINTY_NS, HASH_V1, HASH_V2, HASH_V3, HASH_V4,
-    HAS_ALTITUDE, HAS_BEARING, HAS_BEARING_ACCURACY, HAS_HORIZONTAL_ACCURACY, HAS_LAT_LONG, HAS_SPEED,
-    HAS_SPEED_ACCURACY, HAS_VERTICAL_ACCURACY, POS_MODE_MS_BASED, RECURRENCE_PERIODIC, TX_CLOSE,
+    DESCRIPTOR, ELAPSED_HAS_TIMESTAMP_NS, ELAPSED_HAS_TIME_UNCERTAINTY_NS, GNSS_DEATH_COOKIE, HASH_V1, HASH_V2,
+    HASH_V3, HASH_V4, HAS_ALTITUDE, HAS_BEARING, HAS_BEARING_ACCURACY, HAS_HORIZONTAL_ACCURACY, HAS_LAT_LONG,
+    HAS_SPEED, HAS_SPEED_ACCURACY, HAS_VERTICAL_ACCURACY, POS_MODE_MS_BASED, RECURRENCE_PERIODIC, TX_CLOSE,
     TX_GET_EXTENSION_GNSS_CONFIGURATION, TX_GET_EXTENSION_PSDS, TX_SET_POSITION_MODE, TX_START, TX_STOP,
 };
 use crate::wire::{self, WireParcel, WireReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct MockGnss {
@@ -255,6 +257,133 @@ fn callback_dispatch_and_session_teardown() {
     assert!(s1.probe_report().extensions.len() == 2);
     let mut s1_mut = s1;
     assert_eq!(s1_mut.start(), Err(-38));
+}
+
+#[test]
+fn push_listener_fires_outside_locks_with_privacy_and_death_watch() {
+    let state = Arc::new(Mutex::new(CallbackState::default()));
+    let state_in_cb = Arc::clone(&state);
+    let slot: EventListenerSlot = Arc::new(Mutex::new(None));
+    let slot_in_cb = Arc::clone(&slot);
+    let events: Arc<Mutex<Vec<GnssEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_in_cb = Arc::clone(&events);
+
+    *slot.lock().unwrap() = Some(Arc::new(move |ev: GnssEvent| {
+        assert!(state_in_cb.try_lock().is_ok(), "CallbackState mutex must be released before listener fires");
+        assert!(slot_in_cb.try_lock().is_ok(), "EventListenerSlot mutex must be released before listener fires");
+        let dbg = format!("{ev:?}");
+        assert!(!dbg.contains("12.3456"), "GnssEvent Debug leaked latitude: {dbg}");
+        assert!(!dbg.contains("-98.7654"), "GnssEvent Debug leaked longitude: {dbg}");
+        assert!(!dbg.contains("4807.038"), "GnssEvent Debug leaked raw NMEA: {dbg}");
+        events_in_cb.lock().unwrap().push(ev);
+    }));
+
+    let mut p_caps = WireParcel::with_token(CALLBACK_DESCRIPTOR);
+    p_caps.put_i32(0x1f);
+    let _ = handle_callback_with_listener(
+        &state,
+        Some(&slot),
+        CALLBACK_COOKIE,
+        CB_SET_CAPABILITIES,
+        &mut WireReader::new(p_caps.bytes()),
+    )
+    .unwrap();
+
+    let mut p_status = WireParcel::with_token(CALLBACK_DESCRIPTOR);
+    p_status.put_i32(3);
+    let _ = handle_callback_with_listener(
+        &state,
+        Some(&slot),
+        CALLBACK_COOKIE,
+        CB_STATUS,
+        &mut WireReader::new(p_status.bytes()),
+    )
+    .unwrap();
+
+    let mut p_sv = WireParcel::with_token(CALLBACK_DESCRIPTOR);
+    p_sv.put_i32(2);
+    for (svid, flag) in [(11, 1 << 2), (17, 0)] {
+        p_sv.put_parcelable(|p| {
+            p.put_i32(svid);
+            p.put_i32(1);
+            p.put_f32(31.0);
+            p.put_f32(30.0);
+            p.put_f32(45.0);
+            p.put_f32(120.0);
+            p.put_i64(1_575_420_000);
+            p.put_i32(flag);
+        });
+    }
+    let _ = handle_callback_with_listener(
+        &state,
+        Some(&slot),
+        CALLBACK_COOKIE,
+        CB_SV_STATUS,
+        &mut WireReader::new(p_sv.bytes()),
+    )
+    .unwrap();
+
+    let mut p_nmea = WireParcel::with_token(CALLBACK_DESCRIPTOR);
+    p_nmea.put_i64(1_700_000_000_000);
+    p_nmea.put_str("$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47");
+    let _ = handle_callback_with_listener(
+        &state,
+        Some(&slot),
+        CALLBACK_COOKIE,
+        CB_NMEA,
+        &mut WireReader::new(p_nmea.bytes()),
+    )
+    .unwrap();
+
+    let mut p_loc = WireParcel::with_token(CALLBACK_DESCRIPTOR);
+    let loc = GnssLocation {
+        flags: HAS_LAT_LONG | HAS_ALTITUDE | HAS_HORIZONTAL_ACCURACY,
+        latitude_deg: 12.345678,
+        longitude_deg: -98.765432,
+        altitude_m: 105.0,
+        h_accuracy_m: 4.5,
+        timestamp_ms: 1_700_000_001_000,
+        ..Default::default()
+    };
+    loc.encode(&mut p_loc);
+    let _ = handle_callback_with_listener(
+        &state,
+        Some(&slot),
+        CALLBACK_COOKIE,
+        CB_LOCATION,
+        &mut WireReader::new(p_loc.bytes()),
+    )
+    .unwrap();
+
+    let dead = AtomicBool::new(false);
+    dispatch_death_event(&slot, Some(&dead), GNSS_DEATH_COOKIE);
+    assert!(dead.load(Ordering::Acquire));
+
+    let got = events.lock().unwrap();
+    assert_eq!(
+        *got,
+        vec![
+            GnssEvent::Capabilities(0x1f),
+            GnssEvent::Status(3),
+            GnssEvent::SvStatus { used: 1, total: 2 },
+            GnssEvent::Nmea,
+            GnssEvent::Location(loc),
+            GnssEvent::BinderDied(GNSS_DEATH_COOKIE),
+        ]
+    );
+    assert!(format!("{:?}", got[4]).contains("[REDACTED]"));
+
+    let (ch_cb, ch_rx) = channel_listener();
+    let ch_slot: EventListenerSlot = Arc::new(Mutex::new(Some(ch_cb)));
+    let _ = handle_callback_with_listener(
+        &state,
+        Some(&ch_slot),
+        CALLBACK_COOKIE,
+        CB_STATUS,
+        &mut WireReader::new(p_status.bytes()),
+    )
+    .unwrap();
+    assert_eq!(ch_rx.try_recv().unwrap(), GnssEvent::Status(3));
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]

@@ -212,7 +212,7 @@ impl ObCellVoiceEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct ObCellVoiceImsStatus {
     pub version: u32,
@@ -223,6 +223,20 @@ pub struct ObCellVoiceImsStatus {
     pub codec: u8,
     pub reserved: u8,
     pub pcscf: [u8; 64],
+}
+
+impl fmt::Debug for ObCellVoiceImsStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObCellVoiceImsStatus")
+            .field("version", &self.version)
+            .field("flags", &format_args!("0x{:08x}", self.flags))
+            .field("reg_sip_code", &self.reg_sip_code)
+            .field("reg_state", &self.reg_state)
+            .field("slot", &self.slot)
+            .field("codec", &self.codec)
+            .field("pcscf_len", &cstr_len(&self.pcscf))
+            .finish()
+    }
 }
 
 impl Default for ObCellVoiceImsStatus {

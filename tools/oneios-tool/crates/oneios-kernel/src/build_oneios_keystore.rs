@@ -33,7 +33,7 @@ pub const EDITS: [(&str, &str); 5] = [
     ("        else switch (selector) {\n",
      "        else if (oneios_aks_passcode == 1 && (selector == 7 || selector == 8 || selector == 9 || selector == 12 || selector == 13 || selector == 15 || selector == 17 || selector == 26 || selector == 31 || selector == 32 || selector == 35 || selector == 40 || selector == 42 || selector == 105)) {\n            rc = oneios_keystore_passcode(selector, args);\n        }\n        else switch (selector) {\n"),
     ("        default: break;\n",
-     "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 93: rc = oneios_keystore_migration(selector, args); break;\n        default: break;\n"),
+     "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 65: case 93: case 107: rc = oneios_keystore_migration(selector, args); break;\n        default: break;\n"),
     ("void native_aks_call(uint32_t selector, int32_t result);",
      "void native_aks_call(uint32_t selector, int32_t result, IOExternalMethodArguments *args);"),
     ("native_aks_call(selector, (int32_t)rc);", "native_aks_call(selector, (int32_t)rc, args);"),

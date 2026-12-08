@@ -1,25 +1,27 @@
-# Deduplicate /private/preboot, .../OS/System, and .../OS/usr bindfs mounts when native_cryptex_os_view
-# already mounted them before native_board_launch_policy runs (fixes duplicate bindfs mount entries
-# observed in Boot 1 vfs_unmountall teardown).
+# Deduplicate /private/preboot, .../OS/System, and .../OS/usr bindfs mounts only when the
+# expected source (`from`) is already bindfs-mounted at `path`, so UniXNU's bare
+# /private/preboot bindfs mount (/private/var/ngpu/preboot) never skips
+# /private/var/oneios/preboot (AppCryptex + Supplemental jetsam properties).
 diff --git a/bsd/kern/oneios_hosted_root.c b/bsd/kern/oneios_hosted_root.c
 index 6207474..42329f8 100644
 --- a/bsd/kern/oneios_hosted_root.c
 +++ b/bsd/kern/oneios_hosted_root.c
-@@ -1143,6 +1143,22 @@ oneios_app_cryptex_authenticated(vnode_t vp)
+@@ -1143,6 +1143,23 @@ oneios_app_cryptex_authenticated(vnode_t vp)
   * of the root union, by its cryptex path: /System and /usr bound over /private/preboot/Cryptexes/OS (not as unions:
   * a lookup there stays on SystemOS). The mount points are folders of the Data volume shown over the root's empty
   * /private/preboot as a read-only union, as UniXNU's native_cryptex_os_view does. Once per boot; never fatal. */
 +static bool
-+oneios_is_bindfs_mount(const char *path, vfs_context_t ctx)
++oneios_is_bindfs_mount(const char *path, const char *from, vfs_context_t ctx)
 +{
 +	vnode_t vp = NULLVP;
-+	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++	if (path == NULL || from == NULL || vnode_lookup(path, 0, &vp, ctx) != 0) {
 +		return false;
 +	}
 +	mount_t mp = vnode_mount(vp);
 +	struct vfsstatfs *sfs = mp ? vfs_statfs(mp) : NULL;
 +	bool mounted = sfs != NULL &&
 +	    strcmp(sfs->f_mntonname, path) == 0 &&
++	    strcmp(sfs->f_mntfromname, from) == 0 &&
 +	    strcmp(sfs->f_fstypename, "bindfs") == 0;
 +	vnode_put(vp);
 +	return mounted;
@@ -28,21 +30,21 @@ index 6207474..42329f8 100644
  static int
  oneios_cryptex_views(proc_t p, user_addr_t scratch)
  {
-@@ -1160,12 +1176,15 @@ oneios_cryptex_views(proc_t p, user_addr_t scratch)
+@@ -1160,12 +1177,15 @@ oneios_cryptex_views(proc_t p, user_addr_t scratch)
  		}
  	}
  	oneios_cryptex_stage = 1;
 -	if ((error = oneios_mount(p, scratch, "bindfs", "/private/preboot", MNT_RDONLY | MNT_UNION, "/private/var/oneios/preboot"))) {
-+	if (!oneios_is_bindfs_mount("/private/preboot", ctx) &&
++	if (!oneios_is_bindfs_mount("/private/preboot", "/private/var/oneios/preboot", ctx) &&
 +	    (error = oneios_mount(p, scratch, "bindfs", "/private/preboot", MNT_RDONLY | MNT_UNION, "/private/var/oneios/preboot"))) {
  		return error;
  	}
  	oneios_cryptex_stage = 2;
 -	if ((error = oneios_mount(p, scratch, "bindfs", "/private/preboot/Cryptexes/OS/System", MNT_RDONLY, "/System")) ||
 -	    (error = oneios_mount(p, scratch, "bindfs", "/private/preboot/Cryptexes/OS/usr", MNT_RDONLY, "/usr"))) {
-+	if ((!oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/System", ctx) &&
++	if ((!oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/System", "/System", ctx) &&
 +	     (error = oneios_mount(p, scratch, "bindfs", "/private/preboot/Cryptexes/OS/System", MNT_RDONLY, "/System"))) ||
-+	    (!oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", ctx) &&
++	    (!oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", "/usr", ctx) &&
 +	     (error = oneios_mount(p, scratch, "bindfs", "/private/preboot/Cryptexes/OS/usr", MNT_RDONLY, "/usr")))) {
  		return error;
  	}

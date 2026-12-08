@@ -10,7 +10,7 @@
 //! on `Drop`.
 
 use crate::iradio::zeroize_string;
-use crate::iradio_voice::{base64_decode, base64_encode, zeroize_bytes};
+use crate::iradio_voice::{base64_decode, base64_encode, zeroize_bytes, zeroize_slice};
 use std::fmt;
 
 // ---- Pure-Rust RFC 1321 MD5 ---------------------------------------------------------------------------------------
@@ -91,6 +91,34 @@ pub fn md5_hex(input: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
     }
     s
+}
+
+/// Computes RFC 2104 `HMAC-MD5(key, data)`.
+pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
+    let mut k0 = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = md5(key);
+        k0[..16].copy_from_slice(&hashed);
+    } else {
+        k0[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(64 + data.len());
+    let mut outer = Vec::with_capacity(64 + 16);
+    for &b in &k0 {
+        inner.push(b ^ 0x36);
+        outer.push(b ^ 0x5c);
+    }
+    inner.extend_from_slice(data);
+    let mut inner_hash = md5(&inner);
+    outer.extend_from_slice(&inner_hash);
+    let tag = md5(&outer);
+
+    zeroize_slice(&mut k0);
+    zeroize_bytes(&mut inner);
+    zeroize_slice(&mut inner_hash);
+    zeroize_bytes(&mut outer);
+    tag
 }
 
 // ---- Security-Client / Security-Server / Security-Verify (RFC 3329 / TS 33.203) -----------------------------------
@@ -434,7 +462,10 @@ pub fn parse_www_authenticate(header: &str) -> Result<AkaChallenge, AkaError> {
     let realm = get("realm").ok_or(AkaError::MissingField("realm"))?;
     let nonce_b64 = get("nonce").ok_or(AkaError::MissingField("nonce"))?;
     let algorithm = get("algorithm").unwrap_or_else(|| "AKAv1-MD5".to_owned());
-    if !algorithm.eq_ignore_ascii_case("AKAv1-MD5") && !algorithm.eq_ignore_ascii_case("MD5") {
+    if !algorithm.eq_ignore_ascii_case("AKAv1-MD5")
+        && !algorithm.eq_ignore_ascii_case("AKAv2-MD5")
+        && !algorithm.eq_ignore_ascii_case("MD5")
+    {
         return Err(AkaError::UnsupportedAlgorithm(algorithm));
     }
     let qop = get("qop").map(|q| {
@@ -518,9 +549,12 @@ impl Drop for AkaAuthorization {
     }
 }
 
-/// Builds a complete RFC 3310 `Authorization: Digest ...` header for either normal `RES` or `AUTS` resync.
+/// Builds a complete RFC 3310 (`AKAv1-MD5`) / RFC 4169 (`AKAv2-MD5`) `Authorization: Digest ...` header.
+///
+/// When `challenge.algorithm` is `AKAv2-MD5` and `ik_ck` is supplied, computes the RFC 4169 Section 3.2 password
+/// `base64(HMAC-MD5(RES || IK || CK, "http-digest-akav2-password"))`.
 #[allow(clippy::too_many_arguments)]
-pub fn build_authorization_header(
+pub fn build_authorization_header_with_keys(
     challenge: &AkaChallenge,
     username: &str,
     method: &str,
@@ -528,14 +562,33 @@ pub fn build_authorization_header(
     nc: &str,
     cnonce: &str,
     raw_res: Option<&[u8]>,
+    ik_ck: Option<(&[u8], &[u8])>,
     auts: Option<&[u8]>,
 ) -> AkaAuthorization {
     let is_auts = auts.is_some();
-    let res_bytes = if is_auts { &[][..] } else { raw_res.unwrap_or(&[]) };
+    let mut pw_buf = if is_auts {
+        Vec::new()
+    } else if challenge.algorithm.eq_ignore_ascii_case("AKAv2-MD5") {
+        if let (Some(res), Some((ik, ck))) = (raw_res, ik_ck) {
+            let mut key = Vec::with_capacity(res.len() + ik.len() + ck.len());
+            key.extend_from_slice(res);
+            key.extend_from_slice(ik);
+            key.extend_from_slice(ck);
+            let mut mac = hmac_md5(&key, b"http-digest-akav2-password");
+            zeroize_bytes(&mut key);
+            let b64 = base64_encode(&mac);
+            zeroize_slice(&mut mac);
+            b64.into_bytes()
+        } else {
+            raw_res.unwrap_or(&[]).to_vec()
+        }
+    } else {
+        raw_res.unwrap_or(&[]).to_vec()
+    };
     let resp_hex = compute_aka_digest_response(
         username,
         &challenge.realm,
-        res_bytes,
+        &pw_buf,
         method,
         digest_uri,
         &challenge.nonce_b64,
@@ -543,6 +596,7 @@ pub fn build_authorization_header(
         cnonce,
         challenge.qop.as_deref(),
     );
+    zeroize_bytes(&mut pw_buf);
 
     let mut hdr = format!(
         "Digest username=\"{username}\", realm=\"{}\", nonce=\"{}\", uri=\"{digest_uri}\", response=\"{resp_hex}\", algorithm={}",
@@ -559,6 +613,21 @@ pub fn build_authorization_header(
         hdr.push_str(&format!(", auts=\"{auts_b64}\""));
     }
     AkaAuthorization { value: hdr, is_auts_retry: is_auts }
+}
+
+/// Builds a complete RFC 3310 `Authorization: Digest ...` header for either normal `RES` or `AUTS` resync.
+#[allow(clippy::too_many_arguments)]
+pub fn build_authorization_header(
+    challenge: &AkaChallenge,
+    username: &str,
+    method: &str,
+    digest_uri: &str,
+    nc: &str,
+    cnonce: &str,
+    raw_res: Option<&[u8]>,
+    auts: Option<&[u8]>,
+) -> AkaAuthorization {
+    build_authorization_header_with_keys(challenge, username, method, digest_uri, nc, cnonce, raw_res, None, auts)
 }
 
 #[cfg(test)]
@@ -657,5 +726,53 @@ mod tests {
         assert_eq!(esp_ik.len(), 20);
         assert_eq!(&esp_ik[..16], &ik);
         assert_eq!(&esp_ik[16..20], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rfc4169_akav2_md5_hmac_password_digest() {
+        // RFC 2104 known test vector: HMAC-MD5("Jefe", "what do ya want for nothing?")
+        assert_eq!(
+            hmac_md5(b"Jefe", b"what do ya want for nothing?"),
+            [0x75, 0x0c, 0x78, 0x3e, 0x6a, 0xb0, 0xb5, 0x03, 0xea, 0xa8, 0x6e, 0x31, 0x0a, 0x5d, 0xb7, 0x38]
+        );
+
+        let mut nonce_raw = [0u8; 32];
+        nonce_raw[0..16].fill(0x11);
+        nonce_raw[16..32].fill(0x22);
+        let nonce_b64 = base64_encode(&nonce_raw);
+        let www_auth = format!(
+            "Digest realm=\"ims.mnc280.mcc310.3gppnetwork.org\", nonce=\"{nonce_b64}\", algorithm=AKAv2-MD5, qop=\"auth\""
+        );
+        let ch = parse_www_authenticate(&www_auth).unwrap();
+        assert_eq!(ch.algorithm, "AKAv2-MD5");
+
+        let res = [0x12u8; 8];
+        let ik = [0x34u8; 16];
+        let ck = [0x56u8; 16];
+        let auth = build_authorization_header_with_keys(
+            &ch,
+            "310280123456789@ims.mnc280.mcc310.3gppnetwork.org",
+            "REGISTER",
+            "sip:ims.mnc280.mcc310.3gppnetwork.org",
+            "00000001",
+            "0a4f113b",
+            Some(&res),
+            Some((&ik, &ck)),
+            None,
+        );
+        assert!(auth.value.contains("algorithm=AKAv2-MD5"));
+
+        let mut key = Vec::new();
+        key.extend_from_slice(&res);
+        key.extend_from_slice(&ik);
+        key.extend_from_slice(&ck);
+        let pw_b64 = base64_encode(&hmac_md5(&key, b"http-digest-akav2-password"));
+        let mut a1 = Vec::new();
+        a1.extend_from_slice(b"310280123456789@ims.mnc280.mcc310.3gppnetwork.org:ims.mnc280.mcc310.3gppnetwork.org:");
+        a1.extend_from_slice(pw_b64.as_bytes());
+        let ha1 = md5_hex(&a1);
+        let ha2 = md5_hex(b"REGISTER:sip:ims.mnc280.mcc310.3gppnetwork.org");
+        let expected_resp = md5_hex(format!("{ha1}:{nonce_b64}:00000001:0a4f113b:auth:{ha2}").as_bytes());
+        assert!(auth.value.contains(&format!("response=\"{expected_resp}\"")));
     }
 }

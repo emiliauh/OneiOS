@@ -19,6 +19,9 @@ Inspected directly against Xcode `iPhoneOS27.2.sdk/System/Library/Frameworks/Cal
 
 ## Gating, Silent Test Mode, & Privacy
 
+- **Process split (`callservicesd` vs `MobilePhone`):**
+  - `callservicesd` (`proc=1`) is the **sole** `CXProvider` owner and the **sole** `/dev/oneios-cell-voice` reader/writer (blocking `read()` + `write()`). Hooks both `TUCallCenter` and `CSDCallStateController`, suppressing `orig_*` forwarding once `OneiOSCallVoiceBridge` handles a dial/hangup/hold request.
+  - `MobilePhone` (`proc=2`) never instantiates a duplicate `CXProvider` and never opens `/dev/oneios-cell-voice`; it forwards `openURL:tel:` / `TUCallCenter` dial requests to `callservicesd` over `TUCallCenter` XPC (`callServicesInterface`) while suppressing `orig_*` forwarding once handled.
 - **Process scope:** activates **only** inside `callservicesd` and `MobilePhone`; immediately inert in every other process.
 - **Opt-in gating:** activates only when `kern.bootargs` contains `oneios-cell-voice=1`, `/chosen/xnuhost/cell-voice == 1`, or `DYLD_INSERT_LIBRARIES` contains `liboneios-cellvoice.dylib` (injected by `0128-hosted-dyld-inject-multi.patch` on `oneios-cell-voice=1`, DT `/chosen/xnuhost/cell-voice == 1`, or `/private/var/oneios/enabled/cellvoice`). Always disabled by `oneios-cell-voice=0` or `oneios-cell=0` (leaving S24 Ultra defaults unchanged).
 - **Silent test flag (`flags & 1`):** when `kern.bootargs` contains `oneios-cell-voice-silent=1`, all outgoing/incoming commands carry `OB_CELL_VOICE_FLAG_SILENT_TEST` so host `voice_bridge` + `ims::rtp` perform real SIP + RTP comfort-noise signaling with zero loudspeaker output.
@@ -28,5 +31,5 @@ Inspected directly against Xcode `iPhoneOS27.2.sdk/System/Library/Frameworks/Cal
 
 ```sh
 sh userland/cellvoice/build.sh
-cc -std=c11 -Wall -Wextra -Werror userland/cellvoice/tests/test_cellvoice.c -o /tmp/test_cellvoice && /tmp/test_cellvoice
+bash userland/cellvoice/tests/host.sh
 ```

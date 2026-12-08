@@ -39,7 +39,8 @@ pub const OB_CH_THERMAL: u16 = 6;
 pub const OB_CH_KEYSTORE: u16 = 7; // advertised only for a ready, opted-in helper
 pub const OB_CH_OSLOG: u16 = 8; // guest -> host: live iOS os_log text chunks
 pub const OB_CH_CELL: u16 = 9; // host -> guest: sanitized cellular status
-pub const OB_CH_COUNT: u16 = 10;
+pub const OB_CH_GNSS: u16 = 10; // bidirectional: GNSS / GPS state, fixes, start/stop demand
+pub const OB_CH_COUNT: u16 = 11;
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels } where bit n of
@@ -498,4 +499,252 @@ pub const fn is_cell_guest_ipc_kind(kind: u16) -> bool {
 /// Returns whether `kind` is a host -> guest SMS/voice IPC message emitted through `CellStatus::send_ipc`.
 pub const fn is_cell_host_ipc_kind(kind: u16) -> bool {
     matches!(kind, OB_CELL_SMS_TX_RESULT | OB_CELL_SMS_RX | OB_CELL_VOICE_EVENT | OB_CELL_VOICE_IMS_STATUS)
+}
+
+// ---- GNSS / GPS (OB_CH_GNSS = 10, drivers/gnss/oneios_gnss_proto.h) -----------------------------
+pub const OB_GNSS_PROTO_VERSION: u32 = 1;
+
+pub const OB_GNSS_QUERY: u16 = 1;
+pub const OB_GNSS_START: u16 = 2;
+pub const OB_GNSS_STOP: u16 = 3;
+pub const OB_GNSS_STATE: u16 = 4;
+pub const OB_GNSS_FIX: u16 = 5;
+
+pub const OB_GNSS_STATE_AVAILABLE: u32 = 1 << 0;
+pub const OB_GNSS_STATE_RUNNING: u32 = 1 << 1;
+pub const OB_GNSS_STATE_HAL_DEAD: u32 = 1 << 2;
+
+pub const OB_GNSS_FIX_HAS_LAT_LON: u32 = 1 << 0;
+pub const OB_GNSS_FIX_HAS_ALTITUDE: u32 = 1 << 1;
+pub const OB_GNSS_FIX_HAS_SPEED: u32 = 1 << 2;
+pub const OB_GNSS_FIX_HAS_BEARING: u32 = 1 << 3;
+pub const OB_GNSS_FIX_HAS_H_ACC: u32 = 1 << 4;
+pub const OB_GNSS_FIX_HAS_V_ACC: u32 = 1 << 5;
+pub const OB_GNSS_FIX_HAS_SPEED_ACC: u32 = 1 << 6;
+pub const OB_GNSS_FIX_HAS_BEARING_ACC: u32 = 1 << 7;
+pub const OB_GNSS_FIX_HAS_ELAPSED_NS: u32 = 1 << 8;
+
+wire_struct! {
+    /// Guest -> host GNSS start request (`OB_GNSS_START`, 8 bytes little-endian).
+    pub struct ObGnssStart {
+        pub min_interval_ms: u32,
+        pub mode: u32,
+    }
+}
+
+wire_struct! {
+    /// Host -> guest GNSS availability, engine status, and capability mask (`OB_GNSS_STATE`, 16 bytes little-endian).
+    pub struct ObGnssState {
+        pub version: u32,
+        pub flags: u32,
+        pub status: u32,
+        pub capabilities: u32,
+    }
+}
+
+/// Host -> guest GNSS position fix (`OB_GNSS_FIX`, exact 80 bytes little-endian).
+///
+/// Privacy invariant: `fmt::Debug` ALWAYS redacts `lat_deg`, `lon_deg`, and `alt_m` so user coordinates
+/// never appear in host logs.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct ObGnssFix {
+    pub version: u32,
+    pub seq: u32,
+    pub flags: u32,
+    pub sv_used: u16,
+    pub sv_total: u16,
+    pub timestamp_ms: i64,
+    pub elapsed_ns: i64,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub alt_m: f64,
+    pub speed_mps: f32,
+    pub bearing_deg: f32,
+    pub h_acc_m: f32,
+    pub v_acc_m: f32,
+    pub speed_acc_mps: f32,
+    pub bearing_acc_deg: f32,
+}
+
+impl ::core::fmt::Debug for ObGnssFix {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ObGnssFix")
+            .field("version", &self.version)
+            .field("seq", &self.seq)
+            .field("flags", &format_args!("{:#x}", self.flags))
+            .field("sv_used", &self.sv_used)
+            .field("sv_total", &self.sv_total)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("coords", &if (self.flags & OB_GNSS_FIX_HAS_LAT_LON) != 0 { "[REDACTED]" } else { "[unset]" })
+            .field("h_acc_m", &self.h_acc_m)
+            .finish()
+    }
+}
+
+impl Wire for ObGnssFix {
+    const SIZE: usize = 80;
+
+    fn layout() -> Vec<(&'static str, usize, usize)> {
+        vec![
+            ("version", 0, 4),
+            ("seq", 4, 4),
+            ("flags", 8, 4),
+            ("sv_used", 12, 2),
+            ("sv_total", 14, 2),
+            ("timestamp_ms", 16, 8),
+            ("elapsed_ns", 24, 8),
+            ("lat_deg", 32, 8),
+            ("lon_deg", 40, 8),
+            ("alt_m", 48, 8),
+            ("speed_mps", 56, 4),
+            ("bearing_deg", 60, 4),
+            ("h_acc_m", 64, 4),
+            ("v_acc_m", 68, 4),
+            ("speed_acc_mps", 72, 4),
+            ("bearing_acc_deg", 76, 4),
+        ]
+    }
+
+    fn write_to(&self, out: &mut [u8]) {
+        assert!(out.len() >= Self::SIZE);
+        out[0..4].copy_from_slice(&self.version.to_le_bytes());
+        out[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[12..14].copy_from_slice(&self.sv_used.to_le_bytes());
+        out[14..16].copy_from_slice(&self.sv_total.to_le_bytes());
+        out[16..24].copy_from_slice(&self.timestamp_ms.to_le_bytes());
+        out[24..32].copy_from_slice(&self.elapsed_ns.to_le_bytes());
+        out[32..40].copy_from_slice(&self.lat_deg.to_le_bytes());
+        out[40..48].copy_from_slice(&self.lon_deg.to_le_bytes());
+        out[48..56].copy_from_slice(&self.alt_m.to_le_bytes());
+        out[56..60].copy_from_slice(&self.speed_mps.to_le_bytes());
+        out[60..64].copy_from_slice(&self.bearing_deg.to_le_bytes());
+        out[64..68].copy_from_slice(&self.h_acc_m.to_le_bytes());
+        out[68..72].copy_from_slice(&self.v_acc_m.to_le_bytes());
+        out[72..76].copy_from_slice(&self.speed_acc_mps.to_le_bytes());
+        out[76..80].copy_from_slice(&self.bearing_acc_deg.to_le_bytes());
+    }
+
+    fn read_from(bytes: &[u8]) -> Self {
+        assert!(bytes.len() >= Self::SIZE);
+        let g2 = |off: usize| -> [u8; 2] { bytes[off..off + 2].try_into().expect("2 bytes") };
+        let g4 = |off: usize| -> [u8; 4] { bytes[off..off + 4].try_into().expect("4 bytes") };
+        let g8 = |off: usize| -> [u8; 8] { bytes[off..off + 8].try_into().expect("8 bytes") };
+        Self {
+            version: u32::from_le_bytes(g4(0)),
+            seq: u32::from_le_bytes(g4(4)),
+            flags: u32::from_le_bytes(g4(8)),
+            sv_used: u16::from_le_bytes(g2(12)),
+            sv_total: u16::from_le_bytes(g2(14)),
+            timestamp_ms: i64::from_le_bytes(g8(16)),
+            elapsed_ns: i64::from_le_bytes(g8(24)),
+            lat_deg: f64::from_le_bytes(g8(32)),
+            lon_deg: f64::from_le_bytes(g8(40)),
+            alt_m: f64::from_le_bytes(g8(48)),
+            speed_mps: f32::from_le_bytes(g4(56)),
+            bearing_deg: f32::from_le_bytes(g4(60)),
+            h_acc_m: f32::from_le_bytes(g4(64)),
+            v_acc_m: f32::from_le_bytes(g4(68)),
+            speed_acc_mps: f32::from_le_bytes(g4(72)),
+            bearing_acc_deg: f32::from_le_bytes(g4(76)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod gnss_codec_tests {
+    use super::*;
+
+    #[test]
+    fn gnss_channel_and_wire_codecs_roundtrip() {
+        assert_eq!(OB_CH_GNSS, 10);
+        assert_eq!(OB_CH_COUNT, 11);
+        assert_eq!(ObGnssStart::SIZE, 8);
+        assert_eq!(ObGnssState::SIZE, 16);
+        assert_eq!(ObGnssFix::SIZE, 80);
+
+        let expected_layout = [
+            ("version", 0, 4),
+            ("seq", 4, 4),
+            ("flags", 8, 4),
+            ("sv_used", 12, 2),
+            ("sv_total", 14, 2),
+            ("timestamp_ms", 16, 8),
+            ("elapsed_ns", 24, 8),
+            ("lat_deg", 32, 8),
+            ("lon_deg", 40, 8),
+            ("alt_m", 48, 8),
+            ("speed_mps", 56, 4),
+            ("bearing_deg", 60, 4),
+            ("h_acc_m", 64, 4),
+            ("v_acc_m", 68, 4),
+            ("speed_acc_mps", 72, 4),
+            ("bearing_acc_deg", 76, 4),
+        ];
+        assert_eq!(ObGnssFix::layout().as_slice(), &expected_layout);
+
+        let start = ObGnssStart { min_interval_ms: 1000, mode: 2 };
+        let start_bytes = start.to_bytes();
+        assert_eq!(&start_bytes[0..4], &1000u32.to_le_bytes());
+        assert_eq!(&start_bytes[4..8], &2u32.to_le_bytes());
+        assert_eq!(ObGnssStart::parse(&start_bytes), Some(start));
+
+        let state = ObGnssState {
+            version: OB_GNSS_PROTO_VERSION,
+            flags: OB_GNSS_STATE_AVAILABLE | OB_GNSS_STATE_RUNNING,
+            status: 3,
+            capabilities: 0x1f,
+        };
+        let state_bytes = state.to_bytes();
+        assert_eq!(&state_bytes[0..4], &OB_GNSS_PROTO_VERSION.to_le_bytes());
+        assert_eq!(&state_bytes[4..8], &(OB_GNSS_STATE_AVAILABLE | OB_GNSS_STATE_RUNNING).to_le_bytes());
+        assert_eq!(&state_bytes[8..12], &3u32.to_le_bytes());
+        assert_eq!(&state_bytes[12..16], &0x1fu32.to_le_bytes());
+        assert_eq!(ObGnssState::parse(&state_bytes), Some(state));
+
+        let fix = ObGnssFix {
+            version: OB_GNSS_PROTO_VERSION,
+            seq: 42,
+            flags: OB_GNSS_FIX_HAS_LAT_LON | OB_GNSS_FIX_HAS_ALTITUDE | OB_GNSS_FIX_HAS_H_ACC,
+            sv_used: 12,
+            sv_total: 24,
+            timestamp_ms: 1_700_000_000_123,
+            elapsed_ns: 987_654_321_000,
+            lat_deg: 12.345678,
+            lon_deg: -98.765432,
+            alt_m: 150.25,
+            speed_mps: 3.5,
+            bearing_deg: 180.5,
+            h_acc_m: 4.25,
+            v_acc_m: 6.5,
+            speed_acc_mps: 0.75,
+            bearing_acc_deg: 5.0,
+        };
+        let bytes = fix.to_bytes();
+        assert_eq!(bytes.len(), 80);
+        assert_eq!(&bytes[0..4], &OB_GNSS_PROTO_VERSION.to_le_bytes());
+        assert_eq!(&bytes[4..8], &42u32.to_le_bytes());
+        assert_eq!(&bytes[12..14], &12u16.to_le_bytes());
+        assert_eq!(&bytes[14..16], &24u16.to_le_bytes());
+        assert_eq!(&bytes[16..24], &1_700_000_000_123i64.to_le_bytes());
+        assert_eq!(&bytes[24..32], &987_654_321_000i64.to_le_bytes());
+        assert_eq!(&bytes[32..40], &12.345678f64.to_le_bytes());
+        assert_eq!(&bytes[40..48], &(-98.765432f64).to_le_bytes());
+        assert_eq!(&bytes[48..56], &150.25f64.to_le_bytes());
+        assert_eq!(&bytes[56..60], &3.5f32.to_le_bytes());
+        assert_eq!(&bytes[60..64], &180.5f32.to_le_bytes());
+        assert_eq!(&bytes[64..68], &4.25f32.to_le_bytes());
+        assert_eq!(&bytes[68..72], &6.5f32.to_le_bytes());
+        assert_eq!(&bytes[72..76], &0.75f32.to_le_bytes());
+        assert_eq!(&bytes[76..80], &5.0f32.to_le_bytes());
+        assert_eq!(ObGnssFix::parse(&bytes), Some(fix));
+        assert_eq!(ObGnssFix::parse(&bytes[..79]), None);
+        assert_eq!(ObGnssFix::parse_short(&[]), ObGnssFix::default());
+
+        let dbg = format!("{fix:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("12.3456"));
+        assert!(!dbg.contains("-98.7654"));
+        assert!(!dbg.contains("150.25"));
+    }
 }

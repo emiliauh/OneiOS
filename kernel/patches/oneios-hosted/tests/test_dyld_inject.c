@@ -38,14 +38,17 @@ static bool g_dt_cell_ui = false;
 static bool g_dt_s25u_ui = false;
 static bool g_dt_cell_sms = false;
 static bool g_dt_cell_voice = false;
+static bool g_dt_gnss = false;
 static int g_has_cell_marker = 0;
 static int g_has_s25u_marker = 0;
 static int g_has_sms_marker = 0;
 static int g_has_voice_marker = 0;
+static int g_has_gnss_marker = 0;
 static int g_has_cell_dylib = 0;
 static int g_has_s25u_dylib = 0;
 static int g_has_sms_dylib = 0;
 static int g_has_voice_dylib = 0;
+static int g_has_gnss_dylib = 0;
 static int g_leaf_calls = 0;
 
 static const char *
@@ -74,6 +77,9 @@ oneios_dt_xnuhost_flag(const char *prop)
 	}
 	if (strcmp(prop, "cell-voice") == 0) {
 		return g_dt_cell_voice;
+	}
+	if (strcmp(prop, "gnss") == 0) {
+		return g_dt_gnss;
 	}
 	return false;
 }
@@ -105,6 +111,10 @@ vnode_lookup(const char *path, int flags, vnode_t *vpp, vfs_context_t ctx)
 		*vpp = (vnode_t)1;
 		return 0;
 	}
+	if (strcmp(path, "/private/var/oneios/enabled/gnss") == 0 && g_has_gnss_marker) {
+		*vpp = (vnode_t)1;
+		return 0;
+	}
 	if (strcmp(path, "/System/Library/Extensions/liboneios-cellui.dylib") == 0 && g_has_cell_dylib) {
 		*vpp = (vnode_t)1;
 		return 0;
@@ -118,6 +128,10 @@ vnode_lookup(const char *path, int flags, vnode_t *vpp, vfs_context_t ctx)
 		return 0;
 	}
 	if (strcmp(path, "/System/Library/Extensions/liboneios-cellvoice.dylib") == 0 && g_has_voice_dylib) {
+		*vpp = (vnode_t)1;
+		return 0;
+	}
+	if (strcmp(path, "/System/Library/Extensions/liboneios-gnss.dylib") == 0 && g_has_gnss_dylib) {
 		*vpp = (vnode_t)1;
 		return 0;
 	}
@@ -231,7 +245,8 @@ case_s24u_default_inert_even_with_dylibs(void)
 	g_has_s25u_dylib = 1;
 	g_has_sms_dylib = 1;
 	g_has_voice_dylib = 1;
-	const char *const targets[] = { "SpringBoard", "Preferences", "imagent", "MobileSMS", "callservicesd", "MobilePhone" };
+	g_has_gnss_dylib = 1;
+	const char *const targets[] = { "SpringBoard", "Preferences", "imagent", "MobileSMS", "callservicesd", "MobilePhone", "locationd" };
 	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
 		g_leaf = targets[i];
 		CHECK(oneios_extra_inject_mask(&imgp) == 0);
@@ -247,19 +262,24 @@ case_kill_switches_before_leaf_read(void)
 	oneios_s25u_ui_arg = 0;
 	oneios_cell_sms_arg = 0;
 	oneios_cell_voice_arg = 0;
+	oneios_gnss_arg = 0;
 	g_dt_cell_ui = true;
 	g_dt_s25u_ui = true;
 	g_dt_cell_sms = true;
 	g_dt_cell_voice = true;
+	g_dt_gnss = true;
 	g_has_cell_dylib = 1;
 	g_has_s25u_dylib = 1;
 	g_has_sms_dylib = 1;
 	g_has_voice_dylib = 1;
+	g_has_gnss_dylib = 1;
 	g_leaf = "SpringBoard";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	g_leaf = "imagent";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	g_leaf = "callservicesd";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "locationd";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	CHECK(g_leaf_calls == 0);
 }
@@ -273,15 +293,19 @@ case_missing_dylib_never_aborts_exec(void)
 	g_dt_cell_ui = true;
 	g_dt_cell_sms = true;
 	g_dt_cell_voice = true;
+	g_dt_gnss = true;
 	g_has_cell_dylib = 0;
 	g_has_s25u_dylib = 0;
 	g_has_sms_dylib = 0;
 	g_has_voice_dylib = 0;
+	g_has_gnss_dylib = 0;
 	g_leaf = "SpringBoard";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	g_leaf = "imagent";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	g_leaf = "callservicesd";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "locationd";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 }
 
@@ -431,6 +455,39 @@ case_bootarg_enable_and_cell_killswitch(void)
 	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
 }
 
+static void
+case_gnss_dt_marker_and_cell_independence(void)
+{
+	struct image_params imgp;
+	init_imgp(&imgp, NULL);
+	g_dt_gnss = true;
+	oneios_cell_arg = 0; /* oneios-cell=0 must not turn off GNSS */
+	g_has_gnss_dylib = 1;
+
+	g_leaf = "locationd";
+	unsigned mask = oneios_extra_inject_mask(&imgp);
+	CHECK(mask == ONEIOS_INJECT_GNSS);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-gnss.dylib") == 0);
+	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=") == NULL);
+
+	g_leaf = "SpringBoard";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+	g_leaf = "gpsd";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+
+	oneios_gnss_arg = 0;
+	g_leaf = "locationd";
+	CHECK(oneios_extra_inject_mask(&imgp) == 0);
+
+	/* Marker / boot-arg alone (fork-isolated): verify boot-arg enables too. */
+	g_dt_gnss = false;
+	oneios_gnss_arg = 1;
+	g_has_gnss_marker = 1;
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_GNSS);
+}
+
 int
 main(void)
 {
@@ -443,8 +500,9 @@ main(void)
 	bad += run_child(case_cell_sms_marker_and_targets);
 	bad += run_child(case_cell_voice_dt_and_targets);
 	bad += run_child(case_bootarg_enable_and_cell_killswitch);
+	bad += run_child(case_gnss_dt_marker_and_cell_independence);
 	if (bad == 0) {
-		printf("0128: multi-dylib inject gates + colon concat + missing-dylib guard: 8 cases\n");
+		printf("0128: multi-dylib inject gates + colon concat + missing-dylib guard: 9 cases\n");
 	}
 	return bad != 0;
 }

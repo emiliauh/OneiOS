@@ -644,6 +644,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cell-iradio",
     "cell-sms",
     "cell-voice",
+    "gnss",
     "cell-apn",
     "map-defer",
     "wifi-ring-wait",
@@ -658,6 +659,7 @@ const GIVEN_KEYS: &[&str] = &[
     "identity-imei",
     "identity-ecid",
     "identity-model",
+    "identity-regulatory-model",
     "identity-udid-version",
     "display-post",
     "display-present",
@@ -702,6 +704,7 @@ const GIVEN_KEYS: &[&str] = &[
     "host-storage-statfs",
     "cpufreq-classes",
     "aks-passcode",
+    "disable-jobs-add",
 ];
 
 /// xnuhost's settings. Before [`Config::finish`] they are what was set; after it, what the session uses.
@@ -952,8 +955,10 @@ pub struct Config {
     pub identity_imei: Option<String>,
     /// identity-ecid: /chosen unique-chip-id instead of the one kept with the Data store (DATA/unique-chip-id)
     pub identity_ecid: Option<u64>,
-    /// identity-model: the root's model-number (MobileGestalt's ModelNumber and RegionInfo; Settings > About "Model Number")
+    /// identity-model: the root's model-number (+ region-info when split; MobileGestalt's ModelNumber/RegionInfo; Settings > About)
     pub identity_model: Option<String>,
+    /// identity-regulatory-model: the root's regulatory-model-number (`A39XX` synthetic range)
+    pub identity_regulatory_model: Option<String>,
     /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
     pub identity_udid_version: Option<u32>,
     /// wifi-mac=synthetic|host (synthetic): synthetic = locally-administered MAC; host = real host wlan0 MAC in
@@ -990,6 +995,8 @@ pub struct Config {
     pub aks_passcode: bool,
     pub cell_sms: bool,
     pub cell_voice: bool,
+    pub gnss: bool,
+    pub disable_jobs_add: Option<String>,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1174,8 +1181,9 @@ impl Config {
             (None, _) => "unset (MobileGestalt's own)".to_owned(),
         };
         let model = self.identity_model.as_deref().unwrap_or("unset");
+        let reg_model = self.identity_regulatory_model.as_deref().unwrap_or("unset");
         format!(
-            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}",
+            "identity: profile serial {}, mlb {}, imei {}, model {model}, regulatory-model {reg_model}, ecid {ecid}, udid-version {udid}",
             text(&self.identity_serial),
             text(&self.identity_mlb),
             text(&self.identity_imei)
@@ -1503,6 +1511,7 @@ impl Config {
             identity_imei: None,
             identity_ecid: None,
             identity_model: None,
+            identity_regulatory_model: None,
             identity_udid_version: None,
             wifi_mac: WifiMac::Synthetic,
             product_name: DtText::Off,
@@ -1523,6 +1532,8 @@ impl Config {
             aks_passcode: false,
             cell_sms: false,
             cell_voice: false,
+            gnss: false,
+            disable_jobs_add: None,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1793,6 +1804,9 @@ impl Config {
             "identity-mlb" => self.identity_mlb = identity_text(value, identity::mlb_ok)?,
             "identity-imei" => self.identity_imei = identity_text(value, identity::imei_ok)?,
             "identity-model" => self.identity_model = identity_text(value, identity::model_ok)?,
+            "identity-regulatory-model" => {
+                self.identity_regulatory_model = identity_text(value, identity::regulatory_model_ok)?
+            }
             "identity-ecid" => {
                 self.identity_ecid = if value == "off" { None } else { Some(named(identity::parse_ecid(value))?) };
             }
@@ -1814,11 +1828,15 @@ impl Config {
             "aks-passcode" => self.aks_passcode = flag(value)?,
             "cell-sms" => self.cell_sms = flag(value)?,
             "cell-voice" => self.cell_voice = flag(value)?,
+            "gnss" => self.gnss = flag(value)?,
             "s25u-ui" => self.s25u_ui = flag(value)?,
             "cell-ui" => self.cell_ui = flag(value)?,
             "container-fix" => self.container_fix = flag(value)?,
             "host-storage-statfs" => self.host_storage_statfs = flag(value)?,
             "cpufreq-classes" => self.cpufreq_classes = number(value, 0, 1023)?,
+            "disable-jobs-add" => {
+                self.disable_jobs_add = if value == "off" || value.is_empty() { None } else { Some(text(value, 512)?) };
+            }
             "astc" => self.astc = flag(value)?,
             "display-post" => {
                 self.display_post_serial = named(match value {
@@ -2108,6 +2126,7 @@ impl Config {
         take!(self, image, "identity-mlb", identity_mlb);
         take!(self, image, "identity-imei", identity_imei);
         take!(self, image, "identity-model", identity_model);
+        take!(self, image, "identity-regulatory-model", identity_regulatory_model);
         take!(self, image, "identity-ecid", identity_ecid);
         take!(self, image, "identity-udid-version", identity_udid_version);
         take!(self, image, "takeover-stops", takeover_stops);
@@ -2268,6 +2287,7 @@ impl Config {
         take_device!(self, image, device, "cell-iradio", cell_iradio);
         take_device!(self, image, device, "cell-sms", cell_sms);
         take_device!(self, image, device, "cell-voice", cell_voice);
+        take_device!(self, image, device, "gnss", gnss);
         take_device!(self, image, device, "cell-apn", cell_apn);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
@@ -2374,6 +2394,7 @@ impl Config {
         take_device!(self, image, device, "container-fix", container_fix);
         take_device!(self, image, device, "host-storage-statfs", host_storage_statfs);
         take_device!(self, image, device, "cpufreq-classes", cpufreq_classes);
+        take_device!(self, image, device, "disable-jobs-add", disable_jobs_add);
         take_device!(self, image, device, "aks-passcode", aks_passcode);
         take!(self, image, "ios16-fixup", ios16_fixup);
         if self.text_fixups.is_empty() {
@@ -2868,7 +2889,9 @@ impl Config {
             | "cell-iradio"
             | "cell-sms"
             | "cell-voice"
+            | "gnss"
             | "cell-apn"
+            | "disable-jobs-add"
             | "sensors-hz" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
@@ -3023,7 +3046,9 @@ fn device_key(key: &str) -> bool {
             | "cell-iradio"
             | "cell-sms"
             | "cell-voice"
+            | "gnss"
             | "cell-apn"
+            | "disable-jobs-add"
             | "sensors-hz"
     ) || key.starts_with("hw-backend")
 }

@@ -536,6 +536,8 @@ __attribute__((weak)) void oneios_codec_start(void) {}
 // without the helper is simply killed at return-graceful-ms, exactly as before (the way back is never at risk).
 __attribute__((weak)) void oneios_power_request(void) {}
 
+extern void oneios_gnss_start(void);
+
 void oneios_drivers_start(void) {
     oneios_bridge_start();
     (void)oneios_haptic_start();
@@ -546,6 +548,7 @@ void oneios_drivers_start(void) {
     oneios_battery_start();
     oneios_thermal_start();
     oneios_cell_start();
+    oneios_gnss_start();
     oneios_camera_start();
     oneios_hid_input_start();   // after the backlight: the light sensor's device listens to its readings
     oneios_net_start();

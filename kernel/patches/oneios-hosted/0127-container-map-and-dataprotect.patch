@@ -12,7 +12,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index d1834f0..437f532 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -10001,6 +10001,142 @@ oneios_swap_folder(void)
+@@ -10001,6 +10001,145 @@ oneios_swap_folder(void)
  	vnode_put(vp);
  }
  
@@ -158,7 +158,7 @@ index d1834f0..437f532 100644
  /*
   * OneiOS hosted (0060): what lsd and iconservicesagent find of their stores when they start, said before launchd, so a
   * boot's log tells whether the work they do at start is the stores' fault. lsd: each data container's Library/Caches
-@@ -11324,6 +11460,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -11324,6 +11463,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	oneios_feature_flags_off(p, scratch);         /* 0048 */
  	oneios_jobs_disable();                        /* 0053 */
  	oneios_swap_folder();                         /* 0057 */
@@ -166,7 +166,7 @@ index d1834f0..437f532 100644
  	oneios_log_persist();                         /* 0070 */
  	oneios_audio_tunings(p, scratch);             /* 0078 */
  	oneios_cmcapture_model(p, scratch);           /* 0088 */
-@@ -11936,6 +12073,15 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -11936,6 +12076,15 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  #endif
  	/* The probe owns its child and leaves the regular init path running. */
  	if (!error) native_staged_apps_prepare(p, scratch, data_mount);

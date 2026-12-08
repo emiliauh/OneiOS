@@ -233,7 +233,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  void
  mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp, off_t offset,
      struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl, u_int *csflags,
-@@ -1766,7 +1978,13 @@
+@@ -1766,6 +1978,12 @@
  	if ((acc_mode & FWRITE) == 0 && droidvm_owner_debug_vnode_read()) {
  		return 0;
  	}

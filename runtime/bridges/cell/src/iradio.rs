@@ -171,15 +171,25 @@ pub const NET_IND_SECURITY_ALGORITHMS_UPDATED: u32 = 17; // v3 only (ignored)
 pub const DATA_DEACTIVATE_DATA_CALL: u32 = 3;
 pub const DATA_GET_DATA_CALL_LIST: u32 = 4;
 pub const DATA_RESPONSE_ACK: u32 = 7;
+pub const DATA_SET_DATA_ALLOWED: u32 = 8;
+pub const DATA_SET_DATA_PROFILE: u32 = 9;
+pub const DATA_SET_INITIAL_ATTACH_APN: u32 = 11;
 pub const DATA_SET_RESPONSE_FUNCTIONS: u32 = 12;
 pub const DATA_SETUP_DATA_CALL: u32 = 13;
 // IRadioDataResponse
 pub const DATA_RESP_ACK_REQUEST: u32 = 1;
 pub const DATA_RESP_DEACTIVATE_DATA_CALL: u32 = 4;
 pub const DATA_RESP_GET_DATA_CALL_LIST: u32 = 5;
+pub const DATA_RESP_SET_DATA_ALLOWED: u32 = 8;
+pub const DATA_RESP_SET_DATA_PROFILE: u32 = 9;
+pub const DATA_RESP_SET_INITIAL_ATTACH_APN: u32 = 11;
 pub const DATA_RESP_SETUP_DATA_CALL: u32 = 12;
 // IRadioDataIndication
 pub const DATA_IND_DATA_CALL_LIST_CHANGED: u32 = 1;
+
+// IRadioConfig (v2 & v3 share ordinals 1..=8)
+pub const CONFIG_SET_PREFERRED_DATA_MODEM: u32 = 6;
+pub const CONFIG_SET_RESPONSE_FUNCTIONS: u32 = 7;
 
 // IRadioMessaging (v2 & v3 identical)
 pub const MSG_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS: u32 = 3;
@@ -218,6 +228,14 @@ impl RadioSlot {
         match self {
             RadioSlot::Slot1 => 1,
             RadioSlot::Slot2 => 2,
+        }
+    }
+
+    /// 0-based logical modem/slot index (`0` for `slot1`, `1` for `slot2`).
+    pub fn index(self) -> i8 {
+        match self {
+            RadioSlot::Slot1 => 0,
+            RadioSlot::Slot2 => 1,
         }
     }
 
@@ -1291,8 +1309,14 @@ impl DataCallActive {
     }
 }
 
-/// `android.hardware.radio.data.DataProfileInfo` (frozen v2).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `DataProfileInfo.infrastructureBitmap` bitmask flags (AIDL v3).
+pub const INFRASTRUCTURE_UNKNOWN: i32 = 0;
+pub const INFRASTRUCTURE_CELLULAR: i32 = 1 << 0;
+pub const INFRASTRUCTURE_SATELLITE: i32 = 1 << 1;
+
+/// `android.hardware.radio.data.DataProfileInfo` (v2 & v3 with `infrastructureBitmap`).
+/// Custom [`fmt::Debug`] redacts `user` and `password` to byte lengths so credentials never log.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DataProfileInfo {
     pub profile_id: i32,
     pub apn: String,
@@ -1314,10 +1338,37 @@ pub struct DataProfileInfo {
     pub preferred: bool,
     pub persistent: bool,
     pub always_on: bool,
+    /// `INFRASTRUCTURE_*` bitmap (AIDL v3 tail field; default `INFRASTRUCTURE_CELLULAR = 1`).
+    pub infrastructure_bitmap: i32,
+}
+
+impl fmt::Debug for DataProfileInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataProfileInfo")
+            .field("profile_id", &self.profile_id)
+            .field("apn", &self.apn)
+            .field("protocol", &self.protocol)
+            .field("roaming_protocol", &self.roaming_protocol)
+            .field("auth_type", &self.auth_type)
+            .field("user_len", &self.user.len())
+            .field("password_len", &self.password.len())
+            .field("profile_type", &self.profile_type)
+            .field("enabled", &self.enabled)
+            .field("supported_apn_types_bitmap", &self.supported_apn_types_bitmap)
+            .field("bearer_bitmap", &self.bearer_bitmap)
+            .field("mtu_v4", &self.mtu_v4)
+            .field("mtu_v6", &self.mtu_v6)
+            .field("preferred", &self.preferred)
+            .field("persistent", &self.persistent)
+            .field("always_on", &self.always_on)
+            .field("infrastructure_bitmap", &self.infrastructure_bitmap)
+            .finish()
+    }
 }
 
 impl DataProfileInfo {
-    /// Default internet APN profile (`ID_DEFAULT`, `TYPE_3GPP`, `IPV4V6`, `ApnTypes.DEFAULT = 17`).
+    /// Default internet APN profile (`ID_DEFAULT`, `TYPE_3GPP`, `IPV4V6`, `ApnTypes.DEFAULT = 17`,
+    /// `INFRASTRUCTURE_CELLULAR = 1`).
     pub fn internet(apn: &str) -> DataProfileInfo {
         DataProfileInfo {
             profile_id: 0,
@@ -1339,6 +1390,7 @@ impl DataProfileInfo {
             preferred: true,
             persistent: false,
             always_on: false,
+            infrastructure_bitmap: INFRASTRUCTURE_CELLULAR,
         }
     }
 
@@ -1373,7 +1425,7 @@ impl DataProfileInfo {
                 p.put_i32(0); // null OsAppId
             });
             if aidl_version >= RADIO_AIDL_VERSION_V3 {
-                p.put_i32(0); // infrastructureBitmap = INFRASTRUCTURE_UNKNOWN (v3)
+                p.put_i32(self.infrastructure_bitmap);
             }
         });
     }
@@ -1402,6 +1454,24 @@ impl DataProfileInfo {
         if r.is_bad() || r.position() > end {
             return Err(-libc::EPROTO);
         }
+        // TrafficDescriptor (@nullable parcelable)
+        if r.position() + 4 <= end {
+            let td_present = r.i32();
+            if td_present == 1 {
+                let td_start = r.position();
+                let td_size = r.i32();
+                if r.is_bad() || td_size < 4 || td_size as usize > end - td_start {
+                    return Err(-libc::EPROTO);
+                }
+                r.set_position(td_start + td_size as usize);
+            } else if td_present != 0 {
+                return Err(-libc::EPROTO);
+            }
+        }
+        let infrastructure_bitmap = if r.position() + 4 <= end { r.i32() } else { INFRASTRUCTURE_CELLULAR };
+        if r.is_bad() || r.position() > end {
+            return Err(-libc::EPROTO);
+        }
         r.set_position(end);
         Ok(DataProfileInfo {
             profile_id,
@@ -1423,6 +1493,7 @@ impl DataProfileInfo {
             preferred,
             persistent,
             always_on,
+            infrastructure_bitmap,
         })
     }
 }
@@ -1870,6 +1941,48 @@ pub fn encode_deactivate_data_call(serial: i32, cid: i32, reason: DataRequestRea
     p.put_i32(serial);
     p.put_i32(cid);
     p.put_i32(reason as i32);
+    p
+}
+
+/// Encodes `IRadioData.setDataAllowed(serial, allow)` (v2 & v3).
+pub fn encode_set_data_allowed(serial: i32, allow: bool) -> Parcel {
+    let mut p = Parcel::with_token(RADIO_DATA);
+    p.put_i32(serial);
+    p.put_i32(allow as i32);
+    p
+}
+
+/// Encodes `IRadioData.setDataProfile(serial, profiles)` (v2 & v3).
+pub fn encode_set_data_profile_for_version(serial: i32, profiles: &[DataProfileInfo], aidl_version: i32) -> Parcel {
+    let mut p = Parcel::with_token(RADIO_DATA);
+    p.put_i32(serial);
+    p.put_i32(profiles.len() as i32);
+    for profile in profiles {
+        profile.encode_for_version(&mut p, aidl_version);
+    }
+    p
+}
+
+/// Encodes `IRadioData.setInitialAttachApn(serial, profile)` (v2 & v3; `None` encodes a null parcelable).
+pub fn encode_set_initial_attach_apn_for_version(
+    serial: i32,
+    profile: Option<&DataProfileInfo>,
+    aidl_version: i32,
+) -> Parcel {
+    let mut p = Parcel::with_token(RADIO_DATA);
+    p.put_i32(serial);
+    match profile {
+        Some(prof) => prof.encode_for_version(&mut p, aidl_version),
+        None => p.put_i32(0),
+    }
+    p
+}
+
+/// Encodes `IRadioConfig.setPreferredDataModem(serial, modemId)` (`byte` encoded as `int32`).
+pub fn encode_set_preferred_data_modem(serial: i32, modem_id: i8) -> Parcel {
+    let mut p = Parcel::with_token(RADIO_CONFIG);
+    p.put_i32(serial);
+    p.put_i32(i32::from(modem_id));
     p
 }
 

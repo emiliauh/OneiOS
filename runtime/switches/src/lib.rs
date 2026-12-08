@@ -977,6 +977,7 @@ pub const KEYS: &[Key] = &[
     flag("cpu-pin-core-ctl"),
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
+    key("cell-apn", Kind::Text { max_len: 65 }),
     flag("display-zero-copy"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),

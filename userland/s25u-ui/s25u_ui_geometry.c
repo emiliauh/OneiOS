@@ -242,3 +242,88 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
 
     return out;
 }
+
+static size_t trailing_ws_bytes(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return 0;
+    }
+    unsigned char last = (unsigned char)s[len - 1];
+    if (last == ' ' || last == '\t' || last == '\r' || last == '\n') {
+        return 1;
+    }
+    if (len >= 2 && (unsigned char)s[len - 2] == 0xC2 && last == 0xA0) {
+        return 2;
+    }
+    if (len >= 3 && (unsigned char)s[len - 3] == 0xE2 &&
+        (unsigned char)s[len - 2] == 0x80 && last == 0xAF) {
+        return 3;
+    }
+    return 0;
+}
+
+static size_t strip_trailing_ws_len(const char *s, size_t len) {
+    size_t ws = 0;
+    while ((ws = trailing_ws_bytes(s, len)) > 0) {
+        len -= ws;
+    }
+    return len;
+}
+
+void s25u_ui_strip_ampm(const char *in, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) {
+        return;
+    }
+    if (!in) {
+        out[0] = '\0';
+        return;
+    }
+
+    size_t len = strip_trailing_ws_len(in, strlen(in));
+
+    size_t marker_len = 0;
+    if (len >= 4) {
+        unsigned char c0 = (unsigned char)tolower((unsigned char)in[len - 4]);
+        unsigned char c1 = (unsigned char)in[len - 3];
+        unsigned char c2 = (unsigned char)tolower((unsigned char)in[len - 2]);
+        unsigned char c3 = (unsigned char)in[len - 1];
+        if ((c0 == 'a' || c0 == 'p') && c1 == '.' && c2 == 'm' && c3 == '.') {
+            marker_len = 4;
+        }
+    }
+    if (marker_len == 0 && len >= 2) {
+        unsigned char c0 = (unsigned char)tolower((unsigned char)in[len - 2]);
+        unsigned char c1 = (unsigned char)tolower((unsigned char)in[len - 1]);
+        if ((c0 == 'a' || c0 == 'p') && c1 == 'm') {
+            marker_len = 2;
+        }
+    }
+    if (marker_len > 0) {
+        size_t prefix_len = len - marker_len;
+        if (prefix_len == 0 ||
+            trailing_ws_bytes(in, prefix_len) > 0 ||
+            isdigit((unsigned char)in[prefix_len - 1])) {
+            len = strip_trailing_ws_len(in, prefix_len);
+        }
+    }
+
+    size_t copy_len = len < (out_cap - 1) ? len : (out_cap - 1);
+    if (copy_len > 0) {
+        memmove(out, in, copy_len);
+    }
+    out[copy_len] = '\0';
+}
+
+void s25u_ui_overlay_visibility(bool show_island,
+                                bool native_aperture,
+                                bool native_clock,
+                                bool status_bar_hidden,
+                                bool cover_sheet_visible,
+                                bool *show_pill,
+                                bool *show_clock) {
+    if (show_pill) {
+        *show_pill = show_island && !native_aperture;
+    }
+    if (show_clock) {
+        *show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible;
+    }
+}

@@ -74,6 +74,24 @@ bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *he
 // and landscape orientation.
 s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double scale, const char *bootargs);
 
+// Strips trailing whitespace (ASCII space/tab/CR/LF, UTF-8 NBSP `\xC2\xA0`,
+// and UTF-8 U+202F narrow no-break space `\xE2\x80\xAF`) and any trailing AM/PM
+// marker (plus preceding whitespace) into `out`. Always NUL-terminates when
+// `out != NULL && out_cap > 0`.
+void s25u_ui_strip_ampm(const char *in, char *out, size_t out_cap);
+
+// Computes overlay pill and fallback left-ear clock visibility:
+// - `*show_pill = show_island && !native_aperture` (never duplicate SBSystemAperture)
+// - `*show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible`
+// Guards NULL output pointers safely.
+void s25u_ui_overlay_visibility(bool show_island,
+                                bool native_aperture,
+                                bool native_clock,
+                                bool status_bar_hidden,
+                                bool cover_sheet_visible,
+                                bool *show_pill,
+                                bool *show_clock);
+
 #ifdef __cplusplus
 }
 #endif

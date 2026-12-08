@@ -863,6 +863,33 @@ shell and prints one PASS/FAIL line: the screen, a triangle, an IOSurface round 
 **Placed by** `oneios-tool ios gpuaddon OneiOSRadeonMetal.bundle OUT --gl OneiOSRadeonGL.bundle` (and
 `userland/metal-amd/air/build.sh addon` when the GL bundle is built). The image itself is not changed.
 
+### 7.5 Galaxy S25 Ultra UI & Dynamic Island hook (`userland/s25u-ui`)
+
+`liboneios-s25u-ui.dylib` (`userland/s25u-ui/`, see [userland/s25u-ui/README.md](../userland/s25u-ui/README.md))
+aligns `UIWindow.safeAreaInsets`, `UIScreen._displayCornerRadius` (`19 pt` QHD+ `480x1040 @3x`, `14 pt` FHD+
+`360x780 @3x`), and optional SpringBoard Dynamic Island / left-ear clock fallbacks on Galaxy S25 Ultra (`SM-S938*`)
+without touching S24 Ultra (`S24U` defaults and non-matching screen geometries remain inert; gated on `/chosen/xnuhost`
+`s25u-ui=1`, `ONEIOS_S25U_UI=1`, `DYLD_INSERT_LIBRARIES`, or `oneios-s25u-ui=1`, with `oneios-s25u-ui=0` kill switch):
+
+- **Portrait lock & landscape hide:** `OneiOSS25URootViewController` returns `UIInterfaceOrientationMaskPortrait` and
+  `shouldAutorotate = NO` so the overlay window never rotates 90 degrees; `installOrUpdate` checks
+  `scene.effectiveGeometry.interfaceOrientation`, `scene.interfaceOrientation`, and `bounds.size.width > bounds.size.height`
+  and immediately hides the pill, clock, and overlay window in landscape.
+- **No Dynamic Island duplication & no Lock Screen clock (`s25u_ui_overlay_visibility`):** Scans `scene.windows` for
+  `SystemAperture`, `StatusBarWindow`, and `CoverSheet`/`LockScreen` windows. When Apple's native `SBSystemAperture` pill
+  is visible (`window_has_visible_aperture_pill`), the fallback pill is suppressed (`show_pill = show_island && !native_aperture`);
+  when Cover Sheet / Lock Screen is visible (`CoverSheet`/`LockScreen` window visible with `alpha >= 0.05`), the
+  status bar is hidden, or `SystemStatusUI` already renders a left-ear clock, the fallback clock is suppressed
+  (`show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible`). When both are `false`,
+  `self.window.hidden = YES` draws zero pixels while keeping `safeAreaInsets` and `_displayCornerRadius` hooks active.
+- **Rimless fallback pill & U+202F time formatting (`s25u_ui_strip_ampm`):** Fallback `pillView` uses `borderWidth = 0.0`
+  and `borderColor = nil`; `s25u_ui_strip_ampm` strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F
+  narrow no-break space (`\xE2\x80\xAF`), and AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
+- **Proof & test status:** Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and on `(isLandscape, showPill,
+  showClock, nativeAperture, nativeTime, coverSheet)` transitions for `ioslog`. Host C11 ASan/UBSan geometry + visibility
+  tests and macOS `arm64e` iOS dylib build/sign pass via `userland/s25u-ui/tests/host.sh`; **not yet phone-booted**
+  (pending S25 Ultra phone boot).
+
 ## 8. What launchd, backboardd and SpringBoard need
 
 | Stage | Needs | Who |

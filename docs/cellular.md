@@ -20,17 +20,25 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
    `onebridges::net` advertises DHCP Option 26 (`Interface MTU`), caps UDP DNS responses to the tap MTU (`1408` bytes
    at MTU `1436`), binds `DnsRelay` via `SO_BINDTODEVICE` (`ip rule 11000` `oif`) with unbound fallback, and prefers
    carrier IPv4 DNS from `SetupDataCallResult`.
-2. **Stage 2 (Direct Android Stable AIDL `IRadio*` v2 + v3 host client, `IRadioMessaging`, & data-call recovery):** `runtime/bridges/cell/`
+2. **Stage 2 (Direct Android Stable AIDL `IRadio*` v2 + v3 host client, `IRadioMessaging`, APN discovery, & data-call recovery):** `runtime/bridges/cell/`
    (`onecell` + `cellctl`) implements a static AIDL client over `onebridges::hal::{aidl, binder}` for Samsung
    `rild`'s `android.hardware.radio.{modem,sim,network,data,messaging}.IRadio*/slot1` & `/slot2` plus
    `IRadioConfig/default` — accepting **both version 2** (verified read-only against live `SM-S928B` `rild`, 2026-12-06)
    **and version 3** (verified read-only against live `SM-S938U` `rild`, 2026-12-06), keeping S24 Ultra v2 defaults 100%
    intact. Covers `setResponseFunctions`, `getBasebandVersion`, `getIccCardStatus`, `getOperator`,
-   `getDataRegistrationState`, `getSignalStrength`, `getDataCallList`, `setupDataCall`, `deactivateDataCall`,
+   `getDataRegistrationState`, `getSignalStrength`, `getDataCallList`, `setPreferredDataModem`, `setDataAllowed`,
+   `setDataProfile`, `setInitialAttachApn`, `setupDataCall`, `deactivateDataCall`,
    `IRadioMessaging`, `AccessNetwork::from_radio_tech`, and `SetupDataCallResult` IPv4/gateway/DNS/MTU extraction.
+   Before `setupDataCall`, `onecell::apn` resolves the active carrier's APN profile cleanly (zero PII) from
+   `cell-apn` / `ONEIOS_CELL_APN` or Android's `/data/user_de/0/com.android.providers.telephony/shared_prefs/`
+   (`preferred-apn.xml` + `preferred-full-apn.xml`), and `RadioClient::prepare_data_call` runs `setPreferredDataModem`,
+   `setDataAllowed(true)`, and `setDataProfile` with v3 `DataProfileInfo.infrastructureBitmap` (`INFRASTRUCTURE_CELLULAR`
+   default `1` or XML `infrastructure_bitmask`).
    When `wifi=cell` starts (or when `rild` kept a data call whose Linux IPv4 link disappeared during `wifi=auto`
-   without Wi-Fi), `bridges.rs` recovers/activates the PDP data call cleanly, configures its Linux interface/table
-   only if absent, and tears it down cleanly before `RadioClient::close()` on exit.
+   without Wi-Fi, or when `ArbitratorCtx` promotes `en1` on registration), `bridges.rs` prepares and activates the PDP
+   data call cleanly, configures its Linux interface/table only if absent, refreshes `OB_CH_CELL` telemetry
+   (including preserving `OB_CELL_FLAG_RADIO_ON` when `radio_state` is `Unavailable` but SIM/data registration is
+   active), and tears owned data calls down cleanly before `RadioClient::close()` on exit.
 3. **Stage 3 (Host `en1` arbitration + DT plumbing implemented & unit-tested; guest `OneiOSEthernet` driver pending):**
    - `runtime/bridges/devices/virtio_net.rs`: adds `create_with_link` advertising `VIRTIO_NET_F_STATUS` (bit 16) with
      `NetHandle::set_link_up(bool)` raising `ISR_CONFIG` on carrier transitions without altering `en0`'s `NET_F_MAC`-only
@@ -273,13 +281,14 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `onecell-parse::isub` | `dumpsys isub` | modem count, active subscriptions (slot, eSIM or not), stored and eSIM counts, data sub ids, `Euicc enabled` |
 | `onecell-parse::uplink` | `ip -4 route get 1.1.1.1` & `ip -6 route get` | default network interface, table, `cache mtu`, 464XLAT detection (`192.0.0.0/24` / `v4-rmnet*`), IPv4 / IPv6 / dual-stack (`IpFamily`) classification; rejects IPv6-only cellular with no IPv4 route |
 | `onecell-parse::Snapshot` | all four (or `parse_session` / `parse_session_with_v6` with `getprop` + route alone) | `summary()` (one `cell:` line with 464XLAT/MTU/dual-stack tags), `detail_lines()`, `cell_uplink()` verdict |
-| `onecell::iradio` | Frozen AOSP v2 & v3 AIDL codecs for `IRadio{Modem,Sim,Network,Data,Messaging,Config}` | Verified S24U v2 & S25U v3 hashes (`classify_service_version`), `DataProfileInfo` v3 `infrastructureBitmap`, `CardStatus` (`has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity`), `SignalStrength`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` (`sendSms`, `acknowledgeLastIncomingGsmSms`, `newSms` GSM 03.40 header summary) |
-| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client with 10 callback objects (Modem, Sim, Network, Data, Messaging per slot), `Condvar` reply waiting (no polling), automatic `*_ACK_EXP` `responseAcknowledgement()`, and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
+| `onecell::apn` | Pure-Rust carrier-agnostic APN loader | Reads `/data/user_de/0/com.android.providers.telephony/shared_prefs/` (`preferred-apn.xml` + `preferred-full-apn.xml`), filters by SIM numeric (`gsm.sim.operator.numeric`) & `carrier_enabled == 1` & `type` containing `default` (or `cell-apn` / `ONEIOS_CELL_APN`), maps `apn_types_bitmap`, redacts credentials |
+| `onecell::iradio` | Frozen AOSP v2 & v3 AIDL codecs for `IRadio{Modem,Sim,Network,Data,Messaging,Config}` | Verified S24U v2 & S25U v3 hashes (`classify_service_version`), `DataProfileInfo` v3 `infrastructureBitmap` (default `INFRASTRUCTURE_CELLULAR = 1`), `setDataAllowed`, `setDataProfile`, `setInitialAttachApn`, `setPreferredDataModem`, `CardStatus` (`has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity`), `SignalStrength`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` (`sendSms`, `acknowledgeLastIncomingGsmSms`, `newSms` GSM 03.40 header summary) |
+| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client registers each domain handle before `setResponseFunctions` so early `*_ACK_EXP` indications acknowledge cleanly, `prepare_data_call` (`setPreferredDataModem` + `setDataAllowed` + `setDataProfile`), `Condvar` reply waiting (no polling), and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
 | `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` / `v4-rmnet_data*` -> `<base>` table `1037`), configures `oneios0` MTU (`1436` / `1280` on 464XLAT/CLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, emits `uplink:` / `mtu:` / `gateway:` (`gateway: none` on `192.0.0.*`), clears `rp_filter` on `oneios0` |
 | `onebridges::net` | Host tap backend, DHCP & `DnsRelay` | Advertises DHCP Option 26 (`Interface MTU`) when `< 1500`, scales UDP DNS truncation cap to tap MTU (`1408` bytes at MTU `1436`), binds `DnsRelay` via `SO_BINDTODEVICE` (`ip rule 11000` `oif`) with unbound fallback, prefers carrier IPv4 DNS from `SetupDataCallResult` |
-| `cellctl` | `cellctl probe \| snapshot \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `status` refuses while `com.android.phone` is running unless `--force` |
+| `cellctl` | `cellctl probe \| snapshot \| apn \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `apn` displays the resolved zero-PII APN profile; `status` refuses while `com.android.phone` is running unless `--force` |
 | `drivers/cell/` | Stage 4 guest cellular status protocol & BSD driver | `oneios_cell_proto.h` (`OB_CH_CELL = 9`, 84-byte v2 `struct ob_cell_state` with `baseband_version` + 52-byte v1 decode, zero PII) + `OneiOSCell.c` (`oneios-cell=0` gate, `sysctl kern.oneios_cell_state`, `/dev/oneios-cell`) |
-| `userland/cellui/` | Stage 4 guest cellular UI dylib | `liboneios-cellui.dylib` (`com.oneios.cellui`, `arm64e`): `SpringBoard` status bar (`STStatusBarOverridesStatusDomainPublisher` + `STTelephony*`) and `Preferences` (`Carrier`/`Modem Firmware`/`Cellular`) |
+| `userland/cellui/` | Stage 4 guest cellular UI dylib | `liboneios-cellui.dylib` (`com.oneios.cellui`, `arm64e`): `SpringBoard` status bar (retryable `STStatusBarOverridesStatusDomainPublisher` with `SystemStatus.framework` `dlopen`, `displayRawValue = NO`, `customOverrides` fallback, `UIApplication` lifecycle observers, `+3/+8/+15s` bounded retries, `STTelephonyStatusDomainDataProvider` & `STTelephonyStateProvider` `_updateDataForSlot:` hooks, `os_log` diagnostics) and `Preferences` (`Carrier`/`Modem Firmware`/`Cellular`) |
 | `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` gracefully during an open session), privacy-safe summary + eSIM readiness + `cellctl` probe wrapper |
 
 Host & device verification (2026-12-07):

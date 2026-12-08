@@ -13,13 +13,21 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
 - **Physical punch-hole & Dynamic Island alignment:** Measured from S25 Ultra `dumpsys display` (`insets.top = 96 px` =
   `32.0 pt @3x`, `boundingRect = Rect(695, 0 - 747, 96)` at QHD+) and physical camera ring captures (`~21-23 pt` dia
   centered at `(240.0, ~22.0) pt`, `y ≈ 11..34 pt`):
-  - Renders a `126 x 37 pt` (`cornerRadius = 18.5 pt`, `continuous` curve) Dynamic Island capsule in `SpringBoard` at
-    `x = 177.0..303.0 pt`, `y = 8.0..45.0 pt` (`center_y = 26.5 pt`), enclosing the camera punch-hole with `3.0 pt` top
-    margin and `11.0 pt` bottom margin. Sits just beneath native `SystemAperture` when active (so Live Activities render
-    above the punch-hole mask) or above status bar chrome otherwise, hiding automatically in landscape.
-  - Scans `SBStatusBarWindow` on refresh/minute boundaries for a native left-ear clock (`x < island_left_x`) and
-    samples status bar foreground ink; renders a crisp fallback SF Semibold tabular clock centered at `y = 26.5 pt` in
-    the left ear (`153 pt` wide at QHD+) only when `SystemStatusUI` omits it and the status bar is visible.
+  - Portrait-locked (`OneiOSS25URootViewController` returns `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`);
+    `installOrUpdate` immediately hides the pill, clock, and overlay window whenever `scene.effectiveGeometry.interfaceOrientation`,
+    `scene.interfaceOrientation`, or `bounds.size.width > bounds.size.height` indicates landscape.
+  - Suppresses duplication (`s25u_ui_overlay_visibility`): scans `scene.windows` for `SystemAperture`, `StatusBarWindow`,
+    and `CoverSheet`/`LockScreen` windows. When Apple's native `SBSystemAperture` Dynamic Island pill is active, the
+    fallback pill stays hidden (`!native_aperture`); when `SystemStatusUI` omits the left-ear clock, the fallback
+    SF Semibold tabular clock (centered at `y = 26.5 pt` in the `153 pt` QHD+ left ear) renders only if the status bar
+    is visible and Cover Sheet / Lock Screen is not active (`!native_clock && !status_bar_hidden && !cover_sheet_visible`).
+    When neither fallback pill nor fallback clock is needed, `self.window.hidden = YES` draws zero pixels while keeping
+    `UIWindow.safeAreaInsets` and `UIScreen._displayCornerRadius` active.
+  - When shown as a fallback, the `126 x 37 pt` (`cornerRadius = 18.5 pt`, `continuous` curve) capsule at
+    `x = 177.0..303.0 pt`, `y = 8.0..45.0 pt` has no rim (`borderWidth = 0.0`, `borderColor = nil`), and `s25u_ui_strip_ampm`
+    strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F narrow no-break space (`\xE2\x80\xAF`), and
+    AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
+  - Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and whenever `(isLandscape, showPill, showClock, nativeAperture, nativeTime, coverSheet)` transitions.
   - Defensively clamps full-screen `UIWindow.safeAreaInsets` (`top >= 54.0 pt`, `bottom >= 26.0 pt` in QHD+ portrait;
     `left/right >= 46.0 pt`, `bottom >= 21.0 pt` in landscape) and `UIScreen._displayCornerRadius` (`19.0 pt` QHD+ /
     `14.0 pt` FHD+ when missing/44/62 fallback) after verifying method type encodings.

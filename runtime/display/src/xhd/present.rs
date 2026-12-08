@@ -50,7 +50,7 @@ pub type Done = Box<dyn FnOnce(Option<OwnedFd>) + Send>;
 /// The NDK's half (jni.rs: AHardwareBuffer and ASurfaceTransaction on the layer's window; the host tests: a fake).
 /// Only the poster's thread calls it; `done` may run on any thread.
 pub trait Backend: Send {
-    /// Opt-in Step 2: include `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER` in subsequent `supported`/`allocate` calls.
+    /// Opt-in zero-copy mode: subsequent `supported`/`allocate` calls prepare linear write-only buffers for `XHDB`.
     fn set_zero_copy(&mut self, _on: bool) {}
     /// Opt-in Step 2: duplicate the primary dma-buf fd backing allocated `slot` for `XHDB` (`SCM_RIGHTS`).
     fn dmabuf_fd(&self, _slot: usize) -> Option<OwnedFd> {
@@ -90,8 +90,8 @@ pub fn wanted(options: u32, env: Option<&str>) -> bool {
     }
 }
 
-/// Whether Step 2 (`GPU_FRAMEBUFFER` + `XHDB` dma-buf fd exchange) is opted into; default is always false unless
-/// `OPTION_ZERO_COPY` or `ONEIOS_DISPLAY_ZERO_COPY=1` is set.
+/// Whether Step 2 (write-only linear buffers + `XHDB` dma-buf fd exchange) is opted into; default is always false
+/// unless `OPTION_ZERO_COPY` or `ONEIOS_DISPLAY_ZERO_COPY=1` is set.
 pub fn zero_copy_wanted(options: u32, env: Option<&str>) -> bool {
     match env {
         Some("1") | Some("true") | Some("yes") => true,
@@ -321,7 +321,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
         matches!(self.inner().mode, Mode::Ahb)
     }
 
-    /// Whether Step 2 (`GPU_FRAMEBUFFER` buffers + `XHDB` dma-buf export) succeeded.
+    /// Whether Step 2 (write-only linear buffers + `XHDB` dma-buf export) succeeded.
     pub fn is_zero_copy(&self) -> bool {
         let i = self.inner();
         matches!(i.mode, Mode::Ahb) && i.zero_copy
@@ -418,7 +418,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
         self.flights.lock().emit_releases = i.zero_copy;
         if i.zero_copy {
             eprintln!(
-                "oneios-display: display-zero-copy=1: {SLOTS} GPU_FRAMEBUFFER buffers ({w}x{h} {}, stride {} px) \
+                "oneios-display: display-zero-copy=1: {SLOTS} write-only linear buffers ({w}x{h} {}, stride {} px) \
                  exported via XHDB",
                 super::run::format_name(layout),
                 i.stride[0]
@@ -436,6 +436,8 @@ impl<W: Layer, B: Backend> Present<W, B> {
     fn give_up(&self, i: &mut Inner<B>, why: String) {
         eprintln!("oneios-display: display-present=ahb: {why}: the window path from now on");
         self.end_ahb(i);
+        i.zero_copy = false;
+        i.exported_pool = None;
         i.mode = Mode::Window;
         // the window's buffers say the dataspace (it was kept for the child's first post)
         self.window.set_dataspace(i.dataspace);
@@ -469,6 +471,9 @@ impl<W: Layer, B: Backend> Present<W, B> {
     }
 
     fn lock_ahb(&self, i: &mut Inner<B>) -> Result<Locked, i32> {
+        if i.zero_copy {
+            return Err(-libc::EBUSY);
+        }
         // At most IN_FLIGHT transactions and only a slot that is neither on screen, deferred, nor in flight.
         let start = i.shown.map_or(0, |s| (s + 1) % SLOTS);
         let deadline = Instant::now() + i.in_flight_wait;
@@ -664,7 +669,12 @@ impl<W: Layer, B: Backend> Layer for Present<W, B> {
         if matches!(i.mode, Mode::Ahb) {
             match self.lock_ahb(&mut i) {
                 Ok(b) => return Ok(b),
-                Err(e) => self.give_up(&mut i, format!("a buffer could not be locked ({e})")),
+                Err(e) => {
+                    if i.zero_copy {
+                        return Err(e);
+                    }
+                    self.give_up(&mut i, format!("a buffer could not be locked ({e})"));
+                }
             }
         }
         drop(i);
@@ -708,7 +718,117 @@ impl<W: Layer, B: Backend> Drop for Present<W, B> {
         let mut i = self.inner();
         if matches!(i.mode, Mode::Ahb) {
             self.end_ahb(&mut i);
+            i.zero_copy = false;
             i.mode = Mode::Window;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TestWindow {
+        locks: AtomicUsize,
+        posts: AtomicUsize,
+    }
+
+    impl TestWindow {
+        fn new() -> Self {
+            Self { locks: AtomicUsize::new(0), posts: AtomicUsize::new(0) }
+        }
+    }
+
+    impl Layer for TestWindow {
+        fn set_geometry(&self, _width: u32, _height: u32, _format: i32) {}
+        fn set_dataspace(&self, _dataspace: i32) -> i32 {
+            0
+        }
+        fn dataspace(&self) -> i32 {
+            super::super::DATASPACE_SRGB
+        }
+        fn lock(&self, _width: u32, _height: u32) -> Result<Locked, i32> {
+            self.locks.fetch_add(1, Ordering::SeqCst);
+            Err(-libc::EINVAL)
+        }
+        fn unlock_and_post(&self, _changed: &Rect) {
+            self.posts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestBackend {
+        locks: Arc<AtomicUsize>,
+        posts: Arc<AtomicUsize>,
+        closed: Arc<AtomicBool>,
+        fds: Arc<Mutex<Vec<OwnedFd>>>,
+    }
+
+    impl Backend for TestBackend {
+        fn dmabuf_fd(&self, slot: usize) -> Option<OwnedFd> {
+            self.fds.lock().unwrap().get(slot)?.try_clone().ok()
+        }
+        fn supported(&mut self, _width: u32, _height: u32, format: i32) -> bool {
+            format == BUFFER_BGRA_8888
+        }
+        fn open_child(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn allocate(&mut self, _slot: usize, width: u32, height: u32, _format: i32) -> Result<u32, i32> {
+            let fd = super::super::memfd("present-zc-lock-test", (width * 4 * height) as usize).unwrap();
+            self.fds.lock().unwrap().push(fd);
+            Ok(width)
+        }
+        fn lock(&mut self, _slot: usize) -> Result<*mut u8, i32> {
+            self.locks.fetch_add(1, Ordering::SeqCst);
+            Err(-libc::EINVAL)
+        }
+        fn unlock(&mut self, _slot: usize) -> Result<Option<OwnedFd>, i32> {
+            Ok(None)
+        }
+        fn post(
+            &mut self,
+            _slot: usize,
+            _acquire: Option<OwnedFd>,
+            _damage: Rect,
+            _first: Option<i32>,
+            done: Done,
+        ) -> Result<(), i32> {
+            self.posts.fetch_add(1, Ordering::SeqCst);
+            done(None);
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.fds.lock().unwrap().clear();
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn lock_ahb_returns_ebusy_when_zero_copy_active() {
+        let window = TestWindow::new();
+        let backend = TestBackend::default();
+        let p = Present::new(window, backend.clone(), FORMAT_BGRX, None);
+        Layer::set_geometry(&p, 16, 8, BUFFER_BGRA_8888);
+        Layer::choose(&p, OPTION_PRESENT_AHB | OPTION_ZERO_COPY);
+        assert!(p.is_ahb() && p.is_zero_copy());
+
+        // `lock_ahb` refuses CPU locking immediately without touching backend slots.
+        {
+            let mut i = p.inner();
+            assert_eq!(p.lock_ahb(&mut i).err(), Some(-libc::EBUSY));
+        }
+        // `Layer::lock` also refuses without falling back to window or tearing down zero-copy.
+        assert_eq!(Layer::lock(&p, 16, 8).err(), Some(-libc::EBUSY));
+        assert!(p.is_ahb() && p.is_zero_copy());
+        assert_eq!(backend.locks.load(Ordering::SeqCst), 0);
+        assert_eq!(p.window.locks.load(Ordering::SeqCst), 0);
+        assert_eq!(p.window.posts.load(Ordering::SeqCst), 0);
+        assert!(!backend.closed.load(Ordering::SeqCst));
+
+        // Zero-copy presentation remains intact after the refused CPU lock.
+        Layer::post_zero_copy(&p, 0, None, &Rect::whole(16, 8)).unwrap();
+        assert_eq!(backend.posts.load(Ordering::SeqCst), 1);
     }
 }

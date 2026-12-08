@@ -423,11 +423,79 @@ fn verified_s25u_v3_hashes_and_version_classification() {
     assert_eq!(callback_version_and_hash(RADIO_MESSAGING_RESPONSE, 3), (3, RADIO_MESSAGING_V3_HASH));
     assert_eq!(callback_version_and_hash(RADIO_MESSAGING_RESPONSE, 2), (2, RADIO_MESSAGING_HASH));
 
-    // DataProfileInfo v3 appends infrastructureBitmap=0 and decodes identically.
-    let profile = DataProfileInfo::internet("fast.t-mobile.com");
+    // DataProfileInfo::internet defaults infrastructure_bitmap to INFRASTRUCTURE_CELLULAR (1),
+    // v3 preserves custom infrastructure_bitmap (e.g. 3), and decode skips TrafficDescriptor cleanly.
+    let mut profile = DataProfileInfo::internet("fast.t-mobile.com");
+    assert_eq!(profile.infrastructure_bitmap, INFRASTRUCTURE_CELLULAR);
     let mut p3 = Parcel::new();
     profile.encode_for_version(&mut p3, 3);
     assert_eq!(DataProfileInfo::decode(&mut p3.reader()).unwrap(), profile);
+
+    profile.infrastructure_bitmap = INFRASTRUCTURE_CELLULAR | INFRASTRUCTURE_SATELLITE;
+    let mut p3_sat = Parcel::new();
+    profile.encode_for_version(&mut p3_sat, 3);
+    let decoded_sat = DataProfileInfo::decode(&mut p3_sat.reader()).unwrap();
+    assert_eq!(decoded_sat.infrastructure_bitmap, 3);
+}
+
+#[test]
+fn iradio_data_prep_and_config_parcels_and_responses() {
+    assert_eq!(DATA_SET_DATA_ALLOWED, 8);
+    assert_eq!(DATA_SET_DATA_PROFILE, 9);
+    assert_eq!(DATA_SET_INITIAL_ATTACH_APN, 11);
+    assert_eq!(DATA_RESP_SET_DATA_ALLOWED, 8);
+    assert_eq!(DATA_RESP_SET_DATA_PROFILE, 9);
+    assert_eq!(DATA_RESP_SET_INITIAL_ATTACH_APN, 11);
+    assert_eq!(CONFIG_SET_PREFERRED_DATA_MODEM, 6);
+    assert_eq!((RadioSlot::Slot1.index(), RadioSlot::Slot2.index()), (0, 1));
+
+    // setDataAllowed(serial, allow)
+    let p_allow = encode_set_data_allowed(10, true);
+    let mut r = p_allow.reader();
+    assert!(r.token(RADIO_DATA));
+    assert_eq!((r.i32(), r.i32()), (10, 1));
+    assert!(!r.is_bad());
+
+    // setDataProfile(serial, DataProfileInfo[]) at v3
+    let mut prof = DataProfileInfo::internet("nrphone");
+    prof.infrastructure_bitmap = 3;
+    let p_prof = encode_set_data_profile_for_version(11, std::slice::from_ref(&prof), RADIO_AIDL_VERSION_V3);
+    let mut r = p_prof.reader();
+    assert!(r.token(RADIO_DATA));
+    assert_eq!(r.i32(), 11);
+    assert_eq!(r.i32(), 1);
+    assert_eq!(DataProfileInfo::decode(&mut r).unwrap(), prof);
+
+    // setInitialAttachApn(serial, Some(profile)) & None (null parcelable)
+    let p_ia = encode_set_initial_attach_apn_for_version(12, Some(&prof), RADIO_AIDL_VERSION_V3);
+    let mut r = p_ia.reader();
+    assert!(r.token(RADIO_DATA));
+    assert_eq!(r.i32(), 12);
+    assert_eq!(DataProfileInfo::decode(&mut r).unwrap(), prof);
+
+    let p_ia_null = encode_set_initial_attach_apn_for_version(13, None, RADIO_AIDL_VERSION_V3);
+    let mut r = p_ia_null.reader();
+    assert!(r.token(RADIO_DATA));
+    assert_eq!((r.i32(), r.i32()), (13, 0));
+
+    // IRadioConfig.setPreferredDataModem(serial, byte modemId)
+    let p_cfg = encode_set_preferred_data_modem(14, RadioSlot::Slot2.index());
+    let mut r = p_cfg.reader();
+    assert!(r.token(RADIO_CONFIG));
+    assert_eq!((r.i32(), r.i32()), (14, 1));
+
+    // Dispatcher handles setDataAllowedResponse, setDataProfileResponse, setInitialAttachApnResponse.
+    let slot = RadioSlot::Slot2;
+    let disp = RadioDispatcher::new_with_version(slot, 3);
+    for (serial, code) in
+        [(201, DATA_RESP_SET_DATA_ALLOWED), (202, DATA_RESP_SET_DATA_PROFILE), (203, DATA_RESP_SET_INITIAL_ATTACH_APN)]
+    {
+        let mut resp = Parcel::with_token(RADIO_DATA_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::SolicitedAckExp, serial, error: 0 }.encode(&mut resp);
+        let (_, ack) = disp.dispatch(slot_obj(slot, OBJ_DATA_RESP), code, &mut resp.reader()).unwrap();
+        assert_eq!(ack, Some(RadioDomain::Data));
+        assert_eq!(disp.wait_reply(serial, Duration::from_millis(50)).unwrap().payload, ResponsePayload::Void);
+    }
 }
 
 #[test]

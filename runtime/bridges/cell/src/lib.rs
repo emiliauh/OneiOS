@@ -6,10 +6,12 @@
 //!   zero-dependency `onecell-parse` crate (shared with `oneios-tool phone sim`).
 //! - [`iradio`]: frozen AOSP v2 (S24 Ultra) & v3 (S25 Ultra) AIDL descriptors, verified hashes, transaction
 //!   codes, and privacy-safe parcel codecs for `IRadio{Modem,Sim,Network,Data,Messaging}`.
+//! - [`apn`]: carrier-agnostic APN discovery from Android telephony `shared_prefs` XML files.
 //! - [`client`]: read-only HAL discovery (`probe_slot`, `probe_config`) and active session binder client
 //!   (`RadioClient`) with callback dispatcher, `*_ACK_EXP` wakelock acks, and clean shutdown restore.
 
 pub use onecell_parse::{isub, props, registry, uplink, CellUplink, Snapshot};
 
+pub mod apn;
 pub mod client;
 pub mod iradio;

@@ -31,36 +31,10 @@ const MESA_PATCHES: &[&str] = &[
     "turnip-dynamic-feedback-gmem",
     "turnip-a750-sysmem-clear-coherency",
     "turnip-a750-sysmem-prim-mode",
-    "turnip-rotated-copy",
-    "turnip-a8xx-split-large-indirect-draws",
-    "fdl-a8xx-buffer-descriptor-num-elements",
-    "turnip-gen8-tex-line-offset",
-    "fdl-gen8-multi-plane-descriptor-base",
-    "turnip-graphics-cache-feedback",
-    "turnip-msaa-resolved-prefers-gmem",
 ];
-const EXTRA_MESA_PATCHES: &[&str] = &[
-    "trace-turnip-init.patch",
-    "turnip-idle-bo-cache.patch",
-    "turnip-submit-split.patch",
-    "turnip-clear-unused-sp-xs-bases.patch",
-    "turnip-a8xx-no-fs-tex-prefetch.patch",
-    "turnip-a8xx-bindless-invalidate.patch",
-    "turnip-a830-double-pvtmem.patch",
-    "turnip-gmem-mutable-swap.patch",
-    "turnip-darwin-lazy-mappable-and-ro.patch",
-    "turnip-descriptor-set-align.patch",
-    "turnip-dynamic-feedback-gmem.patch",
-    "turnip-a750-sysmem-clear-coherency.patch",
-    "turnip-a750-sysmem-prim-mode.patch",
-    "turnip-rotated-copy.patch",
-    "turnip-a8xx-split-large-indirect-draws.patch",
-    "fdl-a8xx-buffer-descriptor-num-elements.patch",
-    "turnip-gen8-tex-line-offset.patch",
-    "fdl-gen8-multi-plane-descriptor-base.patch",
-    "turnip-graphics-cache-feedback.patch",
-    "turnip-msaa-resolved-prefers-gmem.patch",
-];
+/// Upstream `adreno-compiler-inputs.json` patches whose staged file OneiOS overrides without
+/// appending a second time in `MESA_PATCHES` (`chip >= 8` / `TU_MSAA_RESOLVED_GMEM=1` gate).
+const MESA_PATCH_OVERRIDES: &[&str] = &["turnip-msaa-resolved-prefers-gmem"];
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     (
         "drivers/brightness/BacklightMode.inc",
@@ -283,10 +257,11 @@ impl<'a> MetalBuild<'a> {
                 own_m2v.len()
             ));
         }
-        for name in EXTRA_MESA_PATCHES {
+        for name in MESA_PATCHES.iter().chain(MESA_PATCH_OVERRIDES.iter()) {
+            let patch = format!("{name}.patch");
             copy_file(
-                &self.here.join(name),
-                &self.staged.join("patches/mesa").join(name),
+                &self.here.join(&patch),
+                &self.staged.join("patches/mesa").join(&patch),
             )?;
         }
         for name in [
@@ -332,24 +307,7 @@ impl<'a> MetalBuild<'a> {
 
         let pins = self.staged.join("scripts/data/adreno-compiler-inputs.json");
         let pin_data: serde_json::Value = serde_json::from_slice(&fs::read(&pins)?)?;
-        let mut patches = Vec::new();
-        for patch in pin_data
-            .get("patches")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("metal: adreno-compiler-inputs.json has no patches list")?
-        {
-            patches.push(
-                self.staged
-                    .join(patch.as_str().ok_or("metal: non-string Mesa patch")?),
-            );
-        }
-        for name in MESA_PATCHES {
-            patches.push(
-                self.staged
-                    .join("patches/mesa")
-                    .join(format!("{name}.patch")),
-            );
-        }
+        let patches = collect_mesa_patches(&self.staged, &pin_data)?;
         let mut hash_input = fs::read(&pins)?;
         for patch in &patches {
             hash_input.extend(fs::read(patch)?);
@@ -786,6 +744,36 @@ fn patch_files(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Append `path` to `paths` only if it is not already queued.
+fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+/// Collect upstream Mesa patches from `adreno-compiler-inputs.json` followed by OneiOS's extra
+/// patches, skipping any path already listed upstream (e.g. `MESA_PATCH_OVERRIDES`).
+fn collect_mesa_patches(staged: &Path, pin_data: &serde_json::Value) -> Result<Vec<PathBuf>> {
+    let mut patches = Vec::new();
+    for patch in pin_data
+        .get("patches")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("metal: adreno-compiler-inputs.json has no patches list")?
+    {
+        push_unique_path(
+            &mut patches,
+            staged.join(patch.as_str().ok_or("metal: non-string Mesa patch")?),
+        );
+    }
+    for name in MESA_PATCHES {
+        push_unique_path(
+            &mut patches,
+            staged.join("patches/mesa").join(format!("{name}.patch")),
+        );
+    }
+    Ok(patches)
+}
+
 fn hash_files(files: &[PathBuf]) -> Result<String> {
     let mut bytes = Vec::new();
     for file in files {
@@ -1094,5 +1082,65 @@ pub fn run_rt(
             let out = out.ok_or("build guest metal-rt ios needs --out OUT.a")?;
             rt_ios_at(root, &work, &out, jobs)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn collect_mesa_patches_deduplicates_and_keeps_override_once() {
+        let staged = Path::new("/tmp/staged");
+        let pin_data = serde_json::json!({
+            "patches": [
+                "patches/mesa/turnip-rotated-copy.patch",
+                "patches/mesa/turnip-msaa-resolved-prefers-gmem.patch",
+                "patches/mesa/turnip-msaa-resolved-prefers-gmem.patch",
+                "patches/mesa/trace-turnip-init.patch"
+            ]
+        });
+        let patches = collect_mesa_patches(staged, &pin_data).unwrap();
+        let unique: BTreeSet<&PathBuf> = patches.iter().collect();
+        assert_eq!(unique.len(), patches.len(), "duplicate Mesa patches: {patches:?}");
+        assert_eq!(
+            patches
+                .iter()
+                .filter(|p| p.ends_with("turnip-msaa-resolved-prefers-gmem.patch"))
+                .count(),
+            1
+        );
+        assert_eq!(patches.len(), 2 + MESA_PATCHES.len());
+    }
+
+    #[test]
+    fn mesa_patch_lists_exist_and_avoid_upstream_duplicates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        for name in MESA_PATCHES {
+            assert!(
+                !MESA_PATCH_OVERRIDES.contains(name),
+                "{name} must not appear in both MESA_PATCHES and MESA_PATCH_OVERRIDES"
+            );
+        }
+        for name in MESA_PATCHES.iter().chain(MESA_PATCH_OVERRIDES.iter()) {
+            let path = root.join("userland/metal").join(format!("{name}.patch"));
+            assert!(path.is_file(), "missing Mesa patch {}", path.display());
+        }
+        let pins = root.join("external/Droid-VM-UniXNU/scripts/data/adreno-compiler-inputs.json");
+        let Ok(bytes) = fs::read(&pins) else {
+            return;
+        };
+        let pin_data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let patches = collect_mesa_patches(&root.join("staged"), &pin_data).unwrap();
+        let unique: BTreeSet<&PathBuf> = patches.iter().collect();
+        assert_eq!(unique.len(), patches.len());
+        assert_eq!(
+            patches
+                .iter()
+                .filter(|p| p.ends_with("turnip-msaa-resolved-prefers-gmem.patch"))
+                .count(),
+            1
+        );
     }
 }

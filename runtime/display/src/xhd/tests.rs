@@ -1561,14 +1561,17 @@ fn test_present_zero_copy_opt_in_and_fallback() {
     assert!(!ahb.st().zero_copy_requested);
     assert!(run::Layer::take_pool(&p).is_none());
 
-    // Opt-in via OPTION_ZERO_COPY: requests GPU_FRAMEBUFFER and exposes all SLOTS dma-buf fds via take_pool().
+    // Opt-in via OPTION_ZERO_COPY: requests linear write-only XHDB pool, rejects CPU lock() (-EBUSY), and exposes all SLOTS dma-buf fds via take_pool().
     let window2 = FakeLayer::new(3, 0, usize::MAX, PW, PH);
     let ahb2 = FakeAhb::working();
     let p2 = present::Present::new(&window2, ahb2.clone(), FORMAT_BGRX, None);
     run::Layer::set_geometry(&p2, PW, PH, BUFFER_BGRA_8888);
-    present_frame(&p2, OPTION_PRESENT_AHB | OPTION_ZERO_COPY, Rect::whole(PW, PH), 2);
+    run::Layer::choose(&p2, OPTION_PRESENT_AHB | OPTION_ZERO_COPY);
     assert!(p2.is_ahb() && p2.is_zero_copy());
     assert!(ahb2.st().zero_copy_requested);
+    assert_eq!(run::Layer::lock(&p2, PW, PH).err(), Some(-libc::EBUSY));
+    assert_eq!(ahb2.st().locks, 0);
+    assert!(p2.is_ahb() && p2.is_zero_copy());
     let pool = run::Layer::take_pool(&p2).expect("XHDB pool exported");
     assert_eq!((pool.width, pool.height, pool.stride, pool.format), (PW, PH, PW, BUFFER_BGRA_8888 as u32));
     assert_eq!(pool.fds.len(), present::SLOTS);

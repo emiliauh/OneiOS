@@ -7,6 +7,9 @@
 //!                                      (never calls setResponseFunctions).
 //!   cellctl snapshot [--dumpsys]       reads getprop + ip -4/-6 route get (and dumpsys with
 //!                                      --dumpsys beside One UI) and prints privacy-safe `cell:` summary.
+//!   cellctl apn [--slot 1|2] [--apn NAME]
+//!                                      resolves and prints the carrier APN profile (zero PII) from
+//!                                      Android telephony `shared_prefs` XMLs / `ONEIOS_CELL_APN`.
 //!   cellctl status [--slot 1|2] [--timeout-ms N] [--force]
 //!                                      session-only live AIDL query (refuses while com.android.phone
 //!                                      is running unless --force): binds callbacks, reads baseband,
@@ -142,9 +145,56 @@ fn cmd_status(args: &[String]) -> bool {
     any_ok
 }
 
+fn cmd_apn(args: &[String]) -> bool {
+    let mut slot_arg: Option<usize> = None;
+    let mut apn_override: Option<String> = std::env::var("ONEIOS_CELL_APN").ok().filter(|s| !s.is_empty());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--slot" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("cellctl: --slot needs 1 or 2");
+                return false;
+            };
+            match val.parse::<u8>().ok().and_then(RadioSlot::from_number) {
+                Some(s) => slot_arg = Some(s.index() as usize),
+                None => {
+                    eprintln!("cellctl: invalid --slot {val} (want 1 or 2)");
+                    return false;
+                }
+            }
+            i += 2;
+        } else if args[i] == "--apn" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("cellctl: --apn needs NAME");
+                return false;
+            };
+            apn_override = Some(val.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let getprop = run_cmd("getprop", &[]);
+    let slot = slot_arg.or_else(|| Snapshot::parse_session(&getprop, "").data_slot());
+    let sim_numeric = onecell::apn::sim_numeric_from_getprop(&getprop, slot);
+    let (profile, source) = onecell::apn::resolve_data_profile(apn_override.as_deref(), sim_numeric.as_deref());
+    let apn_display = if profile.apn.is_empty() { "<empty>" } else { profile.apn.as_str() };
+    println!(
+        "cellctl: resolved data profile apn={apn_display} proto={} roaming={} types=0x{:x} mtu_v4={} mtu_v6={} infra={} (source: {source})",
+        profile.protocol.name(),
+        profile.roaming_protocol.name(),
+        profile.supported_apn_types_bitmap,
+        profile.mtu_v4,
+        profile.mtu_v6,
+        profile.infrastructure_bitmap
+    );
+    true
+}
+
 fn usage() {
     eprintln!(
-        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | status [--slot 1|2] [--timeout-ms N] [--force]"
+        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | apn [--slot 1|2] [--apn NAME] | status [--slot 1|2] [--timeout-ms N] [--force]"
     );
 }
 
@@ -153,6 +203,7 @@ fn main() -> ExitCode {
     let ok = match args.get(1).map(String::as_str) {
         Some("probe") => cmd_probe(&args[2..]),
         Some("snapshot") => cmd_snapshot(&args[2..]),
+        Some("apn") => cmd_apn(&args[2..]),
         Some("status") => cmd_status(&args[2..]),
         _ => {
             usage();

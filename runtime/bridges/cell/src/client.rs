@@ -591,7 +591,10 @@ impl RadioDispatcher {
                 DATA_RESP_ACK_REQUEST => {
                     let _serial = r.i32();
                 }
-                DATA_RESP_DEACTIVATE_DATA_CALL => {
+                DATA_RESP_DEACTIVATE_DATA_CALL
+                | DATA_RESP_SET_DATA_ALLOWED
+                | DATA_RESP_SET_DATA_PROFILE
+                | DATA_RESP_SET_INITIAL_ATTACH_APN => {
                     let info = RadioResponseInfo::decode(r)?;
                     if info.response_type.needs_ack() {
                         ack_domain = Some(RadioDomain::Data);
@@ -755,6 +758,31 @@ impl Handles {
             RadioDomain::Messaging => self.messaging,
         }
     }
+
+    fn set(&mut self, domain: RadioDomain, handle: Option<u32>) {
+        match domain {
+            RadioDomain::Modem => self.modem = handle,
+            RadioDomain::Sim => self.sim = handle,
+            RadioDomain::Network => self.network = handle,
+            RadioDomain::Data => self.data = handle,
+            RadioDomain::Messaging => self.messaging = handle,
+        }
+    }
+
+    fn any_bound(&self) -> bool {
+        self.modem.is_some()
+            || self.sim.is_some()
+            || self.network.is_some()
+            || self.data.is_some()
+            || self.messaging.is_some()
+    }
+}
+
+/// Result of pre-call modem preparation (`set_preferred_data_modem` + `set_data_allowed` + `set_data_profile`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataPrepStatus {
+    pub data_allowed: Result<(), RadioClientError>,
+    pub data_profile: Result<(), RadioClientError>,
 }
 
 /// Active AIDL `IRadio*` v2/v3 client for one logical slot (`slot1` or `slot2`).
@@ -807,52 +835,49 @@ impl RadioClient {
         let conn = Arc::new(conn);
         *conn_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&conn));
 
-        let bind_one = |domain: RadioDomain, resp_base: u64, ind_base: u64| -> Option<u32> {
+        let bind_one = |domain: RadioDomain, resp_base: u64, ind_base: u64| {
             let desc = domain.descriptor();
             let inst = slot.instance(desc);
             let mut p = hal::parcel(SERVICE_MANAGER);
             p.put_str(&inst);
-            let handle = conn.call(0, SM_GET_SERVICE, &p, |r| aidl::take_handle(&conn, r)).ok()?;
+            let Some(handle) = conn.call(0, SM_GET_SERVICE, &p, |r| aidl::take_handle(&conn, r)).ok() else {
+                return;
+            };
             let ok_desc = conn
                 .call(handle, aidl::INTERFACE, &Parcel::new(), |r| r.string(127).ok_or(-libc::EPROTO))
                 .ok()
                 .is_some_and(|d| d == desc);
             if !ok_desc {
                 conn.release(handle);
-                return None;
+                return;
             }
             let ver =
                 conn.call(handle, aidl::GET_VERSION, &hal::parcel(desc), aidl::take_i32).unwrap_or(RADIO_AIDL_VERSION);
             dispatcher.set_domain_version(domain, ver);
             let _ = conn.watch(handle, slot_obj(slot, resp_base));
+            // Store the handle before setResponseFunctions so immediate *_ACK_EXP indications
+            // (rilConnected, radioStateChanged) can send responseAcknowledgement() on the looper.
+            handles.lock().unwrap_or_else(PoisonError::into_inner).set(domain, Some(handle));
             let set_p =
                 encode_set_response_functions(desc, Some(slot_obj(slot, resp_base)), Some(slot_obj(slot, ind_base)));
             if conn.oneway(handle, domain.set_response_code(), &set_p).is_err() {
+                handles.lock().unwrap_or_else(PoisonError::into_inner).set(domain, None);
                 conn.release(handle);
-                return None;
             }
-            Some(handle)
         };
 
-        let bound = Handles {
-            modem: bind_one(RadioDomain::Modem, OBJ_MODEM_RESP, OBJ_MODEM_IND),
-            sim: bind_one(RadioDomain::Sim, OBJ_SIM_RESP, OBJ_SIM_IND),
-            network: bind_one(RadioDomain::Network, OBJ_NET_RESP, OBJ_NET_IND),
-            data: bind_one(RadioDomain::Data, OBJ_DATA_RESP, OBJ_DATA_IND),
-            messaging: bind_one(RadioDomain::Messaging, OBJ_MSG_RESP, OBJ_MSG_IND),
-        };
-        if bound.modem.is_none()
-            && bound.sim.is_none()
-            && bound.network.is_none()
-            && bound.data.is_none()
-            && bound.messaging.is_none()
-        {
+        bind_one(RadioDomain::Modem, OBJ_MODEM_RESP, OBJ_MODEM_IND);
+        bind_one(RadioDomain::Sim, OBJ_SIM_RESP, OBJ_SIM_IND);
+        bind_one(RadioDomain::Network, OBJ_NET_RESP, OBJ_NET_IND);
+        bind_one(RadioDomain::Data, OBJ_DATA_RESP, OBJ_DATA_IND);
+        bind_one(RadioDomain::Messaging, OBJ_MSG_RESP, OBJ_MSG_IND);
+
+        if !handles.lock().unwrap_or_else(PoisonError::into_inner).any_bound() {
             return Err(RadioClientError::ServiceMissing(format!(
                 "no android.hardware.radio.*/{} AIDL service registered",
                 slot.suffix()
             )));
         }
-        *handles.lock().unwrap_or_else(PoisonError::into_inner) = bound;
 
         Ok(RadioClient {
             slot,
@@ -962,6 +987,68 @@ impl RadioClient {
             ResponsePayload::DataCallList(list) => Ok(list),
             _ => Err(RadioClientError::UnexpectedPayload),
         }
+    }
+
+    pub fn set_data_allowed(&self, allow: bool, timeout: Duration) -> Result<(), RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_set_data_allowed(s, allow);
+        match self.request(RadioDomain::Data, DATA_SET_DATA_ALLOWED, &p, s, timeout)? {
+            ResponsePayload::Void => Ok(()),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn set_data_profile(&self, profiles: &[DataProfileInfo], timeout: Duration) -> Result<(), RadioClientError> {
+        let s = self.next_serial();
+        let ver = self.domain_version(RadioDomain::Data);
+        let p = encode_set_data_profile_for_version(s, profiles, ver);
+        match self.request(RadioDomain::Data, DATA_SET_DATA_PROFILE, &p, s, timeout)? {
+            ResponsePayload::Void => Ok(()),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn set_initial_attach_apn(
+        &self,
+        profile: Option<&DataProfileInfo>,
+        timeout: Duration,
+    ) -> Result<(), RadioClientError> {
+        let s = self.next_serial();
+        let ver = self.domain_version(RadioDomain::Data);
+        let p = encode_set_initial_attach_apn_for_version(s, profile, ver);
+        match self.request(RadioDomain::Data, DATA_SET_INITIAL_ATTACH_APN, &p, s, timeout)? {
+            ResponsePayload::Void => Ok(()),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    /// Best-effort `IRadioConfig.setPreferredDataModem(modemId)` via `IRadioConfig/default` (oneway, ignores errors).
+    pub fn set_preferred_data_modem(&self, modem_id: i8) {
+        let mut p = hal::parcel(SERVICE_MANAGER);
+        p.put_str(RADIO_CONFIG_INSTANCE);
+        let Ok(handle) = self.conn.call(0, SM_GET_SERVICE, &p, |r| aidl::take_handle(&self.conn, r)) else {
+            return;
+        };
+        let ok_desc = self
+            .conn
+            .call(handle, aidl::INTERFACE, &Parcel::new(), |r| r.string(127).ok_or(-libc::EPROTO))
+            .ok()
+            .is_some_and(|d| d == RADIO_CONFIG);
+        if ok_desc {
+            let serial = self.next_serial();
+            let req = encode_set_preferred_data_modem(serial, modem_id);
+            let _ = self.conn.oneway(handle, CONFIG_SET_PREFERRED_DATA_MODEM, &req);
+        }
+        self.conn.release(handle);
+    }
+
+    /// Prepares Samsung `rild` for `setupDataCall`: selects preferred data modem, enables data (`setDataAllowed`),
+    /// and pushes the resolved carrier APN profile (`setDataProfile`).
+    pub fn prepare_data_call(&self, profile: &DataProfileInfo, timeout: Duration) -> DataPrepStatus {
+        self.set_preferred_data_modem(self.slot.index());
+        let data_allowed = self.set_data_allowed(true, timeout);
+        let data_profile = self.set_data_profile(std::slice::from_ref(profile), timeout);
+        DataPrepStatus { data_allowed, data_profile }
     }
 
     pub fn setup_data_call(

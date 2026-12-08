@@ -368,7 +368,10 @@ struct AHardwareBufferDesc {
 /// CPU_WRITE_RARELY | CPU_READ_NEVER | GPU_SAMPLED_IMAGE | COMPOSER_OVERLAY (hardware_buffer.h): the CPU only writes, so
 /// the buffer is not in the CPU's caches and no lock or post maintains them.
 const AHB_USAGE_WRITE_ONLY: u64 = (2 << 4) | (1 << 8) | (1 << 11); // CPU_READ_NEVER is 0
-/// AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER (hardware_buffer.h, Step 2 zero-copy panel pool): allows GPU 2D blit output.
+/// AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER (hardware_buffer.h): deliberately excluded from `Ahb::desc` because `xnuhost`
+/// maps and writes zero-copy buffers via CPU `mmap` (`DMA_BUF_IOCTL_SYNC`), so Gralloc must allocate a linear layout
+/// instead of picking UBWC tiling at `1440x3120`.
+#[cfg(test)]
 const AHB_USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
 const AHB_USAGE_CPU_WRITE_RARELY: u64 = 2 << 4;
 const VISIBILITY_HIDE: i8 = 0;
@@ -494,7 +497,6 @@ struct Ahb {
     sc: *mut ASurfaceControl,
     buffers: [*mut AHardwareBuffer; xhd::present::SLOTS],
     hz: i32,
-    zero_copy: bool,
 }
 
 // SAFETY: the raw pointers are the NDK's thread-safe objects (AHardwareBuffer, ASurfaceControl are reference counted);
@@ -504,22 +506,18 @@ unsafe impl Send for Ahb {}
 impl Ahb {
     /// window: the layer's (owned by its Window, which outlives this: both are in nRun's Present, the window last).
     fn new(window: *mut ANativeWindow, hz: i32, parent: *mut ASurfaceControl) -> Ahb {
-        Ahb {
-            window,
-            parent,
-            sc: std::ptr::null_mut(),
-            buffers: [std::ptr::null_mut(); xhd::present::SLOTS],
-            hz,
-            zero_copy: false,
-        }
+        Ahb { window, parent, sc: std::ptr::null_mut(), buffers: [std::ptr::null_mut(); xhd::present::SLOTS], hz }
     }
 
     fn desc(&self, width: u32, height: u32, format: i32) -> AHardwareBufferDesc {
-        let mut usage = AHB_USAGE_WRITE_ONLY;
-        if self.zero_copy {
-            usage |= AHB_USAGE_GPU_FRAMEBUFFER;
+        AHardwareBufferDesc {
+            width,
+            height,
+            layers: 1,
+            format: format as u32,
+            usage: AHB_USAGE_WRITE_ONLY,
+            ..Default::default()
         }
-        AHardwareBufferDesc { width, height, layers: 1, format: format as u32, usage, ..Default::default() }
     }
 }
 
@@ -528,9 +526,7 @@ fn rect(r: &xhd::Rect) -> ARect {
 }
 
 impl xhd::present::Backend for Ahb {
-    fn set_zero_copy(&mut self, on: bool) {
-        self.zero_copy = on;
-    }
+    fn set_zero_copy(&mut self, _on: bool) {}
 
     fn dmabuf_fd(&self, slot: usize) -> Option<OwnedFd> {
         let buf = *self.buffers.get(slot)?;
@@ -756,6 +752,18 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
     use xhd::present::Backend;
+
+    #[test]
+    fn ahb_desc_uses_write_only_without_gpu_framebuffer() {
+        let mut ahb = Ahb::new(std::ptr::null_mut(), 120, std::ptr::null_mut());
+        for zero_copy in [false, true] {
+            ahb.set_zero_copy(zero_copy);
+            let d = ahb.desc(1440, 3120, xhd::BUFFER_BGRA_8888);
+            assert_eq!(d.usage, AHB_USAGE_WRITE_ONLY);
+            assert_eq!(d.usage & AHB_USAGE_GPU_FRAMEBUFFER, 0);
+            assert_eq!((d.width, d.height, d.layers, d.format), (1440, 3120, 1, xhd::BUFFER_BGRA_8888 as u32));
+        }
+    }
 
     #[test]
     fn ahb_write_only_and_gpu_framebuffer_dmabuf() {

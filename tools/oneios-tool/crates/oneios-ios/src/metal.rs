@@ -66,62 +66,69 @@ const TURNIP_CROSS_ARGS_DARWIN: &str =
 const TURNIP_CROSS_ARGS_WHY: &str =
     "Mesa's cross c/cpp/objc args get -D_DARWIN_C_SOURCE (flex 2.6.10's scanners define _POSIX_C_SOURCE, which hides Darwin's Dl_info from ir3_lexer.c)";
 
+/// OneiOS Mesa patches appended after upstream `adreno-compiler-inputs.json`.
+const ONEIOS_MESA_PATCHES: &[&str] = &[
+    "patches/mesa/trace-turnip-init.patch",
+    // userland/metal/turnip-idle-bo-cache.patch: the idle trim of Turnip's BO cache, applied after the trace patch.
+    "patches/mesa/turnip-idle-bo-cache.patch",
+    // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
+    // command buffer begins, after the idle one.
+    "patches/mesa/turnip-submit-split.patch",
+    // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
+    "patches/mesa/turnip-clear-unused-sp-xs-bases.patch",
+    // userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch (CHIP.A8XX): disable has_fs_tex_prefetch on a8xx_base (Adreno 830).
+    "patches/mesa/turnip-a8xx-no-fs-tex-prefetch.patch",
+    // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
+    "patches/mesa/turnip-a8xx-bindless-invalidate.patch",
+    // userland/metal/turnip-a830-double-pvtmem.patch (Mesa 791d6d0f, QCTDD10982019, a8xx gen1 only): double per-SP size of per-wave private memory layout.
+    "patches/mesa/turnip-a830-double-pvtmem.patch",
+    // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
+    "patches/mesa/turnip-gmem-mutable-swap.patch",
+    // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
+    "patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch",
+    // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
+    "patches/mesa/turnip-descriptor-set-align.patch",
+    // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
+    "patches/mesa/turnip-dynamic-feedback-gmem.patch",
+    // userland/metal/turnip-a750-sysmem-clear-coherency.patch: Adreno 750 has_generic_clear SYSMEM CCU flush + conditional BLIT cache clean.
+    "patches/mesa/turnip-a750-sysmem-clear-coherency.patch",
+    // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
+    "patches/mesa/turnip-a750-sysmem-prim-mode.patch",
+];
+
+/// Append `patch` to a JSON patch array unless it is already recorded.
+fn push_unique(patches: &mut Vec<Value>, patch: &str) {
+    if !patches.iter().any(|entry| matches!(entry, Value::String(s) if s == patch)) {
+        patches.push(Value::String(patch.into()));
+    }
+}
+
+/// Record OneiOS's non-upstream Mesa patches into `adreno-compiler-inputs.json` without duplicating
+/// entries already listed upstream.
+fn record_mesa_patches(pins: &Path) -> Result<()> {
+    let mut source = oneios_json::read(&pins.to_string_lossy())?;
+    match &mut source {
+        Value::Object(m) => match m.get_mut("patches") {
+            Some(Value::Array(a)) => {
+                for patch in ONEIOS_MESA_PATCHES {
+                    push_unique(a, patch);
+                }
+            }
+            _ => bail!("{}: no list \"patches\"", pins.display()),
+        },
+        _ => bail!("{}: not an object", pins.display()),
+    }
+    std::fs::write(pins, oneios_json::to_pretty(&source) + "\n")?;
+    Ok(())
+}
+
 /// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
 /// plug-in script links the bridge on metal2vulkan-rt (userland/metal/rt/build.sh ios builds it into the place the script
 /// reads) instead of building the old one.
 pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) -> Result<()> {
     let hooks: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(hooks).with_context(|| hooks.display().to_string())?).with_context(|| hooks.display().to_string())?;
     let pins = root.join("scripts/data/adreno-compiler-inputs.json");
-    let mut source = oneios_json::read(&pins.to_string_lossy())?;
-    match &mut source {
-        Value::Object(m) => match m.get_mut("patches") {
-            Some(Value::Array(a)) => {
-                a.push(Value::String("patches/mesa/trace-turnip-init.patch".into()));
-                // userland/metal/turnip-idle-bo-cache.patch: the idle trim of Turnip's BO cache, applied after the trace patch.
-                a.push(Value::String("patches/mesa/turnip-idle-bo-cache.patch".into()));
-                // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
-                // command buffer begins, after the idle one.
-                a.push(Value::String("patches/mesa/turnip-submit-split.patch".into()));
-                // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
-                a.push(Value::String("patches/mesa/turnip-clear-unused-sp-xs-bases.patch".into()));
-                // userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch (CHIP.A8XX): disable has_fs_tex_prefetch on a8xx_base (Adreno 830).
-                a.push(Value::String("patches/mesa/turnip-a8xx-no-fs-tex-prefetch.patch".into()));
-                // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
-                a.push(Value::String("patches/mesa/turnip-a8xx-bindless-invalidate.patch".into()));
-                // userland/metal/turnip-a830-double-pvtmem.patch (Mesa 791d6d0f, QCTDD10982019, a8xx gen1 only): double per-SP size of per-wave private memory layout.
-                a.push(Value::String("patches/mesa/turnip-a830-double-pvtmem.patch".into()));
-                // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
-                a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
-                // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
-                a.push(Value::String("patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch".into()));
-                // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
-                a.push(Value::String("patches/mesa/turnip-descriptor-set-align.patch".into()));
-                // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
-                a.push(Value::String("patches/mesa/turnip-dynamic-feedback-gmem.patch".into()));
-                // userland/metal/turnip-a750-sysmem-clear-coherency.patch: Adreno 750 has_generic_clear SYSMEM CCU flush + conditional BLIT cache clean.
-                a.push(Value::String("patches/mesa/turnip-a750-sysmem-clear-coherency.patch".into()));
-                // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
-                a.push(Value::String("patches/mesa/turnip-a750-sysmem-prim-mode.patch".into()));
-                // userland/metal/turnip-rotated-copy.patch: Turnip VK_EXT_image_2d_view_of_3d / rotated buffer-image copy support.
-                a.push(Value::String("patches/mesa/turnip-rotated-copy.patch".into()));
-                // userland/metal/turnip-a8xx-split-large-indirect-draws.patch (CHIP >= A8XX): split large indirect draws to prevent A8xx CP hang.
-                a.push(Value::String("patches/mesa/turnip-a8xx-split-large-indirect-draws.patch".into()));
-                // userland/metal/fdl-a8xx-buffer-descriptor-num-elements.patch (CHIP >= A8XX): fix fdl6 buffer descriptor num_elements encoding.
-                a.push(Value::String("patches/mesa/fdl-a8xx-buffer-descriptor-num-elements.patch".into()));
-                // userland/metal/turnip-gen8-tex-line-offset.patch (CHIP >= A8XX): Gen8 texture line offset layout fix.
-                a.push(Value::String("patches/mesa/turnip-gen8-tex-line-offset.patch".into()));
-                // userland/metal/fdl-gen8-multi-plane-descriptor-base.patch (CHIP >= A8XX): Gen8 multi-plane descriptor base fix.
-                a.push(Value::String("patches/mesa/fdl-gen8-multi-plane-descriptor-base.patch".into()));
-                // userland/metal/turnip-graphics-cache-feedback.patch: avoid stale graphics cache feedback invalidations.
-                a.push(Value::String("patches/mesa/turnip-graphics-cache-feedback.patch".into()));
-                // userland/metal/turnip-msaa-resolved-prefers-gmem.patch (chip >= 8 or TU_MSAA_RESOLVED_GMEM=1): keep resolved MSAA surfaces in GMEM.
-                a.push(Value::String("patches/mesa/turnip-msaa-resolved-prefers-gmem.patch".into()));
-            }
-            _ => bail!("{}: no list \"patches\"", pins.display()),
-        },
-        _ => bail!("{}: not an object", pins.display()),
-    }
-    std::fs::write(&pins, oneios_json::to_pretty(&source) + "\n")?;
+    record_mesa_patches(&pins)?;
 
     edit(
         root,
@@ -2156,6 +2163,73 @@ mod tests {
         let apple_id = dir.join("libapple.dylib");
         std::fs::write(&apple_id, fake_signed_macho(0x8000_0002, b"com.apple.bad")).unwrap();
         assert!(ext_dylib_file(&apple_id).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_unique_and_record_mesa_patches_deduplicate() {
+        let mut list = vec![Value::String("patches/mesa/a.patch".into())];
+        push_unique(&mut list, "patches/mesa/a.patch");
+        push_unique(&mut list, "patches/mesa/b.patch");
+        assert_eq!(
+            list,
+            vec![
+                Value::String("patches/mesa/a.patch".into()),
+                Value::String("patches/mesa/b.patch".into()),
+            ]
+        );
+
+        let dir = std::env::temp_dir().join(format!("oneios-ios-mesa-pins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pins = dir.join("adreno-compiler-inputs.json");
+        let initial = serde_json::json!({
+            "patches": [
+                "patches/mesa/turnip-graphics-cache-feedback.patch",
+                "patches/mesa/turnip-rotated-copy.patch",
+                "patches/mesa/turnip-msaa-resolved-prefers-gmem.patch",
+                "patches/mesa/upstream-d286f87b-fdl-gen8-multi-plane-descriptor-base.patch",
+                "patches/mesa/upstream-7ea5e51c-tu-gen8-tex-line-offset.patch",
+                "patches/mesa/upstream-14656cee-tu-a8xx-split-large-indirect-draws.patch",
+                "patches/mesa/upstream-5b2db4b8-fdl-a8xx-buffer-descriptor-num-elements.patch",
+                "patches/mesa/trace-turnip-init.patch"
+            ]
+        });
+        std::fs::write(&pins, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+        record_mesa_patches(&pins).unwrap();
+        record_mesa_patches(&pins).unwrap();
+
+        let edited: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pins).unwrap()).unwrap();
+        let recorded: Vec<&str> = edited["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let unique: std::collections::BTreeSet<&str> = recorded.iter().copied().collect();
+        assert_eq!(unique.len(), recorded.len(), "duplicate patches recorded: {recorded:?}");
+        assert_eq!(
+            recorded.iter().filter(|p| **p == "patches/mesa/turnip-msaa-resolved-prefers-gmem.patch").count(),
+            1
+        );
+        for extra in ONEIOS_MESA_PATCHES {
+            assert_eq!(recorded.iter().filter(|p| **p == *extra).count(), 1, "missing {extra}");
+        }
+        assert_eq!(recorded.len(), 7 + ONEIOS_MESA_PATCHES.len());
+
+        let upstream = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/Droid-VM-UniXNU/scripts/data/adreno-compiler-inputs.json");
+        if let Ok(upstream_text) = std::fs::read_to_string(&upstream) {
+            let upstream_pins = dir.join("upstream-adreno-compiler-inputs.json");
+            std::fs::write(&upstream_pins, &upstream_text).unwrap();
+            let before: serde_json::Value = serde_json::from_str(&upstream_text).unwrap();
+            let before_len = before["patches"].as_array().unwrap().len();
+            record_mesa_patches(&upstream_pins).unwrap();
+            let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&upstream_pins).unwrap()).unwrap();
+            let after_list: Vec<&str> = after["patches"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let after_unique: std::collections::BTreeSet<&str> = after_list.iter().copied().collect();
+            assert_eq!(after_unique.len(), after_list.len());
+            assert_eq!(after_list.len(), before_len + ONEIOS_MESA_PATCHES.len());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -98,11 +98,57 @@ test_statusbar_and_firmware_mapping(void)
 	assert(strcmp(buf, "Host Modem") == 0);
 }
 
+static void
+test_display_raw_and_poll_retry(void)
+{
+	struct ob_cell_state st;
+	memset(&st, 0, sizeof(st));
+	st.flags = OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_SIM_PRESENT;
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	st.rat = OB_CELL_RAT_5G_NR;
+	st.bars = 3;
+	st.signal_dbm = -104;
+
+	assert(cellui_effective_bars(&st) == 3);
+	assert(!cellui_display_raw_value(&st));
+	assert(cellui_raw_signal_value(&st) == -104);
+
+	st.signal_dbm = OB_CELL_SIGNAL_UNKNOWN;
+	assert(!cellui_display_raw_value(&st));
+	assert(cellui_raw_signal_value(&st) == 3);
+	assert(!cellui_display_raw_value(NULL));
+
+	/* Initial publish must fire even before steady state. */
+	assert(cellui_should_poll_publish(7u, 0u, false, false, 0u));
+	assert(cellui_should_poll_publish(7u, 7u, false, true, 1u));
+
+	/* Bounded retries fire at +3s, +8s, +15s; zero steady-state churn once published. */
+	const unsigned int quiet_ticks[] = {0u, 1u, 2u, 4u, 5u, 6u, 7u, 9u, 14u, 16u, 100u};
+	for (size_t i = 0; i < sizeof(quiet_ticks) / sizeof(quiet_ticks[0]); i++) {
+		assert(!cellui_is_retry_tick(quiet_ticks[i]));
+		assert(!cellui_should_poll_publish(7u, 7u, true, true, quiet_ticks[i]));
+	}
+	const unsigned int retry_ticks[] = {3u, 8u, 15u};
+	for (size_t i = 0; i < sizeof(retry_ticks) / sizeof(retry_ticks[0]); i++) {
+		assert(cellui_is_retry_tick(retry_ticks[i]));
+		assert(cellui_should_poll_publish(7u, 7u, true, true, retry_ticks[i]));
+	}
+
+	/* Unsuccessful publish continues retrying on non-retry ticks too. */
+	assert(cellui_should_poll_publish(7u, 7u, true, false, 2u));
+	assert(cellui_should_poll_publish(7u, 7u, true, false, 20u));
+
+	/* Any state sequence change publishes immediately even in steady state. */
+	assert(cellui_should_poll_publish(8u, 7u, true, true, 20u));
+}
+
 int
 main(void)
 {
 	test_process_and_bootarg_gates();
 	test_statusbar_and_firmware_mapping();
+	test_display_raw_and_poll_retry();
 	printf("userland/cellui: process/bootarg gates, status bar & firmware mapping ok\n");
 	return 0;
 }

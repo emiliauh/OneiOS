@@ -47,9 +47,36 @@ public final class TestModes {
               && OneiOSDisplay.dataspace("scrgb-linear") == 406913024 && OneiOSDisplay.dataspace("rec709") == -2, "dataspace names");
         check(OneiOSDisplay.colourModeName(9).equals("DISPLAY_P3") && OneiOSDisplay.colourModeName(0).equals("NATIVE")
               && OneiOSDisplay.colourModeName(42).equals("42"), "colour mode names");
+        testS25UltraPick();
         testApplyModeSpecs();
+        testNativeMode();
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
+    }
+
+    private static void testS25UltraPick() {
+        // S25 Ultra SurfaceControl.DynamicDisplayInfo uses 0-based SurfaceFlinger mode ids (id 0 = 1440x3120 @ 120 Hz,
+        // id 7 = 1080x2340 @ 120 Hz, id 14 = 720x1560 @ 120 Hz).
+        int[] ids = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+        int[] rates = {120, 80, 60, 48, 30, 24, 10};
+        int[] w = new int[21], h = new int[21], hz = new int[21];
+        int[] widths = {1440, 1080, 720}, heights = {3120, 2340, 1560};
+        for (int g = 0; g < 3; g++) {
+            for (int r = 0; r < 7; r++) {
+                int idx = g * 7 + r;
+                w[idx] = widths[g];
+                h[idx] = heights[g];
+                hz[idx] = rates[r];
+            }
+        }
+        int[] p = OneiOSDisplay.pick(ids, w, h, hz, 7);
+        check(p != null && p[0] == 1080 && p[1] == 2340 && p[2] == 120 && p[7] == 7,
+                "S25U active 1080x2340 mode id 7");
+        check(p != null && p[3] == 1440 && p[4] == 3120 && p[5] == 120 && p[6] == 0 && !OneiOSDisplay.isNative(p),
+                "S25U native 1440x3120 @ 120 Hz has mode id 0");
+        p = OneiOSDisplay.pick(ids, w, h, hz, 0);
+        check(p != null && p[7] == 0 && OneiOSDisplay.isNative(p),
+                "S25U active mode id 0 is native");
     }
 
     public static final class LegacySpecs {
@@ -73,16 +100,37 @@ public final class TestModes {
     }
 
     public static final class ArraySc {
-        static Object lastToken;
+        static Object lastApplyToken;
         static ArraySpecs lastSpecs;
 
-        public static boolean setDesiredDisplayModeSpecs(String token, ArraySpecs[] specs) {
-            if (specs == null || specs.length != 1 || specs[0] == null || specs[0].displayToken == null) {
+        public static boolean setDesiredDisplayModeSpecs(String applyToken, ArraySpecs[] specs) {
+            if (applyToken == null || specs == null || specs.length != 1 || specs[0] == null || specs[0].displayToken == null) {
                 return false;
             }
-            lastToken = token;
+            lastApplyToken = applyToken;
             lastSpecs = specs[0];
-            return specs[0].displayToken.equals(token);
+            return true;
+        }
+    }
+
+    public static final class TxWithDefaultToken {
+        public static String getDefaultApplyToken() {
+            return "apply-17";
+        }
+    }
+
+    public static final class TxWithoutApplyToken {
+    }
+
+    public static final class TxNullApplyToken {
+        public static String getDefaultApplyToken() {
+            return null;
+        }
+    }
+
+    public static final class TxThrowingApplyToken {
+        public static String getDefaultApplyToken() {
+            throw new IllegalStateException("unavailable");
         }
     }
 
@@ -108,16 +156,40 @@ public final class TestModes {
         try {
             LegacySpecs legacy = new LegacySpecs();
             legacy.defaultMode = 2;
-            boolean viaArray = OneiOSDisplay.applyModeSpecs(LegacySc.class, String.class, "disp-0", legacy);
+            boolean viaArray = OneiOSDisplay.applyModeSpecs(LegacySc.class, TxWithDefaultToken.class, String.class, "disp-0", legacy);
             check(!viaArray && "disp-0".equals(LegacySc.lastToken) && LegacySc.lastSpecs == legacy,
-                    "legacy single-specs DesiredDisplayModeSpecs overload");
+                    "legacy single-specs DesiredDisplayModeSpecs overload stays identical");
 
             ArraySpecs arrSpecs = new ArraySpecs();
             arrSpecs.defaultMode = 0;
-            viaArray = OneiOSDisplay.applyModeSpecs(ArraySc.class, String.class, "disp-17", arrSpecs);
-            check(viaArray && "disp-17".equals(ArraySc.lastToken) && ArraySc.lastSpecs == arrSpecs
+            viaArray = OneiOSDisplay.applyModeSpecs(ArraySc.class, TxWithDefaultToken.class, String.class, "disp-17", arrSpecs);
+            check(viaArray && "apply-17".equals(ArraySc.lastApplyToken) && ArraySc.lastSpecs == arrSpecs
                     && "disp-17".equals(arrSpecs.displayToken),
-                    "Android 17 DesiredDisplayModeSpecs[] overload sets displayToken");
+                    "Android 17 DesiredDisplayModeSpecs[] passes defaultApplyToken as arg 0 and sets displayToken");
+
+            ArraySpecs noMethodSpecs = new ArraySpecs();
+            viaArray = OneiOSDisplay.applyModeSpecs(ArraySc.class, TxWithoutApplyToken.class, String.class, "disp-17-nomethod", noMethodSpecs);
+            check(viaArray && "disp-17-nomethod".equals(ArraySc.lastApplyToken)
+                    && "disp-17-nomethod".equals(noMethodSpecs.displayToken),
+                    "Android 17 falls back to display token when getDefaultApplyToken is absent");
+
+            ArraySpecs nullTokenSpecs = new ArraySpecs();
+            viaArray = OneiOSDisplay.applyModeSpecs(ArraySc.class, TxNullApplyToken.class, String.class, "disp-17-nulltok", nullTokenSpecs);
+            check(viaArray && "disp-17-nulltok".equals(ArraySc.lastApplyToken)
+                    && "disp-17-nulltok".equals(nullTokenSpecs.displayToken),
+                    "Android 17 falls back to display token when getDefaultApplyToken returns null");
+
+            ArraySpecs throwingTokenSpecs = new ArraySpecs();
+            viaArray = OneiOSDisplay.applyModeSpecs(ArraySc.class, TxThrowingApplyToken.class, String.class, "disp-17-throw", throwingTokenSpecs);
+            check(viaArray && "disp-17-throw".equals(ArraySc.lastApplyToken)
+                    && "disp-17-throw".equals(throwingTokenSpecs.displayToken),
+                    "Android 17 falls back to display token when getDefaultApplyToken throws");
+
+            ArraySpecs nullTxSpecs = new ArraySpecs();
+            viaArray = OneiOSDisplay.applyModeSpecs(ArraySc.class, String.class, "disp-17-nulltx", nullTxSpecs);
+            check(viaArray && "disp-17-nulltx".equals(ArraySc.lastApplyToken)
+                    && "disp-17-nulltx".equals(nullTxSpecs.displayToken),
+                    "4-arg applyModeSpecs with null TX falls back to display token without NPE");
 
             ArraySpecs oneArgSpecs = new ArraySpecs();
             oneArgSpecs.defaultMode = 0;
@@ -128,7 +200,7 @@ public final class TestModes {
 
             boolean refused = false;
             try {
-                OneiOSDisplay.applyModeSpecs(RefusingArraySc.class, String.class, "disp-17", new ArraySpecs());
+                OneiOSDisplay.applyModeSpecs(RefusingArraySc.class, TxWithDefaultToken.class, String.class, "disp-17", new ArraySpecs());
             } catch (IllegalStateException expected) {
                 refused = true;
             }
@@ -137,5 +209,114 @@ public final class TestModes {
             t.printStackTrace();
             check(false, "applyModeSpecs threw unexpectedly: " + t);
         }
+    }
+
+    public static final class NativeRange {
+        public float min;
+        public float max;
+
+        NativeRange(float min, float max) {
+            this.min = min;
+            this.max = max;
+        }
+    }
+
+    public static final class NativeRanges {
+        public NativeRange physical = new NativeRange(60f, 60f);
+        public NativeRange render = new NativeRange(60f, 60f);
+    }
+
+    public static final class NativeArraySpecs {
+        public String displayToken;
+        public int defaultMode = 7;
+        public boolean allowGroupSwitching = false;
+        public NativeRanges primaryRanges = new NativeRanges();
+        public NativeRanges appRequestRanges = new NativeRanges();
+    }
+
+    public static final class NativeLegacySpecs {
+        public int defaultMode = 5;
+        public boolean allowGroupSwitching = false;
+        public NativeRanges primaryRanges = new NativeRanges();
+        public NativeRanges appRequestRanges = new NativeRanges();
+    }
+
+    public static final class NativeTx {
+        static final java.util.List<String> events = new java.util.ArrayList<>();
+        int applied;
+
+        public static String getDefaultApplyToken() {
+            return "apply-17";
+        }
+
+        public void apply() {
+            applied++;
+            events.add("transaction.apply");
+        }
+    }
+
+    public static final class NativeArraySc {
+        static final NativeArraySpecs current = new NativeArraySpecs();
+        static String lastApplyToken;
+        static NativeArraySpecs lastSpecs;
+
+        public static NativeArraySpecs getDesiredDisplayModeSpecs(String token) {
+            return current;
+        }
+
+        public static boolean setDesiredDisplayModeSpecs(String applyToken, NativeArraySpecs[] specs) {
+            NativeTx.events.add("setDesiredDisplayModeSpecs");
+            lastApplyToken = applyToken;
+            lastSpecs = specs[0];
+            return true;
+        }
+    }
+
+    public static final class NativeLegacySc {
+        static final NativeLegacySpecs current = new NativeLegacySpecs();
+        static String lastToken;
+        static NativeLegacySpecs lastSpecs;
+
+        public static NativeLegacySpecs getDesiredDisplayModeSpecs(String token) {
+            return current;
+        }
+
+        public static boolean setDesiredDisplayModeSpecs(String token, NativeLegacySpecs specs) {
+            NativeTx.events.add("setDesiredDisplayModeSpecs");
+            lastToken = token;
+            lastSpecs = specs;
+            return true;
+        }
+    }
+
+    private static void testNativeMode() {
+        NativeTx.events.clear();
+        NativeTx tx = new NativeTx();
+        boolean ok = OneiOSDisplay.nativeMode(NativeArraySc.class, NativeTx.class, String.class, tx, "disp-17", 0, 120);
+        check(ok && NativeArraySc.lastSpecs == NativeArraySc.current, "nativeMode Android 17 succeeds");
+        check("apply-17".equals(NativeArraySc.lastApplyToken) && "disp-17".equals(NativeArraySc.current.displayToken),
+                "nativeMode Android 17 passes defaultApplyToken and sets specs.displayToken");
+        check(NativeArraySc.current.defaultMode == 0 && NativeArraySc.current.allowGroupSwitching
+                && NativeArraySc.current.primaryRanges.physical.min == 0f
+                && NativeArraySc.current.primaryRanges.physical.max == 120f
+                && NativeArraySc.current.primaryRanges.render.min == 0f
+                && NativeArraySc.current.primaryRanges.render.max == 120f
+                && NativeArraySc.current.appRequestRanges.physical.min == 0f
+                && NativeArraySc.current.appRequestRanges.physical.max == 120f
+                && NativeArraySc.current.appRequestRanges.render.min == 0f
+                && NativeArraySc.current.appRequestRanges.render.max == 120f,
+                "nativeMode Android 17 sets defaultMode=0, allowGroupSwitching=true, and 0..120 ranges");
+        check(tx.applied == 1 && NativeTx.events.size() == 2
+                && "setDesiredDisplayModeSpecs".equals(NativeTx.events.get(0))
+                && "transaction.apply".equals(NativeTx.events.get(1)),
+                "nativeMode calls transaction.apply() after setDesiredDisplayModeSpecs");
+
+        NativeTx.events.clear();
+        NativeTx legacyTx = new NativeTx();
+        ok = OneiOSDisplay.nativeMode(NativeLegacySc.class, NativeTx.class, String.class, legacyTx, "disp-0", 2, 120);
+        check(ok && "disp-0".equals(NativeLegacySc.lastToken) && NativeLegacySc.lastSpecs == NativeLegacySc.current
+                && NativeLegacySc.current.defaultMode == 2 && NativeLegacySc.current.allowGroupSwitching
+                && legacyTx.applied == 1,
+                "nativeMode Android 11-16 legacy path preserved");
     }
 }

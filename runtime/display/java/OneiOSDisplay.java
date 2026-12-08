@@ -238,7 +238,7 @@ public final class OneiOSDisplay {
                 // resolution with the refresh ranges capped at 60 Hz (Motion smoothness: Standard), which neither the
                 // size nor the mode id shows (the port of orumanayurpanjayat-ux/OneiOS 84cb2ef).
                 boolean was = isNative(mode);
-                boolean asked = nativeMode(token, mode[6], mode[5]);
+                boolean asked = nativeMode(transaction, token, mode[6], mode[5]);
                 if (asked && !was) {
                     // the switch happens at a vsync of surfaceflinger's: wait for it to be the active mode
                     for (int tries = 0; tries < 20 && !isNative(mode); tries++) {
@@ -286,10 +286,18 @@ public final class OneiOSDisplay {
      * otherwise owns these specs, is gone in a session; the return restarts surfaceflinger, which starts from
      * its own boot mode again and gets One UI's specs when the framework is back.
      */
-    private static boolean nativeMode(Object token, int id, int hz) {
+    private static boolean nativeMode(Object transaction, Object token, int id, int hz) {
         try {
-            Class<?> binder = Class.forName("android.os.IBinder");
-            Object specs = SC.getMethod("getDesiredDisplayModeSpecs", binder).invoke(null, token);
+            return nativeMode(SC, TX, Class.forName("android.os.IBinder"), transaction, token, id, hz);
+        } catch (Throwable refused) {
+            log("the native mode could not be asked for (" + refused + ")");
+            return false;
+        }
+    }
+
+    static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Object transaction, Object token, int id, int hz) {
+        try {
+            Object specs = sc.getMethod("getDesiredDisplayModeSpecs", binder).invoke(null, token);
             if (specs == null) throw new IllegalStateException("no desired mode specs");
             specs.getClass().getField("defaultMode").setInt(specs, id);
             try { specs.getClass().getField("allowGroupSwitching").setBoolean(specs, true); } catch (NoSuchFieldException older) { /* Android 11 */ }
@@ -308,7 +316,10 @@ public final class OneiOSDisplay {
                     specs.getClass().getField(prefix + "Max").setFloat(specs, (float) hz);
                 }
             }
-            boolean arrayApi = applyModeSpecs(SC, binder, token, specs);
+            boolean arrayApi = applyModeSpecs(sc, tx, binder, token, specs);
+            if (transaction != null && tx != null) {
+                tx.getMethod("apply").invoke(transaction);
+            }
             log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz"
                     + (arrayApi ? ", array api" : "") + ")");
             return true;
@@ -320,6 +331,11 @@ public final class OneiOSDisplay {
 
     static boolean applyModeSpecs(Class<?> sc, Class<?> binder, Object token, Object specs)
             throws ReflectiveOperationException {
+        return applyModeSpecs(sc, TX, binder, token, specs);
+    }
+
+    static boolean applyModeSpecs(Class<?> sc, Class<?> tx, Class<?> binder, Object token, Object specs)
+            throws ReflectiveOperationException {
         boolean arrayApi = false;
         Object set;
         try {
@@ -330,8 +346,9 @@ public final class OneiOSDisplay {
             try {
                 specs.getClass().getField("displayToken").set(specs, token);
             } catch (NoSuchFieldException ignored) { /* Android 11-16 specs have no displayToken */ }
+            Object applyToken = defaultApplyToken(tx, token);
             try {
-                set = sc.getMethod("setDesiredDisplayModeSpecs", binder, arr.getClass()).invoke(null, token, arr);
+                set = sc.getMethod("setDesiredDisplayModeSpecs", binder, arr.getClass()).invoke(null, applyToken, arr);
             } catch (NoSuchMethodException singleArgArray) {
                 set = sc.getMethod("setDesiredDisplayModeSpecs", arr.getClass()).invoke(null, arr);
             }
@@ -341,6 +358,16 @@ public final class OneiOSDisplay {
             throw new IllegalStateException("surfaceflinger refused the mode specs");
         }
         return arrayApi;
+    }
+
+    static Object defaultApplyToken(Class<?> tx, Object fallback) {
+        if (tx == null) return fallback;
+        try {
+            Object applyToken = tx.getMethod("getDefaultApplyToken").invoke(null);
+            return applyToken != null ? applyToken : fallback;
+        } catch (Throwable ignored) {
+            return fallback;
+        }
     }
 
     /** The built-in display: {Long id, IBinder token}. */

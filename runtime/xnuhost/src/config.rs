@@ -637,6 +637,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cpu-pin-core-ctl",
     "wifi-cell-if-no-wifi",
     "cell-iradio",
+    "cell-apn",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -915,6 +916,9 @@ pub struct Config {
     pub wifi_cell_if_no_wifi: Option<bool>,
     /// cell-iradio=0|1: in wifi=cell, xnuhost becomes rild's IRadio client for the SIM's slot (None: ONEIOS_CELL_IRADIO).
     pub cell_iradio: Option<bool>,
+    /// cell-apn=NAME: optional APN override for IRadioData setupDataCall/setDataProfile (max 64 ASCII chars
+    /// `[A-Za-z0-9._-]`; empty/unset: auto-resolve from Android shared_prefs / ONEIOS_CELL_APN).
+    pub cell_apn: String,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1111,6 +1115,11 @@ fn takeover_stops_ok(value: &str) -> bool {
     let names: Vec<&str> = value.split(',').collect();
     names.iter().all(|n| TAKEOVER_STOPPABLE.contains(n))
         && names.iter().enumerate().all(|(i, n)| !names[..i].contains(n))
+}
+
+/// cell-apn=: empty (auto-resolve) or up to 64 ASCII characters in `[A-Za-z0-9._-]`.
+fn cell_apn_ok(value: &str) -> bool {
+    value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// camera-model=: 3 to 15 letters and digits that end in "AP" (CMCapture takes the name less "AP" as a folder name;
@@ -1445,6 +1454,7 @@ impl Config {
             cpu_pin_core_ctl: None,
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
+            cell_apn: String::new(),
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1720,6 +1730,10 @@ impl Config {
             "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = Some(flag(value)?),
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
+            "cell-apn" => {
+                fmt_ok(cell_apn_ok(value))?;
+                self.cell_apn = value.to_owned();
+            }
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2207,6 +2221,7 @@ impl Config {
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
         take_device!(self, image, device, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
         take_device!(self, image, device, "cell-iradio", cell_iradio);
+        take_device!(self, image, device, "cell-apn", cell_apn);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {
@@ -2798,6 +2813,7 @@ impl Config {
             | "task-trim-idle"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "cell-apn"
             | "sensors-hz" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
@@ -2947,6 +2963,7 @@ fn device_key(key: &str) -> bool {
             | "task-trim-idle"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "cell-apn"
             | "sensors-hz"
     ) || key.starts_with("hw-backend")
 }

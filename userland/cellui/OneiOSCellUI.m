@@ -12,10 +12,15 @@
  * `oneios-cell-ui=0`, or when `kern.oneios_cell_state` is absent (e.g. S24 Ultra default `wifi=auto`).
  */
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
+#import <stdatomic.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/sysctl.h>
 
 #include "cellui_map.h"
@@ -62,24 +67,29 @@ static id
 obtain_statusbar_overrides_publisher(void)
 {
 	static id publisher = nil;
-	static dispatch_once_t onceToken;
-	dispatch_once(&onceToken, ^{
-		@try {
-			Class cls = NSClassFromString(@"STStatusBarOverridesStatusDomainPublisher");
-			if (!cls) {
-				return;
-			}
-			SEL sharedSel = NSSelectorFromString(@"sharedInstance");
-			if ([cls respondsToSelector:sharedSel]) {
-				publisher = ((id(*)(id, SEL))objc_msgSend)(cls, sharedSel);
-			} else {
-				publisher = [[cls alloc] init];
-			}
-		} @catch (NSException *ex) {
-			(void)ex;
-			publisher = nil;
+	if (publisher) {
+		return publisher;
+	}
+	@try {
+		Class cls = NSClassFromString(@"STStatusBarOverridesStatusDomainPublisher");
+		if (!cls) {
+			dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus",
+			       RTLD_LAZY | RTLD_GLOBAL);
+			cls = NSClassFromString(@"STStatusBarOverridesStatusDomainPublisher");
 		}
-	});
+		if (!cls) {
+			return nil;
+		}
+		SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+		if ([cls respondsToSelector:sharedSel]) {
+			publisher = ((id(*)(id, SEL))objc_msgSend)(cls, sharedSel);
+		} else {
+			publisher = [[cls alloc] init];
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+		publisher = nil;
+	}
 	return publisher;
 }
 
@@ -110,8 +120,8 @@ build_cellular_entry(const struct ob_cell_state *st)
 	    : @"";
 	long ratType = cellui_rat_to_statusbar_type(st);
 	long bars = cellui_effective_bars(st);
-	BOOL displayRaw = (st->signal_dbm != OB_CELL_SIGNAL_UNKNOWN);
-	long rawVal = displayRaw ? (long)st->signal_dbm : bars;
+	BOOL displayRaw = cellui_display_raw_value(st) ? YES : NO;
+	long rawVal = cellui_raw_signal_value(st);
 
 	typedef id (*EntryFn)(
 	    Class, SEL, long, NSString *, NSString *, NSString *, NSString *,
@@ -171,55 +181,173 @@ apply_telephony_subscription_info(id info, const struct ob_cell_state *st)
 	}
 }
 
-static void
-publish_statusbar_state(const struct ob_cell_state *st)
+static atomic_bool g_published_ok = false;
+
+static BOOL
+apply_cellular_entry_to_target(id target, id entry)
 {
-	if (!st) {
-		return;
+	if (!target) {
+		return NO;
 	}
-	@try {
-		id publisher = obtain_statusbar_overrides_publisher();
-		if (!publisher) {
-			return;
-		}
-		SEL updateSel = NSSelectorFromString(@"updateDataWithBlock:");
-		if (![publisher respondsToSelector:updateSel]) {
-			return;
-		}
-		id entry = build_cellular_entry(st);
-		void (^block)(id) = ^(id mutableData) {
-			@try {
-				SEL setEntrySel = NSSelectorFromString(@"setEntry:forKey:");
-				if ([mutableData respondsToSelector:setEntrySel]) {
-					((void (*)(id, SEL, id, NSString *))objc_msgSend)(
-					    mutableData, setEntrySel, entry, @"cellularEntry");
-				}
-			} @catch (NSException *ex) {
-				(void)ex;
-			}
-		};
-		((void (*)(id, SEL, void (^)(id)))objc_msgSend)(publisher, updateSel, block);
-	} @catch (NSException *ex) {
-		(void)ex;
+	BOOL applied = NO;
+	SEL setEntrySel = NSSelectorFromString(@"setEntry:forKey:");
+	if ([target respondsToSelector:setEntrySel]) {
+		((void (*)(id, SEL, id, NSString *))objc_msgSend)(
+		    target, setEntrySel, entry, @"cellularEntry");
+		applied = YES;
 	}
+	SEL setCellularSel = NSSelectorFromString(@"setCellularEntry:");
+	if (!applied && [target respondsToSelector:setCellularSel]) {
+		((void (*)(id, SEL, id))objc_msgSend)(target, setCellularSel, entry);
+		applied = YES;
+	}
+	return applied;
 }
 
-static IMP orig_updateDataForSlot = NULL;
+static void
+log_publish_attempt(
+    const struct ob_cell_state *st, id publisher, id entry, BOOL ok, const char *reason)
+{
+	static BOOL lastLogValid = NO;
+	static BOOL lastOk = NO;
+	static uint32_t lastSeq = 0;
+	static unsigned int suppressedFails = 0;
+
+	BOOL forceLog = !lastLogValid || ok != lastOk || st->seq != lastSeq ||
+	    (reason && strcmp(reason, "poll") != 0 && ok);
+	if (!ok && !forceLog) {
+		suppressedFails++;
+		if (suppressedFails < 3u || (suppressedFails % 30u) == 0u) {
+			forceLog = YES;
+		}
+	}
+	if (!forceLog) {
+		return;
+	}
+	if (ok) {
+		suppressedFails = 0;
+	}
+	lastLogValid = YES;
+	lastOk = ok;
+	lastSeq = st->seq;
+
+	char carrier[OB_CELL_OPERATOR_MAX + 16];
+	cellui_carrier_display(st, carrier, sizeof(carrier));
+	NSString *clsStr = publisher ? NSStringFromClass([publisher class]) : nil;
+	const char *clsName = clsStr ? [clsStr UTF8String] : "(none)";
+	os_log(OS_LOG_DEFAULT,
+	       "oneios-cellui: publish reason=%{public}s ok=%d cls=%{public}s entry=%d "
+	       "carrier=%{public}s rat=%ld bars=%ld seq=%u",
+	       reason ? reason : "unknown",
+	       ok ? 1 : 0,
+	       clsName ? clsName : "(none)",
+	       entry ? 1 : 0,
+	       carrier,
+	       cellui_rat_to_statusbar_type(st),
+	       cellui_effective_bars(st),
+	       st->seq);
+}
+
+static BOOL
+publish_statusbar_state(const struct ob_cell_state *st, const char *reason)
+{
+	if (!st) {
+		return NO;
+	}
+	id publisher = nil;
+	id entry = nil;
+	BOOL ok = NO;
+	@try {
+		publisher = obtain_statusbar_overrides_publisher();
+		if (publisher) {
+			SEL updateSel = NSSelectorFromString(@"updateDataWithBlock:");
+			if (![publisher respondsToSelector:updateSel]) {
+				updateSel = NSSelectorFromString(@"updateVolatileDataWithBlock:");
+			}
+			if ([publisher respondsToSelector:updateSel]) {
+				entry = build_cellular_entry(st);
+				__block BOOL blockRan = NO;
+				__block BOOL blockApplied = NO;
+				atomic_store(&g_published_ok, false);
+				void (^block)(id) = ^(id mutableData) {
+					BOOL localApplied = NO;
+					@try {
+						if (apply_cellular_entry_to_target(mutableData, entry)) {
+							localApplied = YES;
+						}
+						SEL customSel = NSSelectorFromString(@"customOverrides");
+						if (mutableData && [mutableData respondsToSelector:customSel]) {
+							id custom = ((id (*)(id, SEL))objc_msgSend)(
+							    mutableData, customSel);
+							if (custom && custom != mutableData) {
+								SEL setEntrySel =
+								    NSSelectorFromString(@"setEntry:forKey:");
+								SEL setCustomSel =
+								    NSSelectorFromString(@"setCustomOverrides:");
+								SEL mutableCopySel =
+								    NSSelectorFromString(@"mutableCopy");
+								if ([custom respondsToSelector:setEntrySel]) {
+									if (apply_cellular_entry_to_target(
+									        custom, entry)) {
+										localApplied = YES;
+									}
+								} else if ([mutableData respondsToSelector:setCustomSel] &&
+								           [custom respondsToSelector:mutableCopySel]) {
+									id mutCustom = ((id (*)(id, SEL))objc_msgSend)(
+									    custom, mutableCopySel);
+									if (apply_cellular_entry_to_target(
+									        mutCustom, entry)) {
+										((void (*)(id, SEL, id))objc_msgSend)(
+										    mutableData,
+										    setCustomSel,
+										    mutCustom);
+										localApplied = YES;
+									}
+								}
+							}
+						}
+					} @catch (NSException *ex) {
+						(void)ex;
+					}
+					blockRan = YES;
+					blockApplied = localApplied;
+					if (localApplied) {
+						atomic_store(&g_published_ok, true);
+					}
+				};
+				((void (*)(id, SEL, void (^)(id)))objc_msgSend)(publisher, updateSel, block);
+				if (blockRan) {
+					ok = blockApplied;
+					atomic_store(&g_published_ok, ok ? true : false);
+				} else {
+					/* Asynchronous update block dispatched; block sets g_published_ok. */
+					ok = YES;
+				}
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+		ok = NO;
+		atomic_store(&g_published_ok, false);
+	}
+	log_publish_attempt(st, publisher, entry, ok, reason);
+	return ok;
+}
+
+static IMP orig_domainProvider_updateDataForSlot = NULL;
+static IMP orig_stateProvider_updateDataForSlot = NULL;
 
 static void
-hook_updateDataForSlot(id self, SEL _cmd, long slot)
+apply_telephony_slot_update(id provider, long slot)
 {
-	if (orig_updateDataForSlot) {
-		((void (*)(id, SEL, long))orig_updateDataForSlot)(self, _cmd, slot);
-	}
 	struct ob_cell_state st;
 	if (!read_cell_state(&st)) {
 		return;
 	}
 	@try {
 		SEL slotSel = NSSelectorFromString(@"subscriptionInfoForSlot:");
-		if ([self respondsToSelector:slotSel]) {
-			id info = ((id(*)(id, SEL, long))objc_msgSend)(self, slotSel, slot);
+		if ([provider respondsToSelector:slotSel]) {
+			id info = ((id(*)(id, SEL, long))objc_msgSend)(provider, slotSel, slot);
 			apply_telephony_subscription_info(info, &st);
 		}
 	} @catch (NSException *ex) {
@@ -228,40 +356,115 @@ hook_updateDataForSlot(id self, SEL _cmd, long slot)
 }
 
 static void
-start_springboard_hooks(void)
+hook_domainProvider_updateDataForSlot(id self, SEL _cmd, long slot)
+{
+	if (orig_domainProvider_updateDataForSlot) {
+		((void (*)(id, SEL, long))orig_domainProvider_updateDataForSlot)(self, _cmd, slot);
+	}
+	apply_telephony_slot_update(self, slot);
+}
+
+static void
+hook_stateProvider_updateDataForSlot(id self, SEL _cmd, long slot)
+{
+	if (orig_stateProvider_updateDataForSlot) {
+		((void (*)(id, SEL, long))orig_stateProvider_updateDataForSlot)(self, _cmd, slot);
+	}
+	apply_telephony_slot_update(self, slot);
+}
+
+static void
+install_telephony_hooks(void)
 {
 	@try {
-		Class dataProviderCls = NSClassFromString(@"STTelephonyStatusDomainDataProvider");
 		SEL updateSlotSel = NSSelectorFromString(@"_updateDataForSlot:");
-		if (dataProviderCls) {
+		Class dataProviderCls = NSClassFromString(@"STTelephonyStatusDomainDataProvider");
+		if (dataProviderCls && !orig_domainProvider_updateDataForSlot) {
 			Method m = class_getInstanceMethod(dataProviderCls, updateSlotSel);
-			if (m) {
-				orig_updateDataForSlot = method_setImplementation(m, (IMP)hook_updateDataForSlot);
+			if (m && method_getImplementation(m) != (IMP)hook_domainProvider_updateDataForSlot) {
+				orig_domainProvider_updateDataForSlot =
+				    method_setImplementation(m, (IMP)hook_domainProvider_updateDataForSlot);
+			}
+		}
+		Class stateProviderCls = NSClassFromString(@"STTelephonyStateProvider");
+		if (stateProviderCls && stateProviderCls != dataProviderCls &&
+		    !orig_stateProvider_updateDataForSlot) {
+			Method m = class_getInstanceMethod(stateProviderCls, updateSlotSel);
+			if (m &&
+			    method_getImplementation(m) != (IMP)hook_domainProvider_updateDataForSlot &&
+			    method_getImplementation(m) != (IMP)hook_stateProvider_updateDataForSlot) {
+				orig_stateProvider_updateDataForSlot =
+				    method_setImplementation(m, (IMP)hook_stateProvider_updateDataForSlot);
 			}
 		}
 	} @catch (NSException *ex) {
 		(void)ex;
 	}
+}
+
+static void
+trigger_statusbar_republish(const char *reason)
+{
+	struct ob_cell_state st;
+	if (!read_cell_state(&st)) {
+		return;
+	}
+	install_telephony_hooks();
+	publish_statusbar_state(&st, reason);
+}
+
+static void
+start_springboard_hooks(void)
+{
+	install_telephony_hooks();
+
+	NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+	NSOperationQueue *mainQ = [NSOperationQueue mainQueue];
+	(void)[nc addObserverForName:@"UIApplicationDidFinishLaunchingNotification"
+	                      object:nil
+	                       queue:mainQ
+	                  usingBlock:^(NSNotification *note) {
+		                  (void)note;
+		                  trigger_statusbar_republish("didFinishLaunching");
+	                  }];
+	(void)[nc addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+	                      object:nil
+	                       queue:mainQ
+	                  usingBlock:^(NSNotification *note) {
+		                  (void)note;
+		                  trigger_statusbar_republish("didBecomeActive");
+	                  }];
 
 	dispatch_queue_t q = dispatch_queue_create("com.oneios.cellui.poll", DISPATCH_QUEUE_SERIAL);
 	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
 	if (!timer) {
 		return;
 	}
-	static uint32_t last_seq = UINT32_MAX;
+	static bool seq_valid = false;
+	static uint32_t last_seq = 0;
+	static unsigned int tick_sec = 0;
 	dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler(timer, ^{
+		unsigned int cur_tick = tick_sec;
+		if (tick_sec < UINT_MAX) {
+			tick_sec++;
+		}
 		struct ob_cell_state st;
 		if (!read_cell_state(&st)) {
 			return;
 		}
-		if (st.seq == last_seq) {
+		bool pub_ok = atomic_load(&g_published_ok);
+		if (!cellui_should_poll_publish(st.seq, last_seq, seq_valid, pub_ok, cur_tick)) {
 			return;
 		}
+		bool is_retry = cellui_is_retry_tick(cur_tick) || !pub_ok;
 		last_seq = st.seq;
+		seq_valid = true;
 		struct ob_cell_state copy = st;
+		const char *reason = is_retry ? "retry" : "poll";
 		dispatch_async(dispatch_get_main_queue(), ^{
-			publish_statusbar_state(&copy);
+			install_telephony_hooks();
+			publish_statusbar_state(&copy, reason);
 		});
 	});
 	dispatch_resume(timer);
@@ -568,6 +771,17 @@ oneios_cellui_init(void)
 	if (!read_cell_state(&probe)) {
 		return;
 	}
+	const char *role = (procKind == CELLUI_PROCESS_SPRINGBOARD) ? "SpringBoard" : "Preferences";
+	char carrier[OB_CELL_OPERATOR_MAX + 16];
+	cellui_carrier_display(&probe, carrier, sizeof(carrier));
+	os_log(OS_LOG_DEFAULT,
+	       "oneios-cellui: init role=%{public}s seq=%u carrier=%{public}s rat=%ld bars=%ld flags=0x%x",
+	       role,
+	       probe.seq,
+	       carrier,
+	       cellui_rat_to_statusbar_type(&probe),
+	       cellui_effective_bars(&probe),
+	       (unsigned)probe.flags);
 	if (procKind == CELLUI_PROCESS_SPRINGBOARD) {
 		start_springboard_hooks();
 	} else if (procKind == CELLUI_PROCESS_PREFERENCES) {

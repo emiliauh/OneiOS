@@ -233,6 +233,12 @@ struct Shared {
     options_seen: bool,
     /// Poster has run `layer.choose` and exported `XHDB` (if zero-copy).
     chosen: bool,
+    /// Poster is currently probing `layer.choose` / `take_pool` / `send_buffers` for zero-copy setup.
+    zc_probing: bool,
+    /// Poster exported `XHDB` successfully and zero-copy `XHDZ` presentation is active.
+    zc_active: bool,
+    #[cfg(test)]
+    zc_flushes_ignored: u64,
     /// Queued Step 3 `XHDZ` zero-copy frames paired with accumulated damage rectangles.
     zc_queue: VecDeque<(ZeroCopyFrame, Rect)>,
     /// Receipt/failure acks `(seq, flags)` queued by `post_loop` for `read_loop` to send on `display.sock`.
@@ -252,6 +258,35 @@ struct Pipe {
 }
 
 impl Pipe {
+    fn new(snapshot: Option<Snapshot>, wake_rel_raw: RawFd) -> Pipe {
+        Pipe {
+            shared: Mutex::new(Shared {
+                snapshot,
+                changed: Rect::EMPTY,
+                changed_at: 0,
+                end: None,
+                frames: 0,
+                stats: Stats::new(sys::now_us(), sys::cpu_us()),
+                buffers_seen: 0,
+                forgotten: 0,
+                held: None,
+                options: 0,
+                options_seen: false,
+                chosen: false,
+                zc_probing: false,
+                zc_active: false,
+                #[cfg(test)]
+                zc_flushes_ignored: 0,
+                zc_queue: VecDeque::new(),
+                zc_acks: VecDeque::new(),
+                zc_dropped: VecDeque::new(),
+                wake_rel_raw,
+            }),
+            work: Condvar::new(),
+            posted: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -284,8 +319,6 @@ pub fn run(
     signal: Option<BorrowedFd<'_>>,
     stopping: &(dyn Fn() -> bool + Sync),
 ) -> End {
-    layer.set_geometry(f.width, f.height, format);
-    set_dataspace(layer, dataspace);
     let snapshot = if f.format == FORMAT_BGRX { Snapshot::new(f.width, f.height).ok() } else { None };
     if f.format == FORMAT_BGRX && snapshot.is_none() {
         eprintln!(
@@ -293,14 +326,6 @@ pub fn run(
              posted"
         );
     }
-    // The poster's way to wake the reader when it ends (the reader may sleep in poll for good).
-    let (wake_read, wake_write) = match sys::pipe() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("oneios-display: no pipe for the reader ({e})");
-            return End::PollFailed;
-        }
-    };
     let (rel_read, rel_write) = match sys::pipe() {
         Ok(p) => p,
         Err(e) => {
@@ -308,27 +333,34 @@ pub fn run(
             return End::PollFailed;
         }
     };
-    let pipe = Pipe {
-        shared: Mutex::new(Shared {
-            snapshot,
-            changed: Rect::EMPTY,
-            changed_at: 0,
-            end: None,
-            frames: 0,
-            stats: Stats::new(sys::now_us(), sys::cpu_us()),
-            buffers_seen: 0,
-            forgotten: 0,
-            held: None,
-            options: 0,
-            options_seen: false,
-            chosen: false,
-            zc_queue: VecDeque::new(),
-            zc_acks: VecDeque::new(),
-            zc_dropped: VecDeque::new(),
-            wake_rel_raw: rel_write.as_raw_fd(),
-        }),
-        work: Condvar::new(),
-        posted: Condvar::new(),
+    let pipe = Pipe::new(snapshot, rel_write.as_raw_fd());
+    run_with_pipe(fd, f, direct, layer, format, dataspace, ready, signal, stopping, &pipe, rel_read, rel_write)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_pipe(
+    fd: BorrowedFd<'_>,
+    f: &Frame,
+    direct: &mut Direct,
+    layer: &dyn Layer,
+    format: i32,
+    dataspace: i32,
+    ready: Option<PathBuf>,
+    signal: Option<BorrowedFd<'_>>,
+    stopping: &(dyn Fn() -> bool + Sync),
+    pipe: &Pipe,
+    rel_read: OwnedFd,
+    rel_write: OwnedFd,
+) -> End {
+    layer.set_geometry(f.width, f.height, format);
+    set_dataspace(layer, dataspace);
+    // The poster's way to wake the reader when it ends (the reader may sleep in poll for good).
+    let (wake_read, wake_write) = match sys::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("oneios-display: no pipe for the reader ({e})");
+            return End::PollFailed;
+        }
     };
     let rel_queue = ReleaseQueue::new(Some(rel_write.as_raw_fd()));
     layer.set_release_queue(Some(Arc::clone(&rel_queue)));
@@ -339,7 +371,7 @@ pub fn run(
                 f,
                 direct,
                 &rel_queue,
-                &pipe,
+                pipe,
                 ready.as_ref(),
                 signal,
                 wake_read.as_fd(),
@@ -351,7 +383,7 @@ pub fn run(
             eprintln!("oneios-display: the reader thread could not start");
             return End::PollFailed;
         };
-        let end = post_loop(fd, f, layer, format, dataspace, &pipe);
+        let end = post_loop(fd, f, layer, format, dataspace, pipe);
         if end == End::LockFailed {
             let mut s = pipe.lock();
             if s.end.is_none() {
@@ -522,32 +554,33 @@ fn read_loop(
             }
             continue;
         }
-        if !direct.zero_copy_queue.is_empty() && pending.w == 0 && direct.pending.is_none() {
-            // Pure Step 3 zero-copy frame (`XHDZ`, with optional preceding `Flush` already drained or whole).
+        if !direct.zero_copy_queue.is_empty() && direct.pending.is_none() {
             let mut s = pipe.lock();
+            let dmg = if pending.w == 0 || s.zc_active {
+                if pending.w != 0 {
+                    #[cfg(test)]
+                    {
+                        s.zc_flushes_ignored += 1;
+                        pipe.posted.notify_all();
+                    }
+                    pending = Rect::EMPTY;
+                }
+                whole
+            } else {
+                std::mem::take(&mut pending)
+            };
+            let mut first = true;
             while let Some(zc) = direct.zero_copy_queue.pop_front() {
                 if s.changed_at == 0 {
                     s.changed_at = sys::now_us();
                 }
-                s.zc_queue.push_back((zc, whole));
-            }
-            pipe.work.notify_one();
-            let (seen, forg) = (s.buffers_seen, s.forgotten);
-            s.stats.report(f.height, seen, forg);
-            continue;
-        }
-        if !direct.zero_copy_queue.is_empty() && pending.w != 0 && direct.pending.is_none() {
-            // Preceding `XHDF` gave exact damage rectangle for this `XHDZ` zero-copy frame: do not copy memfd.
-            let dmg = std::mem::take(&mut pending);
-            let mut s = pipe.lock();
-            if let Some(zc) = direct.zero_copy_queue.pop_front() {
-                if s.changed_at == 0 {
-                    s.changed_at = sys::now_us();
-                }
-                s.zc_queue.push_back((zc, dmg));
-            }
-            while let Some(zc) = direct.zero_copy_queue.pop_front() {
-                s.zc_queue.push_back((zc, whole));
+                let rect = if first {
+                    first = false;
+                    dmg
+                } else {
+                    whole
+                };
+                s.zc_queue.push_back((zc, rect));
             }
             pipe.work.notify_one();
             let (seen, forg) = (s.buffers_seen, s.forgotten);
@@ -558,6 +591,27 @@ fn read_loop(
             continue;
         }
         let mut s = pipe.lock();
+        if direct.options & OPTION_ZERO_COPY != 0 && direct.pending.is_none() {
+            while (!s.chosen || s.zc_probing) && s.end.is_none() {
+                s = pipe.posted.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(e) = s.end {
+                break e;
+            }
+        }
+        if s.zc_active {
+            if pending.w != 0 {
+                #[cfg(test)]
+                {
+                    s.zc_flushes_ignored += 1;
+                    pipe.posted.notify_all();
+                }
+                pending = Rect::EMPTY;
+            }
+            if direct.pending.is_none() {
+                continue;
+            }
+        }
         let sh = &mut *s;
         sh.options = direct.options;
         // What this round changes against the snapshot: xnuhost's own damage, the direct frame's changed tiles, and
@@ -701,16 +755,29 @@ fn post_loop(
             if !s.chosen && (s.options_seen || s.changed.w != 0 || !s.zc_queue.is_empty()) {
                 s.chosen = true;
                 let options = s.options;
+                s.zc_probing = options & OPTION_ZERO_COPY != 0;
                 drop(s);
                 layer.choose(options);
-                if let Some(pool) = layer.take_pool() {
+                let zc_ok = if let Some(pool) = layer.take_pool() {
                     let borrowed: Vec<BorrowedFd<'_>> = pool.fds.iter().map(std::os::fd::AsFd::as_fd).collect();
-                    if let Err(e) =
-                        super::send_buffers(fd, pool.width, pool.height, pool.stride, pool.format, &borrowed)
-                    {
-                        eprintln!("oneios-display: sending XHDB dma-buf pool failed ({e})");
+                    match super::send_buffers(fd, pool.width, pool.height, pool.stride, pool.format, &borrowed) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("oneios-display: sending XHDB dma-buf pool failed ({e})");
+                            false
+                        }
                     }
+                } else {
+                    false
+                };
+                let mut s = pipe.lock();
+                s.zc_probing = false;
+                if zc_ok {
+                    s.zc_active = true;
+                    s.changed = Rect::EMPTY;
+                    s.changed_at = 0;
                 }
+                pipe.posted.notify_all();
                 continue;
             }
             if let Some((zc, zc_damage)) = s.zc_queue.pop_front() {
@@ -749,6 +816,9 @@ fn post_loop(
                     }
                     Err(e) => {
                         let mut s = pipe.lock();
+                        if (zc.slot as usize) < super::present::SLOTS {
+                            s.zc_active = false;
+                        }
                         s.zc_acks.push_back((zc.seq, DONE_FAILED));
                         if e == -libc::EINVAL {
                             s.zc_dropped.push_back(zc.slot as usize);
@@ -756,6 +826,11 @@ fn post_loop(
                     }
                 }
                 wake_rel_pipe(wake_fd);
+                continue;
+            }
+            if s.zc_active {
+                s.changed = Rect::EMPTY;
+                s.changed_at = 0;
                 continue;
             }
         }
@@ -866,5 +941,263 @@ fn post_loop(
             st.shown_us += t3 - changed_at;
             st.shown_max = st.shown_max.max(t3 - changed_at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        memfd, recv_hello, send_flush, send_hello, Kind, Message, PoolBuffers, OPTION_PRESENT_AHB, ZERO_COPY_SYNCED,
+    };
+    use super::*;
+    use crate::sys::Map;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestZcLayer {
+        w: u32,
+        h: u32,
+        locks: AtomicUsize,
+        window_posts: AtomicUsize,
+        pool: Mutex<Option<PoolBuffers>>,
+        zc_posts: Mutex<Vec<(usize, bool, Rect)>>,
+        rel_queue: Mutex<Option<Arc<ReleaseQueue>>>,
+        choose_gate: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>,
+    }
+
+    impl TestZcLayer {
+        fn new(w: u32, h: u32, choose_gate: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>) -> Self {
+            Self {
+                w,
+                h,
+                locks: AtomicUsize::new(0),
+                window_posts: AtomicUsize::new(0),
+                pool: Mutex::new(None),
+                zc_posts: Mutex::new(Vec::new()),
+                rel_queue: Mutex::new(None),
+                choose_gate,
+            }
+        }
+    }
+
+    impl Layer for TestZcLayer {
+        fn set_geometry(&self, _width: u32, _height: u32, _format: i32) {}
+        fn set_dataspace(&self, _dataspace: i32) -> i32 {
+            0
+        }
+        fn dataspace(&self) -> i32 {
+            DATASPACE_SRGB
+        }
+        fn lock(&self, _width: u32, _height: u32) -> Result<Locked, i32> {
+            self.locks.fetch_add(1, Ordering::SeqCst);
+            Err(-libc::EBUSY)
+        }
+        fn unlock_and_post(&self, _changed: &Rect) {
+            self.window_posts.fetch_add(1, Ordering::SeqCst);
+        }
+        fn choose(&self, options: u32) {
+            if let Some(gate) = &self.choose_gate {
+                let (lock, cv) = &**gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            if options & OPTION_ZERO_COPY != 0 {
+                let bytes = (self.w * 4 * self.h) as usize;
+                let fds =
+                    (0..super::super::present::SLOTS).map(|i| memfd(&format!("test-zc-{i}"), bytes).unwrap()).collect();
+                *self.pool.lock().unwrap() = Some(PoolBuffers {
+                    width: self.w,
+                    height: self.h,
+                    stride: self.w,
+                    format: BUFFER_BGRA_8888 as u32,
+                    fds,
+                });
+            }
+        }
+        fn take_pool(&self) -> Option<PoolBuffers> {
+            self.pool.lock().unwrap().take()
+        }
+        fn post_zero_copy(&self, slot: usize, acquire: Option<OwnedFd>, damage: &Rect) -> Result<(), i32> {
+            self.zc_posts.lock().unwrap().push((slot, acquire.is_some(), *damage));
+            if let Some(q) = self.rel_queue.lock().unwrap().as_ref() {
+                q.push(slot, None);
+            }
+            Ok(())
+        }
+        fn set_release_queue(&self, queue: Option<Arc<ReleaseQueue>>) {
+            *self.rel_queue.lock().unwrap() = queue;
+        }
+    }
+
+    fn setup_run_frame(w: u32, h: u32) -> (OwnedFd, OwnedFd, Frame) {
+        let bytes = (w * 4 * h) as usize;
+        let shm = memfd("run-zc-shm", bytes).unwrap();
+        let mut map = Map::new(shm.as_fd(), bytes, true).unwrap();
+        map.bytes_mut().fill(0xab);
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        send_hello(x.as_fd(), w, h, w * 4, FORMAT_BGRX, shm.as_fd()).unwrap();
+        let frame = recv_hello(helper.as_fd(), 1000).unwrap();
+        (x, helper, frame)
+    }
+
+    #[test]
+    fn test_zero_copy_ignores_stray_xhdf_before_xhdz() {
+        const W: u32 = 8;
+        const H: u32 = 4;
+        let (x, helper, frame) = setup_run_frame(W, H);
+        Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_ZERO_COPY, 0, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+
+        let (rel_read, rel_write) = sys::pipe().unwrap();
+        let pipe = Pipe::new(Snapshot::new(W, H).ok(), rel_write.as_raw_fd());
+        let layer = TestZcLayer::new(W, H, None);
+
+        let end = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                let mut d = Direct::new();
+                run_with_pipe(
+                    helper.as_fd(),
+                    &frame,
+                    &mut d,
+                    &layer,
+                    BUFFER_BGRA_8888,
+                    DATASPACE_SRGB,
+                    None,
+                    None,
+                    &|| false,
+                    &pipe,
+                    rel_read,
+                    rel_write,
+                )
+            });
+
+            // Wait for `XHDB` export and `s.zc_active == true`.
+            let mut pkt = [0u8; Message::BYTES];
+            assert_ne!(sys::poll_one(x.as_fd(), libc::POLLIN, 2000, true).unwrap(), 0);
+            let r = sys::recv_packet(x.as_fd(), &mut pkt, 0).unwrap();
+            assert!(Message::parse(&pkt[..r.length]).unwrap().is(Kind::Buffers));
+            {
+                let mut s = pipe.lock();
+                while !s.zc_active && s.end.is_none() {
+                    s = pipe.posted.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                assert!(s.zc_active);
+            }
+
+            // Send a stray `XHDF` (`Kind::Flush`) with no `XHDZ` and wait for `read_loop` to drain & ignore it.
+            send_flush(x.as_fd(), 0, 0, W, H).unwrap();
+            {
+                let mut s = pipe.lock();
+                while s.zc_flushes_ignored == 0 && s.end.is_none() {
+                    s = pipe.posted.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                assert_eq!(s.zc_flushes_ignored, 1);
+                assert_eq!(s.changed, Rect::EMPTY);
+                assert_eq!(s.stats.rows_filled, 0);
+                assert_eq!(s.stats.posted, 0);
+            }
+            assert_eq!(layer.locks.load(Ordering::SeqCst), 0);
+            assert_eq!(layer.window_posts.load(Ordering::SeqCst), 0);
+
+            // Now send `XHDZ` -> posted via `post_zero_copy` and acked via `Kind::Done`.
+            Message::new(Kind::ZeroCopyFrame, 0, 1, 0, ZERO_COPY_SYNCED).send(x.as_fd(), &[], 0).unwrap();
+            let mut acked = false;
+            for _ in 0..4 {
+                assert_ne!(sys::poll_one(x.as_fd(), libc::POLLIN, 2000, true).unwrap(), 0);
+                let got = sys::recv_packet(x.as_fd(), &mut pkt, 0).unwrap();
+                let m = Message::parse(&pkt[..got.length]).unwrap();
+                if m.is(Kind::Done) && m.c & super::super::DONE_SLOT == 0 {
+                    assert_eq!((Message::wide(m.a, m.b), m.c), (1, 0));
+                    acked = true;
+                    break;
+                }
+            }
+            assert!(acked);
+
+            drop(x);
+            runner.join().unwrap()
+        });
+
+        assert_eq!(end, End::Closed);
+        assert_eq!(layer.locks.load(Ordering::SeqCst), 0);
+        assert_eq!(layer.window_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(*layer.zc_posts.lock().unwrap(), vec![(0, false, Rect::whole(W, H))]);
+        assert_eq!(pipe.lock().stats.rows_filled, 0);
+        assert_eq!(pipe.lock().zc_flushes_ignored, 1);
+    }
+
+    #[test]
+    fn test_zero_copy_startup_xhdf_during_choose_never_locks() {
+        const W: u32 = 8;
+        const H: u32 = 4;
+        let (x, helper, frame) = setup_run_frame(W, H);
+        Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_ZERO_COPY, 0, 0, 0).send(x.as_fd(), &[], 0).unwrap();
+
+        let (rel_read, rel_write) = sys::pipe().unwrap();
+        let pipe = Pipe::new(Snapshot::new(W, H).ok(), rel_write.as_raw_fd());
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let layer = TestZcLayer::new(W, H, Some(Arc::clone(&gate)));
+
+        let end = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                let mut d = Direct::new();
+                run_with_pipe(
+                    helper.as_fd(),
+                    &frame,
+                    &mut d,
+                    &layer,
+                    BUFFER_BGRA_8888,
+                    DATASPACE_SRGB,
+                    None,
+                    None,
+                    &|| false,
+                    &pipe,
+                    rel_read,
+                    rel_write,
+                )
+            });
+
+            // Wait until `post_loop` is inside `layer.choose()` (`zc_probing == true`), then send `XHDF`.
+            {
+                let (lock, cv) = &*gate;
+                let mut g = lock.lock().unwrap();
+                while !g.0 {
+                    g = cv.wait(g).unwrap();
+                }
+                send_flush(x.as_fd(), 0, 0, W, H).unwrap();
+                g.1 = true;
+                cv.notify_all();
+            }
+
+            let mut pkt = [0u8; Message::BYTES];
+            assert_ne!(sys::poll_one(x.as_fd(), libc::POLLIN, 2000, true).unwrap(), 0);
+            let r = sys::recv_packet(x.as_fd(), &mut pkt, 0).unwrap();
+            assert!(Message::parse(&pkt[..r.length]).unwrap().is(Kind::Buffers));
+
+            Message::new(Kind::ZeroCopyFrame, 1, 1, 0, ZERO_COPY_SYNCED).send(x.as_fd(), &[], 0).unwrap();
+            let mut acked = false;
+            for _ in 0..4 {
+                assert_ne!(sys::poll_one(x.as_fd(), libc::POLLIN, 2000, true).unwrap(), 0);
+                let got = sys::recv_packet(x.as_fd(), &mut pkt, 0).unwrap();
+                let m = Message::parse(&pkt[..got.length]).unwrap();
+                if m.is(Kind::Done) && m.c & super::super::DONE_SLOT == 0 {
+                    assert_eq!((Message::wide(m.a, m.b), m.c), (1, 0));
+                    acked = true;
+                    break;
+                }
+            }
+            assert!(acked);
+
+            drop(x);
+            runner.join().unwrap()
+        });
+
+        assert_eq!(end, End::Closed);
+        assert_eq!(layer.locks.load(Ordering::SeqCst), 0);
+        assert_eq!(layer.window_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(*layer.zc_posts.lock().unwrap(), vec![(1, false, Rect::whole(W, H))]);
+        assert_eq!(pipe.lock().stats.rows_filled, 0);
     }
 }

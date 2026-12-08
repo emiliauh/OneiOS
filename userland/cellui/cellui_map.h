@@ -127,6 +127,36 @@ cellui_effective_bars(const struct ob_cell_state *st)
 	return (st->bars > 4u) ? 4L : (long)st->bars;
 }
 
+static inline bool
+cellui_display_raw_value(const struct ob_cell_state *st)
+{
+	(void)st;
+	/* Always show formatted cellular bars (`displayValue`) instead of raw dBm (e.g. `-104`). */
+	return false;
+}
+
+static inline long
+cellui_raw_signal_value(const struct ob_cell_state *st)
+{
+	if (st && st->signal_dbm != OB_CELL_SIGNAL_UNKNOWN) {
+		return (long)st->signal_dbm;
+	}
+	return cellui_effective_bars(st);
+}
+
+static inline bool
+cellui_is_retry_tick(unsigned int tick_sec)
+{
+	return tick_sec == 3u || tick_sec == 8u || tick_sec == 15u;
+}
+
+static inline bool
+cellui_should_poll_publish(
+    uint32_t seq, uint32_t last_seq, bool seq_valid, bool published_ok, unsigned int tick_sec)
+{
+	return !seq_valid || seq != last_seq || !published_ok || cellui_is_retry_tick(tick_sec);
+}
+
 /* STTelephonyRegistrationStatus style enum (0=unknown, 1=not registered, 2=home, 3=searching, 4=denied, 5=roaming). */
 static inline unsigned long
 cellui_st_reg_status(const struct ob_cell_state *st)

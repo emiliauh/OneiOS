@@ -2486,7 +2486,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 21] = [
+    const LOOSE: [&str; 22] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2496,6 +2496,7 @@ fn the_catalog() {
         "disk-rw",
         "data-store",
         "keystore-tee-alias",
+        "cell-apn",
         "product-name",
         "product-description",
         "sub-product-type",
@@ -3595,5 +3596,43 @@ fn s25u_boot_args_within_budget() {
         "assembled S25U boot-args {} B threatens BOOT_ARGS_SIZE={BOOT_ARGS_SIZE}: {args}",
         args.len()
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cell_apn_key_validation_and_precedence() {
+    assert!(Config::default().cell_apn.is_empty());
+    assert!(device_key("cell-apn"));
+
+    let mut c = Config::new();
+    for ok in ["", "nrphone", "fast.t-mobile.com", "VZWINTERNET", "a_b-1.2", &"a".repeat(64)] {
+        assert!(c.set("cell-apn", ok).is_ok(), "cell-apn={ok:?} should be accepted");
+        assert_eq!(c.cell_apn, ok);
+    }
+    for bad in [&"a".repeat(65), "bad apn", "a,b", "a/b", "a=b", "apn\n"] {
+        assert!(Config::new().set("cell-apn", bad).is_err(), "cell-apn={bad:?} should be refused");
+    }
+
+    // Precedence: CLI > image/session conf; S24U defaults remain unchanged (empty).
+    let dir = testdir("cell-apn-conf");
+    let img = image_set(&dir, "image");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig =
+        HostRig { image: img.clone(), meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+    let props_s24 = host_props(&dir, "s24u", "SM-S928B", "SM8650");
+    let s24 = rig.finish(Some(&props_s24), None, None).unwrap();
+    assert!(s24.cell_apn.is_empty());
+
+    fs::write(Path::new(&img).join("xnuhost.conf"), "cell-apn=nrphone\n").unwrap();
+    let from_conf = rig.finish(Some(&props_s24), None, None).unwrap();
+    assert_eq!(from_conf.cell_apn, "nrphone");
+    let from_cli = rig.finish(Some(&props_s24), None, Some("cell-apn=fast.t-mobile.com")).unwrap();
+    assert_eq!(from_cli.cell_apn, "fast.t-mobile.com");
+    let reset_cli = rig.finish(Some(&props_s24), None, Some("cell-apn=")).unwrap();
+    assert!(reset_cli.cell_apn.is_empty());
+
     let _ = fs::remove_dir_all(&dir);
 }

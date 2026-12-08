@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static int approx(double a, double b) {
     return fabs(a - b) <= 1e-6;
@@ -113,6 +114,105 @@ static void test_unrecognized_screen_inert(void) {
     assert(!s25u_ui_compute_layout(0.0, 1040.0, 3.0, "oneios-s25u-ui=1").valid);
 }
 
+static void test_strip_ampm(void) {
+    char buf[32];
+
+    s25u_ui_strip_ampm("9:50\xE2\x80\xAF" "PM", buf, sizeof(buf));
+    assert(strcmp(buf, "9:50") == 0);
+
+    s25u_ui_strip_ampm("12:05 AM", buf, sizeof(buf));
+    assert(strcmp(buf, "12:05") == 0);
+
+    s25u_ui_strip_ampm("9:50\xC2\xA0" "am", buf, sizeof(buf));
+    assert(strcmp(buf, "9:50") == 0);
+
+    s25u_ui_strip_ampm("9:50PM", buf, sizeof(buf));
+    assert(strcmp(buf, "9:50") == 0);
+
+    s25u_ui_strip_ampm("12:05 p.m. ", buf, sizeof(buf));
+    assert(strcmp(buf, "12:05") == 0);
+
+    s25u_ui_strip_ampm("9:50 \xC2\xA0\xE2\x80\xAF" "PM\xE2\x80\xAF ", buf, sizeof(buf));
+    assert(strcmp(buf, "9:50") == 0);
+
+    s25u_ui_strip_ampm("21:50", buf, sizeof(buf));
+    assert(strcmp(buf, "21:50") == 0);
+
+    s25u_ui_strip_ampm("21:50\xE2\x80\xAF", buf, sizeof(buf));
+    assert(strcmp(buf, "21:50") == 0);
+
+    s25u_ui_strip_ampm("21:50\xC2\xA0 ", buf, sizeof(buf));
+    assert(strcmp(buf, "21:50") == 0);
+
+    s25u_ui_strip_ampm("", buf, sizeof(buf));
+    assert(strcmp(buf, "") == 0);
+
+    s25u_ui_strip_ampm(NULL, buf, sizeof(buf));
+    assert(strcmp(buf, "") == 0);
+
+    s25u_ui_strip_ampm("AM", buf, sizeof(buf));
+    assert(strcmp(buf, "") == 0);
+
+    // Tiny buffers and in-place aliasing remain safely NUL-terminated.
+    char tiny5[5];
+    s25u_ui_strip_ampm("9:50\xE2\x80\xAF" "PM", tiny5, sizeof(tiny5));
+    assert(strcmp(tiny5, "9:50") == 0);
+
+    char tiny3[3];
+    s25u_ui_strip_ampm("9:50\xE2\x80\xAF" "PM", tiny3, sizeof(tiny3));
+    assert(strcmp(tiny3, "9:") == 0);
+
+    char tiny1[1] = {'x'};
+    s25u_ui_strip_ampm("9:50\xE2\x80\xAF" "PM", tiny1, sizeof(tiny1));
+    assert(tiny1[0] == '\0');
+
+    char sentinel[2] = {'Z', '\0'};
+    s25u_ui_strip_ampm("9:50\xE2\x80\xAF" "PM", sentinel, 0);
+    assert(sentinel[0] == 'Z');
+    s25u_ui_strip_ampm("9:50\xE2\x80\xAF" "PM", NULL, 16);
+
+    snprintf(buf, sizeof(buf), "9:50\xE2\x80\xAF" "PM");
+    s25u_ui_strip_ampm(buf, buf, sizeof(buf));
+    assert(strcmp(buf, "9:50") == 0);
+}
+
+static void test_overlay_visibility(void) {
+    bool pill = false;
+    bool clock = false;
+
+    // Landscape disables both pill and clock.
+    s25u_ui_overlay_visibility(false, false, false, false, false, &pill, &clock);
+    assert(!pill && !clock);
+
+    // Native SBSystemAperture suppresses fallback pill (never duplicate Dynamic Island).
+    s25u_ui_overlay_visibility(true, true, true, false, false, &pill, &clock);
+    assert(!pill && !clock);
+
+    s25u_ui_overlay_visibility(true, true, false, false, false, &pill, &clock);
+    assert(!pill && clock);
+
+    // Cover Sheet / Lock Screen suppresses fallback clock even when SystemStatusUI omits left-ear time.
+    s25u_ui_overlay_visibility(true, true, false, false, true, &pill, &clock);
+    assert(!pill && !clock);
+
+    s25u_ui_overlay_visibility(true, false, false, false, true, &pill, &clock);
+    assert(pill && !clock);
+
+    // Hidden status bar suppresses clock; absent native aperture allows fallback pill.
+    s25u_ui_overlay_visibility(true, false, false, true, false, &pill, &clock);
+    assert(pill && !clock);
+
+    s25u_ui_overlay_visibility(true, false, false, false, false, &pill, &clock);
+    assert(pill && clock);
+
+    // NULL output pointers are guarded.
+    s25u_ui_overlay_visibility(true, false, false, false, false, &pill, NULL);
+    assert(pill);
+    s25u_ui_overlay_visibility(true, true, false, false, false, NULL, &clock);
+    assert(clock);
+    s25u_ui_overlay_visibility(true, false, false, false, false, NULL, NULL);
+}
+
 int main(void) {
     test_bootarg_gates();
     test_process_roles();
@@ -120,6 +220,8 @@ int main(void) {
     test_fhd_fallback_and_landscape();
     test_pill_override_and_clamping();
     test_unrecognized_screen_inert();
+    test_strip_ampm();
+    test_overlay_visibility();
     printf("s25u-ui geometry tests: all checks passed\n");
     return 0;
 }

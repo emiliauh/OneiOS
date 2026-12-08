@@ -262,20 +262,20 @@ post whole with its dataspace, the damage), `test_present_in_flight_and_release`
 completion, the fourth for its release fence), `test_present_gives_up`, `test_present_run` (xnuhost's option through
 the whole run loop onto a fake compositor), plus `test_xhdb_protocol_exchange`, `test_present_zero_copy_opt_in_and_fallback`,
 and `test_present_zero_copy_run_sends_xhdb` / `test_present_zero_copy_run_sends_xhdb_during_hold` for Step 2 (`OPTION_ZERO_COPY` / `display-zero-copy=1` / `ONEIOS_DISPLAY_ZERO_COPY=1`, off by default:
-adds `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER`, duplicates each slot's primary dma-buf fd via `AHardwareBuffer_getNativeHandle`,
+allocates linear `AHB_USAGE_WRITE_ONLY` buffers—keeping `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER` off so Gralloc does not pick UBWC tiling while `xnuhost` writes via CPU `mmap` + `DMA_BUF_IOCTL_SYNC`—duplicates each slot's primary dma-buf fd via `AHardwareBuffer_getNativeHandle`,
 and sends `XHDB` (`width`, `height`, `stride` in pixels, `format`) over `display.sock` via `SCM_RIGHTS` as soon as `Kind::Options`
-arrives—even while holding for `session/ready`—falling back to standard AHB CPU copy if `GPU_FRAMEBUFFER` is
-unsupported), plus `test_xhdz_and_done_slot_wire`, `test_present_zero_copy_step3_post_and_release`, and
-`test_present_zero_copy_step3_run_xhdz_roundtrip` for Step 3 (`Kind::ZeroCopyFrame` `XHDZ` + `Kind::Done` `XHDA`
+arrives—even while holding for `session/ready`—falling back to standard AHB CPU copy if pool setup fails), plus `test_xhdz_and_done_slot_wire`, `test_present_zero_copy_step3_post_and_release`,
+`test_present_zero_copy_step3_run_xhdz_roundtrip`, `xhd::present::tests::lock_ahb_returns_ebusy_when_zero_copy_active`, `xhd::run::tests::test_zero_copy_ignores_stray_xhdf_before_xhdz`, and `xhd::run::tests::test_zero_copy_startup_xhdf_during_choose_never_locks` for Step 3 (`Kind::ZeroCopyFrame` `XHDZ` + `Kind::Done` `XHDA`
 `DONE_SLOT = 4`, optional `SCM_RIGHTS` acquire/release fences via `ZERO_COPY_ACQUIRE_FENCE = 2` / `ReleaseQueue`,
 passing slots directly to `ASurfaceTransaction_setBuffer` without CPU locking when opted into `OPTION_ZERO_COPY`).
+In zero-copy mode, `xnuhost` (`runtime/xnuhost/src/display.rs`, tested by `display::zero_copy_tests::finish_zero_copy_send_and_flush_omit_xhdf`) sends only `Kind::ZeroCopyFrame` (`XHDZ`) without a preceding `Kind::Flush` (`XHDF`) and returns early after `pool.damage_all()` in `display::flush` without emitting `XHDF`; on the helper side, `xhd::run` tracks `zc_active` so `read_loop` ignores stray `XHDF` packets and `post_loop` never enters `layer.lock()`, while `Present::lock_ahb` / `Present::lock` immediately return `Err(-EBUSY)` without falling back or locking active zero-copy slots.
 On `SM-S938U` (`R5CXC3LHCEZ`), NDK unit test `jni::tests::ahb_write_only_and_gpu_framebuffer_dmabuf`
-verified `1440x3120 BGRA_8888` `WRITE_ONLY | GPU_FRAMEBUFFER` allocation succeeds with `stride = 1472 px` (`18,370,560`-byte
-dma-buf fd, CPU `AHardwareBuffer_lock` fallback also functional). On the `xnuhost` side (`runtime/xnuhost/src/{config.rs,display.rs}`, `runtime/switches/src/lib.rs`), opt-in
+verified `1440x3120 BGRA_8888` write-only AHB allocation succeeds with `stride = 1472 px` (`18,370,560`-byte
+dma-buf fd), and `jni::tests::ahb_desc_uses_write_only_without_gpu_framebuffer` checks `Ahb::desc` sets `AHB_USAGE_WRITE_ONLY` without `AHB_USAGE_GPU_FRAMEBUFFER`. On the `xnuhost` side (`runtime/xnuhost/src/{config.rs,display.rs}`, `runtime/switches/src/lib.rs`), opt-in
 `display-zero-copy=1` (default `0`, leaving S24 Ultra's `display-present=ahb` default unchanged) emits `OPTION_ZERO_COPY`
 alongside `OPTION_PRESENT_AHB`, receives and validates `XHDB` `SCM_RIGHTS` dma-buf fds in `reader_main` (tested by
 `display::tests::the_zero_copy_option_and_xhdb_receipt`), and falls back cleanly to `ahb`/`window` on any missing or
-malformed `XHDB`. Step 3 in `oneios-display` (`src/xhd/{protocol,direct,present,run}.rs`) is Android clippy-checked; Linux `cargo test -p oneios-display`, `xnuhost` `XHDZ` submission (`gpu3d_kgsl`), and A/B phone boot remain (`docs/s24-fps-heat-camera.md`).
+malformed `XHDB`. Step 3 in `oneios-display` and the Boot 2 zero-copy flicker fix remain to be tested on the Linux build host and phone.
 
 ## In a session
 

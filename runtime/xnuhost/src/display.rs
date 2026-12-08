@@ -215,7 +215,7 @@ struct ZeroCopyTarget {
 }
 
 /// Exported `XHDB` dma-buf swapchain shared by `oneios-display` (host copies changed guest rows directly into the
-/// slot's linear dma-buf mapping, then sends `XHDF` + `XHDZ`).
+/// slot's linear dma-buf mapping, then sends `XHDZ`).
 struct ZeroCopyPool {
     width: u32,
     height: u32,
@@ -1295,8 +1295,7 @@ fn finish_zero_copy_send(
                 let oldest = c.out[0].seq;
                 c.take_done(oldest, 0, &mut over, true);
             }
-            let (rx, ry, rw, rh) = target.copy_rect;
-            let flush_msg = Message::new(Kind::Flush, rx, ry, rw, rh);
+            let (_, _, rw, rh) = target.copy_rect;
             let zc_msg = Message::new(
                 Kind::ZeroCopyFrame,
                 target.slot as u32,
@@ -1307,8 +1306,7 @@ fn finish_zero_copy_send(
             let raw = c.fd.as_ref().unwrap().as_raw_fd();
             // SAFETY: `raw` remains open while `c` lock is held.
             let bfd = unsafe { BorrowedFd::borrow_raw(raw) };
-            match flush_msg.send(bfd, &[], libc::MSG_DONTWAIT).and_then(|()| zc_msg.send(bfd, &[], libc::MSG_DONTWAIT))
-            {
+            match zc_msg.send(bfd, &[], libc::MSG_DONTWAIT) {
                 Ok(()) => {
                     note.note(copy_us, rw as u64 * rh as u64 * 4);
                     c.out.push(Outstanding {
@@ -4763,25 +4761,16 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
 
 static DROPPED: AtomicU32 = AtomicU32::new(0);
 
-/// The rectangle changed (already copied into the frame).
-pub fn flush(x: u32, y: u32, w: u32, h: u32) {
-    crate::input::frame_shown(); // input.rs's touch-to-frame measurement
-    let Some(d) = DISPLAY.get() else { return };
-    if let Some(m) = d.drm.as_ref() {
-        let frame = d.frame;
-        drm_sync_frame(d, m, (x, y, w, h), &mut |view, r| copy_frame(&frame, view, r));
-    }
-    if d.backend != DisplayBackend::Shm {
-        return;
-    }
+fn flush_shm(d: &Display, x: u32, y: u32, w: u32, h: u32) -> bool {
     let mut dropped_helper = false;
     {
         let mut c = client(d);
         c.stats.copies += 1;
         if let Some(pool) = c.zero_copy_pool.as_mut() {
             pool.damage_all();
+            return false;
         }
-        let Some(fd) = c.fd.as_ref() else { return };
+        let Some(fd) = c.fd.as_ref() else { return false };
         // Only a helper that is gone loses its socket. A full queue (EAGAIN) or a passing shortage (ENOBUFS, ENOMEM) drops
         // this flush only: the next one names the damage again. On 2026-11-12 (15:35 session) the helper's socket was
         // closed after 7 frames with no line saying why, and the panel stayed dark while iOS drew.
@@ -4803,7 +4792,21 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
             }
         }
     }
-    if dropped_helper {
+    dropped_helper
+}
+
+/// The rectangle changed (already copied into the frame).
+pub fn flush(x: u32, y: u32, w: u32, h: u32) {
+    crate::input::frame_shown(); // input.rs's touch-to-frame measurement
+    let Some(d) = DISPLAY.get() else { return };
+    if let Some(m) = d.drm.as_ref() {
+        let frame = d.frame;
+        drm_sync_frame(d, m, (x, y, w, h), &mut |view, r| copy_frame(&frame, view, r));
+    }
+    if d.backend != DisplayBackend::Shm {
+        return;
+    }
+    if flush_shm(d, x, y, w, h) {
         crate::gpu3d_kgsl::quiesce();
     }
 }
@@ -4872,3 +4875,119 @@ pub fn close() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod zero_copy_tests {
+    use super::*;
+
+    #[test]
+    fn finish_zero_copy_send_and_flush_omit_xhdf() {
+        const W: u32 = 4;
+        const H: u32 = 2;
+        const STRIDE_PX: u32 = 8;
+        let frame_bytes = (W * 4 * H) as usize;
+        let mut heap = vec![0u8; frame_bytes].into_boxed_slice();
+        let ptr = NonNull::new(heap.as_mut_ptr()).unwrap();
+        // SAFETY: `heap` stays owned by `Display::_heap` for the full lifetime of `d`.
+        let frame = unsafe { Frame::new(ptr, frame_bytes, W, H, W * 4, pixels::BGRX8) };
+
+        let (host, helper) = dsys::seqpacket_pair().unwrap();
+        let slot_bytes = (STRIDE_PX * 4 * H) as usize;
+        let pool_fds = (0..2).map(|_| dsys::memfd("zc-no-xhdf", slot_bytes).unwrap()).collect();
+        let pool = ZeroCopyPool::from_buffers(
+            PoolBuffers { width: W, height: H, stride: STRIDE_PX, format: BUFFER_BGRA_8888 as u32, fds: pool_fds },
+            W,
+            H,
+            pixels::BGRX8,
+        )
+        .unwrap();
+
+        let d = Display {
+            backend: DisplayBackend::Shm,
+            frame,
+            shm: None,
+            _shm_map: None,
+            _heap: Some(heap),
+            listen: None,
+            socket_path: String::new(),
+            direct_enabled: true,
+            serial_post: false,
+            present_ahb: true,
+            zero_copy: true,
+            ack_send: false,
+            headless: AtomicBool::new(false),
+            drm: None,
+            drm_flipped: Condvar::new(),
+            drm_write: Mutex::new(()),
+            drm_wake: None,
+            drm_job: Mutex::new(DrmQueue::default()),
+            drm_job_posted: Condvar::new(),
+            client: Mutex::new(Client {
+                fd: Some(host),
+                gen: 1,
+                direct: false,
+                memory: false,
+                ram_fd: -1,
+                ram_phys: 0,
+                ram_size: 0,
+                table: None,
+                zero_copy_pool: Some(pool),
+                zc_pending: None,
+                zc_closed: false,
+                out: Vec::with_capacity(OUTSTANDING),
+                stats: Stats::default(),
+            }),
+            zc_wake: Condvar::new(),
+        };
+
+        // 1. `flush_shm` with active zero_copy_pool marks all slots stale and emits NO `Kind::Flush` (`XHDF`).
+        {
+            let mut c = client(&d);
+            let t = c.zero_copy_pool.as_mut().unwrap().acquire_slot((0, 0, 2, 1)).unwrap();
+            c.zero_copy_pool.as_mut().unwrap().release_slot(t.slot, None, false);
+            assert_eq!(c.zero_copy_pool.as_ref().unwrap().slots[t.slot].stale, (0, 0, 0, 0));
+        }
+        assert!(!flush_shm(&d, 0, 0, W, H));
+        {
+            let c = client(&d);
+            assert_eq!(c.stats.copies, 1);
+            assert!(c.zero_copy_pool.as_ref().unwrap().slots.iter().all(|s| s.stale == (0, 0, W, H)));
+        }
+        let mut pkt = [0u8; Message::BYTES];
+        assert_eq!(dsys::recv_packet(helper.as_fd(), &mut pkt, libc::MSG_DONTWAIT).err(), Some(Errno(libc::EAGAIN)));
+
+        // 2. `finish_zero_copy_send` sends ONLY `Kind::ZeroCopyFrame` (`XHDZ`), never `Kind::Flush` (`XHDF`).
+        let target = client(&d).zero_copy_pool.as_mut().unwrap().acquire_slot((0, 0, 2, 2)).unwrap();
+        let job = ZeroCopyJob {
+            entries: Vec::new(),
+            offset: 0,
+            stride: W * 4,
+            size: (W, H),
+            rect: (0, 0, 2, 2),
+            seq: 7,
+            posted_us: 1000,
+            acked: false,
+            done: Arc::new(|_| {}),
+        };
+        let mut note = crate::virtio_gpu::FlushNote::default();
+        finish_zero_copy_send(&d, 1, &target, &job, true, 50, &mut note);
+
+        let r = dsys::recv_packet(helper.as_fd(), &mut pkt, libc::MSG_DONTWAIT).unwrap();
+        assert_eq!(r.length, Message::BYTES);
+        let msg = Message::parse(&pkt).unwrap();
+        assert!(msg.is(Kind::ZeroCopyFrame));
+        assert_eq!((msg.a, Message::wide(msg.b, msg.c), msg.d), (target.slot as u32, 7, ZERO_COPY_SYNCED));
+        assert_eq!(dsys::recv_packet(helper.as_fd(), &mut pkt, libc::MSG_DONTWAIT).err(), Some(Errno(libc::EAGAIN)));
+
+        // 3. Fallback (`zero_copy_pool == None`) still sends `Kind::Flush`, and `fd == None` returns cleanly.
+        client(&d).zero_copy_pool = None;
+        assert!(!flush_shm(&d, 1, 1, 2, 1));
+        let r2 = dsys::recv_packet(helper.as_fd(), &mut pkt, libc::MSG_DONTWAIT).unwrap();
+        assert_eq!(r2.length, Message::BYTES);
+        assert_eq!(Message::parse(&pkt).unwrap(), Message::new(Kind::Flush, 1, 1, 2, 1));
+
+        client(&d).fd = None;
+        assert!(!flush_shm(&d, 0, 0, W, H));
+        assert_eq!(client(&d).stats.copies, 3);
+    }
+}

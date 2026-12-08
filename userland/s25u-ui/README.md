@@ -23,11 +23,21 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
   - Multi-scene aware: `activeMainWindowScene` iterates `connectedScenes`, skipping `SystemAperture`/`systemAperture`
     scenes and preferring the scene owning `SBStatusBarWindow`, while `installOrUpdate` inspects windows across all
     `connectedScenes` (`SBStatusBarWindow`, `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`).
-  - Covers the top physical punch hole under Apple's native Dynamic Island: in portrait (`jindo_dy`: `5.5 pt` at QHD+
+  - Covers the top physical punch hole under Apple's native Dynamic Island: in portrait (`jindo_dy`: `7.5 pt` at QHD+
     `width >= 420 pt`, `6.0 pt` at FHD+ `< 420 pt`, overridable via `oneios-s25u-ui-jindo-dy=<0..12>`, `0.0` in
-    landscape via `s25u_ui_jindo_portrait_dy`), `installOrUpdate` translates `SBSystemApertureWindow` upward by `-jindo_dy`
-    and hooks `-[SBSystemApertureWindow setTransform:]` so SpringBoard resets cannot restore `CGAffineTransformIdentity`
-    while in portrait (no polling; restores identity in landscape).
+    landscape via `s25u_ui_jindo_portrait_dy`), `apply_aperture_windows_state` translates `SBSystemApertureWindow`
+    upward by `-jindo_dy` and hooks both `-[SBSystemApertureWindow setTransform:]` and
+    `-[SBSystemApertureWindow layoutSubviews]` (installed strictly on concrete `SBSystemApertureWindow`, never
+    `UIWindow`) so SpringBoard resets cannot restore `CGAffineTransformIdentity` in portrait and layout passes retain
+    smooth capsule rounding (no polling; restores identity in landscape).
+  - Rounds native Jindo / SystemAperture curtain rectangles and hides the curtain in landscape:
+    `is_system_aperture_curtain_window` detects `SBSystemApertureCurtainWindowScene` / `Super High Level` curtain
+    windows and sets `alpha = 0.0` in landscape (`1.0` in portrait) so no black rectangle floats over landscape apps.
+    `round_system_aperture_window` walks up to depth `12` (`budget = 2048`) across visible `UIView`s, `CALayer`
+    sublayers, `layer.mask`, and `CAShapeLayer` paths, matching centered pill bounds via `s25u_ui_is_island_rect`,
+    applying `s25u_ui_pill_corner_radius` (`kCACornerCurveCircular` + `masksToBounds`/`clipsToBounds` or rounded-rect
+    `CGPath`), reporting `nativeApertureActive` accurately, and emitting a one-time capped (`<= 16`) `aperture-node`
+    `os_log` summary per unique `(curtain, cls, width, height)`.
   - Suppresses duplication and clock overlap (`s25u_ui_clock_fallback_enabled`, `s25u_ui_overlay_visibility`,
     `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Apple's native `SBSystemAperture` Dynamic Island
     pill is active (`!native_aperture`); disables the fallback left-ear clock **by default** (`showClock=0`, opt-in via

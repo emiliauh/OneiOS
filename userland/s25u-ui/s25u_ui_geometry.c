@@ -171,7 +171,33 @@ double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *b
     if (s25u_ui_parse_jindo_dy_override(bootargs, &ov)) {
         return ov;
     }
-    return (screen_w >= 420.0) ? 5.5 : 6.0;
+    return (screen_w >= 420.0) ? 7.5 : 6.0;
+}
+
+bool s25u_ui_is_island_rect(double x, double y, double w, double h, double screen_w, double screen_h) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
+        !isfinite(screen_w) || !isfinite(screen_h)) {
+        return false;
+    }
+    if (screen_w < 300.0 || screen_h < 300.0) {
+        return false;
+    }
+    if (w < 30.0 || w > 440.0 || h < 20.0 || h > 220.0) {
+        return false;
+    }
+    if (y < -20.0 || y > 100.0) {
+        return false;
+    }
+    double center_x = x + w * 0.5;
+    double screen_center_x = screen_w * 0.5;
+    return fabs(center_x - screen_center_x) <= screen_w * 0.25;
+}
+
+double s25u_ui_pill_corner_radius(double w, double h) {
+    if (!isfinite(w) || !isfinite(h) || w <= 0.0 || h <= 0.0) {
+        return 0.0;
+    }
+    return fmin(fmin(w, h) * 0.5, 44.0);
 }
 
 s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double scale, const char *bootargs) {

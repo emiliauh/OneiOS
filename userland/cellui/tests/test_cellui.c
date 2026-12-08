@@ -333,14 +333,50 @@ test_about_anchor_selection_and_idempotency(void)
 }
 
 static void
-test_about_carrier_inplace_replacement(void)
+test_should_override_carrier_text(void)
 {
-	/* Stock About list with CARRIER + MODEM_FIRMWARE already present: replaces CARRIER in place. */
+	/* Nil, empty, dashes, and case-insensitive placeholders must be overridden. */
+	assert(cellui_should_override_carrier_text(NULL));
+	assert(cellui_should_override_carrier_text(""));
+	assert(cellui_should_override_carrier_text("—"));
+	assert(cellui_should_override_carrier_text("-"));
+	assert(cellui_should_override_carrier_text("not available"));
+	assert(cellui_should_override_carrier_text("Not Available"));
+	assert(cellui_should_override_carrier_text("NOT AVAILABLE"));
+	assert(cellui_should_override_carrier_text("n/a"));
+	assert(cellui_should_override_carrier_text("N/A"));
+	assert(cellui_should_override_carrier_text("N/a"));
+	assert(cellui_should_override_carrier_text("no sim"));
+	assert(cellui_should_override_carrier_text("No SIM"));
+	assert(cellui_should_override_carrier_text("NO SIM"));
+
+	/* Real carrier names and non-placeholder strings must remain untouched. */
+	assert(!cellui_should_override_carrier_text("AT&T"));
+	assert(!cellui_should_override_carrier_text("Verizon"));
+	assert(!cellui_should_override_carrier_text("T-Mobile"));
+	assert(!cellui_should_override_carrier_text("AT&T 63.0"));
+	assert(!cellui_should_override_carrier_text("Cellular"));
+	assert(!cellui_should_override_carrier_text("Searching..."));
+	assert(!cellui_should_override_carrier_text("No Service"));
+	assert(!cellui_should_override_carrier_text("--"));
+	assert(!cellui_should_override_carrier_text(" "));
+	assert(!cellui_should_override_carrier_text("Not Available Soon"));
+	assert(!cellui_should_override_carrier_text("N/A2"));
+	assert(!cellui_should_override_carrier_text("No SIM Card"));
+}
+
+static void
+test_about_carrier_inplace_override(void)
+{
+	/* Stock About list with CARRIER + MODEM_FIRMWARE already present: overrides value in place. */
 	const char *stock_idents[5] = {
 		"NAME", "SERIAL_NUMBER", "CARRIER", "MODEM_FIRMWARE", "COREREPAIR_PARTS"
 	};
 	const char *stock_names[5] = {
 		"Name", "Serial Number", "Carrier", "Modem Firmware", "Parts and Service History"
+	};
+	const char *stock_values[5] = {
+		"iPhone", "ABCD1234", "Not Available", "S938USQUDDZJB", ""
 	};
 	bool managed[5] = { false, false, false, false, false };
 
@@ -351,9 +387,12 @@ test_about_carrier_inplace_replacement(void)
 	/* No SIM / radio off: do not modify stock CARRIER row. */
 	assert(cellui_about_carrier_action(&p, false, managed[p.carrier_index], 5) == CELLUI_CARRIER_ACTION_NONE);
 
-	/* SIM/radio present and stock row not yet managed: replace in place at carrier_index. */
-	assert(cellui_about_carrier_action(&p, true, managed[p.carrier_index], 5) == CELLUI_CARRIER_ACTION_REPLACE);
-	stock_idents[p.carrier_index] = "CARRIER";
+	/* SIM/radio present and stock row not yet managed: override value in place (keep same specifier). */
+	assert(cellui_about_carrier_action(&p, true, managed[p.carrier_index], 5) ==
+	       CELLUI_CARRIER_ACTION_OVERRIDE_VALUE);
+	assert(cellui_should_override_carrier_text(stock_values[p.carrier_index]));
+	stock_values[p.carrier_index] = "AT&T";
+	assert(!cellui_should_override_carrier_text(stock_values[p.carrier_index]));
 	managed[p.carrier_index] = true;
 
 	/* Subsequent passes see managed CARRIER and become a no-op (idempotent). */
@@ -366,10 +405,10 @@ test_about_carrier_inplace_replacement(void)
 	p = cellui_plan_about_injection(dup_idents, NULL, 3);
 	assert(p.has_carrier && p.carrier_index == 1);
 
-	/* Out-of-bounds count guards against invalid replacement indexing. */
+	/* Out-of-bounds count guards against invalid indexing. */
 	assert(cellui_about_carrier_action(&p, true, false, 1) == CELLUI_CARRIER_ACTION_NONE);
 
-	/* Missing CARRIER row still inserts rather than replaces. */
+	/* Missing CARRIER row still inserts rather than overrides. */
 	const char *no_carrier[] = { "NAME", "WIFI_ADDRESS", "MODEM_FIRMWARE" };
 	p = cellui_plan_about_injection(no_carrier, NULL, 3);
 	assert(!p.has_carrier && p.carrier_index == SIZE_MAX && p.insert_index == 2);
@@ -386,7 +425,8 @@ main(void)
 	test_cc_settings_and_ui_formatters();
 	test_mobilegestalt_override_policy();
 	test_about_anchor_selection_and_idempotency();
-	test_about_carrier_inplace_replacement();
+	test_should_override_carrier_text();
+	test_about_carrier_inplace_override();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

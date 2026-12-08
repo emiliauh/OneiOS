@@ -18,7 +18,6 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
-#import <poll.h>
 #import <pthread.h>
 #import <stdatomic.h>
 #include <errno.h>
@@ -230,6 +229,7 @@ read_full_frame(int fd, struct ob_cell_ipc_frame *frame)
 {
 	uint8_t *p = (uint8_t *)frame;
 	size_t rem = sizeof(*frame);
+	errno = 0;
 	while (rem > 0) {
 		ssize_t n = read(fd, p, rem);
 		if (n < 0) {
@@ -239,6 +239,7 @@ read_full_frame(int fd, struct ob_cell_ipc_frame *frame)
 			return false;
 		}
 		if (n == 0) {
+			errno = 0;
 			return false;
 		}
 		p += (size_t)n;
@@ -246,6 +247,8 @@ read_full_frame(int fd, struct ob_cell_ipc_frame *frame)
 	}
 	return true;
 }
+
+static void start_sms_reader_once_locked(void);
 
 static void
 dispatch_tx_async(
@@ -289,6 +292,9 @@ dispatch_tx_async(
 
 	pthread_mutex_lock(&g_fd_lock);
 	int fd = ensure_sms_fd_locked();
+	if (fd >= 0) {
+		start_sms_reader_once_locked();
+	}
 	bool ok = (fd >= 0) && write_full_frame(fd, &frame);
 	int werr = ok ? 0 : errno;
 	pthread_mutex_unlock(&g_fd_lock);
@@ -496,6 +502,7 @@ static void *
 sms_reader_main(void *ctx)
 {
 	(void)ctx;
+	int close_fd = -1;
 	for (;;) {
 		pthread_mutex_lock(&g_fd_lock);
 		int fd = ensure_sms_fd_locked();
@@ -504,26 +511,18 @@ sms_reader_main(void *ctx)
 			break;
 		}
 
-		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-		int pr = poll(&pfd, 1, -1);
-		if (pr < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			break;
-		}
-		if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-			break;
-		}
-		if ((pfd.revents & POLLIN) == 0) {
-			continue;
-		}
-
+		/* Blocking read() sleeps in kernel msleep("ocipcrd") with zero CPU (avoiding SYS_poll sandbox deny). */
 		struct ob_cell_ipc_frame frame;
 		if (!read_full_frame(fd, &frame)) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				continue;
+			int rerr = errno;
+			if (rerr == EAGAIN || rerr == EWOULDBLOCK) {
+				os_log(OS_LOG_DEFAULT,
+				       "oneios-cellsms: read returned EAGAIN/EWOULDBLOCK on blocking fd (errno=%d); stopping reader",
+				       rerr);
+				break;
 			}
+			os_log(OS_LOG_DEFAULT, "oneios-cellsms: reader stopping (errno=%d)", rerr);
+			close_fd = fd;
 			break;
 		}
 
@@ -567,7 +566,30 @@ sms_reader_main(void *ctx)
 			pthread_mutex_unlock(&g_fd_lock);
 		}
 	}
+
+	pthread_mutex_lock(&g_fd_lock);
+	g_reader_started = NO;
+	if (close_fd >= 0 && g_sms_fd == close_fd) {
+		close(g_sms_fd);
+		g_sms_fd = -1;
+	}
+	pthread_mutex_unlock(&g_fd_lock);
 	return NULL;
+}
+
+static void
+start_sms_reader_once_locked(void)
+{
+	if (g_proc_kind != CELLSMS_PROCESS_IMAGENT) {
+		return;
+	}
+	if (!g_reader_started && ensure_sms_fd_locked() >= 0) {
+		pthread_t thr;
+		if (pthread_create(&thr, NULL, sms_reader_main, NULL) == 0) {
+			pthread_detach(thr);
+			g_reader_started = YES;
+		}
+	}
 }
 
 static void
@@ -577,13 +599,7 @@ start_sms_reader_once(void)
 		return;
 	}
 	pthread_mutex_lock(&g_fd_lock);
-	if (!g_reader_started && ensure_sms_fd_locked() >= 0) {
-		pthread_t thr;
-		if (pthread_create(&thr, NULL, sms_reader_main, NULL) == 0) {
-			pthread_detach(thr);
-			g_reader_started = YES;
-		}
-	}
+	start_sms_reader_once_locked();
 	pthread_mutex_unlock(&g_fd_lock);
 }
 

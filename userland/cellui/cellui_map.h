@@ -374,8 +374,44 @@ struct cellui_about_plan {
 enum {
 	CELLUI_CARRIER_ACTION_NONE = 0,
 	CELLUI_CARRIER_ACTION_INSERT = 1,
-	CELLUI_CARRIER_ACTION_REPLACE = 2,
+	CELLUI_CARRIER_ACTION_OVERRIDE_VALUE = 2,
 };
+
+static inline bool
+cellui_ascii_ieq(const char *a, const char *b)
+{
+	if (!a || !b) {
+		return false;
+	}
+	while (*a != '\0' && *b != '\0') {
+		unsigned char ca = (unsigned char)*a++;
+		unsigned char cb = (unsigned char)*b++;
+		if (ca >= 'A' && ca <= 'Z') {
+			ca = (unsigned char)(ca + ('a' - 'A'));
+		}
+		if (cb >= 'A' && cb <= 'Z') {
+			cb = (unsigned char)(cb + ('a' - 'A'));
+		}
+		if (ca != cb) {
+			return false;
+		}
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static inline bool
+cellui_should_override_carrier_text(const char *text)
+{
+	if (!text || text[0] == '\0') {
+		return true;
+	}
+	if (strcmp(text, "—") == 0 || strcmp(text, "-") == 0) {
+		return true;
+	}
+	return cellui_ascii_ieq(text, "not available") ||
+	       cellui_ascii_ieq(text, "n/a") ||
+	       cellui_ascii_ieq(text, "no sim");
+}
 
 static inline bool
 cellui_about_is_carrier_spec(const char *ident, const char *name)
@@ -464,7 +500,7 @@ cellui_about_carrier_action(
 		return CELLUI_CARRIER_ACTION_INSERT;
 	}
 	if (plan->carrier_index < count && !carrier_already_managed) {
-		return CELLUI_CARRIER_ACTION_REPLACE;
+		return CELLUI_CARRIER_ACTION_OVERRIDE_VALUE;
 	}
 	return CELLUI_CARRIER_ACTION_NONE;
 }

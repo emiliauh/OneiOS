@@ -6,7 +6,7 @@ Guest-side `arm64e` dylib (`liboneios-cellvoice.dylib`, bundle ID `com.oneios.ce
 
 - Uses the shared protocol structs and framing from [`drivers/cell/oneios_cell_proto.h`](../../drivers/cell/oneios_cell_proto.h):
   - `write()` sends `2056`-byte `struct ob_cell_ipc_frame` frames with `msg_type = OB_CELL_VOICE_CMD` (`8`) and `payload_len = 76` (`struct ob_cell_voice_cmd`).
-  - A background `poll()` reader thread on the `O_RDWR | O_NONBLOCK | O_CLOEXEC` device descriptor drains `2056`-byte `struct ob_cell_ipc_frame` frames via `read()` and dispatches `OB_CELL_VOICE_EVENT` (`9`, `80`-byte `struct ob_cell_voice_event`) and `OB_CELL_VOICE_IMS_STATUS` (`10`, `80`-byte `struct ob_cell_voice_ims_status`) onto the serial bridge queue.
+  - A background blocking-`read()` reader thread on the `O_RDWR | O_CLOEXEC` (or `O_RDONLY | O_CLOEXEC` fallback) device descriptor sleeps in the kernel (`ocipcrd`) until a `2056`-byte `struct ob_cell_ipc_frame` arrives, then dispatches `OB_CELL_VOICE_EVENT` (`9`, `80`-byte `struct ob_cell_voice_event`) and `OB_CELL_VOICE_IMS_STATUS` (`10`, `80`-byte `struct ob_cell_voice_ims_status`) onto the serial bridge queue (avoiding `SYS_poll` / syscall 230, which `callservicesd`'s sandbox denies).
 
 ## Verified Framework Symbols & Selectors
 

@@ -7,8 +7,8 @@
  * `DYLD_INSERT_LIBRARIES` naming `liboneios-cellvoice.dylib` (always disabled by `oneios-cell-voice=0` or
  * `oneios-cell=0`). Only activates inside `callservicesd` or `MobilePhone`; completely inert elsewhere.
  *
- * Transport: `/dev/oneios-cell-voice` `read()`/`write()` of 2056-byte `struct ob_cell_ipc_frame`
- * (`OB_CELL_VOICE_CMD`, `OB_CELL_VOICE_EVENT`, `OB_CELL_VOICE_IMS_STATUS`) with `O_NONBLOCK` + `poll()`.
+ * Transport: `/dev/oneios-cell-voice` blocking `read()`/`write()` of 2056-byte `struct ob_cell_ipc_frame`
+ * (`OB_CELL_VOICE_CMD`, `OB_CELL_VOICE_EVENT`, `OB_CELL_VOICE_IMS_STATUS`).
  *
  * Privacy invariant: NEVER logs phone numbers, MSISDNs, handles, IMSI, IMEI, ICCID, or private SIP URIs.
  */
@@ -19,7 +19,6 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
-#import <poll.h>
 #import <pthread.h>
 #import <stdatomic.h>
 #include <errno.h>
@@ -235,9 +234,9 @@ static void *voice_reader_entry(void *ctx);
 	if (_devFd >= 0) {
 		return _devFd;
 	}
-	int fd = open(ONEIOS_CELL_VOICE_DEV, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	int fd = open(ONEIOS_CELL_VOICE_DEV, O_RDWR | O_CLOEXEC);
 	if (fd < 0 && (errno == EACCES || errno == EPERM)) {
-		fd = open(ONEIOS_CELL_VOICE_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		fd = open(ONEIOS_CELL_VOICE_DEV, O_RDONLY | O_CLOEXEC);
 	}
 	if (fd < 0) {
 		return -1;
@@ -273,64 +272,43 @@ static void *voice_reader_entry(void *ctx);
 			break;
 		}
 
-		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-		int pr = poll(&pfd, 1, -1);
-		if (pr < 0) {
-			if (errno == EINTR) {
+		/* Blocking read() sleeps in kernel msleep("ocipcrd") with zero CPU (avoiding SYS_poll sandbox deny). */
+		struct ob_cell_ipc_frame frame;
+		ssize_t n = read(fd, &frame, sizeof(frame));
+		if (n < 0) {
+			int rerr = errno;
+			if (rerr == EINTR) {
 				continue;
 			}
-			os_log(OS_LOG_DEFAULT, "oneios-cellvoice: poll failed errno=%d", errno);
+			if (rerr == EAGAIN || rerr == EWOULDBLOCK) {
+				os_log(OS_LOG_DEFAULT,
+				       "oneios-cellvoice: read returned EAGAIN/EWOULDBLOCK on blocking fd (errno=%d); stopping reader",
+				       rerr);
+				break;
+			}
+			os_log(OS_LOG_DEFAULT, "oneios-cellvoice: read failed errno=%d", rerr);
 			closeFd = fd;
 			break;
 		}
-		if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-			os_log(OS_LOG_DEFAULT, "oneios-cellvoice: poll revents=0x%x closing reader", (unsigned)pfd.revents);
+		if (n == 0) {
 			closeFd = fd;
 			break;
 		}
-		if ((pfd.revents & POLLIN) == 0) {
+		if (n != (ssize_t)sizeof(frame)) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellvoice: short frame read %zd (expected %zu)", n, sizeof(frame));
 			continue;
 		}
 
-		bool fatal = false;
-		for (int iter = 0; iter < 32; iter++) {
-			struct ob_cell_ipc_frame frame;
-			ssize_t n = read(fd, &frame, sizeof(frame));
-			if (n < 0) {
-				if (errno == EINTR) {
-					continue;
-				}
-				if (errno == EAGAIN || errno == EWOULDBLOCK) {
-					break;
-				}
-				os_log(OS_LOG_DEFAULT, "oneios-cellvoice: read failed errno=%d", errno);
-				fatal = true;
-				break;
-			}
-			if (n == 0) {
-				fatal = true;
-				break;
-			}
-			if (n != (ssize_t)sizeof(frame)) {
-				os_log(OS_LOG_DEFAULT, "oneios-cellvoice: short frame read %zd (expected %zu)", n, sizeof(frame));
-				continue;
-			}
-
-			struct ob_cell_voice_event ev;
-			struct ob_cell_voice_ims_status ims;
-			if (cellvoice_unpack_event(&frame, &ev)) {
-				dispatch_async(_queue, ^{
-					[self handleHostEvent:&ev];
-				});
-			} else if (cellvoice_unpack_ims_status(&frame, &ims)) {
-				dispatch_async(_queue, ^{
-					[self handleHostImsStatus:&ims];
-				});
-			}
-		}
-		if (fatal) {
-			closeFd = fd;
-			break;
+		struct ob_cell_voice_event ev;
+		struct ob_cell_voice_ims_status ims;
+		if (cellvoice_unpack_event(&frame, &ev)) {
+			dispatch_async(_queue, ^{
+				[self handleHostEvent:&ev];
+			});
+		} else if (cellvoice_unpack_ims_status(&frame, &ims)) {
+			dispatch_async(_queue, ^{
+				[self handleHostImsStatus:&ims];
+			});
 		}
 	}
 

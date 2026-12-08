@@ -6,18 +6,25 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
 1. **SpringBoard (`STStatusBarOverridesStatusDomainPublisher` + `STTelephony*`):** live status bar cellular signal
    bars, RAT indicator (`5G`, `LTE`, `3G`), SIM slot badge on dual-SIM devices, and carrier label (`Searching...`,
    `No Service`, `SIM Locked`, or operator short name).
-2. **Preferences (`PSGAboutDataSource` + `PSListController` defensive hooks):** read-only `Carrier` and
+2. **Preferences (`PSGAboutDataSource` + `PSSpecifier` + `PSListController` defensive hooks):** read-only `Carrier` and
    `Modem Firmware` (`baseband_version`, e.g. `S938USQUDDZJB`) rows in Settings -> General -> About, plus a Settings ->
    `Cellular` interactive toggle and status summary (`PSUICellularController` / `OneiOSCellDetailController`) when a
    SIM is present:
    - `inject_about_specifiers` mutates `NSMutableArray` instances in place (preserving `PSGAboutDataSource` internal
      `_specifiers` identity across asynchronous `CoreRepair` `performUpdates:` refreshes without throwing
-     `NSInternalInconsistencyException`) and copies/syncs `_specifiers` only for immutable `NSArray` callers.
-   - Never triggers `[sp performGetter]` prematurely; when a stock `"Not Available"` `CARRIER` specifier is already
-     present (`plan.carrier_index`) and cellular SIM/radio state is active, replaces it in place with a `CARRIER`
-     row wired to `oneiosCellSpecifierValue:`, and inserts missing rows idempotently via
-     `cellui_plan_about_injection()` after `WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` (falling back to
-     `NAME`/`MODEL_NUMBER`, or end only if none exist) ahead of late-loading bottom sections.
+     `NSInternalInconsistencyException`) and copies/syncs `_specifiers` only for immutable `NSArray` callers when
+     inserting missing rows.
+   - Never replaces an existing stock `CARRIER` `PSSpecifier *` object or allocates a replacement specifier: when a
+     stock `CARRIER` row is present (`CELLUI_CARRIER_ACTION_OVERRIDE_VALUE`), `inject_about_specifiers` keeps the
+     exact `PSSpecifier *` pointer untouched (without copying `specs` or writing `_specifiers` unless `needModem`),
+     updating its `"value"` property in place only if `cellui_should_override_carrier_text(...)` matches a placeholder
+     (`""`, `"—"`, `"-"`, `"Not Available"`, `"N/A"`, `"No SIM"`).
+   - Dynamic Preferences getter hooks (`-[PSSpecifier performGetter]`, `-[PSGAboutDataSource valueForSpecifier:]` when
+     present, and `-[PSGAboutDataSource _carrierVersion:]` when present) override `nil` or placeholder carrier strings
+     with the live `carrier_value_from_state` string when `OB_CELL_FLAG_SIM_PRESENT` is set, while `CELLUI_CARRIER_ACTION_INSERT`
+     inserts missing rows idempotently via `cellui_plan_about_injection()` after
+     `WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` (falling back to `NAME`/`MODEL_NUMBER`, or end only if none
+     exist) ahead of late-loading bottom sections.
 
 ## Safety & Zero-PII Guarantees
 

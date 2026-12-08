@@ -1169,6 +1169,34 @@ cellui_specifier_name(id spec)
 }
 
 static BOOL
+cellui_specifier_is_carrier(id spec)
+{
+	if (!spec) {
+		return NO;
+	}
+	NSString *ident = cellui_specifier_id(spec);
+	NSString *name = cellui_specifier_name(spec);
+	return cellui_about_is_carrier_spec(
+	           ident ? [ident UTF8String] : NULL, name ? [name UTF8String] : NULL)
+	    ? YES
+	    : NO;
+}
+
+static BOOL
+cellui_specifier_is_modem(id spec)
+{
+	if (!spec) {
+		return NO;
+	}
+	NSString *ident = cellui_specifier_id(spec);
+	NSString *name = cellui_specifier_name(spec);
+	return cellui_about_is_modem_spec(
+	           ident ? [ident UTF8String] : NULL, name ? [name UTF8String] : NULL)
+	    ? YES
+	    : NO;
+}
+
+static BOOL
 is_managed_cellui_specifier(id spec)
 {
 	if (!spec) {
@@ -1278,17 +1306,10 @@ preferences_cell_value(id self, SEL _cmd, id spec)
 		return @"";
 	}
 	NSString *ident = cellui_specifier_id(spec);
-	NSString *name = cellui_specifier_name(spec);
-	if ([ident isEqualToString:@"ONEIOS_CELL_CARRIER"] || [ident isEqualToString:@"CARRIER"] ||
-	    [ident isEqualToString:@"CARRIER_VERSION"] || [ident isEqualToString:@"Carrier"] ||
-	    [name isEqualToString:@"Carrier"]) {
+	if (cellui_specifier_is_carrier(spec)) {
 		return carrier_value_from_state(&st);
 	}
-	if ([ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] ||
-	    [ident isEqualToString:@"ONEIOS_CELL_MODEM_FIRMWARE"] ||
-	    [ident isEqualToString:@"MODEM_FIRMWARE"] ||
-	    [ident isEqualToString:@"ModemVersion"] ||
-	    [name isEqualToString:@"Modem Firmware"]) {
+	if (cellui_specifier_is_modem(spec)) {
 		return modem_value_from_state(&st);
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_RAT"]) {
@@ -1551,6 +1572,41 @@ inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 		return specs;
 	}
 
+	if (carrierAction == CELLUI_CARRIER_ACTION_OVERRIDE_VALUE &&
+	    plan.carrier_index < (size_t)specs.count) {
+		id existingSp = specs[(NSUInteger)plan.carrier_index];
+		SEL propSel = NSSelectorFromString(@"propertyForKey:");
+		SEL setPropSel = NSSelectorFromString(@"setProperty:forKey:");
+		if (existingSp &&
+		    [existingSp respondsToSelector:propSel] &&
+		    [existingSp respondsToSelector:setPropSel]) {
+			@try {
+				id curVal = ((id (*)(id, SEL, NSString *))objc_msgSend)(
+				    existingSp, propSel, @"value");
+				if ([curVal isKindOfClass:[NSString class]] &&
+				    cellui_should_override_carrier_text([(NSString *)curVal UTF8String])) {
+					NSString *carrierVal = carrier_value_from_state(&st);
+					((void (*)(id, SEL, id, NSString *))objc_msgSend)(
+					    existingSp, setPropSel, carrierVal, @"value");
+					mark_managed_cellui_specifier(existingSp);
+					static atomic_bool loggedOverride = false;
+					if (!atomic_exchange(&loggedOverride, true)) {
+						os_log(OS_LOG_DEFAULT,
+						       "oneios-cellui: About overrode Carrier value in place (target=%{public}s)",
+						       class_getName([target class]));
+					}
+				}
+			} @catch (NSException *ex) {
+				(void)ex;
+			}
+		}
+	}
+
+	BOOL needArrayInsert = (carrierAction == CELLUI_CARRIER_ACTION_INSERT) || needModem;
+	if (!needArrayInsert) {
+		return specs;
+	}
+
 	ensure_cellui_target_methods([target class]);
 	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
 	NSMutableArray *arr = isMutable ? (NSMutableArray *)specs : [specs mutableCopy];
@@ -1560,15 +1616,7 @@ inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 	}
 	BOOL modified = NO;
 
-	if (carrierAction == CELLUI_CARRIER_ACTION_REPLACE && plan.carrier_index < (size_t)arr.count) {
-		id carrierSp = make_cellui_specifier(
-		    @"Carrier", @"CARRIER", target, NULL, valSel, Nil, 4L);
-		if (carrierSp) {
-			mark_managed_cellui_specifier(carrierSp);
-			arr[(NSUInteger)plan.carrier_index] = carrierSp;
-			modified = YES;
-		}
-	} else if (carrierAction == CELLUI_CARRIER_ACTION_INSERT) {
+	if (carrierAction == CELLUI_CARRIER_ACTION_INSERT) {
 		id carrierSp = make_cellui_specifier(
 		    @"Carrier", @"ONEIOS_CELL_CARRIER", target, NULL, valSel, Nil, 4L);
 		if (carrierSp) {
@@ -1609,15 +1657,160 @@ static IMP orig_listController_specifiers = NULL;
 static IMP orig_cellularController_specifiers = NULL;
 static IMP orig_aboutController_specifiers = NULL;
 static IMP orig_aboutDataSource_specifiers = NULL;
+static IMP orig_specifier_performGetter = NULL;
+static IMP orig_aboutDataSource_valueForSpecifier = NULL;
+static IMP orig_aboutDataSource_carrierVersion = NULL;
 static atomic_uint g_prefs_hooks_mask = 0;
 static atomic_bool g_prefs_dyld_dispatch_pending = false;
 
 enum {
-	PREF_HOOK_LIST       = 1u << 0,
-	PREF_HOOK_CELLULAR   = 1u << 1,
-	PREF_HOOK_ABOUT_DS   = 1u << 2,
-	PREF_HOOK_ABOUT_CTRL = 1u << 3,
+	PREF_HOOK_LIST              = 1u << 0,
+	PREF_HOOK_CELLULAR          = 1u << 1,
+	PREF_HOOK_ABOUT_DS          = 1u << 2,
+	PREF_HOOK_ABOUT_CTRL        = 1u << 3,
+	PREF_HOOK_SPEC_GETTER       = 1u << 4,
+	PREF_HOOK_ABOUT_VAL         = 1u << 5,
+	PREF_HOOK_ABOUT_CARRIER_VER = 1u << 6,
 };
+
+static id
+cellui_override_carrier_value_if_needed(
+    id origVal, BOOL requireCarrierSpec, id spec, unsigned int logBit, const char *hookName)
+{
+	if (origVal != nil) {
+		if (![origVal isKindOfClass:[NSString class]]) {
+			return origVal;
+		}
+		if (!cellui_should_override_carrier_text([(NSString *)origVal UTF8String])) {
+			return origVal;
+		}
+	}
+	if (requireCarrierSpec && !cellui_specifier_is_carrier(spec)) {
+		return origVal;
+	}
+	struct ob_cell_state st;
+	if (!read_cell_state(&st) || (st.flags & OB_CELL_FLAG_SIM_PRESENT) == 0) {
+		return origVal;
+	}
+	NSString *val = carrier_value_from_state(&st);
+	static atomic_uint logged_mask = 0;
+	if ((atomic_fetch_or(&logged_mask, logBit) & logBit) == 0u) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: %{public}s overrode Carrier -> %{public}s",
+		       hookName ? hookName : "Preferences",
+		       val ? [val UTF8String] : "");
+	}
+	return val;
+}
+
+static id
+hook_specifier_performGetter(id self, SEL _cmd)
+{
+	static __thread bool in_hook = false;
+	if (!self || in_hook || cellui_effective_proc_kind() != CELLUI_PROCESS_PREFERENCES) {
+		return orig_specifier_performGetter
+		    ? ((id (*)(id, SEL))orig_specifier_performGetter)(self, _cmd)
+		    : nil;
+	}
+	id origVal = nil;
+	id result = nil;
+	in_hook = true;
+	@try {
+		origVal = orig_specifier_performGetter
+		    ? ((id (*)(id, SEL))orig_specifier_performGetter)(self, _cmd)
+		    : nil;
+		result = origVal;
+		result = cellui_override_carrier_value_if_needed(
+		    origVal, YES, self, PREF_HOOK_SPEC_GETTER, "PSSpecifier -performGetter");
+	} @catch (NSException *ex) {
+		(void)ex;
+		result = origVal;
+	} @finally {
+		in_hook = false;
+	}
+	return result;
+}
+
+static id
+hook_aboutDataSource_valueForSpecifier(id self, SEL _cmd, id spec)
+{
+	static __thread bool in_hook = false;
+	if (!self || !spec || in_hook || cellui_effective_proc_kind() != CELLUI_PROCESS_PREFERENCES) {
+		return orig_aboutDataSource_valueForSpecifier
+		    ? ((id (*)(id, SEL, id))orig_aboutDataSource_valueForSpecifier)(self, _cmd, spec)
+		    : nil;
+	}
+	id origVal = nil;
+	id result = nil;
+	in_hook = true;
+	@try {
+		origVal = orig_aboutDataSource_valueForSpecifier
+		    ? ((id (*)(id, SEL, id))orig_aboutDataSource_valueForSpecifier)(self, _cmd, spec)
+		    : nil;
+		result = origVal;
+		result = cellui_override_carrier_value_if_needed(
+		    origVal, YES, spec, PREF_HOOK_ABOUT_VAL, "PSGAboutDataSource -valueForSpecifier:");
+	} @catch (NSException *ex) {
+		(void)ex;
+		result = origVal;
+	} @finally {
+		in_hook = false;
+	}
+	return result;
+}
+
+static id
+hook_aboutDataSource_carrierVersion(id self, SEL _cmd, id spec)
+{
+	static __thread bool in_hook = false;
+	if (!self || in_hook || cellui_effective_proc_kind() != CELLUI_PROCESS_PREFERENCES) {
+		return orig_aboutDataSource_carrierVersion
+		    ? ((id (*)(id, SEL, id))orig_aboutDataSource_carrierVersion)(self, _cmd, spec)
+		    : nil;
+	}
+	id origVal = nil;
+	id result = nil;
+	in_hook = true;
+	@try {
+		origVal = orig_aboutDataSource_carrierVersion
+		    ? ((id (*)(id, SEL, id))orig_aboutDataSource_carrierVersion)(self, _cmd, spec)
+		    : nil;
+		result = origVal;
+		result = cellui_override_carrier_value_if_needed(
+		    origVal, NO, spec, PREF_HOOK_ABOUT_CARRIER_VER, "PSGAboutDataSource -_carrierVersion:");
+	} @catch (NSException *ex) {
+		(void)ex;
+		result = origVal;
+	} @finally {
+		in_hook = false;
+	}
+	return result;
+}
+
+static BOOL
+cellui_hook_id_getter_method(
+    Class cls, SEL sel, unsigned int expectedArgs, IMP hookImp, IMP *origOut, unsigned int maskBit, const char *logName)
+{
+	if (!cls || !sel) {
+		return NO;
+	}
+	Method m = class_getInstanceMethod(cls, sel);
+	if (!m || method_getNumberOfArguments(m) != expectedArgs) {
+		return NO;
+	}
+	char retType[16] = { 0 };
+	method_getReturnType(m, retType, sizeof(retType));
+	if (retType[0] != '@') {
+		return NO;
+	}
+	if (!cellui_hook_method_own(cls, sel, hookImp, origOut)) {
+		return NO;
+	}
+	if ((atomic_fetch_or(&g_prefs_hooks_mask, maskBit) & maskBit) == 0u) {
+		os_log(OS_LOG_DEFAULT, "oneios-cellui: hooked %{public}s", logName);
+	}
+	return YES;
+}
 
 static id
 hook_cellularController_specifiers(id self, SEL _cmd)
@@ -1736,6 +1929,9 @@ hook_listController_specifiers(id self, SEL _cmd)
 static void
 install_preferences_dynamic_hooks(void)
 {
+	if (cellui_effective_proc_kind() != CELLUI_PROCESS_PREFERENCES) {
+		return;
+	}
 	@try {
 		SEL specSel = NSSelectorFromString(@"specifiers");
 		Class listCls = NSClassFromString(@"PSListController");
@@ -1744,6 +1940,18 @@ install_preferences_dynamic_hooks(void)
 			if ((atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_LIST) & PREF_HOOK_LIST) == 0u) {
 				os_log(OS_LOG_DEFAULT, "oneios-cellui: hooked PSListController -specifiers");
 			}
+		}
+
+		Class specCls = NSClassFromString(@"PSSpecifier");
+		if (specCls) {
+			(void)cellui_hook_id_getter_method(
+			    specCls,
+			    NSSelectorFromString(@"performGetter"),
+			    2u,
+			    (IMP)hook_specifier_performGetter,
+			    &orig_specifier_performGetter,
+			    PREF_HOOK_SPEC_GETTER,
+			    "PSSpecifier -performGetter");
 		}
 
 		Class cellCls = NSClassFromString(@"PSUICellularController");
@@ -1765,6 +1973,24 @@ install_preferences_dynamic_hooks(void)
 				       "oneios-cellui: hooked PSGAboutDataSource -specifiersForSpecifier:observer:");
 			}
 		}
+		if (aboutDsCls) {
+			(void)cellui_hook_id_getter_method(
+			    aboutDsCls,
+			    NSSelectorFromString(@"valueForSpecifier:"),
+			    3u,
+			    (IMP)hook_aboutDataSource_valueForSpecifier,
+			    &orig_aboutDataSource_valueForSpecifier,
+			    PREF_HOOK_ABOUT_VAL,
+			    "PSGAboutDataSource -valueForSpecifier:");
+			(void)cellui_hook_id_getter_method(
+			    aboutDsCls,
+			    NSSelectorFromString(@"_carrierVersion:"),
+			    3u,
+			    (IMP)hook_aboutDataSource_carrierVersion,
+			    &orig_aboutDataSource_carrierVersion,
+			    PREF_HOOK_ABOUT_CARRIER_VER,
+			    "PSGAboutDataSource -_carrierVersion:");
+		}
 
 		Class aboutCls = NSClassFromString(@"PSGAboutController");
 		if (aboutCls && cellui_class_implements_own_method(aboutCls, specSel) &&
@@ -1784,14 +2010,16 @@ preferences_dyld_add_image(const struct mach_header *mh, intptr_t slide)
 {
 	(void)mh;
 	(void)slide;
-	const unsigned int desired = PREF_HOOK_LIST | PREF_HOOK_CELLULAR | PREF_HOOK_ABOUT_DS;
-	if ((atomic_load(&g_prefs_hooks_mask) & desired) == desired) {
+	const unsigned int desired =
+	    PREF_HOOK_LIST | PREF_HOOK_CELLULAR | PREF_HOOK_ABOUT_DS | PREF_HOOK_SPEC_GETTER;
+	unsigned int mask = atomic_load(&g_prefs_hooks_mask);
+	if ((mask & desired) == desired) {
 		return;
 	}
 	if (pthread_main_np() != 0 &&
-	    (objc_lookUpClass("PSUICellularController") != Nil ||
-	     objc_lookUpClass("PSGAboutDataSource") != Nil ||
-	     objc_lookUpClass("PSGAboutController") != Nil)) {
+	    ((objc_lookUpClass("PSSpecifier") != Nil && (mask & PREF_HOOK_SPEC_GETTER) == 0u) ||
+	     (objc_lookUpClass("PSUICellularController") != Nil && (mask & PREF_HOOK_CELLULAR) == 0u) ||
+	     (objc_lookUpClass("PSGAboutDataSource") != Nil && (mask & PREF_HOOK_ABOUT_DS) == 0u))) {
 		install_preferences_dynamic_hooks();
 		return;
 	}

@@ -82,7 +82,7 @@ static void test_qhd_portrait_geometry(void) {
     assert(approx(l.safe_area.bottom, 26.0));
     assert(approx(l.safe_area.left, 0.0));
     assert(approx(l.safe_area.right, 0.0));
-    assert(approx(l.jindo_dy, 5.5));
+    assert(approx(l.jindo_dy, 7.5));
 }
 
 static void test_fhd_fallback_and_landscape(void) {
@@ -249,9 +249,9 @@ static void test_jindo_dy_and_fallback_clock_collision(void) {
     assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=abc", &dy));
     assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=5pt", &dy));
 
-    // Portrait defaults: 5.5 pt for width >= 420 (QHD+), 6.0 pt for width < 420 (FHD+), 0.0 in landscape.
-    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, ""), 5.5));
-    assert(approx(s25u_ui_jindo_portrait_dy(420.0, 900.0, NULL), 5.5));
+    // Portrait defaults: 7.5 pt for width >= 420 (QHD+), 6.0 pt for width < 420 (FHD+), 0.0 in landscape.
+    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, ""), 7.5));
+    assert(approx(s25u_ui_jindo_portrait_dy(420.0, 900.0, NULL), 7.5));
     assert(approx(s25u_ui_jindo_portrait_dy(360.0, 780.0, ""), 6.0));
     assert(approx(s25u_ui_jindo_portrait_dy(1040.0, 480.0, "oneios-s25u-ui-jindo-dy=8"), 0.0));
     assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, "oneios-s25u-ui-jindo-dy=6.5"), 6.5));
@@ -281,6 +281,55 @@ static void test_jindo_dy_and_fallback_clock_collision(void) {
     assert(!s25u_ui_fallback_clock_rect(NULL, 0.0, &r));
 }
 
+static void test_island_rect_and_corner_radius(void) {
+    // Native QHD+ idle Jindo pill (125.333 x 36.6667 centered at 240 pt) and FHD+ idle pill.
+    assert(s25u_ui_is_island_rect(177.3333, 11.0, 125.3333, 36.6667, 480.0, 1040.0));
+    assert(s25u_ui_is_island_rect(117.3333, 8.0, 125.3333, 36.6667, 360.0, 780.0));
+    // Expanded Live Activity card centered at top.
+    assert(s25u_ui_is_island_rect(55.0, 11.0, 370.0, 160.0, 480.0, 1040.0));
+
+    // Boundary values for screen, size, y, and horizontal centering.
+    assert(s25u_ui_is_island_rect(135.0, -20.0, 30.0, 20.0, 300.0, 300.0));
+    assert(s25u_ui_is_island_rect(20.0, 100.0, 440.0, 220.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(135.0, 11.0, 30.0, 20.0, 299.9, 300.0));
+    assert(!s25u_ui_is_island_rect(135.0, 11.0, 30.0, 20.0, 300.0, 299.9));
+    assert(!s25u_ui_is_island_rect(225.0, 11.0, 29.99, 36.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(19.99, 11.0, 440.01, 36.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(180.0, 11.0, 120.0, 19.99, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(180.0, 11.0, 120.0, 220.01, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(180.0, -20.01, 120.0, 36.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(180.0, 100.01, 120.0, 36.0, 480.0, 1040.0));
+
+    // Full-screen containers and off-center ear icons are excluded.
+    assert(!s25u_ui_is_island_rect(0.0, 0.0, 480.0, 1040.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(0.0, 0.0, 360.0, 780.0, 360.0, 780.0));
+    assert(!s25u_ui_is_island_rect(16.0, 12.0, 60.0, 22.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(400.0, 12.0, 60.0, 22.0, 480.0, 1040.0));
+    assert(s25u_ui_is_island_rect(90.0, 12.0, 60.0, 22.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(89.9, 12.0, 60.0, 22.0, 480.0, 1040.0));
+    assert(s25u_ui_is_island_rect(330.0, 12.0, 60.0, 22.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(330.1, 12.0, 60.0, 22.0, 480.0, 1040.0));
+
+    // Non-finite inputs must be rejected safely.
+    assert(!s25u_ui_is_island_rect(NAN, 11.0, 125.0, 36.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(177.0, INFINITY, 125.0, 36.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(177.0, 11.0, -INFINITY, 36.0, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(177.0, 11.0, 125.0, NAN, 480.0, 1040.0));
+    assert(!s25u_ui_is_island_rect(177.0, 11.0, 125.0, 36.0, INFINITY, 1040.0));
+    assert(!s25u_ui_is_island_rect(177.0, 11.0, 125.0, 36.0, 480.0, NAN));
+
+    // Corner radius: semicircle capsule for idle pills, capped at 44 pt for tall Live Activities.
+    assert(approx(s25u_ui_pill_corner_radius(125.3333, 36.6667), 36.6667 * 0.5));
+    assert(approx(s25u_ui_pill_corner_radius(120.0, 34.0), 17.0));
+    assert(approx(s25u_ui_pill_corner_radius(370.0, 160.0), 44.0));
+    assert(approx(s25u_ui_pill_corner_radius(88.0, 200.0), 44.0));
+    assert(approx(s25u_ui_pill_corner_radius(60.0, 200.0), 30.0));
+    assert(approx(s25u_ui_pill_corner_radius(0.0, 36.0), 0.0));
+    assert(approx(s25u_ui_pill_corner_radius(120.0, -4.0), 0.0));
+    assert(approx(s25u_ui_pill_corner_radius(NAN, 36.0), 0.0));
+    assert(approx(s25u_ui_pill_corner_radius(120.0, INFINITY), 0.0));
+}
+
 int main(void) {
     test_bootarg_gates();
     test_process_roles();
@@ -291,6 +340,7 @@ int main(void) {
     test_strip_ampm();
     test_overlay_visibility();
     test_jindo_dy_and_fallback_clock_collision();
+    test_island_rect_and_corner_radius();
     printf("s25u-ui geometry tests: all checks passed\n");
     return 0;
 }

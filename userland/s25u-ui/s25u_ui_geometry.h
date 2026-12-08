@@ -80,9 +80,18 @@ bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out);
 
 // Computes the portrait-only upward vertical shift in UIKit points (>= 0.0, applied as -dy)
 // for SBSystemApertureWindow so Apple's Dynamic Island pill covers S25U's top camera lens:
-// 0.0 in landscape or invalid bounds, otherwise 5.5 pt for width >= 420 pt (QHD+ 480 pt)
+// 0.0 in landscape or invalid bounds, otherwise 7.5 pt for width >= 420 pt (QHD+ 480 pt)
 // or 6.0 pt for width < 420 pt (FHD+ 360 pt), overridable via `oneios-s25u-ui-jindo-dy=<0..12>`.
 double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs);
+
+// Returns true iff all inputs are finite, screen_w >= 300 && screen_h >= 300,
+// 30 <= w <= 440, 20 <= h <= 220, -20 <= y <= 100, and horizontal center (x + w * 0.5)
+// is within screen_w * 0.25 of screen_w * 0.5 (excludes full-screen containers and off-center icons).
+bool s25u_ui_is_island_rect(double x, double y, double w, double h, double screen_w, double screen_h);
+
+// Returns the Dynamic Island pill corner radius in UIKit points: min(min(w, h) * 0.5, 44.0)
+// (18.33 pt semicircle capsule for 125.33 x 36.67 idle pill, <= 44 pt for tall expanded cards).
+double s25u_ui_pill_corner_radius(double w, double h);
 
 // Computes S25 Ultra island, ear, corner, and safe-area geometry in @3x UIKit points
 // for the given screen dimensions (`screen_w`, `screen_h`, `scale`). Supports

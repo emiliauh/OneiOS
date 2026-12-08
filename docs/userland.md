@@ -875,65 +875,68 @@ aligns `UIWindow.safeAreaInsets`, `UIScreen._displayCornerRadius` (`19 pt` QHD+ 
 without touching S24 Ultra (`S24U` defaults and non-matching screen geometries remain inert; gated on `/chosen/xnuhost`
 `s25u-ui=1`, `ONEIOS_S25U_UI=1`, `DYLD_INSERT_LIBRARIES`, or `oneios-s25u-ui=1`, with `oneios-s25u-ui=0` kill switch):
 
-- **Multi-scene scan, portrait lock & punch-hole alignment (`s25u_ui_jindo_portrait_dy`):**
+- **Multi-scene scan, portrait lock, native Jindo/Curtain rounding & punch-hole alignment (`s25u_ui_jindo_portrait_dy`):**
   `activeMainWindowScene` skips `SystemAperture`/`systemAperture` scenes and prefers the scene owning
   `SBStatusBarWindow`, while `installOrUpdate` scans windows across all `connectedScenes` (`SBStatusBarWindow`,
   `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`). `OneiOSS25URootViewController`
   returns `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`; `installOrUpdate` hides the overlay window
-  whenever landscape is active, and in portrait shifts every `SBSystemApertureWindow` upward via
-  `CGAffineTransformMakeTranslation(0.0, -jindo_dy)` (`5.5 pt` at QHD+ `width >= 420 pt`, `6.0 pt` at FHD+ `< 420 pt`,
-  overridable via `oneios-s25u-ui-jindo-dy=<0..12>`) plus a `-[SBSystemApertureWindow setTransform:]` hook so
-  SpringBoard resets cannot push the pill back below the physical punch hole (restored to identity in landscape).
+  whenever landscape is active, and `apply_aperture_windows_state` manages native `SBSystemApertureWindow`
+  (`Jindo Window` + `SBSystemApertureCurtainWindowScene` / `Curtain`):
+  - Shifts native `SBSystemApertureWindow` upward in portrait via `CGAffineTransformMakeTranslation(0.0, -jindo_dy)`
+    (`7.5 pt` at QHD+ `width >= 420 pt`, `6.0 pt` at FHD+ `< 420 pt`, overridable via `oneios-s25u-ui-jindo-dy=<0..12>`)
+    with `-[SBSystemApertureWindow setTransform:]` and `-[SBSystemApertureWindow layoutSubviews]` hooks (concrete
+    subclass only, never global `UIWindow`), restoring identity in landscape and fading Curtain windows (`alpha = 0`)
+    when landscape is active so no black cutout rectangle floats on rotated apps (seen in Boot 6 `MobileSMS`).
+  - Recursively walks all `SBSystemApertureWindow` views, `CALayer` sublayers, `layer.mask`, and `CAShapeLayer` paths
+    (via `s25u_ui_is_island_rect` & `s25u_ui_pill_corner_radius`) to enforce `kCACornerCurveCircular` capsule corners
+    (`r = min(min(w, h)/2, 44.0)`) on native square Jindo/Curtain nodes (`125.3 x 36.7 pt` idle pill -> `r = 18.3 pt`)
+    and logs capped one-time `oneios-s25u-ui: aperture-node ...` diagnostics.
 - **No Dynamic Island duplication & no left-ear clock collision (`s25u_ui_overlay_visibility`,
-  `s25u_ui_clock_fallback_enabled`):** Fallback clock rendering (`leftClockLabel`) is **off by default** in
-  v0.1.61-s25u.7 because `SpringBoard` and foreground apps already draw iOS's native left-ear clock (showing both caused
-  doubled time digits in Boot 4 when `nativeTime=0`); set `oneios-s25u-ui-clock=1` only if debugging without native
-  time. The fallback pill (`120x34 pt` at `y = 8 pt`) renders into a transparent `UIImageView` (`opaque = NO`,
-  `layer.contentsFormat = kCAContentsFormatRGBA8Uint`) via an explicit 32-bit RGBA `CGBitmapContextCreate`
-  (`#030303` RGB fill `(0.01, 0.01, 0.01, 1.0)` + `CGPathCreateWithRoundedRect`, `r = 17 pt`) replacing
-  `UIGraphicsImageRenderer` so CoreAnimation/Metal keeps full 4-channel alpha without dropping into an un-rounded path
-  that showed square pill corners in Boot 5, and hides immediately on foreground app landscape rotation (via
-  `activeInterfaceOrientation`, scene traits, and status-bar orientation observers).
-- **Proof & test status:** Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and on `(isLandscape, showPill,
-  showClock, nativeAperture, nativeTime, coverSheet)` transitions for `ioslog`. Host C11 geometry + visibility tests and
-  macOS `arm64e` iOS dylib build/sign pass via `userland/s25u-ui/tests/host.sh`; Boot 5 (`1440x3120`) proved
-  `safeAreaInsets` (`safeTop=51.0`), `corner=19.0`, single crisp left-ear clock (`nativeTime=1`), and landscape island
-  hiding in `MobileSafari`, while the RGBA8888 `CGBitmapContextCreate` (`kCAContentsFormatRGBA8Uint`) rounded-pill fix is
-  **host-tested only (pending Boot 6)**.
+  `s25u_ui_clock_fallback_enabled`):** Fallback clock rendering (`leftClockLabel`) is **off by default** because
+  `SpringBoard` and foreground apps already draw iOS's native left-ear clock (showing both caused doubled digits in
+  Boot 4 when `nativeTime=0`); set `oneios-s25u-ui-clock=1` only if debugging without native time. When native
+  `SBSystemApertureWindow` is absent, the fallback pill (`120x34 pt` at `y = 8 pt`) renders into a transparent RGBA8888
+  `UIImageView` (`kCAContentsFormatRGBA8Uint`) via `CGBitmapContextCreate` (`#030303` + `CGPathCreateWithRoundedRect`).
+- **Proof & test status:** Logs via `os_log` (`oneios-s25u-ui: ...`). Host C11 geometry/visibility tests
+  (`userland/s25u-ui/tests/host.sh`) and macOS `arm64e` iOS dylib build/sign (`host-mac.sh`) pass cleanly. Boots 5 & 6
+  (`1440x3120`) proved `safeAreaInsets` (`safeTop=51.0`), `corner=19.0`, single crisp left-ear clock (`nativeTime=1`), and
+  revealed that native `SBSystemApertureWindow`/Curtain drew the square black rectangle (`125.3 x 36.7 pt`) in portrait
+  and landscape; deep Jindo/Curtain rounding, landscape Curtain hiding, and QHD+ `jindoDy=7.5` are **host-tested only
+  (staged for Boot 7)**.
 
 ### 7.6 Cellular UI & Settings About hook (`userland/cellui`)
 
 `liboneios-cellui.dylib` (`userland/cellui/`, see [userland/cellui/README.md](../userland/cellui/README.md)) reads
 `kern.oneios_cell_state` via `OB_CH_CELL` (`drivers/cell/`) to drive `SpringBoard` cellular status bars (`5G`/`LTE` +
 bars + operator name + bidirectional Cellular Data toggle) and `Settings -> General -> About` (`Carrier` / `Modem Firmware`).
-Boot 4 proved Settings Cellular/Carrier/5G NR live while tapping `About` crashed `Preferences` (`SIGABRT`); Boot 5
-proved `Preferences -> General -> About` opened without crashing (mutating `PSGAboutDataSource`'s `NSMutableArray` in
-place without premature `[sp performGetter]`) and displayed `Modem Firmware: S938USQUDDZJB`, while leaving the stock
-`"Not Available"` `CARRIER` row in place. `inject_about_specifiers` + `cellui_about_plan` (`carrier_index`,
-`CELLUI_CARRIER_ACTION_REPLACE`, `cellui_about_carrier_action`) now replace that stock `"Not Available"` `CARRIER` row
-in place when cellular state is active (**host-tested, pending Boot 6**).
+Boot 5 proved `Preferences -> General -> About` loaded `Modem Firmware: S938USQUDDZJB` without crashing; Boot 6 showed
+replacing `arr[plan.carrier_index]` with a new `PSSpecifier *` (`46a24447`) triggered `Preferences`
+`NSInternalInconsistencyException` (`Attempting to perform specifier updates on list controller with inconsistent
+specifiers.`). `inject_about_specifiers` + `cellui_about_plan` (`CELLUI_CARRIER_ACTION_OVERRIDE_VALUE`,
+`cellui_should_override_carrier_text`) now preserve the stock `CARRIER` `PSSpecifier *` identity intact, overriding
+empty/placeholder `"Not Available"` text in place and in Preferences-only `@try/@catch` hooks (`-[PSSpecifier
+performGetter]`, `-[PSGAboutDataSource valueForSpecifier:]`, `-[PSGAboutDataSource _carrierVersion:]`) (**host-tested,
+staged for Boot 7**).
 
-### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`) & Boot 5 storage note
+### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`) & Boot 6 results
 
 Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{cell-sms,cell-voice}=1`,
 `oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**):
 - `liboneios-cellsms.dylib` (`userland/cellsms/`, `ONEIOS_INJECT_CELL_SMS`): injected into `imagent` and `MobileSMS`,
-  speaking non-blocking `struct ob_cell_ipc_frame` (`2056 B`) `read()`/`write()` + `poll()` over `/dev/oneios-cell-sms`
-  for `IMServiceImpl`/`IMDMessageServicesCenter` MO/MT SMS routing (keeping Phone/SMS contents unlogged).
+  speaking blocking `read()`/`write()` of `struct ob_cell_ipc_frame` (`2056 B`) over `/dev/oneios-cell-sms` (sleeping
+  in kernel `ocipcrd` without `poll()`) for `IMServiceImpl`/`IMDMessageServicesCenter` MO/MT SMS routing (zero PII logged).
 - `liboneios-cellvoice.dylib` (`userland/cellvoice/`, `ONEIOS_INJECT_CELL_VOICE`): injected into `callservicesd` and
-  `MobilePhone`, speaking the same `ob_cell_ipc_frame` `read()`/`write()` + `poll()` transport over
-  `/dev/oneios-cell-voice` to bridge `CXProvider`/`TUCallCenter`/dial URLs with host `VoiceBridge` (`IRadioVoice` + IMS).
-- **Boot 5 findings & Boot 6 fixes (pending Boot 6):** Boot 5 (`R5CXC3LHCEZ`) showed `liboneios-cellsms.dylib` injected
-  into `imagent` (`active role=imagent dt=1 hooks=0x1F`) and `liboneios-cellvoice.dylib` injected into `callservicesd`
-  (`CallKit CXProvider ready`), while revealing two blockers: (1) `imagent` crashed because `getActiveContexts:`
-  expects `CTXPCContexts` (`subscriptions`, `existingUserSubscriptions`, `voicePreferred`, `dataPreferred`) rather than
-  `CTXPCServiceSubscriptionInfo` (fixed via `synthetic_active_contexts` + `cellsms_ct_class_is_contexts` in
-  `userland/cellsms/`); and (2) `Sandbox` returned `EPERM` (`errno=1`) on `/dev/oneios-cell-{sms,voice}` and
-  `kern.oneios_cell_state` inside sandboxed `imagent`/`callservicesd` (fixed via opt-in kernel
-  `0131-hosted-cell-ipc-sandbox.patch`, pending Boot 6). Boot 5 also showed `0130-host-storage-statfs.patch` projecting
-  `131107 MiB` total over a `32 GiB` (`apfs_avail=27484 MiB`) `data.img`; `0130-host-storage-statfs.patch` is fixed to
-  avoid capacity inflation above the APFS container alongside offline `oneios-tool phone grow-data SIZE|host` expansion
-  ([image-format.md](image-format.md)).
+  `MobilePhone`, speaking blocking `read()`/`write()` of `ob_cell_ipc_frame` over `/dev/oneios-cell-voice` (without
+  `poll()`) to bridge `CXProvider`/`TUCallCenter`/dial URLs with host `VoiceBridge` (`IRadioVoice` + IMS).
+- **Boot 6 results & Boot 7 fixes (staged for Boot 7):** Boot 6 (`R5CXC3LHCEZ`, `v0.1.61-s25u.8`, `s25u8`) proved
+  `0131-hosted-cell-ipc-sandbox.patch` (zero `Sandbox` path/sysctl denials for `oneios-cell*`), `0130-host-storage-statfs`
+  non-inflated storage (`5.71 GB of 138 GB used` after `phone grow-data 128G`), and `imagent` `CTXPCContexts` (**0**
+  `imagent` crashes, **Messages** rendered cleanly). However, Boot 6 hit `Sandbox: callservicesd(128) deny(1) syscall-unix
+  230` (and `imagent(71) deny(1) syscall-unix 230`), crashing `callservicesd` 62 times because `SYS_poll` (`230`) is
+  blocked by Seatbelt. Both `OneiOSCellVoice.m` and `OneiOSCellSMS.m` now use blocking `read()` directly (`oc_read` waits
+  in kernel `msleep("ocipcrd")`) with zero `poll()` calls (**host-tested, staged for Boot 7**). Also verified from Boot 6
+  logs/captures that `PasscodeAndBiometricsSettingsPref` loaded cleanly with `Passcode not set` and `Turn Passcode On`
+  enabled (Boot 6's `y=1340..1440` taps landed below the top `Turn Passcode On` row).
 
 ## 8. What launchd, backboardd and SpringBoard need
 

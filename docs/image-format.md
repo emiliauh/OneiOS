@@ -289,8 +289,9 @@ changes it (section 6).
   The guest turns it into a volume on its first start (booter and userland): make an APFS container in the
   Data store (`data/` on the stage, `store_gib` GiB sparse, `data-store-size=host` for `host_total - ro_images`
   4 KiB-aligned, or sparse-expanded offline via `oneios-tool phone grow-data SIZE|host` with APFS container
-  auto-grow on boot) with one case-sensitive volume named `volume_name` (`newfs_apfs -e -x -R D` from the OS
-  volume setting Data role `0x40`, falling back without `-x/-R` on exit 64), unpack the seed into it as root
+  auto-grow on boot) with one case-sensitive unencrypted volume named `volume_name` (`newfs_apfs -e -x` from the OS
+  volume, falling back without `-x` on exit 64; keeping `RoleValue == 0` because `apfs.kext` panics on an unencrypted
+  volume with role `0x40`), unpack the seed into it as root
   with numeric owners, and record the seed's SHA-256 beside the store. On writable `data.img`, xnuhost advertises
   `VIRTIO_BLK_F_DISCARD` (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` over 4 KiB-aligned interior blocks), and
   with `host-storage-statfs=1` (enabled by default on Galaxy S25 Ultra only; off by default on S24 Ultra) XNU

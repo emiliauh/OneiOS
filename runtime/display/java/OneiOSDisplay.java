@@ -246,11 +246,36 @@ public final class OneiOSDisplay {
                     preStagedProjection = projW > 0 && projH > 0;
                 }
                 boolean asked = nativeMode(transaction, token, mode[6], mode[5], projW, projH);
+                boolean clearedResolutionChange = false;
                 if (asked && !was) {
-                    // the switch happens at a vsync of surfaceflinger's: wait for it to be the active mode
-                    for (int tries = 0; tries < 20 && !isNative(mode); tries++) {
+                    Class<?> binder = Class.forName("android.os.IBinder");
+                    Class<?> rect = Class.forName("android.graphics.Rect");
+                    // SurfaceFlinger switches asynchronously on vsync; poll briefly, clear startChangeResolution if
+                    // needed, and fall back to root backdoor 1035 in takeover if Samsung SF still holds the old mode.
+                    for (int tries = 0; tries < 10 && !isNative(mode); tries++) {
                         Thread.sleep(50);
                         mode = mode((Long) display[0], token);
+                    }
+                    if (!isNative(mode) && preStagedProjection) {
+                        if (setChangeResolution(TX, binder, transaction, token, false)) {
+                            clearedResolutionChange = true;
+                        }
+                        for (int tries = 0; tries < 3 && !isNative(mode); tries++) {
+                            Thread.sleep(50);
+                            mode = mode((Long) display[0], token);
+                        }
+                    }
+                    if (!isNative(mode) && setActiveModeBackdoor(mode[6])) {
+                        if (project) {
+                            applyProjection(TX, binder, rect, transaction, token, mode[3], mode[4]);
+                        }
+                        for (int tries = 0; tries < 10 && !isNative(mode); tries++) {
+                            Thread.sleep(50);
+                            mode = mode((Long) display[0], token);
+                        }
+                    }
+                    if (preStagedProjection && !clearedResolutionChange) {
+                        setChangeResolution(TX, binder, transaction, token, false);
                     }
                 }
                 log(takeoverLine(mode, asked, was));
@@ -312,6 +337,9 @@ public final class OneiOSDisplay {
     static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Class<?> rect,
             Object transaction, Object token, int id, int hz, int projW, int projH) {
         try {
+            if (projW > 0 && projH > 0 && transaction != null && tx != null) {
+                setChangeResolution(tx, binder, transaction, token, true);
+            }
             Object specs = sc.getMethod("getDesiredDisplayModeSpecs", binder).invoke(null, token);
             if (specs == null) throw new IllegalStateException("no desired mode specs");
             specs.getClass().getField("defaultMode").setInt(specs, id);
@@ -333,15 +361,20 @@ public final class OneiOSDisplay {
             }
             boolean arrayApi = applyModeSpecs(sc, tx, binder, token, specs);
             if (transaction != null && tx != null) {
-                if (rect != null && projW > 0 && projH > 0) {
-                    try {
-                        Object targetRect = rect.getConstructor(int.class, int.class, int.class, int.class)
-                            .newInstance(0, 0, projW, projH);
-                        tx.getMethod("setDisplayProjection", binder, int.class, rect, rect)
-                            .invoke(transaction, token, 0, targetRect, targetRect);
-                        log("pre-staged native display projection " + projW + "x" + projH);
-                    } catch (Throwable refused) {
-                        log("the native display projection could not be pre-staged (" + refused + ")");
+                if (projW > 0 && projH > 0) {
+                    if (applyDisplaySize(tx, binder, transaction, token, projW, projH)) {
+                        log("pre-staged native display size " + projW + "x" + projH);
+                    }
+                    if (rect != null) {
+                        try {
+                            Object targetRect = rect.getConstructor(int.class, int.class, int.class, int.class)
+                                .newInstance(0, 0, projW, projH);
+                            tx.getMethod("setDisplayProjection", binder, int.class, rect, rect)
+                                .invoke(transaction, token, 0, targetRect, targetRect);
+                            log("pre-staged native display projection " + projW + "x" + projH);
+                        } catch (Throwable refused) {
+                            log("the native display projection could not be pre-staged (" + refused + ")");
+                        }
                     }
                 }
                 tx.getMethod("apply").invoke(transaction);
@@ -355,6 +388,69 @@ public final class OneiOSDisplay {
         }
     }
 
+    static boolean setChangeResolution(Class<?> tx, Class<?> binder, Object transaction, Object token, boolean enable) {
+        if (tx == null || binder == null || transaction == null || token == null) {
+            return false;
+        }
+        try {
+            tx.getMethod("startChangeResolution", binder, boolean.class).invoke(transaction, token, enable);
+            tx.getMethod("apply").invoke(transaction);
+            log("signaled startChangeResolution(" + enable + ")");
+            return true;
+        } catch (NoSuchMethodException older) {
+            return false;
+        } catch (Throwable refused) {
+            log("startChangeResolution(" + enable + ") could not be set (" + refused + ")");
+            return false;
+        }
+    }
+
+    static boolean applyDisplaySize(Class<?> tx, Class<?> binder, Object transaction, Object token, int width, int height) {
+        if (tx == null || binder == null || transaction == null || token == null || width <= 0 || height <= 0) {
+            return false;
+        }
+        try {
+            tx.getMethod("setDisplaySize", binder, int.class, int.class).invoke(transaction, token, width, height);
+            return true;
+        } catch (NoSuchMethodException older) {
+            return false;
+        } catch (Throwable refused) {
+            log("the display size could not be set (" + refused + ")");
+            return false;
+        }
+    }
+
+    static boolean setActiveModeBackdoor(int modeId) {
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            Object binderObj = sm.getMethod("getService", String.class).invoke(null, "SurfaceFlinger");
+            if (binderObj == null) {
+                log("SurfaceFlinger service not found for backdoor 1035");
+                return false;
+            }
+            Class<?> parcelCls = Class.forName("android.os.Parcel");
+            Object data = parcelCls.getMethod("obtain").invoke(null);
+            try {
+                parcelCls.getMethod("writeInterfaceToken", String.class).invoke(data, "android.ui.ISurfaceComposer");
+                parcelCls.getMethod("writeInt", int.class).invoke(data, modeId);
+                Class<?> binderCls = Class.forName("android.os.IBinder");
+                Boolean ok = (Boolean) binderCls.getMethod("transact", int.class, parcelCls, parcelCls, int.class)
+                    .invoke(binderObj, 1035, data, null, 0);
+                if (ok != null && ok) {
+                    log("asked surfaceflinger for native mode (id " + modeId + ") via backdoor 1035");
+                    return true;
+                }
+                log("surfaceflinger refused backdoor 1035 for mode id " + modeId);
+                return false;
+            } finally {
+                quiet(data, "recycle");
+            }
+        } catch (Throwable unavailable) {
+            log("surfaceflinger backdoor 1035 failed (" + unavailable + ")");
+            return false;
+        }
+    }
+
     static boolean applyProjection(Class<?> tx, Class<?> binder, Class<?> rect,
             Object transaction, Object token, int width, int height) {
         if (tx == null || binder == null || rect == null || transaction == null || token == null
@@ -362,6 +458,7 @@ public final class OneiOSDisplay {
             return false;
         }
         try {
+            applyDisplaySize(tx, binder, transaction, token, width, height);
             Object full = rect.getConstructor(int.class, int.class, int.class, int.class).newInstance(0, 0, width, height);
             tx.getMethod("setDisplayProjection", binder, int.class, rect, rect)
                 .invoke(transaction, token, 0, full, full);

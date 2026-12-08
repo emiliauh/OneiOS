@@ -293,6 +293,48 @@ public final class TestModes {
         }
     }
 
+    public static final class NativeTxSamsung17 {
+        static final java.util.List<String> events = new java.util.ArrayList<>();
+        int applied;
+
+        public static String getDefaultApplyToken() {
+            return "apply-17";
+        }
+
+        public NativeTxSamsung17 startChangeResolution(String token, boolean enable) {
+            events.add("startChangeResolution:" + token + ":" + enable);
+            return this;
+        }
+
+        public NativeTxSamsung17 setDisplaySize(String token, int width, int height) {
+            events.add("setDisplaySize:" + token + ":" + width + ":" + height);
+            return this;
+        }
+
+        public NativeTxSamsung17 setDisplayProjection(String token, int orientation, FakeRect layerStackRect, FakeRect displayRect) {
+            events.add("setDisplayProjection:" + token + ":" + orientation + ":" + layerStackRect + ":" + displayRect);
+            return this;
+        }
+
+        public void apply() {
+            applied++;
+            events.add("transaction.apply");
+        }
+    }
+
+    public static final class SamsungArraySc {
+        static final NativeArraySpecs current = new NativeArraySpecs();
+
+        public static NativeArraySpecs getDesiredDisplayModeSpecs(String token) {
+            return current;
+        }
+
+        public static boolean setDesiredDisplayModeSpecs(String applyToken, NativeArraySpecs[] specs) {
+            NativeTxSamsung17.events.add("setDesiredDisplayModeSpecs");
+            return true;
+        }
+    }
+
     public static final class NativeArraySc {
         static final NativeArraySpecs current = new NativeArraySpecs();
         static String lastApplyToken;
@@ -390,5 +432,33 @@ public final class TestModes {
                 && "setDisplayProjection:disp-17:0:0,0,1080,2340:0,0,1080,2340".equals(NativeTxWithProj.events.get(0))
                 && "transaction.apply".equals(NativeTxWithProj.events.get(1)),
                 "applyProjection rolls back display projection to 1080x2340 cleanly");
+
+        // Samsung Android 17 MultiResolution sequence: startChangeResolution(true) + apply() ->
+        // setDesiredDisplayModeSpecs -> setDisplaySize(1440, 3120) -> setDisplayProjection(1440x3120) -> apply(),
+        // followed by rollback applyProjection(1080x2340) + startChangeResolution(false).
+        NativeTxSamsung17.events.clear();
+        NativeTxSamsung17 samTx = new NativeTxSamsung17();
+        ok = OneiOSDisplay.nativeMode(SamsungArraySc.class, NativeTxSamsung17.class, String.class, FakeRect.class,
+                samTx, "disp-17", 0, 120, 1440, 3120);
+        check(ok && samTx.applied == 2 && NativeTxSamsung17.events.size() == 6
+                && "startChangeResolution:disp-17:true".equals(NativeTxSamsung17.events.get(0))
+                && "transaction.apply".equals(NativeTxSamsung17.events.get(1))
+                && "setDesiredDisplayModeSpecs".equals(NativeTxSamsung17.events.get(2))
+                && "setDisplaySize:disp-17:1440:3120".equals(NativeTxSamsung17.events.get(3))
+                && "setDisplayProjection:disp-17:0:0,0,1440,3120:0,0,1440,3120".equals(NativeTxSamsung17.events.get(4))
+                && "transaction.apply".equals(NativeTxSamsung17.events.get(5)),
+                "Samsung Android 17 nativeMode invokes startChangeResolution(true), setDisplaySize, and setDisplayProjection in order");
+
+        NativeTxSamsung17.events.clear();
+        boolean samRollback = OneiOSDisplay.applyProjection(NativeTxSamsung17.class, String.class, FakeRect.class,
+                samTx, "disp-17", 1080, 2340);
+        boolean samClear = OneiOSDisplay.setChangeResolution(NativeTxSamsung17.class, String.class, samTx, "disp-17", false);
+        check(samRollback && samClear && samTx.applied == 4 && NativeTxSamsung17.events.size() == 5
+                && "setDisplaySize:disp-17:1080:2340".equals(NativeTxSamsung17.events.get(0))
+                && "setDisplayProjection:disp-17:0:0,0,1080,2340:0,0,1080,2340".equals(NativeTxSamsung17.events.get(1))
+                && "transaction.apply".equals(NativeTxSamsung17.events.get(2))
+                && "startChangeResolution:disp-17:false".equals(NativeTxSamsung17.events.get(3))
+                && "transaction.apply".equals(NativeTxSamsung17.events.get(4)),
+                "Samsung Android 17 rollback resets setDisplaySize + setDisplayProjection and clears startChangeResolution(false)");
     }
 }

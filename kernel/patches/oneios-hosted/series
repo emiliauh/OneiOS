@@ -11,8 +11,8 @@
 # the launch policy; with storage/ (the block driver archive) and the owner-root options of the hosted defconfig.
 # Made on top of the four above it in a tree with 0001, 0003, 0002 and 0005; builds after 0006. 0004-README.md.
 # 2026-11-24: newfs_apfs runs again without -x when it exits 64 (usage): iOS 16.5 (20F66, the A56, issue 73) has no -x.
-# 2026-12-08: fresh Data formats pass -R D (APFS Data role 0x40, falling back on exit 64); existing stores call
-# oneios_hosted_data_prepare_existing pre-mount for sparse container auto-grow and opt-in role 0 -> 0x40 repair.
+# 2026-12-08: existing Data stores call oneios_hosted_data_prepare_existing pre-mount for sparse container auto-grow
+# and unencrypted RoleValue 0x40 -> 0 repair (fresh formats stay newfs_apfs -e -x without -R D).
 0004-root-mount-launchd.patch
 # fable-prelink: two places that add the collection slide to a prelinked kext address (zero on UniXNU boards, not here):
 # the early start of original corecrypto, and the overflow check of AMFI's early security initializer.

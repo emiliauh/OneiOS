@@ -20,7 +20,6 @@
 //     "oneios,volume-uuid" (the APFS volume to mount from an image).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOService.h>
@@ -28,7 +27,6 @@
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorage.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
-#include <pexpert/pexpert.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -53,7 +51,7 @@ int oneios_hosted_disk_device(const char *role, dev_t *device, char *name, size_
 int oneios_hosted_data_volume(dev_t *device, char *path, size_t size);
 int oneios_hosted_disk_zero(const char *role, uint64_t bytes);
 int oneios_host_storage_stats(uint64_t *host_total, uint64_t *host_avail, uint64_t *ro_bytes, uint64_t *reserve_bytes);
-void oneios_hosted_data_prepare_existing(int fix_role);
+void oneios_hosted_data_prepare_existing(void);
 
 volatile uint32_t oneios_hosted_disks = 0;
 volatile uint32_t oneios_hosted_disk_failures = 0;
@@ -856,25 +854,6 @@ extern "C" int oneios_host_storage_stats(uint64_t *host_total, uint64_t *host_av
   return disk && disk->queryHostStats(host_total, host_avail, ro_bytes, reserve_bytes) ? 1 : 0;
 }
 
-static bool dtXnuhostFlag(const char *prop)
-{
-  IORegistryEntry *entry = IORegistryEntry::fromPath("/chosen/xnuhost", gIODTPlane);
-  if (!entry) return false;
-  OSData *data = OSDynamicCast(OSData, entry->getProperty(prop));
-  uint32_t flag = 0;
-  if (data && data->getLength() == sizeof(flag)) memcpy(&flag, data->getBytesNoCopy(), sizeof(flag));
-  entry->release();
-  return flag == 1;
-}
-
-static bool optInFlag(const char *bootArg, const char *aliasArg, const char *dtProp)
-{
-  uint32_t val = 0;
-  if (PE_parse_boot_argn(bootArg, &val, sizeof(val))) return val == 1;
-  if (aliasArg && PE_parse_boot_argn(aliasArg, &val, sizeof(val))) return val == 1;
-  return dtXnuhostFlag(dtProp);
-}
-
 static bool parseAPFSSliceIndex(IOService *media, uint32_t *fsIndex)
 {
   OSString *bsd = media ? OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey)) : nullptr;
@@ -895,9 +874,11 @@ static bool parseAPFSSliceIndex(IOService *media, uint32_t *fsIndex)
 // Pre-mount maintenance on an existing APFS Data container/volume (non-fatal):
 //  1. If the underlying data disk was grown (phone grow-data / data-store-size=host), expand the APFS container
 //     to fit via AppleAPFSUserClient selector 2 (Resize, new_size = 0).
-//  2. When opted in (fix_role != 0) and the existing volume has RoleValue == 0 (NONE), set APFS_VOL_ROLE_DATA
-//     (0x40) via AppleAPFSUserClient selector 9 (SetRole).
-extern "C" void oneios_hosted_data_prepare_existing(int fix_role)
+//  2. Unencrypted Data volumes (-e) must carry RoleValue == 0 (NONE): iOS apfs.kext panics with
+//     "unencrypted data volume is not allowed" @apfs_vfsops.c:2399 if APFS_VOL_ROLE_DATA (0x40) is set.
+//     If an earlier image/boot left RoleValue == 0x40 on an unencrypted Data volume, reset it to 0 via
+//     AppleAPFSUserClient selector 9 (SetRole).
+extern "C" void oneios_hosted_data_prepare_existing(void)
 {
   OneiOSHostedDisk *disk = OneiOSHostedDisk::withRole("data");
   if (!disk) return;
@@ -978,12 +959,12 @@ extern "C" void oneios_hosted_data_prepare_existing(int fix_role)
 
     OSNumber *roleNum = OSDynamicCast(OSNumber, bestMedia->getProperty("RoleValue"));
     const uint32_t roleVal = roleNum ? roleNum->unsigned32BitValue() : 0;
-    const bool shouldFixRole = fix_role != 0 ||
-                               optInFlag("oneios-container-fix", "oneios-cf", "container-fix") ||
-                               optInFlag("oneios-host-storage-statfs", nullptr, "host-storage-statfs");
+    OSBoolean *encBool = OSDynamicCast(OSBoolean, bestMedia->getProperty("Encrypted"));
+    OSBoolean *fvBool = OSDynamicCast(OSBoolean, bestMedia->getProperty("FileVault"));
+    const bool isEncrypted = (encBool && encBool->isTrue()) || (fvBool && fvBool->isTrue());
     uint32_t fsIndex = 0;
-    if (shouldFixRole && roleVal == 0 && parseAPFSSliceIndex(bestMedia, &fsIndex)) {
-      struct { uint32_t fsIndex; uint16_t mask; uint16_t role; } roleIn = {fsIndex, 0xffffU, apfsVolRoleData};
+    if (!isEncrypted && roleVal == apfsVolRoleData && parseAPFSSliceIndex(bestMedia, &fsIndex)) {
+      struct { uint32_t fsIndex; uint16_t mask; uint16_t role; } roleIn = {fsIndex, 0xffffU, 0};
       uint16_t roleOut = 0;
       IOExternalMethodArguments roleArgs = {};
       roleArgs.version = kIOExternalMethodArgumentsCurrentVersion;
@@ -991,9 +972,13 @@ extern "C" void oneios_hosted_data_prepare_existing(int fix_role)
       roleArgs.structureInputSize = sizeof(roleIn);
       roleArgs.structureOutput = &roleOut;
       roleArgs.structureOutputSize = sizeof(roleOut);
-      const IOReturn rrc = client->externalMethod(9, &roleArgs, nullptr, nullptr, nullptr);
-      printf("OneiOS Data: set APFS volume role 0x%x on %s (fsIndex %u): 0x%x (out=0x%x)\n",
-             apfsVolRoleData, bestName, fsIndex, rrc, roleOut);
+      IOReturn rrc = client->externalMethod(9, &roleArgs, nullptr, nullptr, nullptr);
+      if (rrc != kIOReturnSuccess) {
+        roleIn.mask = apfsVolRoleData;
+        rrc = client->externalMethod(9, &roleArgs, nullptr, nullptr, nullptr);
+      }
+      printf("OneiOS Data: cleared APFS volume role 0x%x -> 0x0 on unencrypted %s (fsIndex %u): 0x%x (out=0x%x)\n",
+             roleVal, bestName, fsIndex, rrc, roleOut);
     }
 
     client->clientClose();

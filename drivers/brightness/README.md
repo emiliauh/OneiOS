@@ -397,6 +397,8 @@ noise, and they stay unpublished on purpose:
   away, but only with a kernel rebuild (`OneiOSALSDevice.cpp`, `oneios_als_spu_properties`); not done for that alone.
   What a real V54 publishes for these keys is not known [U].
 
+- **A missing AAB curve (`oneios_bl_aab=1`, default 0)**: CoreBrightness logs `No AAB curve present in EDT` and `AAB Capping Curve loading failed due to size mismatch (4 != 0 != 0)` without V54's `/backlight` constraint and 4-point capping limits. `obl_aab_curve_for()` (`oneios_bl_request.h`, tested in `test_bl_request.c`) scales V54's 1060-nit constraints (`aab-constraint-e2` 600 lux, `-l0b` 135, `-l2` 220, `-emax` 5000, `-lmax` 1060) and 4-point `aab-cap-e`/`aab-cap-l` curves to the host panel's `max_nits` in 16.16 fixed point; `OneiOSBacklight::aabCalibration()` publishes them onto `OneiOSBacklight` and `IODeviceTree:/backlight` (`IORegistryEntry` metadata node, not `IOPlatformDevice`) only when `oneios_bl_aab=1` (opt-in until an A/B phone boot).
+
 ## Only a session can show
 
 1. CoreBrightness finds the service and creates its display (no fault in `_DisplayCreateWithCapabilitiesAndID`).

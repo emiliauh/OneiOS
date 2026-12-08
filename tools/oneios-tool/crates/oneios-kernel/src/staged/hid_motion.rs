@@ -50,7 +50,18 @@ pub const MOTION_TRANSPORT: &[(&str, &str)] = &[
 /// `{0x20, 0x8a}`, and `{0xff00, 0x0a}` directly instead.
 pub const MOTION_HID: &[(&str, &str)] = &[
     ("     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0,                                                          \\\n     0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0}\n",
-     "     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0}\n"),
+     concat!("     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0}\n",
+             "// OneiOS (oneios-motion-demand=1, default 0): Input Report ID 1 + Feature Report ID 2 (ReportInterval, Sensor page 0x030e, us).\n",
+             "#define DROIDVM_MOTION_VECTOR_DEMAND(usage, sensor, field)                                                                 \\\n",
+             "    {0x06, 0x00, 0xff, 0x09, usage, 0xa1, 0x01,                                                                           \\\n",
+             "     0x05, 0x20, 0x09, sensor, 0xa1, 0x00,                                                                                \\\n",
+             "     0x85, 0x01,                                                                                                          \\\n",
+             "     0x0a, field, 0x04, 0x0a, field + 1, 0x04, 0x0a, field + 2, 0x04,                                                     \\\n",
+             "     0x17, 0xc0, 0xbd, 0xf0, 0xff, 0x27, 0x40, 0x42, 0x0f, 0x00,                                                          \\\n",
+             "     0x37, 0xc0, 0xbd, 0xf0, 0xff, 0x47, 0x40, 0x42, 0x0f, 0x00,                                                          \\\n",
+             "     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0,                                                                \\\n",
+             "     0x85, 0x02, 0x05, 0x20, 0x0a, 0x0e, 0x03, 0x17, 0x00, 0x00, 0x00, 0x00,                                              \\\n",
+             "     0x27, 0xff, 0xff, 0xff, 0x7f, 0x75, 0x20, 0x95, 0x01, 0xb1, 0x02, 0xc0}\n")),
     ("                                                    0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0,\n                                                    0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0};\n",
      "                                                    0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0};\n"),
     ("extern struct droidvm_motion droidvm_motion;\n",
@@ -63,10 +74,19 @@ pub const MOTION_HID: &[(&str, &str)] = &[
      concat!("enum { DROIDVM_MOTION_ACCELEROMETER, DROIDVM_MOTION_GYROSCOPE, DROIDVM_MOTION_ORIENTATION, DROIDVM_MOTION_COMPASS };\n",
              "// OneiOS: each published device's timer, which oneios_motion_kick re-arms when the transport publishes a frame. The devices\n",
              "// live for the kernel's life (OneiOSHidInput.cpp never stops them); stop clears its entry before the timer goes.\n",
-             "static IOTimerEventSource *volatile oneios_motion_timers[4];\n")),
+             "static IOTimerEventSource *volatile oneios_motion_timers[4];\n",
+             "// OneiOS (oneios-motion-demand=1, default 0): opt-in demand gating via Feature ReportInterval.\n",
+             "static uint32_t oneios_motion_demand = 0;\n",
+             "static volatile uint32_t oneios_motion_demand_active[4] = {1, 1, 1, 1};\n")),
+    ("    uint32_t lastSeq = 0;\n",
+     concat!("    uint32_t lastSeq = 0;\n",
+             "    bool demandMode = false;\n",
+             "    uint32_t reportIntervalUs = 0;\n",
+             "    uint64_t lastReportNs = 0;\n")),
     ("        source->setTimeoutMS(10);\n",
      concat!("        // OneiOS: a frame from the transport re-arms the timer at once (oneios_motion_kick); this is the guard only.\n",
-             "        source->setTimeoutMS(1000);\n")),
+             "        source->setTimeoutMS(1000);\n",
+             "        if (self->demandMode && self->reportIntervalUs == 0) return;\n")),
     ("            raw[i] = self->kind == DROIDVM_MOTION_GYROSCOPE ? droidvm_motion.gyro[i] : droidvm_motion.accel[i];\n",
      concat!("            raw[i] = self->kind == DROIDVM_MOTION_COMPASS     ? oneios_motion_mag[i]   // OneiOS\n",
              "                   : self->kind == DROIDVM_MOTION_GYROSCOPE ? droidvm_motion.gyro[i] : droidvm_motion.accel[i];\n")),
@@ -74,6 +94,18 @@ pub const MOTION_HID: &[(&str, &str)] = &[
      concat!("                // OneiOS: the compass in thousandths of a microtesla (16 per microtesla from the host).\n",
              "                report[i] = clamp(self->kind == DROIDVM_MOTION_COMPASS     ? (int64_t)raw[i] * 1000 / 16\n",
              "                                : self->kind == DROIDVM_MOTION_GYROSCOPE ? (int64_t)raw[i] * 174533 / 160000\n")),
+    ("            buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);\n",
+     concat!("            if (self->demandMode) {\n",
+             "                uint64_t nowNs = 0;\n",
+             "                absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);\n",
+             "                if (self->lastReportNs != 0 && self->reportIntervalUs > 20000 &&\n",
+             "                    (nowNs - self->lastReportNs + 2000000ULL) < (uint64_t)self->reportIntervalUs * 1000ULL) return;\n",
+             "                self->lastReportNs = nowNs;\n",
+             "                struct __attribute__((packed)) { uint8_t id; int32_t v[3]; } rep = {1, {report[0], report[1], report[2]}};\n",
+             "                buffer = IOBufferMemoryDescriptor::withBytes(&rep, sizeof(rep), kIODirectionNone);\n",
+             "            } else {\n",
+             "                buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);\n",
+             "            }\n")),
     ("        if (buffer) self->handleReport(buffer, DROIDVM_MOTION_INPUT_REPORT, 0);\n",
      concat!("        if (buffer && self->kind < 4) oneios_motion_reports[self->kind] = oneios_motion_reports[self->kind] + 1;   // OneiOS\n",
              "        if (buffer) self->handleReport(buffer, DROIDVM_MOTION_INPUT_REPORT, 0);\n")),
@@ -83,17 +115,64 @@ pub const MOTION_HID: &[(&str, &str)] = &[
     ("        static const unsigned char gyro[] = DROIDVM_MOTION_VECTOR(0x09, 0x76, 0x57);\n",
      concat!("        static const unsigned char gyro[] = DROIDVM_MOTION_VECTOR(0x09, 0x76, 0x57);\n",
              "        // OneiOS: the compass {0xff00, 0x0a} (ios-redfin 0971's pair), Sensor page Compass 3D, magnetic flux X/Y/Z.\n",
-             "        static const unsigned char compass[] = DROIDVM_MOTION_VECTOR(0x0a, 0x83, 0x85);\n")),
+             "        static const unsigned char compass[] = DROIDVM_MOTION_VECTOR(0x0a, 0x83, 0x85);\n",
+             "        static const unsigned char accelDemand[] = DROIDVM_MOTION_VECTOR_DEMAND(0x03, 0x73, 0x53);\n",
+             "        static const unsigned char gyroDemand[] = DROIDVM_MOTION_VECTOR_DEMAND(0x09, 0x76, 0x57);\n",
+             "        static const unsigned char compassDemand[] = DROIDVM_MOTION_VECTOR_DEMAND(0x0a, 0x83, 0x85);\n")),
     ("        *out = kind == DROIDVM_MOTION_GYROSCOPE ? IOBufferMemoryDescriptor::withBytes(gyro, sizeof(gyro), kIODirectionNone)\n",
-     concat!("        *out = kind == DROIDVM_MOTION_COMPASS ? IOBufferMemoryDescriptor::withBytes(compass, sizeof(compass), kIODirectionNone)   // OneiOS\n",
+     concat!("        if (demandMode && kind != DROIDVM_MOTION_ORIENTATION) {\n",
+             "            *out = kind == DROIDVM_MOTION_COMPASS ? IOBufferMemoryDescriptor::withBytes(compassDemand, sizeof(compassDemand), kIODirectionNone)\n",
+             "                 : kind == DROIDVM_MOTION_GYROSCOPE ? IOBufferMemoryDescriptor::withBytes(gyroDemand, sizeof(gyroDemand), kIODirectionNone)\n",
+             "                 : IOBufferMemoryDescriptor::withBytes(accelDemand, sizeof(accelDemand), kIODirectionNone);\n",
+             "            return *out ? kIOReturnSuccess : kIOReturnNoMemory;\n",
+             "        }\n",
+             "        *out = kind == DROIDVM_MOTION_COMPASS ? IOBufferMemoryDescriptor::withBytes(compass, sizeof(compass), kIODirectionNone)   // OneiOS\n",
              "             : kind == DROIDVM_MOTION_GYROSCOPE ? IOBufferMemoryDescriptor::withBytes(gyro, sizeof(gyro), kIODirectionNone)\n")),
+    ("        return *out ? kIOReturnSuccess : kIOReturnNoMemory;\n    }\n",
+     concat!("        return *out ? kIOReturnSuccess : kIOReturnNoMemory;\n",
+             "    }\n",
+             "    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {\n",
+             "        if (!demandMode || kind == DROIDVM_MOTION_ORIENTATION || type != kIOHIDReportTypeFeature || !report) {\n",
+             "            return IOHIDDevice::setReport(report, type, options);\n",
+             "        }\n",
+             "        uint8_t bytes[5] = {0};\n",
+             "        if (report->readBytes(0, bytes, sizeof(bytes)) < sizeof(bytes) || bytes[0] != 2) return kIOReturnBadArgument;\n",
+             "        uint32_t interval = (uint32_t)bytes[1] | ((uint32_t)bytes[2] << 8) | ((uint32_t)bytes[3] << 16) | ((uint32_t)bytes[4] << 24);\n",
+             "        uint32_t before = reportIntervalUs;\n",
+             "        reportIntervalUs = interval;\n",
+             "        if (kind < 4) oneios_motion_demand_active[kind] = (interval != 0) ? 1u : 0u;\n",
+             "        if (before == 0 && interval != 0 && timer) {\n",
+             "            lastSeq = 0;\n",
+             "            lastReportNs = 0;\n",
+             "            timer->setTimeoutUS(1);\n",
+             "        }\n",
+             "        return kIOReturnSuccess;\n",
+             "    }\n",
+             "    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {\n",
+             "        if (!demandMode || kind == DROIDVM_MOTION_ORIENTATION || type != kIOHIDReportTypeFeature || !report) {\n",
+             "            return IOHIDDevice::getReport(report, type, options);\n",
+             "        }\n",
+             "        const uint8_t bytes[5] = {2, (uint8_t)reportIntervalUs, (uint8_t)(reportIntervalUs >> 8),\n",
+             "                                  (uint8_t)(reportIntervalUs >> 16), (uint8_t)(reportIntervalUs >> 24)};\n",
+             "        report->writeBytes(0, bytes, sizeof(bytes));\n",
+             "        return kIOReturnSuccess;\n",
+             "    }\n")),
     ("        timer->setTimeoutMS(10);\n        return true;\n",
-     concat!("        if (kind < 4) oneios_motion_timers[kind] = timer;   // OneiOS: woken by the transport's frames\n",
+     concat!("        PE_parse_boot_argn(\"oneios-motion-demand\", &oneios_motion_demand, sizeof(oneios_motion_demand));\n",
+             "        demandMode = (oneios_motion_demand != 0 && kind != DROIDVM_MOTION_ORIENTATION);\n",
+             "        if (kind < 4) {\n",
+             "            oneios_motion_demand_active[kind] = demandMode ? 0u : 1u;\n",
+             "            oneios_motion_timers[kind] = timer;   // OneiOS: woken by the transport's frames\n",
+             "        }\n",
+             "        if (demandMode) setProperty(\"ReportInterval\", 0ULL, 32);\n",
              "        timer->setTimeoutMS(10);\n",
              "        return true;\n")),
     ("        if (timer) {\n            timer->cancelTimeout();\n",
      concat!("        if (timer) {\n",
-             "            if (kind < 4) oneios_motion_timers[kind] = nullptr;   // OneiOS\n",
+             "            if (kind < 4) {\n",
+             "                oneios_motion_demand_active[kind] = 0;\n",
+             "                oneios_motion_timers[kind] = nullptr;   // OneiOS\n",
+             "            }\n",
              "            __asm__ volatile(\"dmb ish\" ::: \"memory\");\n",
              "            timer->cancelTimeout();\n")),
 ];
@@ -104,6 +183,7 @@ pub const MOTION_KICK: &str = r#"
 // at once and its tick sends the frame (IOTimerEventSource::setTimeout may be called from any thread).
 extern "C" void oneios_motion_kick(void) {
     for (unsigned kind = 0; kind < 4; ++kind) {
+        if (oneios_motion_demand != 0 && oneios_motion_demand_active[kind] == 0) continue;
         IOTimerEventSource *timer = oneios_motion_timers[kind];
         if (timer) timer->setTimeoutUS(1);
     }
@@ -123,6 +203,7 @@ pub const MOTION_PRELUDE: &str = r#"// SPDX-License-Identifier: BSD-2-Clause-Pat
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSDictionary.h>
 "#;
@@ -134,3 +215,76 @@ pub const HID_SLOTS: &[(&str, &str)] = &[
              "// OneiOS (staged/hid_motion.rs): the table for the light sensor's dispatch wrapper (OneiOSALSEvents.cpp), not a copy of it.\n",
              "extern \"C\" const uint16_t *oneios_hid_driver_slots(unsigned *count) {*count=kDriverSlots;return kSlotDiversity;}\n")),
 ];
+
+#[cfg(test)]
+mod tests {
+    use crate::build_oneios_hid::staged_motion_hid;
+
+    fn synthetic_motion_inc() -> String {
+        concat!(
+            "extern struct droidvm_motion droidvm_motion;\n",
+            "enum { DROIDVM_MOTION_ACCELEROMETER, DROIDVM_MOTION_GYROSCOPE, DROIDVM_MOTION_ORIENTATION };\n",
+            "class AppleSPUHIDDevice : public IOHIDDevice {\n",
+            "    uint32_t lastSeq = 0;\n",
+            "#define DROIDVM_MOTION_VECTOR(usage, sensor, field) \\\n",
+            "    {0x06, 0x00, \\\n",
+            "     0x55, 0x0d, 0x75, 0x20, 0x95, 0x03, 0x81, 0x02, 0xc0, 0xc0,                                                          \\\n     0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0}\n",
+            "    static void tick(OSObject *owner, IOTimerEventSource *source) {\n",
+            "        source->setTimeoutMS(10);\n",
+            "            raw[i] = self->kind == DROIDVM_MOTION_GYROSCOPE ? droidvm_motion.gyro[i] : droidvm_motion.accel[i];\n",
+            "                report[i] = clamp(self->kind == DROIDVM_MOTION_GYROSCOPE ? (int64_t)raw[i] * 174533 / 160000\n",
+            "                                                                         : (int64_t)raw[i] * 1000 / 256);\n",
+            "            buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);\n",
+            "        if (buffer) self->handleReport(buffer, DROIDVM_MOTION_INPUT_REPORT, 0);\n",
+            "    }\n",
+            "    OSString *newProductString() const override {\n",
+            "        return OSString::withCString(kind == DROIDVM_MOTION_GYROSCOPE     ? \"DroidVM gyroscope\"\n",
+            "                                     : \"DroidVM accelerometer\");\n",
+            "    }\n",
+            "    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {\n",
+            "        static const unsigned char gyro[] = DROIDVM_MOTION_VECTOR(0x09, 0x76, 0x57);\n",
+            "        static const unsigned char orientation[] = {\n",
+            "                                                    0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0,\n",
+            "                                                    0x06, 0x0c, 0xff, 0x09, 0x03, 0xa1, 0x01, 0xc0};\n",
+            "        *out = kind == DROIDVM_MOTION_GYROSCOPE ? IOBufferMemoryDescriptor::withBytes(gyro, sizeof(gyro), kIODirectionNone)\n",
+            "             : nullptr;\n",
+            "        return *out ? kIOReturnSuccess : kIOReturnNoMemory;\n",
+            "    }\n",
+            "    bool start(IOService *provider) override {\n",
+            "        timer->setTimeoutMS(10);\n",
+            "        return true;\n",
+            "    }\n",
+            "    void stop(IOService *provider) override {\n",
+            "        if (timer) {\n",
+            "            timer->cancelTimeout();\n",
+            "        }\n",
+            "    }\n",
+            "};\n",
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn motion_hid_report_interval_edits_preserve_golden_invariants() {
+        let out = staged_motion_hid(synthetic_motion_inc()).unwrap();
+
+        assert!(out.starts_with("// SPDX-License-Identifier: BSD-2-Clause-Patent\n"));
+        assert!(out.contains("#include <pexpert/pexpert.h>"));
+        assert!(out.contains("DROIDVM_MOTION_ORIENTATION, DROIDVM_MOTION_COMPASS };"));
+        assert!(out.contains("static const unsigned char compass[] = DROIDVM_MOTION_VECTOR(0x0a, 0x83, 0x85);"));
+        assert!(out.contains("DROIDVM_MOTION_VECTOR_DEMAND("));
+        assert!(out.contains("0x85, 0x02, 0x05, 0x20, 0x0a, 0x0e, 0x03")); // Report ID 2, ReportInterval 0x030e
+        assert!(out.contains("PE_parse_boot_argn(\"oneios-motion-demand\", &oneios_motion_demand"));
+        assert!(out.contains("IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override"));
+        assert!(out.contains("IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override"));
+        assert!(out.contains("if (self->demandMode && self->reportIntervalUs == 0) return;"));
+        assert!(out.contains("if (oneios_motion_demand != 0 && oneios_motion_demand_active[kind] == 0) continue;"));
+        assert!(out.contains("        source->setTimeoutMS(1000);\n"));
+        assert!(!out.contains("        source->setTimeoutMS(10);\n"));
+        assert!(!out.contains("0x06, 0x0c, 0xff, 0x09, 0x03"));
+        assert!(out.trim_end().ends_with("if (timer) timer->setTimeoutUS(1);\n    }\n}"));
+
+        // Must refuse double application (all anchors consumed).
+        assert!(staged_motion_hid(out).is_err());
+    }
+}

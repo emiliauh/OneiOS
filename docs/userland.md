@@ -175,11 +175,14 @@ installed from an IPA runs".
 **Already there.** `fairplayd.H2` runs since 2026-11-23 (the owner: "App Store apps need it"; it left daemon
 policy group hardware's list in the same change, 95889eee, and today has no group entry: its LaunchDaemon job
 carries no `Disabled` key, so absent from disabled.plist it runs by its own state — daemons.toml, the
-hardware-group note) [F, section 4]. It does NOT stay up: the pulled iOS log of 2026-12-04 shows launchd
-spawning it 132 times, each `exited due to exit(0)` 0.2-1 s (one 10.8 s) after its containermanagerd lookup
-(class 12, `container_system_path_for_identifier: success`), and it never opens the bridge — no
-`oneios-fairplay: selector N from NAME` line in that boot. The KeepAlive respawn loop is the droidvm
-no-kext shape with the bridge already running; chasing fairplayd.H2's exit guard is the next fairplay step
+hardware-group note) [F, section 4]. It does NOT stay up on its own: in the 2026-12-04 boot, `launchd` spawned it 132 times, each `exited due to exit(0)`
+0.2–1 s (one 10.8 s) after its containermanagerd lookup (class 12, `container_system_path_for_identifier: success`)
+without opening the bridge. With `0124-sapd-dyld-inject.patch` + `tools/sapd/fairplay_serve.c` (`liboneios-fairplay.dylib`),
+boot 12 (2026-12-06) caught `fairplayd.H2` opening `com_apple_driver_FairPlayIOKitUserClient` (exposing 4-byte queries on
+selectors 22 and 23 that hit `0xe00002db` `kIOReturnNoSpace`), and boot 13 verified `0x0` on selectors 22/23 (`0118` fix)
+plus `destructor(0)` catching `fairplayd.H2`'s clean return at 4,993 ms and keeping `com.apple.fairplayd` +
+`com.apple.fairplayd.versioned` resident with zero respawn loop (`docs/sapd.md`). Meanwhile `fairplaydeviceidentityd`
+regularly opens `AvpFairPlayUserClient` (selectors 22/23 `0x0`, selector 21 `(552, 552)` -> `0xe00002c7` `kFairPlayUnsupported`).
 [kind note: the December session xnuhost.log files carry no guest syslog, which is how a check of them
 (2026-12-04) wrongly concluded it never spawns — the pulled `phone pull-log` log is the evidence]. The
 kernel's enabling list keeps the group's older jobs on for a Data store from an older seed (hosted 0092) —
@@ -273,34 +276,19 @@ below):
 (pulled iOS log, that day's boot): appstored, itunesstored, amsaccountsd, accountsd, fairplaydeviceidentityd,
 the App Store app itself; the bridge starts. What still breaks the store browse, each with its log line:
 
-1. **fairplayd.H2's exit(0) loop** (above) — its device-identity provider is never resident; the next step
-   is fairplayd-binary-level (the exit guard after the class-12 container lookup), not a policy or bridge
-   change: the bridge is up and unanswered.
-2. **The store has no OneiOS userland stage**: `OneiOS launch policy: no /private/var/oneios/bin/oneios-init
-   in this seed: no service manager` — the owner's daily store predates the stage. `image sapd-patch --addon
-   OUT.gpuaddon` can now add sapd's service files without replacing that store (hosted 0121, host-tested; see
-   docs/sapd.md). The addon also carries a signed `oneios-init` by default, with a fourth read-only union for
-   `/private/var/oneios/bin`; the phone boot must prove the manager and sapd together.
-3. **No storefront**: the iTunesStore account is `username = local, storefront = (null)` and AMS refuses the
-   chain — `AMSBagActiveAccountProvider ... The local account doesn't have a storefront` (itunescloudd),
-   `AMSErrorDomain Code=7 "Account Not Found"` (fitcored/Fitness), `AMSErrorDomain Code=2` GUID-parameter
-   failures on every AMS request encode. Even with sapd signing, a local account carries no storefront; the
-   bag chain may answer once sapd is in, or the account must be seeded — unresolved by evidence here.
-4. storekitd and sapd never appear in the log (sapd: item 2; storekitd: job state not examined).
-
-**S24 Ultra follow-up (2026-12-05).** The 24B156 test boot with kernel collection `29a98642a4d0`
-mounted all four OneiOS service directories, including the manager, and the guest CPU log recorded
-`sapd-ios` running. FairPlayIOKit derived its device root from the existing Data store. The App Store
-still showed loading, and `fairplayd.H2` kept exiting with status 0.
-
-The App Store canceled JetEngine prewarm about 200 ms after sending it. `jetpackassetd` had received
-the call and opened its SQLite cache about 105 seconds later. Its cache schema was already valid. A
-separate App Store HTTPS request received HTTP 200. The GUID warnings came from the request encoder
-running before it had a bag. The log shows no completed prewarm or end-to-end storefront session.
-
-The local `sapd` startup code initialized a separate service object for warm-up and discarded its
-signer. The listener now shares that state and reuses a successful warm-up on the first request.
-The host build and tests passed. App Store browsing and Apple Music remain unverified on the phone.
+1. **fairplayd.H2 early exit -> covered by `fairplay_serve.c` passthrough + fallback (2026-12-06)**: `fairplayd.H2`
+   opened `com_apple_driver_FairPlayIOKitUserClient` in boot 12 (`selectors 22/23` `(0,4)` fixed to `0x0` in `0118`),
+   still returns cleanly from `main()` (~2–5 s) in boot 13, and `liboneios-fairplay.dylib`'s `atexit()` +
+   `__attribute__((destructor))` catches the 4,993 ms exit and keeps `com.apple.fairplayd` /
+   `com.apple.fairplayd.versioned` alive with zero respawn loop (`docs/sapd.md`).
+2. **OneiOS service addon + `sapd` live signing -> verified live (2026-12-06 boots 8–13)**: kernel `0121` +
+   `0124` + `OB_CH_OSLOG` mounted `services.d`, `enabled`, `bin`, and `sapd` (`stage 5, status 0`), `sapd-ios` signed
+   live (`501-byte` Mescal signatures), Weather forecasts, App Store Today/catalog, and Apple Music catalog browse
+   all succeeded on S24 Ultra (`24B156`).
+3. **Storefront / Apple ID Anisette provisioning (`-43004`, section 4c below)**: unauthenticated catalog browse
+   works with `sapd`, whereas authenticated account flows still hit `ADIProvisioningEnd failed. Error: -43004`
+   (`AKAnisetteError -8004`) beside missing Sandbox system container mappings (`containermanagerd_system` `bsd 381
+   ENOTSUP`, remediated by opt-in `0127`).
 
 **How the tooling installs it.** Local materials only, on by default in this branch with explicit opt-outs:
 
@@ -379,25 +367,44 @@ What adid reads while provisioning (its MobileGestalt lookups at `A26` / `A27 - 
 iPhone's identity: no root `serial-number` or `mlb-serial-number` (24A446 DeviceTree.v54ap fills both from syscfg),
 no `/product udid-version` (V54's is 2), no `/baseband device-imei`; `/chosen unique-chip-id` was a random 48-bit
 value. Two more things of ours are in the same log and are **not** fixed by this section:
-- **System containers are not mapped into the sandbox**: the kernel logs `Sandbox: no system container path found for
-  ID "com.apple.adid"` (also `com.apple.akd`, `com.apple.appstored`, `com.apple.itunesstored`, `com.apple.apsd`,
-  `com.apple.mobileactivationd`, locationd every 4 min: 51 lines, 26 IDs), adid then logs `Error A14: 2` right after its
-  own `container_system_path_for_identifier`, and akd's sqlite finds no usable temporary folder (`Attempted temporary
-  directory at path '/var/mobile/tmp/' with stat() errno 0 and access errno 1`, then `/var/tmp`, `/usr/tmp` (errno 2)):
-  akd's own `akd` profile has no container `tmp`, and the others are denied. Sandbox.kext gets those paths from
-  containermanagerd's `container_map` syscalls (its strings: `syscall_container_map when setting a container mapping`);
-  why the mapping is missing remains open. On the 2026-12-05 24B156 S24 Ultra boot, the kernel loaded the Sandbox
-  policy and later logged `oneios-errno: containermanagerd_system[105] bsd 381 errno 45 count 64` and
-  `oneios-errno: containermanagerd_system[105] bsd 170 errno 34 count 64`. XNU's MAC authorization check and policy
-  handler can each return the caller's errno. The logged `ENOTSUP` lacks the policy and selector needed to identify
-  a mapping call. The code-signing blob and identity queries use `ERANGE` to report a short buffer, so the count
-  alone gives no evidence that an entitlement was denied. The same boot logged SQLite's data protection fallback,
-  which does not explain the missing mappings on its own. For the next boot, add
-  `oneios-sysfail=containermanagerd_system,akd,adid` to `boot-args-add`. Hosted 0034 logs
-  `oneios-errno: NAME[pid] __mac_syscall("POLICY", CALL) errno E` and
-  `oneios-errno: NAME[pid] csops_audittoken(ops OP, size BYTES) errno E`. A successful provisioning run should
-  reach `ADIProvisioningEnd` without a failure, and the log should be clear of
-  `Sandbox: no system container path found for ID "com.apple.akd"` after akd starts [U].
+- **System containers are not mapped into the sandbox (`containermanagerd_system` `bsd 381 ENOTSUP` and `akd`/`adid`
+  failures)**: the kernel logs `Sandbox: no system container path found for ID "com.apple.adid"` (also `com.apple.akd`,
+  `com.apple.appstored`, `com.apple.itunesstored`, `com.apple.apsd`, `com.apple.mobileactivationd`, `locationd` every
+  4 min: 51 lines, 26 IDs). `adid` logs `Error A14: 2` (`ENOENT`) immediately after `container_system_path_for_identifier`,
+  and `akd`'s SQLite finds no usable temporary directory (`Attempted temporary directory at path '/var/mobile/tmp/' with
+  stat() errno 0 and access errno 1` (`EPERM` from `Sandbox.kext` `mac_vnode_check_access`), then `/var/tmp` and
+  `/usr/tmp` `errno 2` `ENOENT`). On the 2026-12-05 24B156 boot, `0034` logged
+  `oneios-errno: containermanagerd_system[105] bsd 381 errno 45 count 64` and `bsd 170 errno 34 count 64`:
+  - `bsd 170` (`SYS_csops_audittoken`) -> `errno 34` (`ERANGE`) is normal XNU behavior (`bsd/kern/kern_proc.c`
+    `csops_copy_token` writes the required length into `fakeheader` and returns `ERANGE` so `ContainerManagerCommon`
+    reallocates and retries).
+  - `bsd 381` (`SYS___mac_syscall`) -> `errno 45` (`ENOTSUP`) comes from `Sandbox.kext`'s `mpo_policy_syscall`
+    (`syscall_container_map`), because `security/mac_base.c` returns `ENOPOLICY` (103) when unregistered and
+    `Sandbox.kext` is loaded with 0 stubs.
+  - VFS/Data audit (`0004` + `0022`): (1) `0004` mounts `/private/var` RW APFS without `-R` role, so `MNTK_SYSTEM` and
+    `MNTK_SYSTEMDATA` (`MNT_EXT_ROOT_DATA_VOL` `0x1` in `f_flags_ext`/`ATTR_VOL_MOUNTEXTFLAGS`) are unset; (2) `0022`
+    emulates `va_dataprotect_class` via xattrs while leaving `MNT_CPROTECT` off `mp->mnt_flag` (to avoid `apfs.kext`
+    SEP key wrapping), so userland `statfs`/`fstatfs`/`getfsstat`/`VFS_CTL_STATFS64`/`getattrlist(ATTR_VOL_MOUNTFLAGS)`
+    all report `MNT_CPROTECT = 0` (`Data protection not supported for containers`; compare `ios-guacamole`
+    `xnu12377-cpemul-vfs.diff` [F]); (3) `/private/var/tmp` is missing (`ENOENT`) on upgraded Data stores (while
+    `/usr/tmp` is absent on stock `os.img`).
+  - **Fix (`0127-container-map-and-dataprotect.patch`, not yet booted):** opt-in **`oneios-container-fix=1`** (default
+    `0` keeps S24 Ultra defaults untouched) sets `vfs_setmntsystem` + `vfs_setmntsystemdata` on `/private/var`,
+    exposes `MNT_CPROTECT` in userland `statfs`/`ATTR_VOL_MOUNTFLAGS` when `owner-dataprotect != 0` (leaving
+    `mp->mnt_flag` clear), and runs `oneios_container_dirs()` before `launchd` to idempotently ensure `/private/var/tmp`
+    (`0:0 01777`) and `/private/var/containers/{Bundle,Data,Data/System,Shared,Shared/SystemGroup,Temp}` +
+    `/private/var/mobile/tmp` + `/private/var/keybags` exist. `0127` also adds a lasting bounded `__mac_syscall`
+    `ENOTSUP` logger in `security/mac_base.c` (`oneios-mac-syscall: NAME[pid] __mac_syscall("POLICY", CALL) -> ENOTSUP
+    (STAGE)`, capped at 32 lines/boot, zero noise when no `ENOTSUP` fires, opt-out `oneios-mac-enotsup=0`). Notice `0034`
+    matches process names against up to 32-char `proc_best_name(p)` (`p->p_name`), so `oneios-sysfail=containermanagerd_system,akd,adid`
+    matches cleanly alongside `0127`.
+- **VMM check (`kern.hv_vmm_present`) on identity/provisioning daemons (A/B candidate, not defaulted):** `0062`
+  already honors `owner-hide-vmm=` via `proc_best_name(req->p)` (`p->p_name`, up to 32 chars). Upstream `vphone`
+  xrefs show `DeviceIdentity`, `AuthKit`, `appstored`, `storekitd`, `apsd`, and `MobileActivation` probe
+  `kern.hv_vmm_present`, and `UniXNU-sheng` hides VMM from `adid,fairplayd,fairplaydeviceidentityd,akd`. Keep
+  `bluetoothd`, `audiomxd`, and `mediaplaybackd` excluded (`config.rs` / `session.rs` explicitly prohibit them);
+  testing `owner-hide-vmm=adid,akd,fairplayd.H2,fairplaydeviceidentityd` via `oneios-tool phone conf set` alongside
+  `oneios-container-fix=1` + `phone identity generate` requires an A/B phone boot.
 - **FairPlay's device root was the constant fallback** (`oneios-fairplay: FairPlayIOKit started in software (device
   root constant fallback (the Data store's node was not in the registry))`): fixed in hosted 0118's archive
   (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid does not use this service.
@@ -1050,7 +1057,7 @@ The audit (fix-120fps-latency, 2026-12-04) walked every publisher and the newest
 | AWDL event service | `net/OneiOSAwdl.cpp` 1065 | yes | occupancy counted each 60 s | — | done |
 | speaker/microphone (`DroidVMAudioUserClient`) | `package/DroidVMAudio.cpp` 233 | none | coreaudiod's HAL enters: `speaker running, mic idle, 3 clients (hog 115)`; no refusal ever logged | none seen; a future profile change would silence audio | watch; grant only on evidence |
 | motion (`AppleSPUHIDDeviceUserClient`) | `package/DroidVMMotionHid.inc` 158 | none | `SPU channel opens 0` every 60 s — CoreMotion feeds through the HID reports instead; no refusals | none seen | watch |
-| `FairPlayIOKit` (`com_apple_driver_FairPlayIOKitUserClient`) | `fairplay/OneiOSFairPlay.cpp` 926 | none | starts in software; no guest UC open yet (the recurring `bluetoothd … IOClassNameOverride … 0xe00002f0` lines are property probes, not opens) | FPS-protected playback would refuse on first use | add `mediasmd`,`mediaremoted` grant with the first refusal's line as evidence |
+| `FairPlayIOKit` + `AvpFairPlayDriver` (`com_apple_driver_FairPlayIOKitUserClient`, `AvpFairPlayUserClient`, `com_apple_driver_TestIOKitUserClient`) | `fairplay/OneiOSFairPlay.cpp` 1025–1149 | none | boot 12–13 observed live opens with zero `failed MACF` refusals: `fairplayd.H2` opened `com_apple_driver_FairPlayIOKitUserClient` (sel 22/23), `fairplaydeviceidentityd` opened `AvpFairPlayUserClient` (sel 22/23 `0x0`, sel 21/40 `0xe00002c7`; the recurring `bluetoothd … IOClassNameOverride … 0xe00002f0` lines are property probes, not opens) | FPS-protected playback refuses `0xe00002c7`; monitor `failed MACF` on `mediasmd`/`mediaremoted` when DRM playback runs | none needed today; grant only on `failed MACF` evidence |
 | display framebuffer (`IOMobileFramebufferLegacy`, GOP presenter) | `NativeLegacyDisplay.cpp` / `NativeGOPPresenter.cpp` + `display/OneiOSDisplay.cpp` | none needed | backboardd renders through Apple's adopted chain; `oneios-display-report: clients 0` counts only this archive's swap-validating clients | — | none |
 | touch/pen/buttons (`IOHIDEventServiceUserClient`) | `hid/OneiOSHidInput.cpp` (adopted `IOHIDFamily`) | none needed | `oneios-hid: buttons/touch/pen: 1 user client(s) … (pid 63, backboardd)` | — | none |
 | camera, haptics (`Actuator`), key store (`AppleKeyStoreUserClient`) | the bridges, `keystore/OneiOSKeyStore.cpp` | none needed | `ONEIOS CAMERA: user client opened by cameracaptured`; `ONEIOS HAPTIC: … opened by audiomxd`; keybagd's selectors answered (selector 107's `0xe00002c7` is a feature gap, not a refusal) | — | none |

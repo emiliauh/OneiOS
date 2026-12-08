@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! cellctl: static diagnostic and probe tool for Samsung S24 Ultra `rild` AIDL `IRadio*` v2 HALs
+//! cellctl: static diagnostic and probe tool for Samsung `rild` AIDL `IRadio*` v2 (S24 Ultra) & v3 (S25 Ultra) HALs
 //! and `wifi=cell` uplink readiness (`docs/cellular.md`). Run as root on the phone:
 //!
 //!   cellctl probe [--slot 1|2]         read only, safe beside One UI: checks /dev/binder lookup,
-//!                                      descriptor, version, and S24 Ultra v2 hash for IRadio* HALs
+//!                                      descriptor, version, and S24U v2 / S25U v3 hash for IRadio* HALs
 //!                                      (never calls setResponseFunctions).
-//!   cellctl snapshot [--dumpsys]       reads getprop + ip -4 route get 1.1.1.1 (and dumpsys with
+//!   cellctl snapshot [--dumpsys]       reads getprop + ip -4/-6 route get (and dumpsys with
 //!                                      --dumpsys beside One UI) and prints privacy-safe `cell:` summary.
 //!   cellctl status [--slot 1|2] [--timeout-ms N] [--force]
 //!                                      session-only live AIDL query (refuses while com.android.phone
@@ -55,13 +55,7 @@ fn cmd_probe(args: &[String]) -> bool {
     let mut any_ok = false;
     match probe_config(None) {
         Ok(c) => {
-            println!(
-                "cellctl: {} v{} hash={} ({})",
-                c.instance,
-                c.version,
-                c.hash,
-                if c.hash_matches_s24u { "S24U v2 match" } else { "different hash" }
-            );
+            println!("cellctl: {} v{} hash={} ({})", c.instance, c.version, c.hash, c.version_match().label());
             any_ok = true;
         }
         Err(e) => println!("cellctl: config: {e}"),
@@ -70,13 +64,7 @@ fn cmd_probe(args: &[String]) -> bool {
         match probe_slot(None, slot) {
             Ok(p) => {
                 for s in &p.services {
-                    println!(
-                        "cellctl: {} v{} hash={} ({})",
-                        s.instance,
-                        s.version,
-                        s.hash,
-                        if s.hash_matches_s24u { "S24U v2 match" } else { "different hash" }
-                    );
+                    println!("cellctl: {} v{} hash={} ({})", s.instance, s.version, s.hash, s.version_match().label());
                     any_ok = true;
                 }
                 for (inst, err) in &p.missing {
@@ -95,13 +83,14 @@ fn cmd_probe(args: &[String]) -> bool {
 fn cmd_snapshot(args: &[String]) -> bool {
     let with_dumpsys = args.iter().any(|a| a == "--dumpsys");
     let getprop = run_cmd("getprop", &[]);
-    let route = run_cmd("ip", &["-4", "route", "get", "1.1.1.1"]);
+    let route_v4 = run_cmd("ip", &["-4", "route", "get", "1.1.1.1"]);
+    let route_v6 = run_cmd("ip", &["-6", "route", "get", "2606:4700:4700::1111"]);
     let (reg, isub) = if with_dumpsys {
         (run_cmd("dumpsys", &["telephony.registry"]), run_cmd("dumpsys", &["isub"]))
     } else {
         (String::new(), String::new())
     };
-    let snap = Snapshot::parse(&getprop, &reg, &isub, &route);
+    let snap = Snapshot::parse_with_v6(&getprop, &reg, &isub, &route_v4, &route_v6);
     for line in snap.detail_lines() {
         println!("{line}");
     }

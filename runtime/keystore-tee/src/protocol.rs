@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 use onebridges::proto::{
-    KeystoreHeader, Wire, KEYSTORE_FAILED, KEYSTORE_INVALID, KEYSTORE_MAX_BODY, KEYSTORE_MAX_KEY, KEYSTORE_MAX_PACKET,
-    KEYSTORE_OK, KEYSTORE_READY,
+    KeystoreHeader, Wire, KEYSTORE_FAILED, KEYSTORE_INVALID, KEYSTORE_MASTER_SCOPE, KEYSTORE_MAX_BODY,
+    KEYSTORE_MAX_KEY, KEYSTORE_MAX_PACKET, KEYSTORE_OK, KEYSTORE_OPEN_MASTER, KEYSTORE_READY, KEYSTORE_SEAL_MASTER,
+    KEYSTORE_UNWRAP, KEYSTORE_WRAP,
 };
 use zeroize::Zeroizing;
 
@@ -13,7 +14,13 @@ pub const OVERHEAD: usize = ENVELOPE_HEADER + NONCE_SIZE + TAG_SIZE;
 pub const MAX_KEY: usize = KEYSTORE_MAX_KEY;
 pub const MAX_ENVELOPE: usize = KEYSTORE_MAX_BODY;
 pub const MAX_PACKET: usize = KEYSTORE_MAX_PACKET;
-const MASTER: u8 = 255;
+pub const OP_WRAP: u16 = KEYSTORE_WRAP;
+pub const OP_UNWRAP: u16 = KEYSTORE_UNWRAP;
+pub const OP_SEAL_MASTER: u16 = KEYSTORE_SEAL_MASTER;
+pub const OP_OPEN_MASTER: u16 = KEYSTORE_OPEN_MASTER;
+pub const SCOPE_MASTER: u8 = KEYSTORE_MASTER_SCOPE;
+pub const MASTER_KEY_SIZE: usize = 32;
+pub const MASTER_ENVELOPE_SIZE: usize = MASTER_KEY_SIZE + OVERHEAD;
 const MAGIC: &[u8; 4] = KEYSTORE_READY;
 
 #[derive(Debug)]
@@ -31,7 +38,7 @@ pub trait Backend {
     fn open(&self, aad: &[u8], nonce: &[u8; NONCE_SIZE], cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error>;
 }
 
-pub fn handle(backend: &impl Backend, packet: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub fn handle<B: Backend + ?Sized>(backend: &B, packet: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let header = KeystoreHeader::parse(packet)?;
     let input = &packet[HEADER..];
     if header.id == 0 {
@@ -43,10 +50,10 @@ pub fn handle(backend: &impl Backend, packet: &[u8]) -> Option<Zeroizing<Vec<u8>
         Err(Error::Invalid)
     } else {
         match header.code {
-            1 if scope < 32 => seal(backend, scope, input),
-            2 if scope < 32 => open(backend, scope, input),
-            3 if scope == MASTER => seal(backend, scope, input),
-            4 if scope == MASTER => open(backend, scope, input),
+            OP_WRAP if scope < 32 => seal(backend, scope, input),
+            OP_UNWRAP if scope < 32 => open(backend, scope, input),
+            OP_SEAL_MASTER if scope == SCOPE_MASTER => seal(backend, scope, input),
+            OP_OPEN_MASTER if scope == SCOPE_MASTER => open(backend, scope, input),
             _ => Err(Error::Invalid),
         }
     };
@@ -63,14 +70,14 @@ pub fn handle(backend: &impl Backend, packet: &[u8]) -> Option<Zeroizing<Vec<u8>
 }
 
 fn valid_length(scope: u8, length: usize) -> bool {
-    if scope == MASTER {
-        length == 32
+    if scope == SCOPE_MASTER {
+        length == MASTER_KEY_SIZE
     } else {
         (1..=MAX_KEY).contains(&length)
     }
 }
 
-fn envelope_header(scope: u8, length: usize) -> [u8; ENVELOPE_HEADER] {
+pub fn envelope_header(scope: u8, length: usize) -> [u8; ENVELOPE_HEADER] {
     let mut header = [0; ENVELOPE_HEADER];
     header[..4].copy_from_slice(MAGIC);
     header[4] = scope;
@@ -78,7 +85,18 @@ fn envelope_header(scope: u8, length: usize) -> [u8; ENVELOPE_HEADER] {
     header
 }
 
-fn seal(backend: &impl Backend, scope: u8, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+pub fn seal_master<B: Backend + ?Sized>(backend: &B, master: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    seal(backend, SCOPE_MASTER, master)
+}
+
+pub fn open_master<B: Backend + ?Sized>(backend: &B, envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if envelope.len() != MASTER_ENVELOPE_SIZE {
+        return Err(Error::Invalid);
+    }
+    open(backend, SCOPE_MASTER, envelope)
+}
+
+fn seal<B: Backend + ?Sized>(backend: &B, scope: u8, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     if !valid_length(scope, input.len()) {
         return Err(Error::Invalid);
     }
@@ -96,7 +114,7 @@ fn seal(backend: &impl Backend, scope: u8, input: &[u8]) -> Result<Zeroizing<Vec
     Ok(out)
 }
 
-fn open(backend: &impl Backend, scope: u8, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn open<B: Backend + ?Sized>(backend: &B, scope: u8, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     if !(OVERHEAD + 8..=MAX_ENVELOPE).contains(&input.len()) {
         return Err(Error::Invalid);
     }
@@ -172,10 +190,12 @@ mod tests {
     #[test]
     fn master_and_class_scopes_are_separate() {
         let backend = Fake::default();
-        let blob = seal(&backend, MASTER, &[3; 32]).unwrap();
-        assert_eq!(*open(&backend, MASTER, &blob).unwrap(), [3; 32]);
+        let blob = seal_master(&backend, &[3; 32]).unwrap();
+        assert_eq!(blob.len(), MASTER_ENVELOPE_SIZE);
+        assert_eq!(*open_master(&backend, &blob).unwrap(), [3; 32]);
         assert!(open(&backend, 31, &blob).is_err());
-        assert!(seal(&backend, MASTER, &[3; 31]).is_err());
+        assert!(seal(&backend, SCOPE_MASTER, &[3; 31]).is_err());
+        assert!(seal_master(&backend, &[3; 33]).is_err());
     }
 
     pub(super) fn packet(op: u16, scope: u8, body: &[u8]) -> Vec<u8> {
@@ -190,20 +210,62 @@ mod tests {
     #[test]
     fn validates_framing_before_calling_backend() {
         let backend = Fake::default();
-        let request = packet(1, 6, &[7; 32]);
+        let request = packet(OP_WRAP, 6, &[7; 32]);
         assert!(handle(&backend, &request[..HEADER - 1]).is_none());
         let reply = handle(&backend, &request).unwrap();
         assert_eq!(&reply[..12], &[42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0]);
         assert_eq!(reply.len(), HEADER + 32 + OVERHEAD);
-        for invalid in [&request[..HEADER], &packet(99, 6, &[7; 32]), &packet(3, 6, &[7; 32]), &packet(1, 32, &[7; 32])]
-        {
+        for invalid in [
+            &request[..HEADER],
+            &packet(99, 6, &[7; 32]),
+            &packet(OP_SEAL_MASTER, 6, &[7; 32]),
+            &packet(OP_WRAP, SCOPE_MASTER, &[7; 32]),
+            &packet(OP_WRAP, 32, &[7; 32]),
+        ] {
             assert_eq!(&handle(&backend, invalid).unwrap()[8..10], &[1, 0]);
         }
         let mut invalid = request.clone();
         invalid[11] = 1;
         assert_eq!(&handle(&backend, &invalid).unwrap()[8..10], &[1, 0]);
         assert_eq!(backend.0.get(), 1);
-        let round_trip = handle(&backend, &packet(2, 6, &reply[HEADER..])).unwrap();
+        let round_trip = handle(&backend, &packet(OP_UNWRAP, 6, &reply[HEADER..])).unwrap();
         assert_eq!(&round_trip[HEADER..], &[7; 32]);
+    }
+
+    #[test]
+    fn wire_master_seal_and_open_round_trip_and_reject_bad_scope_length_and_tamper() {
+        let backend = Fake::default();
+        let master = [0x9du8; MASTER_KEY_SIZE];
+        let sealed = handle(&backend, &packet(OP_SEAL_MASTER, SCOPE_MASTER, &master)).unwrap();
+        assert_eq!(KeystoreHeader::read_from(&sealed).code, KEYSTORE_OK);
+        assert_eq!(sealed.len(), HEADER + MASTER_ENVELOPE_SIZE);
+        assert_eq!(&sealed[HEADER..HEADER + 8], b"OKS\x01\xff\x00\x20\x00");
+
+        let opened = handle(&backend, &packet(OP_OPEN_MASTER, SCOPE_MASTER, &sealed[HEADER..])).unwrap();
+        assert_eq!(KeystoreHeader::read_from(&opened).code, KEYSTORE_OK);
+        assert_eq!(&opened[HEADER..], &master);
+
+        // Wrong op/scope/length combinations are rejected without calling backend.
+        let calls_before = backend.0.get();
+        for invalid in [
+            packet(OP_SEAL_MASTER, 0, &master),
+            packet(OP_OPEN_MASTER, 0, &sealed[HEADER..]),
+            packet(OP_SEAL_MASTER, SCOPE_MASTER, &[0u8; 31]),
+            packet(OP_SEAL_MASTER, SCOPE_MASTER, &[0u8; 33]),
+            packet(OP_OPEN_MASTER, SCOPE_MASTER, &sealed[HEADER..sealed.len() - 1]),
+            packet(OP_UNWRAP, SCOPE_MASTER, &sealed[HEADER..]),
+        ] {
+            let reply = handle(&backend, &invalid).unwrap();
+            assert_eq!(KeystoreHeader::read_from(&reply).code, KEYSTORE_INVALID);
+            assert_eq!(reply.len(), HEADER);
+        }
+        assert_eq!(backend.0.get(), calls_before);
+
+        // Tampered ciphertext/tag fails authentication.
+        let mut tampered = sealed[HEADER..].to_vec();
+        tampered[MASTER_ENVELOPE_SIZE - 1] ^= 0x80;
+        let failed = handle(&backend, &packet(OP_OPEN_MASTER, SCOPE_MASTER, &tampered)).unwrap();
+        assert_eq!(KeystoreHeader::read_from(&failed).code, KEYSTORE_FAILED);
+        assert_eq!(failed.len(), HEADER);
     }
 }

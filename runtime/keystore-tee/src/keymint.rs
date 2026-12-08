@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Android Keystore 2 stable AIDL client. The helper never opens the vendor HAL directly.
 //! Method ordinals and parcel fields come from the frozen AIDL, linked in docs/keystore-tee.md.
-use crate::protocol::{Backend, Error, MAX_ENVELOPE, NONCE_SIZE};
+use crate::protocol::{self, Backend, Error, MASTER_KEY_SIZE, MAX_ENVELOPE, NONCE_SIZE};
 use onebridges::hal::aidl::{self, CallError, Connection, Object, Parcel, Reader};
 use onebridges::hal::{SERVICE_MANAGER, SM_GET_SERVICE};
 use onebridges::proto::{keystore_alias_valid, KEYSTORE_ALIAS_PREFIX};
@@ -95,6 +95,14 @@ impl Handle<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeInfo {
+    pub service_version: i32,
+    pub service_hash: String,
+    pub level_version: i32,
+    pub level_hash: String,
+}
+
 pub struct Keystore {
     conn: Connection,
     service: u32,
@@ -132,6 +140,13 @@ impl Keystore {
             .map_err(|error| Failure { step: "Keystore 2 interface", error })
     }
 
+    fn interface_version_and_hash(&self, handle: u32, descriptor: &str) -> (i32, String) {
+        let p = Parcel::with_token(descriptor);
+        let version = self.conn.call(handle, aidl::GET_VERSION, &p, aidl::take_i32).unwrap_or(0);
+        let hash = self.conn.call(handle, aidl::GET_HASH, &p, |r| r.string(64).ok_or(BAD_PARCEL)).unwrap_or_default();
+        (version, hash)
+    }
+
     fn level(&self) -> Result<Handle<'_>, Failure> {
         let mut p = Parcel::with_token(SERVICE);
         p.put_i32(TRUSTED_ENVIRONMENT);
@@ -144,9 +159,18 @@ impl Keystore {
         Ok(level)
     }
 
+    /// A read-only lookup. It proves access to the requested backend and reports live AIDL versions and hashes.
+    pub fn probe_info(&self) -> Result<ProbeInfo, Failure> {
+        let level = self.level()?;
+        let (service_version, service_hash) = self.interface_version_and_hash(self.service, SERVICE);
+        let (level_version, level_hash) = self.interface_version_and_hash(level.id, LEVEL);
+        Ok(ProbeInfo { service_version, service_hash, level_version, level_hash })
+    }
+
     /// A read-only lookup. It proves access to the requested backend from this process.
+    #[allow(dead_code)]
     pub fn probe(&self) -> Result<(), Failure> {
-        self.level().map(drop)
+        self.probe_info().map(drop)
     }
 
     pub fn key(&self, alias: &str) -> Result<TeeKey<'_>, Failure> {
@@ -356,6 +380,16 @@ impl TeeKey<'_> {
         }
         Error::Backend
     }
+
+    #[allow(dead_code)]
+    pub fn seal_master(&self, master: &[u8; MASTER_KEY_SIZE]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        protocol::seal_master(self, master)
+    }
+
+    #[allow(dead_code)]
+    pub fn open_master(&self, envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        protocol::open_master(self, envelope)
+    }
 }
 
 impl Backend for TeeKey<'_> {
@@ -450,5 +484,43 @@ mod tests {
         p.put_i32(1);
         p.put_i32(0);
         assert_eq!(output_nonce(&mut p.reader(), p.size()), Err(BAD_PARCEL));
+    }
+
+    #[test]
+    fn tolerates_v6_trailing_metadata_and_decodes_version_hash() {
+        // KeyMetadata with v6 trailing certificate, chain, modificationTimeMs, and future fields.
+        let mut p = Parcel::new();
+        p.put_parcelable(|p| {
+            descriptor(p, DOMAIN_KEY_ID, 0x1234_5678_9abc, None);
+            p.put_i32(TRUSTED_ENVIRONMENT);
+            p.put_i32(0); // authorizations count
+            p.put_i32(-1); // null certificate
+            p.put_i32(-1); // null certificateChain
+            p.put_i64(1_700_000_000_000); // modificationTimeMs
+            p.put_i32(99); // hypothetical future v7 field
+        });
+        assert_eq!(tee_key_metadata(&mut p.reader(), p.size()), Ok(0x1234_5678_9abc));
+
+        // GET_VERSION / GET_HASH reply parcels (status 0 + value).
+        let mut ver = Parcel::new();
+        ver.put_ok();
+        ver.put_i32(6);
+        let mut vr = ver.reader();
+        assert_eq!(vr.status(), Ok(()));
+        assert_eq!(aidl::take_i32(&mut vr), Ok(6));
+
+        let mut hash = Parcel::new();
+        hash.put_ok();
+        hash.put_str("b115fcb5d111eb616a65f0f32e0c2cef131575ec");
+        let mut hr = hash.reader();
+        assert_eq!(hr.status(), Ok(()));
+        assert_eq!(hr.string(64).as_deref(), Some("b115fcb5d111eb616a65f0f32e0c2cef131575ec"));
+    }
+
+    #[test]
+    fn master_aad_header_and_operation_match_protocol() {
+        let aad = protocol::envelope_header(protocol::SCOPE_MASTER, protocol::MASTER_KEY_SIZE);
+        assert_eq!(&aad, b"OKS\x01\xff\x00\x20\x00");
+        assert_eq!(protocol::MASTER_KEY_SIZE + protocol::OVERHEAD, 68);
     }
 }

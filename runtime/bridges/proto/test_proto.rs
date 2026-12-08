@@ -17,7 +17,8 @@ fn bridge_proto_matches_the_c_header() {
         ("OB_QUEUE_TX", OB_QUEUE_TX.into()), ("OB_QUEUE_RX", OB_QUEUE_RX.into()),
         ("OB_CH_CONTROL", OB_CH_CONTROL.into()), ("OB_CH_HAPTIC", OB_CH_HAPTIC.into()), ("OB_CH_HCI", OB_CH_HCI.into()),
         ("OB_CH_CAMERA", OB_CH_CAMERA.into()), ("OB_CH_BRIGHTNESS", OB_CH_BRIGHTNESS.into()),
-        ("OB_CH_BATTERY", OB_CH_BATTERY.into()), ("OB_CH_THERMAL", OB_CH_THERMAL.into()), ("OB_CH_COUNT", OB_CH_COUNT.into()),
+        ("OB_CH_BATTERY", OB_CH_BATTERY.into()), ("OB_CH_THERMAL", OB_CH_THERMAL.into()),
+        ("OB_CH_CELL", OB_CH_CELL.into()), ("OB_CH_COUNT", OB_CH_COUNT.into()),
         ("OB_CTL_HELLO", OB_CTL_HELLO.into()), ("OB_CTL_SHUTDOWN", OB_CTL_SHUTDOWN.into()),
         ("OB_FEAT_HAPTIC_IMPACT", OB_FEAT_HAPTIC_IMPACT.into()),
         ("OB_HAPTIC_VIB", OB_HAPTIC_VIB.into()), ("OB_HAPTIC_STOP", OB_HAPTIC_STOP.into()),
@@ -45,8 +46,10 @@ fn bridge_proto_matches_the_c_header() {
         ("OB_OSLOG_DATA", OB_OSLOG_DATA.into()), ("OB_OSLOG_MAX_CHUNK", OB_OSLOG_MAX_CHUNK as i64),
         ("OB_KEYSTORE_REQUEST", OB_KEYSTORE_REQUEST.into()), ("OB_KEYSTORE_REPLY", OB_KEYSTORE_REPLY.into()),
         ("OB_KS_WRAP", KEYSTORE_WRAP.into()), ("OB_KS_UNWRAP", KEYSTORE_UNWRAP.into()),
+        ("OB_KS_SEAL_MASTER", KEYSTORE_SEAL_MASTER.into()), ("OB_KS_OPEN_MASTER", KEYSTORE_OPEN_MASTER.into()),
         ("OB_KS_OK", KEYSTORE_OK.into()), ("OB_KS_INVALID", KEYSTORE_INVALID.into()), ("OB_KS_FAILED", KEYSTORE_FAILED.into()),
         ("OB_KS_OVERHEAD", KEYSTORE_OVERHEAD as i64), ("OB_KS_MAX_PAYLOAD", KEYSTORE_MAX_BODY as i64),
+        ("OB_KS_MASTER_SCOPE", KEYSTORE_MASTER_SCOPE.into()),
     ];
     check_values(&h, &["OB_"], values);
     check_struct::<ObHeader>(&h, "ob_header", &["channel", "type", "length"]);
@@ -110,4 +113,42 @@ fn actuator_matches_the_c_header() {
     assert_eq!(oa_period(&mut s, &quiet, 240, 1).action, OA_NONE);
     let r = oa_period(&mut s, &quiet, 240, 1);
     assert!(r.action == OA_IMPACT && r.intensity == 488);
+}
+
+#[test]
+fn cell_proto_matches_the_c_header() {
+    let h = Header::read(&repo_file("drivers/cell/oneios_cell_proto.h"));
+    #[rustfmt::skip]
+    let values: &[(&str, i64)] = &[
+        ("OB_CELL_PROTO_VERSION", OB_CELL_PROTO_VERSION.into()),
+        ("OB_CELL_OPERATOR_MAX", OB_CELL_OPERATOR_MAX as i64),
+        ("OB_CELL_QUERY", OB_CELL_QUERY.into()), ("OB_CELL_STATE", OB_CELL_STATE.into()),
+        ("OB_CELL_FLAG_SIM_PRESENT", OB_CELL_FLAG_SIM_PRESENT.into()),
+        ("OB_CELL_FLAG_SIM_READY", OB_CELL_FLAG_SIM_READY.into()),
+        ("OB_CELL_FLAG_ESIM", OB_CELL_FLAG_ESIM.into()),
+        ("OB_CELL_FLAG_ROAMING", OB_CELL_FLAG_ROAMING.into()),
+        ("OB_CELL_FLAG_DATA_CONNECTED", OB_CELL_FLAG_DATA_CONNECTED.into()),
+        ("OB_CELL_FLAG_RADIO_ON", OB_CELL_FLAG_RADIO_ON.into()),
+        ("OB_CELL_FLAG_DUAL_SIM", OB_CELL_FLAG_DUAL_SIM.into()),
+        ("OB_CELL_FLAG_XLAT464", OB_CELL_FLAG_XLAT464.into()),
+        ("OB_CELL_SIM_ABSENT", OB_CELL_SIM_ABSENT.into()), ("OB_CELL_SIM_NOT_READY", OB_CELL_SIM_NOT_READY.into()),
+        ("OB_CELL_SIM_PIN_LOCKED", OB_CELL_SIM_PIN_LOCKED.into()), ("OB_CELL_SIM_PUK_LOCKED", OB_CELL_SIM_PUK_LOCKED.into()),
+        ("OB_CELL_SIM_READY", OB_CELL_SIM_READY.into()), ("OB_CELL_SIM_ERROR", OB_CELL_SIM_ERROR.into()),
+        ("OB_CELL_REG_NOT_REG", OB_CELL_REG_NOT_REG.into()), ("OB_CELL_REG_HOME", OB_CELL_REG_HOME.into()),
+        ("OB_CELL_REG_SEARCHING", OB_CELL_REG_SEARCHING.into()), ("OB_CELL_REG_DENIED", OB_CELL_REG_DENIED.into()),
+        ("OB_CELL_REG_ROAMING", OB_CELL_REG_ROAMING.into()), ("OB_CELL_REG_EMERGENCY", OB_CELL_REG_EMERGENCY.into()),
+        ("OB_CELL_RAT_NONE", OB_CELL_RAT_NONE.into()), ("OB_CELL_RAT_GSM", OB_CELL_RAT_GSM.into()),
+        ("OB_CELL_RAT_EDGE", OB_CELL_RAT_EDGE.into()), ("OB_CELL_RAT_3G", OB_CELL_RAT_3G.into()),
+        ("OB_CELL_RAT_LTE", OB_CELL_RAT_LTE.into()), ("OB_CELL_RAT_LTE_CA", OB_CELL_RAT_LTE_CA.into()),
+        ("OB_CELL_RAT_5G_NR", OB_CELL_RAT_5G_NR.into()), ("OB_CELL_RAT_IWLAN", OB_CELL_RAT_IWLAN.into()),
+    ];
+    check_values(&h, &["OB_CELL_"], values);
+    assert_eq!(h.value("ONEIOS_CH_CELL"), i64::from(ONEIOS_CH_CELL));
+    assert_eq!(OB_CELL_SIGNAL_UNKNOWN, -32768);
+    assert_eq!(ObCellState::SIZE, 52);
+    #[rustfmt::skip]
+    check_struct::<ObCellState>(&h, "ob_cell_state", &[
+        "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
+        "rat", "bars", "signal_dbm", "seq", "operator_name",
+    ]);
 }

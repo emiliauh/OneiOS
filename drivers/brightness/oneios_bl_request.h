@@ -318,4 +318,78 @@ obl_publish_wanted(struct obl_published *p, uint32_t value, uint32_t nits16)
 	return 1;
 }
 
+/*
+ * Scaled AAB auto-brightness curve parameters (V54 EDT defaults: user-accessible-max-nits 1060,
+ * aab-constraint-e2 600 lux, -l2 220 nits, -l0b 135 nits, -emax 5000 lux, -lmax 1060 nits,
+ * 4-point aab-cap-e / aab-cap-l). Scaled proportionally to the host panel's max_nits in Q16.16
+ * fixed point; clamped strictly non-decreasing above min_nits16.
+ */
+#define OBL_V54_REF_MAX_NITS     1060u
+#define OBL_AAB_CONSTRAINT_E2    600u
+#define OBL_AAB_CONSTRAINT_EMAX  5000u
+#define OBL_V54_CONSTRAINT_L0B   135u
+#define OBL_V54_CONSTRAINT_L2    220u
+#define OBL_AAB_CAP_POINTS       4u
+
+struct obl_aab_curve {
+	uint32_t constraint_e2_16;
+	uint32_t constraint_l2_16;
+	uint32_t constraint_l0b_16;
+	uint32_t constraint_emax_16;
+	uint32_t constraint_lmax_16;
+	uint32_t cap_e_16[OBL_AAB_CAP_POINTS];
+	uint32_t cap_l_16[OBL_AAB_CAP_POINTS];
+};
+
+static inline uint32_t
+obl_aab_scale_nits16(uint32_t v54_nits, uint32_t panel_max_nits, uint32_t min_nits16)
+{
+	uint64_t lmax16 = (uint64_t)panel_max_nits << 16;
+	uint64_t scaled = ((uint64_t)v54_nits * lmax16 + OBL_V54_REF_MAX_NITS / 2u) / OBL_V54_REF_MAX_NITS;
+	if (scaled < min_nits16) {
+		scaled = min_nits16;
+	}
+	if (scaled > lmax16) {
+		scaled = lmax16;
+	}
+	return (uint32_t)scaled;
+}
+
+static inline void
+obl_aab_curve_for(uint32_t max_nits, uint32_t min_nits16, struct obl_aab_curve *out)
+{
+	if (max_nits < 1u) {
+		max_nits = 1u;
+	}
+	if (max_nits > 32767u) {
+		max_nits = 32767u;
+	}
+	uint32_t lmax16 = max_nits << 16;
+	if (min_nits16 < 1u) {
+		min_nits16 = 1u;
+	}
+	if (min_nits16 > lmax16) {
+		min_nits16 = lmax16;
+	}
+
+	uint32_t l0b = obl_aab_scale_nits16(OBL_V54_CONSTRAINT_L0B, max_nits, min_nits16);
+	uint32_t l2 = obl_aab_scale_nits16(OBL_V54_CONSTRAINT_L2, max_nits, l0b);
+
+	out->constraint_e2_16 = OBL_AAB_CONSTRAINT_E2 << 16;
+	out->constraint_l0b_16 = l0b;
+	out->constraint_l2_16 = l2;
+	out->constraint_emax_16 = OBL_AAB_CONSTRAINT_EMAX << 16;
+	out->constraint_lmax_16 = lmax16;
+
+	out->cap_e_16[0] = 0u;
+	out->cap_e_16[1] = 150u << 16;
+	out->cap_e_16[2] = OBL_AAB_CONSTRAINT_E2 << 16;
+	out->cap_e_16[3] = OBL_AAB_CONSTRAINT_EMAX << 16;
+
+	out->cap_l_16[0] = l2;
+	out->cap_l_16[1] = obl_aab_scale_nits16(400u, max_nits, out->cap_l_16[0]);
+	out->cap_l_16[2] = obl_aab_scale_nits16(650u, max_nits, out->cap_l_16[1]);
+	out->cap_l_16[3] = lmax16;
+}
+
 #endif

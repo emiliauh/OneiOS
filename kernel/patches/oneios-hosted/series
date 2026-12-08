@@ -725,3 +725,6 @@
 # Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
 # and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0126".
 0126-reusable-keep-mapped.patch
+
+# 0127: Opt-in container mapping & MNT_CPROTECT visibility fix (oneios-container-fix=1) + bounded __mac_syscall ENOTSUP diagnostics
+0127-container-map-and-dataprotect.patch

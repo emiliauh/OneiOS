@@ -22,3 +22,4 @@ iokit  thermal/OneiOSThermal.cpp
 mach   camera/oneios_camera.c
 bsd    camera/oneios_camera_dev.c
 iokit  camera/OneiOSCameraService.cpp
+bsd    cell/OneiOSCell.c

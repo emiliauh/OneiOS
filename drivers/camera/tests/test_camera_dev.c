@@ -55,6 +55,25 @@ int main(void)
   oca_request(&s, &r);
   CHECK(r.code == OC_CMD_START && r.role == OC_ROLE_TELE5 && r.width == 1920 && r.height == 1080 && r.fps == 30);
 
+  // Torch command validation and request construction (including front-stream default fallback).
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = ONEIOS_CAMERA_WIDE, .b = 750 };
+  CHECK(oca_command(&s, &c) == 0);
+  oca_torch_request(&s, &c, &r);
+  CHECK(r.code == OC_CMD_TORCH && r.role == OC_ROLE_WIDE && r.width == 750);
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = 0, .b = 500 };
+  CHECK(oca_command(&s, &c) == 0);
+  s.started = true;
+  s.sensor = ONEIOS_CAMERA_FRONT;
+  oca_torch_request(&s, &c, &r);
+  CHECK(r.code == OC_CMD_TORCH && r.role == OC_ROLE_NONE && r.width == 500);
+  s.sensor = ONEIOS_CAMERA_WIDE;
+  oca_torch_request(&s, &c, &r);
+  CHECK(r.code == OC_CMD_TORCH && r.role == OC_ROLE_WIDE && r.width == 500);
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = 0, .b = 1001 };
+  CHECK(oca_command(&s, &c) == 22);
+  c = (struct oneios_camera_command){ .command = ONEIOS_CAMERA_TORCH, .a = 6, .b = 100 };
+  CHECK(oca_command(&s, &c) == 19);
+
   // Frames from the host: only one whose sizes agree with each other and with what was written.
   struct oc_frame f = { .magic = OC_FRAME_MAGIC, .sequence = 7, .timestamp_ns = 0x1122334455667788ull, .width = 1280, .height = 720, .stride = 1280,
                         .format = OC_FMT_NV12, .bytes = 1280 * 720 * 3 / 2, .role = OC_ROLE_FRONT, .orientation = 270, .fps = 30 };

@@ -72,9 +72,10 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
 ## What it does
 
 - **Protocol.** Connects to `display.sock` (waiting for it to appear, `--wait`), works out the panel (below), sends
-  `panel {"XHDP", width, height, hz, 0}`, the mode the layers will be placed in, from which xnuhost sizes the guest's
+  `panel {"XHDP", width, height, hz, flags}`, the mode the layers will be placed in, from which xnuhost sizes the guest's
   frame in a session (`docs/booter.md` 2.8), then takes the hello and the memfd and
-  maps the frame read-only. The session folder is writable by the guest, so nothing is trusted: the path must be
+  maps the frame read-only (plus optional `XHDO` options, and when opt-in `OPTION_ZERO_COPY` is set, answers with
+  `buffers {"XHDB", width, height, stride, format}` + 3 dma-buf fds via `SCM_RIGHTS`). The session folder is writable by the guest, so nothing is trusted: the path must be
   a socket (not a link), the sizes are bounded, the stride must cover a row, the frame must fit in the memfd,
   flush rectangles are clipped, unknown messages are ignored.
 - **Layers.** The frame's layer has buffers of the guest's size. The guest renders the panel's native mode
@@ -251,7 +252,11 @@ phone: `this process P% of a core` and `copy mean` down against a `display-prese
 Host tests: `test_present_choice`, `test_present_fallbacks`, `test_present_ring` (the three slots in turn, the first
 post whole with its dataspace, the damage), `test_present_in_flight_and_release` (the third lock waits for a
 completion, the fourth for its release fence), `test_present_gives_up`, `test_present_run` (xnuhost's option through
-the whole run loop onto a fake compositor). This is step 1 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`).
+the whole run loop onto a fake compositor), plus `test_xhdb_protocol_exchange`, `test_present_zero_copy_opt_in_and_fallback`,
+and `test_present_zero_copy_run_sends_xhdb` for Step 2 (`OPTION_ZERO_COPY` / `ONEIOS_DISPLAY_ZERO_COPY=1`, off by default:
+adds `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER`, duplicates each slot's primary dma-buf fd via `AHardwareBuffer_getNativeHandle`,
+and sends `XHDB` over `display.sock` via `SCM_RIGHTS`, falling back to standard AHB CPU copy if `GPU_FRAMEBUFFER` is
+unsupported). This covers step 1 and the helper/protocol half of step 2 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`).
 
 ## In a session
 

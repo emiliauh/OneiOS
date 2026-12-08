@@ -49,6 +49,10 @@ pub trait Layer {
     fn unlock_and_post(&self, changed: &Rect);
     /// xnuhost's options (OPTION_*), before the first lock (xhd::present chooses its path by them). The window: nothing.
     fn choose(&self, _options: u32) {}
+    /// Zero-copy panel pool dma-buf fds allocated at `choose`, ready to send in `XHDB` (`display-zero-copy=1`).
+    fn take_pool(&self) -> Option<super::PoolBuffers> {
+        None
+    }
 }
 
 /// How the run loop ended (nRun's answer to the Java half).
@@ -274,7 +278,7 @@ pub fn run(
             eprintln!("oneios-display: the reader thread could not start");
             return End::PollFailed;
         };
-        let end = post_loop(f, layer, format, dataspace, &pipe);
+        let end = post_loop(fd, f, layer, format, dataspace, &pipe);
         if end == End::LockFailed {
             let mut s = pipe.lock();
             if s.end.is_none() {
@@ -497,7 +501,14 @@ fn read_loop(
 }
 
 /// The poster: a buffer of the layer for each change, filled from the snapshot (or the memfd), posted.
-fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, pipe: &Pipe) -> End {
+fn post_loop(
+    fd: BorrowedFd<'_>,
+    f: &Frame,
+    layer: &dyn Layer,
+    mut format: i32,
+    mut dataspace: i32,
+    pipe: &Pipe,
+) -> End {
     let whole = Rect::whole(f.width, f.height);
     let mut buffers = Buffers::new(f.width, f.height);
     let mut frames = 0u64;
@@ -515,6 +526,14 @@ fn post_loop(f: &Frame, layer: &dyn Layer, mut format: i32, mut dataspace: i32, 
                 let options = s.options;
                 drop(s);
                 layer.choose(options);
+                if let Some(pool) = layer.take_pool() {
+                    let borrowed: Vec<BorrowedFd<'_>> = pool.fds.iter().map(std::os::fd::AsFd::as_fd).collect();
+                    if let Err(e) =
+                        super::send_buffers(fd, pool.width, pool.height, pool.stride, pool.format, &borrowed)
+                    {
+                        eprintln!("oneios-display: sending XHDB dma-buf pool failed ({e})");
+                    }
+                }
             }
         }
         // Locked whole: Surface then copies nothing back from the last buffer (xhd::buffers), and the poster fills

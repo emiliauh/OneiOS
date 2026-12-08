@@ -36,14 +36,16 @@ impl Pending {
         }
         let valid_plain = |len| match header.scope {
             0..=31 => (1..=KEYSTORE_MAX_KEY).contains(&len),
-            255 => len == 32,
+            KEYSTORE_MASTER_SCOPE => len == 32,
             _ => false,
         };
         let expected = match (header.code, header.scope) {
-            (KEYSTORE_WRAP, 0..=31) | (3, 255) if valid_plain(body.len()) => {
+            (KEYSTORE_WRAP, 0..=31) | (KEYSTORE_SEAL_MASTER, KEYSTORE_MASTER_SCOPE) if valid_plain(body.len()) => {
                 body.len().next_multiple_of(8) + KEYSTORE_OVERHEAD
             }
-            (KEYSTORE_UNWRAP, 0..=31) | (4, 255) if body.len() <= KEYSTORE_MAX_BODY => {
+            (KEYSTORE_UNWRAP, 0..=31) | (KEYSTORE_OPEN_MASTER, KEYSTORE_MASTER_SCOPE)
+                if body.len() <= KEYSTORE_MAX_BODY =>
+            {
                 let aad = body.get(..8)?;
                 let len = u16::from_le_bytes([aad[6], aad[7]]) as usize;
                 if !valid_plain(len)
@@ -68,7 +70,10 @@ impl Pending {
             && header.reserved == 0
             && header.length as usize == body.len()
             && match header.code {
-                KEYSTORE_OK if body.len() == self.expected && matches!(self.header.code, 1 | 3) => {
+                KEYSTORE_OK
+                    if body.len() == self.expected
+                        && matches!(self.header.code, KEYSTORE_WRAP | KEYSTORE_SEAL_MASTER) =>
+                {
                     &body[..4] == KEYSTORE_READY
                         && body[4..6] == [header.scope, 0]
                         && u16::from_le_bytes([body[6], body[7]]) as u32 == self.header.length

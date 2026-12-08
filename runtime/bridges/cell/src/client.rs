@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! Direct static Android AIDL `IRadio*` v2 host client for Samsung S24 Ultra `rild` (`docs/cellular.md`).
+//! Direct static Android AIDL `IRadio*` v2 (S24 Ultra) & v3 (S25 Ultra) host client for Samsung `rild` (`docs/cellular.md`).
 //!
 //! Uses `onebridges::hal::aidl` + `onebridges::hal::binder` directly with zero Android shared libraries.
 //! Supports:
-//! - Read-only HAL discovery (`probe_slot`, `probe_all_slots`): safe beside One UI (never calls `setResponseFunctions`).
-//! - Active session client (`RadioClient`): binds `IRadio{Modem,Sim,Network,Data}/slot{1,2}`, registers
+//! - Read-only HAL discovery (`probe_slot`, `probe_config`): safe beside One UI (never calls `setResponseFunctions`).
+//! - Active session client (`RadioClient`): binds `IRadio{Modem,Sim,Network,Data,Messaging}/slot{1,2}`, registers
 //!   `IRadio*Response` & `IRadio*Indication` callbacks on the binder looper, handles `*_ACK_EXP` wakelock
 //!   acknowledgements, queries SIM/eUICC, operator, registration, signal strength and data calls, supports
-//!   `setupDataCall` / `deactivateDataCall`, and cleanly detaches (`setResponseFunctions(null, null)`) on drop
-//!   so One UI's `com.android.phone` recovers cleanly at session return.
+//!   `setupDataCall` / `deactivateDataCall`, `sendSms` / `acknowledgeLastIncomingGsmSms` / `newSms`, and cleanly
+//!   detaches (`setResponseFunctions(null, null)`) on drop so One UI's `com.android.phone` recovers cleanly at return.
 
 use crate::iradio::*;
 use onebridges::hal::aidl::{self, Connection, Parcel, Reader};
@@ -28,6 +28,8 @@ pub const OBJ_NET_RESP: u64 = OBJ_BASE | 0x05;
 pub const OBJ_NET_IND: u64 = OBJ_BASE | 0x06;
 pub const OBJ_DATA_RESP: u64 = OBJ_BASE | 0x07;
 pub const OBJ_DATA_IND: u64 = OBJ_BASE | 0x08;
+pub const OBJ_MSG_RESP: u64 = OBJ_BASE | 0x09;
+pub const OBJ_MSG_IND: u64 = OBJ_BASE | 0x0a;
 
 fn slot_obj(slot: RadioSlot, base: u64) -> u64 {
     base | ((slot.number() as u64) << 8)
@@ -40,15 +42,27 @@ pub enum RadioDomain {
     Sim,
     Network,
     Data,
+    Messaging,
 }
 
 impl RadioDomain {
+    fn index(self) -> usize {
+        match self {
+            RadioDomain::Modem => 0,
+            RadioDomain::Sim => 1,
+            RadioDomain::Network => 2,
+            RadioDomain::Data => 3,
+            RadioDomain::Messaging => 4,
+        }
+    }
+
     pub fn descriptor(self) -> &'static str {
         match self {
             RadioDomain::Modem => RADIO_MODEM,
             RadioDomain::Sim => RADIO_SIM,
             RadioDomain::Network => RADIO_NETWORK,
             RadioDomain::Data => RADIO_DATA,
+            RadioDomain::Messaging => RADIO_MESSAGING,
         }
     }
 
@@ -58,6 +72,7 @@ impl RadioDomain {
             RadioDomain::Sim => SIM_RESPONSE_ACK,
             RadioDomain::Network => NET_RESPONSE_ACK,
             RadioDomain::Data => DATA_RESPONSE_ACK,
+            RadioDomain::Messaging => MSG_RESPONSE_ACK,
         }
     }
 
@@ -67,6 +82,7 @@ impl RadioDomain {
             RadioDomain::Sim => SIM_SET_RESPONSE_FUNCTIONS,
             RadioDomain::Network => NET_SET_RESPONSE_FUNCTIONS,
             RadioDomain::Data => DATA_SET_RESPONSE_FUNCTIONS,
+            RadioDomain::Messaging => MSG_SET_RESPONSE_FUNCTIONS,
         }
     }
 }
@@ -79,6 +95,17 @@ pub struct ServiceProbe {
     pub version: i32,
     pub hash: String,
     pub hash_matches_s24u: bool,
+    pub hash_matches_s25u: bool,
+}
+
+impl ServiceProbe {
+    pub fn version_match(&self) -> RadioVersionMatch {
+        classify_service_version(&self.descriptor, self.version, &self.hash)
+    }
+
+    pub fn is_supported(&self) -> bool {
+        self.version_match() != RadioVersionMatch::Other
+    }
 }
 
 /// Read-only probe results for one slot (`slot1` or `slot2`).
@@ -112,11 +139,13 @@ pub fn probe_service(
         let hash = conn
             .call(handle, aidl::GET_HASH, &hal::parcel(&descriptor), |r| r.string(64).ok_or(-libc::EPROTO))
             .unwrap_or_default();
+        let matched = classify_service_version(&descriptor, version, &hash);
         Ok(ServiceProbe {
             instance: instance.to_owned(),
             descriptor,
             version,
-            hash_matches_s24u: hash == expected_hash,
+            hash_matches_s24u: hash == expected_hash || matched == RadioVersionMatch::V2S24U,
+            hash_matches_s25u: matched == RadioVersionMatch::V3S25U,
             hash,
         })
     })();
@@ -124,7 +153,7 @@ pub fn probe_service(
     result
 }
 
-/// Read-only probe of `IRadio{Modem,Sim,Network,Data}/slotN` (safe beside One UI).
+/// Read-only probe of `IRadio{Modem,Sim,Network,Data,Messaging}/slotN` (safe beside One UI).
 pub fn probe_slot(device: Option<&str>, slot: RadioSlot) -> Result<SlotProbe, String> {
     let conn = Connection::open(device, None, None).map_err(|e| {
         let path = device.map_or_else(aidl::default_device, str::to_owned);
@@ -136,6 +165,7 @@ pub fn probe_slot(device: Option<&str>, slot: RadioSlot) -> Result<SlotProbe, St
         (RADIO_SIM, RADIO_SIM_HASH),
         (RADIO_NETWORK, RADIO_NETWORK_HASH),
         (RADIO_DATA, RADIO_DATA_HASH),
+        (RADIO_MESSAGING, RADIO_MESSAGING_HASH),
     ] {
         let inst = slot.instance(desc);
         match probe_service(&conn, &inst, desc, hash) {
@@ -168,6 +198,7 @@ pub enum ResponsePayload {
     SignalStrength(SignalStrength),
     DataCallList(Vec<SetupDataCallResult>),
     SetupDataCall(SetupDataCallResult),
+    SendSms(SendSmsResult),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,6 +222,9 @@ pub struct RadioSlotState {
     pub sim_status_changes: u32,
     pub network_state_changes: u32,
     pub modem_resets: u32,
+    pub incoming_sms_count: u32,
+    pub last_sms: Option<NewSmsSummary>,
+    pub sms_storage_full: bool,
     pub hal_died: bool,
 }
 
@@ -226,8 +260,13 @@ impl RadioSlotState {
             format!("; data calls {}", self.data_calls.len())
         };
         let bb_part = self.baseband_version.as_deref().map(|b| format!("; baseband {b}")).unwrap_or_default();
+        let sms_part = if self.incoming_sms_count > 0 {
+            format!("; sms {} received", self.incoming_sms_count)
+        } else {
+            String::new()
+        };
         format!(
-            "cell: iradio {slot_label}: radio {}; card {card_part}; data {reg_part}{op_part}{sig_part}{data_part}{bb_part}",
+            "cell: iradio {slot_label}: radio {}; card {card_part}; data {reg_part}{op_part}{sig_part}{data_part}{sms_part}{bb_part}",
             self.radio_state.word()
         )
     }
@@ -244,19 +283,35 @@ struct DispatcherInner {
     state: RadioSlotState,
     replies: BTreeMap<i32, SolicitedReply>,
     acks_sent: u64,
+    domain_versions: [i32; 5],
 }
 
 impl RadioDispatcher {
     pub fn new(slot: RadioSlot) -> Arc<RadioDispatcher> {
+        Self::new_with_version(slot, RADIO_AIDL_VERSION)
+    }
+
+    pub fn new_with_version(slot: RadioSlot, aidl_version: i32) -> Arc<RadioDispatcher> {
+        let ver = if aidl_version >= RADIO_AIDL_VERSION_V3 { RADIO_AIDL_VERSION_V3 } else { RADIO_AIDL_VERSION };
         Arc::new(RadioDispatcher {
             slot,
             inner: Mutex::new(DispatcherInner {
                 state: RadioSlotState { slot: Some(slot), ..Default::default() },
                 replies: BTreeMap::new(),
                 acks_sent: 0,
+                domain_versions: [ver; 5],
             }),
             wake: Condvar::new(),
         })
+    }
+
+    pub fn set_domain_version(&self, domain: RadioDomain, version: i32) {
+        let ver = if version >= RADIO_AIDL_VERSION_V3 { RADIO_AIDL_VERSION_V3 } else { RADIO_AIDL_VERSION };
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).domain_versions[domain.index()] = ver;
+    }
+
+    pub fn domain_version(&self, domain: RadioDomain) -> i32 {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).domain_versions[domain.index()]
     }
 
     pub fn snapshot(&self) -> RadioSlotState {
@@ -302,7 +357,7 @@ impl RadioDispatcher {
         }
     }
 
-    /// Handles one incoming binder transaction to any of our 8 callback objects for this slot.
+    /// Handles one incoming binder transaction to any of our 10 callback objects for this slot.
     /// Returns `Ok((reply_parcel, optional_ack_domain))` or `Err(status_t)`.
     pub fn dispatch(&self, object: u64, code: u32, r: &mut Reader<'_>) -> Result<(Parcel, Option<RadioDomain>), i32> {
         let obj_modem_resp = slot_obj(self.slot, OBJ_MODEM_RESP);
@@ -313,28 +368,35 @@ impl RadioDispatcher {
         let obj_net_ind = slot_obj(self.slot, OBJ_NET_IND);
         let obj_data_resp = slot_obj(self.slot, OBJ_DATA_RESP);
         let obj_data_ind = slot_obj(self.slot, OBJ_DATA_IND);
+        let obj_msg_resp = slot_obj(self.slot, OBJ_MSG_RESP);
+        let obj_msg_ind = slot_obj(self.slot, OBJ_MSG_IND);
 
-        let (desc, hash) = if object == obj_modem_resp {
-            (RADIO_MODEM_RESPONSE, RADIO_MODEM_HASH)
+        let (domain, desc) = if object == obj_modem_resp {
+            (RadioDomain::Modem, RADIO_MODEM_RESPONSE)
         } else if object == obj_modem_ind {
-            (RADIO_MODEM_INDICATION, RADIO_MODEM_HASH)
+            (RadioDomain::Modem, RADIO_MODEM_INDICATION)
         } else if object == obj_sim_resp {
-            (RADIO_SIM_RESPONSE, RADIO_SIM_HASH)
+            (RadioDomain::Sim, RADIO_SIM_RESPONSE)
         } else if object == obj_sim_ind {
-            (RADIO_SIM_INDICATION, RADIO_SIM_HASH)
+            (RadioDomain::Sim, RADIO_SIM_INDICATION)
         } else if object == obj_net_resp {
-            (RADIO_NETWORK_RESPONSE, RADIO_NETWORK_HASH)
+            (RadioDomain::Network, RADIO_NETWORK_RESPONSE)
         } else if object == obj_net_ind {
-            (RADIO_NETWORK_INDICATION, RADIO_NETWORK_HASH)
+            (RadioDomain::Network, RADIO_NETWORK_INDICATION)
         } else if object == obj_data_resp {
-            (RADIO_DATA_RESPONSE, RADIO_DATA_HASH)
+            (RadioDomain::Data, RADIO_DATA_RESPONSE)
         } else if object == obj_data_ind {
-            (RADIO_DATA_INDICATION, RADIO_DATA_HASH)
+            (RadioDomain::Data, RADIO_DATA_INDICATION)
+        } else if object == obj_msg_resp {
+            (RadioDomain::Messaging, RADIO_MESSAGING_RESPONSE)
+        } else if object == obj_msg_ind {
+            (RadioDomain::Messaging, RADIO_MESSAGING_INDICATION)
         } else {
             return Err(aidl::UNKNOWN_TRANSACTION);
         };
 
-        if let Some(std_reply) = aidl::standard(code, desc, RADIO_AIDL_VERSION, hash) {
+        let (cb_ver, cb_hash) = callback_version_and_hash(desc, self.domain_version(domain));
+        if let Some(std_reply) = aidl::standard(code, desc, cb_ver, cb_hash) {
             return Ok((std_reply, None));
         }
 
@@ -558,6 +620,63 @@ impl RadioDispatcher {
                 let list = SetupDataCallResult::decode_list(r)?;
                 self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.data_calls = list;
             }
+        } else if object == obj_msg_resp {
+            match code {
+                MSG_RESP_ACK_REQUEST => {
+                    let _serial = r.i32();
+                }
+                MSG_RESP_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Messaging);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::Void });
+                    self.wake.notify_all();
+                }
+                MSG_RESP_SEND_SMS => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let res = SendSmsResult::decode(r)?;
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Messaging);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::SendSms(res) });
+                    self.wake.notify_all();
+                }
+                _ => return Err(aidl::UNKNOWN_TRANSACTION),
+            }
+        } else if object == obj_msg_ind {
+            let ind_type = RadioIndicationType::from_i32(r.i32());
+            if r.is_bad() {
+                return Err(aidl::BAD_TYPE);
+            }
+            if ind_type.needs_ack() {
+                ack_domain = Some(RadioDomain::Messaging);
+            }
+            match code {
+                MSG_IND_NEW_SMS => {
+                    let pdu = r.bytes().ok_or(aidl::BAD_TYPE)?;
+                    let summary = decode_new_sms_pdu(pdu);
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.state.incoming_sms_count += 1;
+                    g.state.last_sms = Some(summary);
+                }
+                MSG_IND_NEW_SMS_ON_SIM => {
+                    let _record_number = r.i32();
+                    if r.is_bad() {
+                        return Err(aidl::BAD_TYPE);
+                    }
+                    self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.incoming_sms_count += 1;
+                }
+                MSG_IND_NEW_SMS_STATUS_REPORT => {
+                    let _pdu = r.bytes().ok_or(aidl::BAD_TYPE)?;
+                }
+                MSG_IND_SIM_SMS_STORAGE_FULL => {
+                    self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.sms_storage_full = true;
+                }
+                _ => {} // ignore cdmaNewSms / broadcast indications while still honouring ACK_EXP
+            }
         }
 
         let mut reply = Parcel::new();
@@ -599,6 +718,7 @@ struct Handles {
     sim: Option<u32>,
     network: Option<u32>,
     data: Option<u32>,
+    messaging: Option<u32>,
 }
 
 impl Handles {
@@ -608,11 +728,12 @@ impl Handles {
             RadioDomain::Sim => self.sim,
             RadioDomain::Network => self.network,
             RadioDomain::Data => self.data,
+            RadioDomain::Messaging => self.messaging,
         }
     }
 }
 
-/// Active AIDL `IRadio*` v2 client for one logical slot (`slot1` or `slot2`).
+/// Active AIDL `IRadio*` v2/v3 client for one logical slot (`slot1` or `slot2`).
 ///
 /// Only open inside a session (when `com.android.phone` is stopped) or against a fake binder HAL in tests:
 /// calling `setResponseFunctions` steals `rild` callbacks from any existing client until that client re-registers.
@@ -676,6 +797,9 @@ impl RadioClient {
                 conn.release(handle);
                 return None;
             }
+            let ver =
+                conn.call(handle, aidl::GET_VERSION, &hal::parcel(desc), aidl::take_i32).unwrap_or(RADIO_AIDL_VERSION);
+            dispatcher.set_domain_version(domain, ver);
             let _ = conn.watch(handle, slot_obj(slot, resp_base));
             let set_p =
                 encode_set_response_functions(desc, Some(slot_obj(slot, resp_base)), Some(slot_obj(slot, ind_base)));
@@ -691,8 +815,14 @@ impl RadioClient {
             sim: bind_one(RadioDomain::Sim, OBJ_SIM_RESP, OBJ_SIM_IND),
             network: bind_one(RadioDomain::Network, OBJ_NET_RESP, OBJ_NET_IND),
             data: bind_one(RadioDomain::Data, OBJ_DATA_RESP, OBJ_DATA_IND),
+            messaging: bind_one(RadioDomain::Messaging, OBJ_MSG_RESP, OBJ_MSG_IND),
         };
-        if bound.modem.is_none() && bound.sim.is_none() && bound.network.is_none() && bound.data.is_none() {
+        if bound.modem.is_none()
+            && bound.sim.is_none()
+            && bound.network.is_none()
+            && bound.data.is_none()
+            && bound.messaging.is_none()
+        {
             return Err(RadioClientError::ServiceMissing(format!(
                 "no android.hardware.radio.*/{} AIDL service registered",
                 slot.suffix()
@@ -717,6 +847,10 @@ impl RadioClient {
 
     pub fn state(&self) -> RadioSlotState {
         self.dispatcher.snapshot()
+    }
+
+    pub fn domain_version(&self, domain: RadioDomain) -> i32 {
+        self.dispatcher.domain_version(domain)
     }
 
     fn next_serial(&self) -> i32 {
@@ -811,7 +945,19 @@ impl RadioClient {
         timeout: Duration,
     ) -> Result<SetupDataCallResult, RadioClientError> {
         let s = self.next_serial();
-        let p = encode_setup_data_call(s, access_network, profile, roaming_allowed, reason, &[], &[], 0, true);
+        let ver = self.domain_version(RadioDomain::Data);
+        let p = encode_setup_data_call_for_version(
+            s,
+            access_network,
+            profile,
+            roaming_allowed,
+            reason,
+            &[],
+            &[],
+            0,
+            true,
+            ver,
+        );
         match self.request(RadioDomain::Data, DATA_SETUP_DATA_CALL, &p, s, timeout)? {
             ResponsePayload::SetupDataCall(dc) => {
                 if dc.cause == 0 && dc.cid >= 0 {
@@ -819,6 +965,29 @@ impl RadioClient {
                 }
                 Ok(dc)
             }
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn send_sms(&self, message: &GsmSmsMessage, timeout: Duration) -> Result<SendSmsResult, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_send_sms(s, message);
+        match self.request(RadioDomain::Messaging, MSG_SEND_SMS, &p, s, timeout)? {
+            ResponsePayload::SendSms(res) => Ok(res),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn acknowledge_last_incoming_gsm_sms(
+        &self,
+        success: bool,
+        cause: SmsAcknowledgeFailCause,
+        timeout: Duration,
+    ) -> Result<(), RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_acknowledge_last_incoming_gsm_sms(s, success, cause);
+        match self.request(RadioDomain::Messaging, MSG_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS, &p, s, timeout)? {
+            ResponsePayload::Void => Ok(()),
             _ => Err(RadioClientError::UnexpectedPayload),
         }
     }
@@ -872,6 +1041,7 @@ impl RadioClient {
             (RadioDomain::Sim, h.sim.take()),
             (RadioDomain::Network, h.network.take()),
             (RadioDomain::Data, h.data.take()),
+            (RadioDomain::Messaging, h.messaging.take()),
         ] {
             if let Some(handle) = slot_handle {
                 let clear = encode_set_response_functions(domain.descriptor(), None, None);

@@ -269,12 +269,16 @@ static const struct prop stream_props[] = {
 	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
 	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
-	{ "TorchActive", "Boolean", "ReadOnly" }, { "TorchBeamWidth", "Number", "ReadWrite" },
+	{ "TorchActive", "Boolean", "ReadOnly" }, { "TorchOverheated", "Boolean", "ReadOnly" },
+	{ "TorchBeamWidth", "Number", "ReadWrite" },
 	{ "LowCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "HighCurrentTorchEnabled", "Boolean", "ReadWrite" },
 	{ "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
-	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
+	{ "ExposureBias", "Number", "ReadWrite" }, { "ExposureMode", "Number", "ReadWrite" },
+	{ "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
 	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
-	{ "LockAWBNow", "Boolean", "WriteOnly" }, { "UnlockAWBNow", "Boolean", "WriteOnly" }, { "MaxIntegrationTime", "Number", "ReadWrite" },
+	{ "LockAWBNow", "Boolean", "WriteOnly" }, { "UnlockAWBNow", "Boolean", "WriteOnly" }, { "ImagerUnlockAWBNow", "Boolean", "WriteOnly" },
+	{ "AEEnabled", "Boolean", "ReadWrite" }, { "AWBEnabled", "Boolean", "ReadWrite" },
+	{ "MinIntegrationTime", "Number", "ReadWrite" }, { "MaxIntegrationTime", "Number", "ReadWrite" },
 	{ "AEMaxGain", "Number", "ReadWrite" }, { "AEMinGain", "Number", "ReadWrite" }, { "FaceDetectionEnabled", "Boolean", "ReadWrite" },
 	{ "FaceDetectionConfiguration", "Collection", "ReadWrite" }, { "LTMThumbnailMetadataEnabled", "Boolean", "ReadWrite" },
 	{ "DeliverLTMThumbnailMetadataOnStreamingOutputs", "Boolean", "ReadWrite" },
@@ -1096,9 +1100,14 @@ struct stream {
 	double torch_level, torch_beam_width;
 	bool low_current_torch, high_current_torch;
 	int flash_mode;
-	_Atomic uint32_t pending_torch_milli;
-	_Atomic bool torch_dirty;
-	unsigned stills_wanted;
+	double exposure_bias, min_integration_time, max_integration_time, ae_min_gain, ae_max_gain, max_frame_coalescing_duration;
+	int color_space, device_orientation, exposure_mode, ae_metering_mode, auto_focus_mode;
+	int64_t memory_pool_id;
+	bool ae_enabled, awb_enabled, face_detection_enabled, video_recording_in_progress;
+	bool chroma_nr_enabled, temporal_nr_enabled, multi_output_enabled, limit_ae_range;
+	CFDictionaryRef face_detection_config, roi_for_controls, af_window_params;
+	bool still_pre_bracket;
+	unsigned stills_wanted, still_bracket_total, still_bracket_seq;
 	struct output out[OUTPUTS];
 	pthread_mutex_t lock;
 	pthread_t worker;
@@ -1108,9 +1117,13 @@ struct stream {
 	uint64_t last_pts_units;
 };
 
-/* Serializes stream start/stop across all FigCaptureDevice instances (the kernel allows one open client at a time). */
+/* Serializes stream start/stop and cross-stream torch requests across all FigCaptureDevice instances. */
 static pthread_mutex_t lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
 static CMBaseObjRef active_stream;
+static _Atomic uint32_t global_torch_milli;
+static _Atomic uint32_t pending_torch_role;
+static _Atomic uint32_t pending_torch_milli;
+static _Atomic bool pending_torch_dirty;
 
 static struct stream *
 stream_of(CMBaseObjRef o)
@@ -1220,7 +1233,8 @@ pb_is_in_use(void *ctx, void *buf)
 		return false;
 	}
 	surf = CVPixelBufferGetIOSurface((CVPixelBufferRef)buf);
-	return surf != NULL && IOSurfaceIsInUse(surf);
+	/* The CVPixelBufferRef held by the pool slot holds 1 use count of its own; > 1 means an external consumer. */
+	return surf != NULL && IOSurfaceGetUseCount(surf) > 1;
 }
 
 static void
@@ -1456,10 +1470,74 @@ merge_metadata_config(CFMutableDictionaryRef dst, CFDictionaryRef src)
 	free(values);
 }
 
+static unsigned
+still_bracket_count(CFTypeRef value, bool *pre_bracket)
+{
+	*pre_bracket = false;
+	if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+		return 1;
+	}
+	CFDictionaryRef dict = (CFDictionaryRef)value;
+	unsigned count = 0;
+	CFTypeRef overrides = CFDictionaryGetValue(dict, CFSTR("BracketedCaptureOverrides"));
+	CFTypeRef unified = CFDictionaryGetValue(dict, CFSTR("UnifiedBracketedCaptureParams"));
+
+	if (overrides != NULL && CFGetTypeID(overrides) == CFArrayGetTypeID()) {
+		count = (unsigned)CFArrayGetCount((CFArrayRef)overrides);
+	} else if (unified != NULL) {
+		if (CFGetTypeID(unified) == CFDictionaryGetTypeID()) {
+			CFTypeRef inner = CFDictionaryGetValue((CFDictionaryRef)unified, CFSTR("BracketedCaptureOverrides"));
+			if (inner != NULL && CFGetTypeID(inner) == CFArrayGetTypeID()) {
+				count = (unsigned)CFArrayGetCount((CFArrayRef)inner);
+			}
+		} else if (CFGetTypeID(unified) == CFArrayGetTypeID()) {
+			count = (unsigned)CFArrayGetCount((CFArrayRef)unified);
+		}
+	}
+	if (count == 0) {
+		count = 1;
+	}
+	CFTypeRef pre_params = CFDictionaryGetValue(dict, CFSTR("PreBracketFrameCaptureParams"));
+	CFTypeRef pre_flag = CFDictionaryGetValue(dict, CFSTR("ProvidePreBracketedFrame"));
+
+	if (pre_params != NULL || (pre_flag != NULL && number_of(pre_flag, 0.0) != 0.0)) {
+		*pre_bracket = true;
+		count++;
+	}
+	return count > 16u ? 16u : count;
+}
+
+static void
+retain_dict_slot(CFDictionaryRef *slot, CFTypeRef value)
+{
+	if (*slot != NULL) {
+		CFRelease(*slot);
+	}
+	*slot = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
+}
+
+static int
+send_torch_transient(uint32_t role, uint32_t level_milli, bool try_iokit_only)
+{
+	oneios_camera_reader tmp;
+	int e = oneios_camera_reader_open(&tmp, NULL);
+
+	if (e != 0) {
+		return e;
+	}
+	if (try_iokit_only && tmp.connect == 0) {
+		oneios_camera_reader_close(&tmp);
+		return -EBUSY;
+	}
+	e = oneios_camera_reader_set_torch(&tmp, role, level_milli);
+	oneios_camera_reader_close(&tmp);
+	return e;
+}
+
 /*
  * Applies a torch brightness request (0 = off, 1..=1000 = on) to the host bridge via the kernel camera driver.
- * While this stream's worker holds the single kernel client, the update is queued for the worker's open reader;
- * otherwise (e.g. Control Center Flashlight with no active camera stream) a transient reader sends the command.
+ * Prefers AppleH9CamInUserClient directly (which handles ONEIOS_CAMERA_TORCH without locking the streaming session);
+ * if an exclusive reader holds the node (-EBUSY or non-IOKit host stand-in), queues it onto the running worker.
  */
 static void
 stream_apply_torch(struct stream *s, uint32_t level_milli)
@@ -1470,20 +1548,23 @@ stream_apply_torch(struct stream *s, uint32_t level_milli)
 	if (level_milli > 1000u) {
 		level_milli = 1000u;
 	}
+	atomic_store(&global_torch_milli, level_milli);
 	pthread_mutex_lock(&lifecycle_lock);
-	if (active_stream != NULL && stream_of(active_stream) == s && atomic_load(&s->running)) {
-		atomic_store(&s->pending_torch_milli, level_milli);
-		atomic_store(&s->torch_dirty, true);
+	if (active_stream != NULL && atomic_load(&stream_of(active_stream)->running)) {
+		/* Under IOKit, AppleH9CamIn handles standalone torch immediately without EBUSY; otherwise queue for worker. */
+		e = send_torch_transient(s->camera->role, level_milli, true);
+		if (e == -EBUSY) {
+			atomic_store(&pending_torch_role, s->camera->role);
+			atomic_store(&pending_torch_milli, level_milli);
+			atomic_store(&pending_torch_dirty, true);
+			pthread_mutex_unlock(&lifecycle_lock);
+			return;
+		}
 		pthread_mutex_unlock(&lifecycle_lock);
-		return;
+	} else {
+		pthread_mutex_unlock(&lifecycle_lock);
+		e = send_torch_transient(s->camera->role, level_milli, false);
 	}
-	oneios_camera_reader tmp;
-	e = oneios_camera_reader_open(&tmp, NULL);
-	if (e == 0) {
-		e = oneios_camera_reader_set_torch(&tmp, s->camera->role, level_milli);
-		oneios_camera_reader_close(&tmp);
-	}
-	pthread_mutex_unlock(&lifecycle_lock);
 	if (e == 0) {
 		oneios_camera_say("stream %s: torch %u/1000", s->camera->name, level_milli);
 	} else if (e == -EINVAL) {
@@ -1592,19 +1673,95 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel")) {
-		pthread_mutex_lock(&s->lock);
-		value = number_f(s->torch_level);
-		pthread_mutex_unlock(&s->lock);
+		value = number_f(s->camera->front ? 0.0 : (double)atomic_load(&global_torch_milli) / 1000.0);
 	} else if (key_is(key, "TorchActive")) {
-		pthread_mutex_lock(&s->lock);
-		value = CFRetain(s->torch_level > 0.0 ? kCFBooleanTrue : kCFBooleanFalse);
-		pthread_mutex_unlock(&s->lock);
+		value = CFRetain((!s->camera->front && atomic_load(&global_torch_milli) > 0u) ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "TorchOverheated")) {
+		value = CFRetain(kCFBooleanFalse);
 	} else if (key_is(key, "TorchBeamWidth")) {
 		pthread_mutex_lock(&s->lock);
 		value = number_f(s->torch_beam_width);
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "ExposureBias")) {
-		value = number_f(0);
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->exposure_bias);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "ExposureMode")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->exposure_mode);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AEEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->ae_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AWBEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->awb_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "MinIntegrationTime")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->min_integration_time);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "MaxIntegrationTime")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->max_integration_time);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AEMinGain")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->ae_min_gain);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AEMaxGain")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->ae_max_gain);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AEMeteringMode")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->ae_metering_mode);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "MaxFrameCoalescingDuration")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_f(s->max_frame_coalescing_duration);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AutoFocusMode")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->auto_focus_mode);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "MemoryPoolID")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->memory_pool_id);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "FaceDetectionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->face_detection_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "VideoRecordingInProgress")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->video_recording_in_progress ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "ChromaNoiseReductionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->chroma_nr_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "TemporalNoiseReductionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->temporal_nr_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "MultipleOutputSupportEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->multi_output_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "LimitAERange")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->limit_ae_range ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "RegionOfInterestForCameraControls")) {
+		pthread_mutex_lock(&s->lock);
+		value = s->roi_for_controls != NULL ? CFRetain(s->roi_for_controls) : new_dict();
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AFWindowParams")) {
+		pthread_mutex_lock(&s->lock);
+		value = s->af_window_params != NULL ? CFRetain(s->af_window_params) : new_dict();
+		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/* Read back by the graph while it builds (HakiOS: a failed read tears the graph down). Includes both
 		 * rendered video outputs (PrimaryScaler/SecondaryScaler/StillImage/IntermediateTap) and extra outputs
@@ -1648,14 +1805,22 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	} else if (key_is(key, "MaxZoomFactor")) {
 		value = number_f(8);
 	} else if (key_is(key, "ZoomFactor")) {
+		pthread_mutex_lock(&s->lock);
 		value = number_f(s->zoom);
+		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "SupportedColorSpaces")) {
 		CFNumberRef srgb = number_i(0);
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
-		value = number_i(0);
+	} else if (key_is(key, "ColorSpace")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->color_space);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "DeviceOrientation")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->device_orientation);
+		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "FlashMode")) {
 		pthread_mutex_lock(&s->lock);
 		value = number_i(s->flash_mode);
@@ -1669,7 +1834,9 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		value = CFRetain(s->high_current_torch ? kCFBooleanTrue : kCFBooleanFalse);
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "FaceDetectionConfiguration")) {
-		value = new_dict();
+		pthread_mutex_lock(&s->lock);
+		value = s->face_detection_config != NULL ? CFRetain(s->face_detection_config) : new_dict();
+		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "DeferAdditionOfAttachments") ||
 	    key_is(key, "LTMThumbnailMetadataEnabled") || key_is(key, "DeliverLTMThumbnailMetadataOnStreamingOutputs")) {
 		value = CFRetain(kCFBooleanFalse);
@@ -1742,12 +1909,22 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 	if (key_is(key, "ZoomFactor")) {
 		double zoom = number_of(value, 1);
 
+		pthread_mutex_lock(&s->lock);
 		s->zoom = zoom < 1 ? 1 : zoom > 8 ? 8 : zoom;
+		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
+		pthread_mutex_lock(&s->lock);
 		*(key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps) = number_of(value, 30);
+		pthread_mutex_unlock(&s->lock);
 		say_once("stream: set", key, value);
+		return 0;
+	}
+	if (key_is(key, "MaximumAllowedFrameRate")) {
+		pthread_mutex_lock(&s->lock);
+		s->max_fps = number_of(value, 30);
+		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
 	if (key_is(key, "TorchLevel")) {
@@ -1792,6 +1969,148 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 	if (key_is(key, "FlashMode")) {
 		pthread_mutex_lock(&s->lock);
 		s->flash_mode = (int)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "ColorSpace")) {
+		pthread_mutex_lock(&s->lock);
+		s->color_space = (int)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "DeviceOrientation")) {
+		pthread_mutex_lock(&s->lock);
+		s->device_orientation = (int)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "ExposureBias")) {
+		pthread_mutex_lock(&s->lock);
+		s->exposure_bias = number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "ExposureMode")) {
+		pthread_mutex_lock(&s->lock);
+		s->exposure_mode = (int)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "MinIntegrationTime")) {
+		pthread_mutex_lock(&s->lock);
+		s->min_integration_time = number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "MaxIntegrationTime")) {
+		pthread_mutex_lock(&s->lock);
+		s->max_integration_time = number_of(value, 0.033333);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "AEMinGain")) {
+		pthread_mutex_lock(&s->lock);
+		s->ae_min_gain = number_of(value, 1.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "AEMaxGain")) {
+		pthread_mutex_lock(&s->lock);
+		s->ae_max_gain = number_of(value, 16.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "AEMeteringMode")) {
+		pthread_mutex_lock(&s->lock);
+		s->ae_metering_mode = (int)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "MaxFrameCoalescingDuration")) {
+		pthread_mutex_lock(&s->lock);
+		s->max_frame_coalescing_duration = number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "AutoFocusMode")) {
+		pthread_mutex_lock(&s->lock);
+		s->auto_focus_mode = (int)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "MemoryPoolID")) {
+		pthread_mutex_lock(&s->lock);
+		s->memory_pool_id = (int64_t)number_of(value, 0.0);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "AEEnabled") || key_is(key, "LockAENow") || key_is(key, "UnlockAENow")) {
+		bool enabled = key_is(key, "AEEnabled") ? (number_of(value, 1.0) != 0.0) :
+		               key_is(key, "UnlockAENow") ? (number_of(value, 1.0) != 0.0) : (number_of(value, 1.0) == 0.0);
+		pthread_mutex_lock(&s->lock);
+		s->ae_enabled = enabled;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "AWBEnabled") || key_is(key, "LockAWBNow") || key_is(key, "UnlockAWBNow") || key_is(key, "ImagerUnlockAWBNow")) {
+		bool enabled = key_is(key, "AWBEnabled") ? (number_of(value, 1.0) != 0.0) :
+		               key_is(key, "LockAWBNow") ? (number_of(value, 1.0) == 0.0) : (number_of(value, 1.0) != 0.0);
+		pthread_mutex_lock(&s->lock);
+		s->awb_enabled = enabled;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "FaceDetectionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		s->face_detection_enabled = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "VideoRecordingInProgress")) {
+		pthread_mutex_lock(&s->lock);
+		s->video_recording_in_progress = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "ChromaNoiseReductionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		s->chroma_nr_enabled = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "TemporalNoiseReductionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		s->temporal_nr_enabled = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "MultipleOutputSupportEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		s->multi_output_enabled = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "LimitAERange")) {
+		pthread_mutex_lock(&s->lock);
+		s->limit_ae_range = number_of(value, 0.0) != 0.0;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "FaceDetectionConfiguration")) {
+		pthread_mutex_lock(&s->lock);
+		retain_dict_slot(&s->face_detection_config, value);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "RegionOfInterestForCameraControls")) {
+		pthread_mutex_lock(&s->lock);
+		retain_dict_slot(&s->roi_for_controls, value);
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "AFWindowParams")) {
+		pthread_mutex_lock(&s->lock);
+		retain_dict_slot(&s->af_window_params, value);
 		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
@@ -1876,18 +2195,25 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 		return 0;
 	}
 	if (key_is(key, "StillImageCaptureNow")) {
+		bool pre_bracket = false;
+		unsigned count = still_bracket_count(value, &pre_bracket);
+
 		pthread_mutex_lock(&s->lock);
-		s->stills_wanted++;
+		if (s->stills_wanted == 0) {
+			s->still_pre_bracket = pre_bracket && count > 1;
+			s->still_bracket_total = count;
+			s->still_bracket_seq = 0;
+		} else {
+			s->still_bracket_total += count;
+		}
+		s->stills_wanted += count;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
 		return 0;
 	}
 	if (key_is(key, "VideoOutputsColorInfo")) {
 		pthread_mutex_lock(&s->lock);
-		if (s->colour_info != NULL) {
-			CFRelease(s->colour_info);
-		}
-		s->colour_info = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
+		retain_dict_slot(&s->colour_info, value);
 		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
@@ -1968,8 +2294,8 @@ output_buffer(struct output *out)
 
 /* Called with s->lock held; releases s->lock across CPU scaling and the PixelBufferHandler callback, then re-acquires it. */
 static bool
-deliver_locked(struct stream *s, struct output *out, bool still, const struct oneios_camera_frame *f, const uint8_t *picture,
-    uint64_t pts_units)
+deliver_locked(struct stream *s, struct output *out, bool still, bool is_pre_bracket, unsigned bracket_seq,
+    const struct oneios_camera_frame *f, const uint8_t *picture, uint64_t pts_units)
 {
 	CVPixelBufferRef pb = output_buffer(out);
 	void *handler;
@@ -2040,6 +2366,15 @@ deliver_locked(struct stream *s, struct output *out, bool still, const struct on
 		if (md_port != NULL) {
 			CFDictionarySetValue(m, md_port, s->port);
 		}
+		if (still && is_pre_bracket) {
+			CFDictionarySetValue(m, CFSTR("PreBracketingFrame"), kCFBooleanTrue);
+		}
+		if (still && bracket_seq > 0) {
+			CFNumberRef seq = number_i((int64_t)bracket_seq);
+
+			CFDictionarySetValue(m, CFSTR("BracketedCaptureSequenceNumber"), seq);
+			CFRelease(seq);
+		}
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
 	}
@@ -2057,6 +2392,20 @@ deliver_locked(struct stream *s, struct output *out, bool still, const struct on
 		    (char)(pf >> 24), (char)(pf >> 16), (char)(pf >> 8), (char)pf, f->width, f->height);
 	}
 	return true;
+}
+
+static void
+flush_pending_torch(oneios_camera_reader *r)
+{
+	if (atomic_exchange(&pending_torch_dirty, false)) {
+		uint32_t role = atomic_load(&pending_torch_role);
+		uint32_t lvl = atomic_load(&pending_torch_milli);
+		int te = oneios_camera_reader_set_torch(r, role, lvl);
+
+		if (te == 0) {
+			oneios_camera_say("torch %u/1000 (role %u, queued)", lvl, role);
+		}
+	}
 }
 
 static void *
@@ -2079,28 +2428,25 @@ worker(void *context)
 		return NULL;
 	}
 	oneios_camera_say("stream %s: reading frames through %s", s->camera->name, reader.connect ? "AppleH9CamIn" : ONEIOS_CAMERA_DEVICE);
-	/* Apply any torch level set before stream_start (e.g. Camera.app video torch). */
+	/* Apply any torch level set before stream_start (e.g. Camera.app video torch or Control Center torch). */
 	if (!s->camera->front) {
+		uint32_t init_torch = atomic_load(&global_torch_milli);
 		pthread_mutex_lock(&s->lock);
-		uint32_t init_torch = s->torch_level > 0.0 ? (uint32_t)(s->torch_level * 1000.0 + 0.5) : 0u;
+		if (s->torch_level > 0.0) {
+			init_torch = (uint32_t)(s->torch_level * 1000.0 + 0.5);
+		}
 		pthread_mutex_unlock(&s->lock);
 		if (init_torch > 0u) {
 			(void)oneios_camera_reader_set_torch(&reader, s->camera->role, init_torch);
 		}
 	}
+	flush_pending_torch(&reader);
 	while (atomic_load(&s->running)) {
 		struct oneios_camera_frame header;
 		const uint8_t *picture;
 		uint64_t pts_units;
 
-		if (!s->camera->front && atomic_exchange(&s->torch_dirty, false)) {
-			uint32_t lvl = atomic_load(&s->pending_torch_milli);
-			int te = oneios_camera_reader_set_torch(&reader, s->camera->role, lvl);
-
-			if (te == 0) {
-				oneios_camera_say("stream %s: torch %u/1000 (streaming)", s->camera->name, lvl);
-			}
-		}
+		flush_pending_torch(&reader);
 		if ((e = oneios_camera_reader_next(&reader, &header, &picture)) != 0) {
 			if (!atomic_load(&s->running)) {
 				break;
@@ -2125,8 +2471,17 @@ worker(void *context)
 			if (out->handler == NULL || out->config == NULL || !out->enabled || (still && s->stills_wanted == 0)) {
 				continue;
 			}
-			if (deliver_locked(s, out, still, &header, picture, pts_units) && still && s->stills_wanted > 0) {
+			bool is_pre = still && s->still_pre_bracket && s->still_bracket_seq == 0;
+			unsigned seq = still && s->still_bracket_total > 1 ? s->still_bracket_seq + 1 : 0;
+
+			if (deliver_locked(s, out, still, is_pre, seq, &header, picture, pts_units) && still && s->stills_wanted > 0) {
 				s->stills_wanted--;
+				s->still_bracket_seq++;
+				if (s->stills_wanted == 0) {
+					s->still_pre_bracket = false;
+					s->still_bracket_total = 0;
+					s->still_bracket_seq = 0;
+				}
 				oneios_camera_say("stream %s: the photograph is given", s->camera->name);
 			}
 		}
@@ -2214,6 +2569,9 @@ stream_stop_locked(CMBaseObjRef o)
 	if (active_stream == o) {
 		active_stream = NULL;
 	}
+	if (active_stream == NULL && atomic_exchange(&pending_torch_dirty, false)) {
+		(void)send_torch_transient(atomic_load(&pending_torch_role), atomic_load(&pending_torch_milli), false);
+	}
 }
 
 /* Frames are read from the graph's Start on and given out while it runs (stream_stop ends both). */
@@ -2230,6 +2588,21 @@ stream_begin(CMBaseObjRef o, bool graph)
 		oneios_camera_say("stream %s: the graph starts the stream (format %d)", s->camera->name, s->format_index);
 	}
 	pthread_mutex_lock(&lifecycle_lock);
+	/* One camera at a time across FigCaptureDevice instances: finish stopping any prior active stream first. */
+	while (active_stream != NULL && active_stream != o) {
+		CMBaseObjRef prev = (CMBaseObjRef)CFRetain(active_stream);
+
+		pthread_mutex_unlock(&lifecycle_lock);
+		post(prev, CFSTR("StreamStopping"));
+		pthread_mutex_lock(&lifecycle_lock);
+		if (active_stream == prev) {
+			stream_stop_locked(prev);
+		}
+		pthread_mutex_unlock(&lifecycle_lock);
+		post(prev, CFSTR("StreamStopped"));
+		CFRelease(prev);
+		pthread_mutex_lock(&lifecycle_lock);
+	}
 	if (atomic_load(&s->running)) {
 		pthread_mutex_unlock(&lifecycle_lock);
 		return 0;
@@ -2237,10 +2610,6 @@ stream_begin(CMBaseObjRef o, bool graph)
 	if (s->worker_started) {
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
-	}
-	/* One camera at a time: the kernel has one client, across all FigCaptureDevice instances. */
-	if (active_stream != NULL && active_stream != o) {
-		stream_stop_locked(active_stream);
 	}
 	atomic_store(&s->running, true);
 	s->frames = 0;
@@ -2359,6 +2728,15 @@ stream_finalize(CMBaseObjRef o)
 	if (s->colour_info) {
 		CFRelease(s->colour_info);
 	}
+	if (s->face_detection_config) {
+		CFRelease(s->face_detection_config);
+	}
+	if (s->roi_for_controls) {
+		CFRelease(s->roi_for_controls);
+	}
+	if (s->af_window_params) {
+		CFRelease(s->af_window_params);
+	}
 	pthread_mutex_destroy(&s->lock);
 }
 
@@ -2396,6 +2774,12 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera)
 	s->max_fps = 30;
 	s->zoom = 1;
 	s->torch_beam_width = 0.5;
+	s->min_integration_time = 0.0001;
+	s->max_integration_time = 0.033333;
+	s->ae_min_gain = 1.0;
+	s->ae_max_gain = 16.0;
+	s->ae_enabled = true;
+	s->awb_enabled = true;
 	s->extra_configs = new_dict();
 	put(s->extra_configs, "Metadata", default_metadata_config());
 	s->extra_enabled = new_dict();
@@ -2437,6 +2821,9 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera)
 struct device {
 	CFArrayRef streams;
 	CFDictionaryRef supported;
+	pthread_mutex_t lock;
+	bool client_active;
+	int64_t memory_pool_id;
 };
 
 static OSStatus
@@ -2502,7 +2889,13 @@ device_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups") || key_is(key, "SupportedISPProcessionSessionTypes")) {
 		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 	} else if (key_is(key, "ClientIsActive")) {
-		value = CFRetain(kCFBooleanTrue);
+		pthread_mutex_lock(&d->lock);
+		value = CFRetain(d->client_active ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&d->lock);
+	} else if (key_is(key, "MemoryPoolID")) {
+		pthread_mutex_lock(&d->lock);
+		value = number_i(d->memory_pool_id);
+		pthread_mutex_unlock(&d->lock);
 	} else {
 		say_once("device: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -2514,7 +2907,20 @@ device_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 static OSStatus
 device_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 {
-	(void)o;
+	struct device *d = derived_storage(o);
+
+	if (key_is(key, "ClientIsActive")) {
+		pthread_mutex_lock(&d->lock);
+		d->client_active = number_of(value, 1.0) != 0.0;
+		pthread_mutex_unlock(&d->lock);
+		return 0;
+	}
+	if (key_is(key, "MemoryPoolID")) {
+		pthread_mutex_lock(&d->lock);
+		d->memory_pool_id = (int64_t)number_of(value, 0.0);
+		pthread_mutex_unlock(&d->lock);
+		return 0;
+	}
 	say_once("device: set (taken, not used)", key, value);
 	return 0;
 }
@@ -2574,6 +2980,7 @@ device_finalize(CMBaseObjRef o)
 	if (d->supported) {
 		CFRelease(d->supported);
 	}
+	pthread_mutex_destroy(&d->lock);
 }
 
 static CFStringRef
@@ -2698,6 +3105,8 @@ H9ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, CMBa
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
+	pthread_mutex_init(&d->lock, NULL);
+	d->client_active = true;
 	d->streams = CFArrayCreate(NULL, (const void **)streams, (CFIndex)n, &kCFTypeArrayCallBacks);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	for (unsigned i = 0; i < n; i++) {

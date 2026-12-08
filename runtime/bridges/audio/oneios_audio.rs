@@ -125,7 +125,15 @@ mod ndk {
     fn volume() -> Volume {
         static V: OnceLock<Volume> = OnceLock::new();
         *V.get_or_init(|| {
-            let f = |name: &CStr| symbol(c"libaudioclient.so", name) as usize;
+            // Android 17+ moves AudioSystem volume exports from libaudioclient.so to libaudiobase.so (its DT_NEEDED).
+            let f = |name: &CStr| {
+                let p = symbol(c"libaudioclient.so", name) as usize;
+                if p != 0 {
+                    p
+                } else {
+                    symbol(c"libaudiobase.so", name) as usize
+                }
+            };
             Volume {
                 get: f(
                     c"_ZN7android11AudioSystem27getVolumeIndexForAttributesERK18audio_attributes_tRi15audio_devices_t",

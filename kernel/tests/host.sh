@@ -474,9 +474,15 @@ if command -v "${CXX:-c++}" > /dev/null; then
   "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/tee.cpp \
     -o "$t/tee" || fail "keystore TEE: build"
   "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
+  werror_cxx=-Werror
+  passcode_cmd=(-std=c++11 -O1 -g -Wall -Wextra $werror_cxx kernel/patches/oneios-hosted/keystore/tests/passcode.cpp -o "$t/passcode")
+  "${CXX:-c++}" -fsanitize=address,undefined "${passcode_cmd[@]}" 2> /dev/null ||
+    "${CXX:-c++}" "${passcode_cmd[@]}" || fail "keystore passcode: build"
+  "$t/passcode" || fail "keystore passcode: gate, PBKDF2, lock/unlock, backoff or Class A/B gating"
   rm -rf "$t"
   ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
   ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
+  ok "keystore passcode: oneios-aks-passcode=0 stays stock; =1 gates Class A/B, PBKDF2, and backoff"
 else
   echo "skipped: keystore migration test (no C++ compiler)"
 fi
@@ -562,7 +568,8 @@ if command -v "${CC:-cc}" > /dev/null; then
 
 int main(void) {
     assert(OB_CH_OSLOG == 8);
-    assert(OB_CH_COUNT == 9);
+    assert(OB_CH_CELL == 9);
+    assert(OB_CH_COUNT == 10);
     assert(OB_OSLOG_DATA == 1);
     assert(OB_OSLOG_MAX_CHUNK == 3840);
     assert(OB_OSLOG_MAX_CHUNK + sizeof(struct ob_header) <= OB_MAX_MESSAGE);
@@ -667,4 +674,31 @@ grep -qF 'hosted_reusable_keep == 1 && (options & PMAP_OPTIONS_SET_REUSABLE)' "$
   grep -qF 'hosted_madv_should_skip(ctx->vmlc_map, end - start, true)' "$reusable" ||
   fail "0126: keeps reusable accounting and dirty state, or leaves 0116 in charge"
 ok "0126: reusable mapping retention preserves dirty accounting and leaves stock advice as the default"
+
+p0127=kernel/patches/oneios-hosted/0127-container-map-and-dataprotect.patch
+grep -qFx '0127-container-map-and-dataprotect.patch' kernel/patches/oneios-hosted/series || fail "0127: missing from series"
+grep -qF 'uint32_t value = 0;' "$p0127" &&
+  grep -qF 'PE_parse_boot_argn("oneios-container-fix"' "$p0127" ||
+  fail "0127: oneios-container-fix must default to 0"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '
+    /^diff --git / { in_kpi = ($0 ~ /bsd\/vfs\/kpi_vfs\.c$/); in_mac = ($0 ~ /security\/mac_base\.c$/); copy = 0; next }
+    in_kpi && /^\+int$/ { copy = 1 }
+    in_kpi && copy && /^\+#endif/ { copy = 0; in_kpi = 0; next }
+    in_mac && /^\+#define ONEIOS_MAC_ENOTSUP_LOG_CAP/ { copy = 1 }
+    in_mac && copy && /^\+#endif/ { copy = 0; in_mac = 0; next }
+    copy && /^\+/ { print substr($0, 2) }
+  ' "$p0127" > "$t/extract.c"
+  grep -qF 'oneios_cp_emul_visflags(' "$t/extract.c" || fail "0127: oneios_cp_emul_visflags not found"
+  grep -qF 'oneios_log_mac_syscall_enotsup(' "$t/extract.c" || fail "0127: oneios_log_mac_syscall_enotsup not found"
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  c0127=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_container_fix.c -o "$t/test_0127")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0127[@]}" 2> /dev/null || "${CC:-cc}" "${c0127[@]}" || fail "0127: build"
+  "$t/test_0127" || fail "0127: container map and CPROTECT visflags"
+  rm -rf "$t"
+  ok "0127: opt-in container mapping + MNT_CPROTECT visflags and capped __mac_syscall ENOTSUP diagnostics"
+else
+  echo "skipped: 0127 test (no ${CC:-cc})"
+fi
 echo "all $pass tests passed"

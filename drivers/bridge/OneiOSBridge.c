@@ -545,6 +545,7 @@ void oneios_drivers_start(void) {
     oneios_backlight_start();
     oneios_battery_start();
     oneios_thermal_start();
+    oneios_cell_start();
     oneios_camera_start();
     oneios_hid_input_start();   // after the backlight: the light sensor's device listens to its readings
     oneios_net_start();

@@ -31,6 +31,7 @@ pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
 pub const CAM_TAG_PHYSICAL_SIZE: u32 = 0xf0005;
 pub const CAM_TAG_PIXEL_ARRAY_SIZE: u32 = 0xf0006;
 pub const CAM_TAG_BUFFER_MANAGEMENT: u32 = 0x150002;
+pub const CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS: u32 = 0x1a0000;
 
 pub const FLASH_MODE_OFF: u8 = 0;
 pub const FLASH_MODE_SINGLE: u8 = 1;
@@ -294,6 +295,20 @@ impl CamInfo {
             }
         }
         self.finish();
+    }
+
+    /// Physical camera IDs backing a logical multi-camera (`ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS`, NUL-separated bytes).
+    pub fn physical_ids(meta: &(impl Characteristics + ?Sized)) -> Vec<String> {
+        let Some(entry) = meta.entry(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS).and_then(|e| e.of(CAM_META_BYTE, 0))
+        else {
+            return Vec::new();
+        };
+        entry
+            .data
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
+            .collect()
     }
 
     /// The 35 mm equivalent from the focal length and the sensor's size (`cam_info_finish`): the full frame's
@@ -633,5 +648,12 @@ pub(crate) mod tests {
         let mut list: Vec<CamInfo> = phone.iter().map(|c| c.0.clone()).collect();
         assign_roles(&mut list);
         assert_eq!(list.iter().map(|c| c.role).collect::<Vec<_>>(), phone.iter().map(|c| c.1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn physical_camera_ids() {
+        let m = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\x005\x006\x007\x00").finish();
+        assert_eq!(CamInfo::physical_ids(&m[..]), vec!["2", "5", "6", "7"]);
+        assert!(CamInfo::physical_ids(&[][..]).is_empty());
     }
 }

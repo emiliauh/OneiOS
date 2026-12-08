@@ -167,15 +167,7 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 	(void)dispatch;
 	(void)target;
 	(void)reference;
-	if (!fOpen) {
-		int e = oneios_camera_session_open();
-		if (e) {
-			return errno_to_ioreturn(e);
-		}
-		fOpen = true;
-	}
-	switch (selector) {
-	case 0: {
+	if (selector == 0) {
 		struct oneios_camera_info info = {};
 		if (args->structureOutputDescriptor != nullptr || args->structureOutputSize < sizeof(info)) {
 			return kIOReturnBadArgument;
@@ -185,15 +177,36 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 		args->structureOutputSize = sizeof(info);
 		return kIOReturnSuccess;
 	}
-	case 1: {
+	if (selector == 1) {
 		struct oneios_camera_command command;
 		if (args->structureInputDescriptor != nullptr || args->structureInputSize != sizeof(command)) {
 			return kIOReturnBadArgument;
 		}
 		memcpy(&command, args->structureInput, sizeof(command));
+		/* Standalone torch updates must not lock the single streaming session (concurrent Control Center toggle). */
+		if (command.command == ONEIOS_CAMERA_TORCH && !fOpen) {
+			return errno_to_ioreturn(oneios_camera_session_torch(command.a, command.b));
+		}
+		if (!fOpen) {
+			int e = oneios_camera_session_open();
+			if (e) {
+				return errno_to_ioreturn(e);
+			}
+			fOpen = true;
+		}
 		return errno_to_ioreturn(oneios_camera_session_command(&command));
 	}
-	case 2: {
+	if (!fOpen) {
+		int e = oneios_camera_session_open();
+		if (e) {
+			return errno_to_ioreturn(e);
+		}
+		fOpen = true;
+	}
+	if (selector != 2) {
+		return kIOReturnUnsupported;
+	}
+	{
 		struct ocs_out out = {};
 		size_t given = 0;
 		bool nowait = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
@@ -220,9 +233,6 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 		args->scalarOutput[0] = given;
 		args->scalarOutputCount = 1;
 		return errno_to_ioreturn(e);
-	}
-	default:
-		return kIOReturnUnsupported;
 	}
 }
 

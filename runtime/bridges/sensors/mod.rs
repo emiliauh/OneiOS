@@ -18,6 +18,7 @@
 //! change. One motion frame to the guest per accelerometer sample. So about 125 wake-ups a second of this thread and 50
 //! frames a second to the guest while iOS's display is on; with it off one wake-up a minute (the stats line).
 
+pub mod hal;
 pub mod pb;
 pub mod qrtr;
 pub mod sns;

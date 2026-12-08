@@ -1044,6 +1044,9 @@ impl<L: run::Layer + ?Sized> run::Layer for &L {
     fn choose(&self, options: u32) {
         (**self).choose(options)
     }
+    fn take_pool(&self) -> Option<PoolBuffers> {
+        (**self).take_pool()
+    }
 }
 
 /// A post the fake compositor took: its slot, damage, first-post dataspace, the buffer's bytes, its completion.
@@ -1063,6 +1066,11 @@ struct FakeAhbState {
     /// the lock (counted from 0) that fails, and the post
     lock_fails_at: Option<usize>,
     post_fails_at: Option<usize>,
+    /// Opt-in Step 2 flags & failures on the fake AHB backend.
+    zero_copy_requested: bool,
+    reject_zero_copy: bool,
+    omit_dmabuf_at: Option<usize>,
+    slot_fds: Vec<std::os::fd::OwnedFd>,
     /// completions are given back by the test (else at once, with a signalled release fence)
     hold: bool,
     buffers: Vec<Vec<u8>>,
@@ -1098,8 +1106,23 @@ impl FakeAhb {
 }
 
 impl present::Backend for FakeAhb {
+    fn set_zero_copy(&mut self, on: bool) {
+        self.st().zero_copy_requested = on;
+    }
+    fn dmabuf_fd(&self, slot: usize) -> Option<std::os::fd::OwnedFd> {
+        let s = self.st();
+        if s.omit_dmabuf_at == Some(slot) {
+            return None;
+        }
+        let fd = s.slot_fds.get(slot)?;
+        fd.try_clone().ok()
+    }
     fn supported(&mut self, _: u32, _: u32, format: i32) -> bool {
-        self.st().supported.contains(&format)
+        let s = self.st();
+        if s.zero_copy_requested && s.reject_zero_copy {
+            return false;
+        }
+        s.supported.contains(&format)
     }
     fn open_child(&mut self) -> std::result::Result<(), String> {
         let mut s = self.st();
@@ -1115,6 +1138,8 @@ impl present::Backend for FakeAhb {
             return Err(-12);
         }
         s.buffers.push(vec![0x55; (w * h * 4) as usize]);
+        let fd = sys::memfd(&format!("fake-ahb-{slot}"), (w * h * 4) as usize).unwrap();
+        s.slot_fds.push(fd);
         Ok(w)
     }
     fn lock(&mut self, slot: usize) -> std::result::Result<*mut u8, i32> {
@@ -1152,7 +1177,10 @@ impl present::Backend for FakeAhb {
         Ok(())
     }
     fn close(&mut self) {
-        self.st().closed = true;
+        let mut s = self.st();
+        s.buffers.clear();
+        s.slot_fds.clear();
+        s.closed = true;
     }
 }
 
@@ -1463,4 +1491,143 @@ fn test_present_timeout_falls_back_to_window() {
     for done in std::mem::take(&mut ahb.st().held) {
         done(None);
     }
+}
+
+/// Step 2 `XHDB` wire exchange (`send_buffers` / `recv_buffers` over `SCM_RIGHTS`) and validation guards.
+#[test]
+fn test_xhdb_protocol_exchange() {
+    let (a, b) = sys::seqpacket_pair().unwrap();
+    let fds: Vec<_> = (0..present::SLOTS)
+        .map(|i| {
+            let f = sys::memfd(&format!("xhdb-slot-{i}"), 4096).unwrap();
+            let marker = [0x10u8 + i as u8; 4];
+            // SAFETY: valid owned fd and 4-byte stack buffer.
+            let n = unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&f), marker.as_ptr().cast(), 4) };
+            assert_eq!(n, 4);
+            f
+        })
+        .collect();
+    let borrowed: Vec<_> = fds.iter().map(std::os::fd::AsFd::as_fd).collect();
+    send_buffers(b.as_fd(), 1440, 3120, 1472, BUFFER_BGRA_8888 as u32, &borrowed).unwrap();
+
+    let got = recv_buffers(a.as_fd(), 1000).unwrap();
+    assert_eq!((got.width, got.height, got.stride, got.format), (1440, 3120, 1472, BUFFER_BGRA_8888 as u32));
+    assert_eq!(got.fds.len(), present::SLOTS);
+    for (i, fd) in got.fds.iter().enumerate() {
+        let mut buf = [0u8; 4];
+        // SAFETY: valid duplicated memfd owned by `got.fds[i]`.
+        let n = unsafe { libc::pread(std::os::fd::AsRawFd::as_raw_fd(fd), buf.as_mut_ptr().cast(), 4, 0) };
+        assert_eq!(n, 4);
+        assert_eq!(buf, [0x10u8 + i as u8; 4]);
+    }
+
+    // Invalid parameters (no fds, stride < width, zero side) are rejected locally before send.
+    assert_eq!(send_buffers(b.as_fd(), 1440, 3120, 1472, BUFFER_BGRA_8888 as u32, &[]).err(), Some(err(libc::EINVAL)));
+    assert_eq!(
+        send_buffers(b.as_fd(), 1440, 3120, 1000, BUFFER_BGRA_8888 as u32, &borrowed).err(),
+        Some(err(libc::EINVAL))
+    );
+    assert_eq!(
+        send_buffers(b.as_fd(), 0, 3120, 1472, BUFFER_BGRA_8888 as u32, &borrowed).err(),
+        Some(err(libc::EINVAL))
+    );
+
+    // Wrong magic in `recv_buffers` returns EPROTO.
+    Message::new(Kind::Options, OPTION_PRESENT_AHB, 0, 0, 0).send(b.as_fd(), &[borrowed[0]], 0).unwrap();
+    assert_eq!(recv_buffers(a.as_fd(), 1000).err(), Some(err(libc::EPROTO)));
+}
+
+/// Step 2 opt-in switch (`OPTION_ZERO_COPY` / `ONEIOS_DISPLAY_ZERO_COPY`) stays OFF by default, adds
+/// `GPU_FRAMEBUFFER` + `XHDB` dma-buf export when enabled, and falls back to normal AHB if `GPU_FRAMEBUFFER` is
+/// unsupported.
+#[test]
+fn test_present_zero_copy_opt_in_and_fallback() {
+    use present::zero_copy_wanted;
+    assert!(!zero_copy_wanted(OPTION_PRESENT_AHB, None));
+    assert!(zero_copy_wanted(OPTION_PRESENT_AHB | OPTION_ZERO_COPY, None));
+    assert!(zero_copy_wanted(OPTION_PRESENT_AHB, Some("1")));
+    assert!(zero_copy_wanted(0, Some("true")));
+    assert!(!zero_copy_wanted(OPTION_ZERO_COPY, Some("0")));
+
+    // Default (no OPTION_ZERO_COPY): AHB path without GPU_FRAMEBUFFER and no XHDB pool.
+    let window = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb = FakeAhb::working();
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    run::Layer::set_geometry(&p, PW, PH, BUFFER_BGRA_8888);
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 1);
+    assert!(p.is_ahb() && !p.is_zero_copy());
+    assert!(!ahb.st().zero_copy_requested);
+    assert!(run::Layer::take_pool(&p).is_none());
+
+    // Opt-in via OPTION_ZERO_COPY: requests GPU_FRAMEBUFFER and exposes all SLOTS dma-buf fds via take_pool().
+    let window2 = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb2 = FakeAhb::working();
+    let p2 = present::Present::new(&window2, ahb2.clone(), FORMAT_BGRX, None);
+    run::Layer::set_geometry(&p2, PW, PH, BUFFER_BGRA_8888);
+    present_frame(&p2, OPTION_PRESENT_AHB | OPTION_ZERO_COPY, Rect::whole(PW, PH), 2);
+    assert!(p2.is_ahb() && p2.is_zero_copy());
+    assert!(ahb2.st().zero_copy_requested);
+    let pool = run::Layer::take_pool(&p2).expect("XHDB pool exported");
+    assert_eq!((pool.width, pool.height, pool.stride, pool.format), (PW, PH, PW, BUFFER_BGRA_8888 as u32));
+    assert_eq!(pool.fds.len(), present::SLOTS);
+    assert!(run::Layer::take_pool(&p2).is_none(), "take_pool consumes once");
+
+    // Opt-in via ENV_ZERO_COPY="1" when GPU_FRAMEBUFFER is unsupported -> falls back cleanly to standard AHB CPU copy.
+    let window3 = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb3 = FakeAhb::working();
+    ahb3.st().reject_zero_copy = true;
+    let p3 = present::Present::new(&window3, ahb3.clone(), FORMAT_BGRX, None).with_zero_copy_env(Some("1".into()));
+    run::Layer::set_geometry(&p3, PW, PH, BUFFER_BGRA_8888);
+    present_frame(&p3, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 3);
+    assert!(p3.is_ahb(), "keeps AHB path on GPU_FRAMEBUFFER refusal");
+    assert!(!p3.is_zero_copy());
+    assert!(run::Layer::take_pool(&p3).is_none());
+}
+
+/// Full `run::run` session with `OPTION_PRESENT_AHB | OPTION_ZERO_COPY` delivers `XHDB` + 3 fds on `display.sock`.
+#[test]
+fn test_present_zero_copy_run_sends_xhdb() {
+    let (mut g, helper, frame) = run_guest();
+    Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_ZERO_COPY, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
+    let window = FakeLayer::new(3, 0, usize::MAX, RW, RH);
+    let ahb = FakeAhb::working();
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    let end = std::thread::scope(|s| {
+        let poster = s.spawn(|| {
+            let mut d = Direct::new();
+            run::run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+        });
+        let sent = g.send(1);
+        let mut got_done = false;
+        let mut got_pool = None;
+        let mut buf = [0u8; Message::BYTES];
+        for _ in 0..10 {
+            if got_done && got_pool.is_some() {
+                break;
+            }
+            assert!(sys::poll_one(g.x.as_fd(), libc::POLLIN, 2000, true).unwrap() != 0);
+            let pkt = sys::recv_packet(g.x.as_fd(), &mut buf, 0).unwrap();
+            assert_eq!(pkt.length, Message::BYTES);
+            let m = Message::parse(&buf).unwrap();
+            match m.kind() {
+                Some(Kind::Done) => {
+                    assert_eq!(Message::wide(m.a, m.b), 1);
+                    assert_eq!(m.c, 0);
+                    let _ = sent;
+                    got_done = true;
+                }
+                Some(Kind::Buffers) => {
+                    assert_eq!((m.a, m.b, m.c, m.d), (RW, RH, RW, BUFFER_BGRA_8888 as u32));
+                    assert_eq!(pkt.fds.len(), present::SLOTS);
+                    got_pool = Some(pkt.fds.len());
+                }
+                other => panic!("unexpected packet from helper: {other:?}"),
+            }
+        }
+        assert!(got_done && got_pool == Some(present::SLOTS));
+        drop(g);
+        poster.join().unwrap()
+    });
+    assert_eq!(end, run::End::Closed);
+    assert!(p.is_ahb() && p.is_zero_copy() && window.posted().is_empty());
 }

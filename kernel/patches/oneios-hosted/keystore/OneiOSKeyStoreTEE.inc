@@ -3,6 +3,8 @@
 namespace {
 constexpr unsigned kTeeSlots = 8;
 constexpr unsigned kTeeTimeoutMS = 750;
+constexpr uint8_t kTeeMasterScope = OB_KS_MASTER_SCOPE;
+constexpr uint32_t kTeeMasterSize = 32;
 static_assert(sizeof(ob_keystore_header) == 16, "key request header");
 static_assert(OB_KS_MAX_PAYLOAD == kMaxKey + OB_KS_OVERHEAD, "largest key envelope");
 static_assert(kClasses == 32, "key class scope");
@@ -107,6 +109,9 @@ uint32_t teeUnwrapSize(const uint8_t *bytes, uint32_t length, uint8_t scope)
 {
     if (length < teeEnvelopeSize(1) || memcmp(bytes, "OKS\x01", 4) || bytes[4] != scope || bytes[5]) return 0;
     const uint32_t plain = bytes[6] | ((uint32_t)bytes[7] << 8);
+    if (scope == kTeeMasterScope) {
+        return plain == kTeeMasterSize && teeEnvelopeSize(kTeeMasterSize) == length ? plain : 0;
+    }
     return plain > 0 && plain <= kMaxKey && teeEnvelopeSize(plain) == length ? plain : 0;
 }
 
@@ -122,6 +127,11 @@ bool teeStart(void)
     return true;
 }
 } // namespace
+
+extern "C" bool oneios_keystore_tee_ready(void)
+{
+    return gTeeRequested && gTeeLock && (oneios_bridge_channels() & (1u << OB_CH_KEYSTORE));
+}
 
 // This entry point also identifies collections that implement the KeyMint wrap/unwrap path to xnuhost.
 extern "C" IOReturn oneios_keystore_tee_wrap(bool wrap, IOExternalMethodArguments *args,
@@ -157,5 +167,40 @@ extern "C" IOReturn oneios_keystore_tee_wrap(bool wrap, IOExternalMethodArgument
         args->scalarOutput[0] = keyclass;
         args->scalarOutputCount = 1;
     }
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn oneios_keystore_tee_seal_master(const uint8_t *master, uint32_t masterLen,
+                                                    uint8_t *outEnvelope, uint32_t outCap, uint32_t *outLen)
+{
+    if (!gTeeRequested) return kIOReturnNotReady;
+    if (!master || masterLen != kTeeMasterSize || !outEnvelope || !outLen) return kIOReturnBadArgument;
+    const uint32_t expected = teeEnvelopeSize(kTeeMasterSize);
+    if (outCap < expected) return kIOReturnNoSpace;
+
+    TeeBuffers io;
+    memcpy(io.request.bytes, master, kTeeMasterSize);
+    const IOReturn rc = teeExchange(io, OB_KS_SEAL_MASTER, kTeeMasterScope, kTeeMasterSize, expected);
+    if (rc != kIOReturnSuccess) return rc;
+    if (teeUnwrapSize(io.reply, expected, kTeeMasterScope) != kTeeMasterSize) return kAksError;
+    memcpy(outEnvelope, io.reply, expected);
+    *outLen = expected;
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn oneios_keystore_tee_open_master(const uint8_t *envelope, uint32_t envelopeLen,
+                                                    uint8_t *outMaster, uint32_t outCap, uint32_t *outLen)
+{
+    if (!gTeeRequested) return kIOReturnNotReady;
+    if (!envelope || !outMaster || !outLen) return kIOReturnBadArgument;
+    if (teeUnwrapSize(envelope, envelopeLen, kTeeMasterScope) != kTeeMasterSize) return kIOReturnBadArgument;
+    if (outCap < kTeeMasterSize) return kIOReturnNoSpace;
+
+    TeeBuffers io;
+    memcpy(io.request.bytes, envelope, envelopeLen);
+    const IOReturn rc = teeExchange(io, OB_KS_OPEN_MASTER, kTeeMasterScope, envelopeLen, kTeeMasterSize);
+    if (rc != kIOReturnSuccess) return rc;
+    memcpy(outMaster, io.reply, kTeeMasterSize);
+    *outLen = kTeeMasterSize;
     return kIOReturnSuccess;
 }

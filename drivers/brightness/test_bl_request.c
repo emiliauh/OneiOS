@@ -102,6 +102,30 @@ int main(void)
   CHECK(obl_product_nits16(125) == 0x7d0000 && obl_product_nits16(1) == 0x10000 && obl_product_nits16(0) == 0x10000);
   CHECK(obl_product_nits16(10) == 0xa0000 && obl_product_nits16(3000) == 0xbb80000 && obl_product_nits16(40000) == 32767u << 16);
 
+  // Scaled AAB auto-brightness curve parameters (V54 1060-nit reference -> host panel max_nits).
+  struct obl_aab_curve aab500;
+  obl_aab_curve_for(500u, 1u << 16, &aab500);
+  CHECK(aab500.constraint_e2_16 == (600u << 16) && aab500.constraint_emax_16 == (5000u << 16));
+  CHECK(aab500.constraint_lmax_16 == (500u << 16));
+  CHECK((aab500.constraint_l0b_16 >> 16) == 63u && (aab500.constraint_l2_16 >> 16) == 103u);
+  CHECK(aab500.constraint_l0b_16 <= aab500.constraint_l2_16 && aab500.constraint_l2_16 <= aab500.constraint_lmax_16);
+  for (unsigned i = 0; i < OBL_AAB_CAP_POINTS; i++) {
+    CHECK(aab500.cap_l_16[i] >= (1u << 16) && aab500.cap_l_16[i] <= aab500.constraint_lmax_16);
+    if (i + 1u < OBL_AAB_CAP_POINTS) {
+      CHECK(aab500.cap_e_16[i] < aab500.cap_e_16[i + 1u] && aab500.cap_l_16[i] <= aab500.cap_l_16[i + 1u]);
+    }
+  }
+  CHECK(aab500.cap_l_16[3] == aab500.constraint_lmax_16);
+
+  struct obl_aab_curve aab_ref;
+  obl_aab_curve_for(1060u, 10u << 16, &aab_ref);
+  CHECK(aab_ref.constraint_l0b_16 == (135u << 16) && aab_ref.constraint_l2_16 == (220u << 16) && aab_ref.constraint_lmax_16 == (1060u << 16));
+
+  struct obl_aab_curve aab_low;
+  obl_aab_curve_for(50u, 30u << 16, &aab_low);
+  CHECK(aab_low.constraint_l0b_16 == (30u << 16) && aab_low.constraint_l2_16 == (30u << 16) && aab_low.constraint_lmax_16 == (50u << 16));
+  CHECK(aab_low.cap_l_16[0] >= (30u << 16));
+
   printf("bl request: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

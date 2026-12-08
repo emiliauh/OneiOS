@@ -118,19 +118,67 @@ int main(void)
             d[(id)kCVPixelBufferWidthKey] != nil && d[(id)kCVPixelBufferHeightKey] != nil &&
             d[(id)kCVPixelBufferBytesPerRowAlignmentKey] != nil &&
             d[(id)kCVPixelBufferPlaneAlignmentKey] != nil &&
-            [d[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == kCVPixelFormatType_14Bayer_BGGR);
+            [d[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == 0x62766338u); // PF_BVC8 ('bvc8')
     }
     // WhiteBalanceGain: listed (CMCapture asks it with requireSupported) and 1.0 each in 4.12 fixed point
     NSDictionary *wb = (__bridge_transfer NSDictionary *)prop(stream, "WhiteBalanceGain");
     CHECK(wb && [wb[@"RedGain"] intValue] == 4096 && [wb[@"GreenGain"] intValue] == 4096 && [wb[@"BlueGain"] intValue] == 4096);
     NSDictionary *supported = (__bridge NSDictionary *)prop(stream, "SupportedPropertiesDictionary");
     CHECK(supported[@"WhiteBalanceGain"] != nil && supported[@"ModuleInfo"] != nil && supported[@"Manufacturer"] != nil);
+    CHECK([supported[@"TorchLevel"][@"ReadWriteStatus"] isEqual:@"ReadWrite"] &&
+          [supported[@"TorchActive"][@"ReadWriteStatus"] isEqual:@"ReadOnly"] &&
+          [supported[@"TorchOverheated"][@"ReadWriteStatus"] isEqual:@"ReadOnly"] &&
+          [supported[@"ImagerUnlockAWBNow"][@"ReadWriteStatus"] isEqual:@"WriteOnly"] &&
+          [supported[@"AEEnabled"][@"ReadWriteStatus"] isEqual:@"ReadWrite"] &&
+          [supported[@"AWBEnabled"][@"ReadWriteStatus"] isEqual:@"ReadWrite"] &&
+          [supported[@"MinIntegrationTime"][@"ReadWriteStatus"] isEqual:@"ReadWrite"]);
     // SceneClassifierVersion: listed read-write (the still-image graph sets it with requireSupported; unlisted, Boot 15's
     // graph failed -16401) and read back as set
     CHECK([supported[@"SceneClassifierVersion"][@"ReadWriteStatus"] isEqual:@"ReadWrite"]);
     CHECK(vt(stream)->base->set(stream, CFSTR("SceneClassifierVersion"), (__bridge CFTypeRef)@1282) == 0);
     NSNumber *scene = (__bridge_transfer NSNumber *)prop(stream, "SceneClassifierVersion");
     CHECK(scene != nil && scene.intValue == 1282);
+    // Exposure / 3A / focus / zoom / color state readback and Lock/Unlock state transitions.
+    CHECK(vt(stream)->base->set(stream, CFSTR("ZoomFactor"), (__bridge CFTypeRef)@0.5) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "ZoomFactor")) doubleValue] == 1.0);
+    CHECK(vt(stream)->base->set(stream, CFSTR("ZoomFactor"), (__bridge CFTypeRef)@12.0) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "ZoomFactor")) doubleValue] == 8.0);
+    CHECK(vt(stream)->base->set(stream, CFSTR("ZoomFactor"), (__bridge CFTypeRef)@2.5) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "ZoomFactor")) doubleValue] == 2.5);
+    CHECK(vt(stream)->base->set(stream, CFSTR("ExposureBias"), (__bridge CFTypeRef)@-1.5) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "ExposureBias")) doubleValue] == -1.5);
+    CHECK(vt(stream)->base->set(stream, CFSTR("ExposureMode"), (__bridge CFTypeRef)@2) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "ExposureMode")) intValue] == 2);
+    CHECK(vt(stream)->base->set(stream, CFSTR("MinIntegrationTime"), (__bridge CFTypeRef)@0.001) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "MinIntegrationTime")) doubleValue] == 0.001);
+    CHECK(vt(stream)->base->set(stream, CFSTR("MaxIntegrationTime"), (__bridge CFTypeRef)@0.05) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "MaxIntegrationTime")) doubleValue] == 0.05);
+    CHECK(vt(stream)->base->set(stream, CFSTR("AEMinGain"), (__bridge CFTypeRef)@1.5) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "AEMinGain")) doubleValue] == 1.5);
+    CHECK(vt(stream)->base->set(stream, CFSTR("AEMaxGain"), (__bridge CFTypeRef)@8.0) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "AEMaxGain")) doubleValue] == 8.0);
+    CHECK(vt(stream)->base->set(stream, CFSTR("AutoFocusMode"), (__bridge CFTypeRef)@2) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "AutoFocusMode")) intValue] == 2);
+    CHECK(vt(stream)->base->set(stream, CFSTR("ColorSpace"), (__bridge CFTypeRef)@1) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "ColorSpace")) intValue] == 1);
+    CHECK(vt(stream)->base->set(stream, CFSTR("DeviceOrientation"), (__bridge CFTypeRef)@90) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "DeviceOrientation")) intValue] == 90);
+    CHECK([((__bridge_transfer NSNumber *)prop(stream, "AEEnabled")) boolValue] == YES &&
+          vt(stream)->base->set(stream, CFSTR("LockAENow"), (__bridge CFTypeRef)@YES) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "AEEnabled")) boolValue] == NO &&
+          vt(stream)->base->set(stream, CFSTR("UnlockAENow"), (__bridge CFTypeRef)@YES) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "AEEnabled")) boolValue] == YES);
+    CHECK([((__bridge_transfer NSNumber *)prop(stream, "AWBEnabled")) boolValue] == YES &&
+          vt(stream)->base->set(stream, CFSTR("LockAWBNow"), (__bridge CFTypeRef)@YES) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "AWBEnabled")) boolValue] == NO &&
+          vt(stream)->base->set(stream, CFSTR("ImagerUnlockAWBNow"), (__bridge CFTypeRef)@YES) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(stream, "AWBEnabled")) boolValue] == YES);
+    CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchOverheated")) boolValue] == NO);
+    CHECK(vt(device)->base->set(device, CFSTR("ClientIsActive"), (__bridge CFTypeRef)@NO) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(device, "ClientIsActive")) boolValue] == NO &&
+          vt(device)->base->set(device, CFSTR("ClientIsActive"), (__bridge CFTypeRef)@YES) == 0 &&
+          vt(device)->base->set(device, CFSTR("MemoryPoolID"), (__bridge CFTypeRef)@42) == 0 &&
+          [((__bridge_transfer NSNumber *)prop(device, "MemoryPoolID")) longLongValue] == 42);
     CHECK(prop(stream, "NoSuchProperty") == NULL);
     CHECK(prop(device, "SupportedPropertiesDictionary") != NULL);
 
@@ -177,6 +225,60 @@ int main(void)
     for (int i = 0; i < 300 && given == 0; i++) usleep(10000);
     CHECK(given >= 1);
     CHECK(y_left == 0 && y_right == 31 * 2 * 4 && c == 128);   // column 62 of 64 at x = 31 of 32
+    CHECK(sc->stop(stream) == 0);
+    // Torch UI plumbing: TorchLevel -> TorchActive + ONEIOS_CAMERA_TORCH written through the stand-in node.
+    int node_fd = open(node, O_RDWR);
+    CHECK(node_fd >= 0 && ftruncate(node_fd, 0) == 0);
+    CHECK(sv->base->set(stream, CFSTR("TorchLevel"), (__bridge CFTypeRef)@0.75) == 0);
+    CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchActive")) boolValue] == YES);
+    CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchLevel")) doubleValue] == 0.75);
+    struct oneios_camera_command tcmd = {};
+    CHECK(pread(node_fd, &tcmd, sizeof tcmd, 0) == (ssize_t)sizeof tcmd &&
+          tcmd.command == ONEIOS_CAMERA_TORCH && tcmd.a == ONEIOS_CAMERA_WIDE && tcmd.b == 750);
+    CHECK(sv->base->set(stream, CFSTR("TorchLevel"), (__bridge CFTypeRef)@0.0) == 0);
+    CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchActive")) boolValue] == NO);
+    CHECK(pread(node_fd, &tcmd, sizeof tcmd, 0) == (ssize_t)sizeof tcmd &&
+          tcmd.command == ONEIOS_CAMERA_TORCH && tcmd.a == ONEIOS_CAMERA_WIDE && tcmd.b == 0);
+    if (node_fd >= 0) close(node_fd);
+    // Bracketed StillImageCaptureNow (2 overrides + ProvidePreBracketedFrame -> 3 frames delivered with sequence metadata).
+    __block int still_got = 0;
+    __block BOOL pre_seen = NO;
+    __block NSMutableArray *seq_nums = [NSMutableArray array];
+    void (^still_handler)(CVPixelBufferRef, CMTime) = ^(CVPixelBufferRef pb, CMTime t) {
+      (void)t;
+      CFStringRef *md_key = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+      NSDictionary *md = (md_key && *md_key) ? (__bridge_transfer NSDictionary *)CVBufferCopyAttachment(pb, *md_key, NULL) : nil;
+      if (still_got == 0 && md && [md[@"PreBracketingFrame"] boolValue]) pre_seen = YES;
+      if (md && md[@"BracketedCaptureSequenceNumber"]) [seq_nums addObject:md[@"BracketedCaptureSequenceNumber"]];
+      still_got++;
+    };
+    NSMutableData *multi = [NSMutableData dataWithLength:2 * sizeof(struct oneios_camera_command)];
+    wire.sequence = 10;
+    oca_header(&header, &wire, OC_FACING_BACK, mach_absolute_time());
+    [multi appendBytes:&header length:sizeof header];
+    [multi appendBytes:picture length:sizeof picture];
+    CHECK([multi writeToFile:@(node) atomically:NO]);
+    int append_fd = open(node, O_WRONLY | O_APPEND);
+    CHECK(append_fd >= 0);
+    CHECK(sv->base->set(stream, CFSTR("VideoOutputConfigurations"), (__bridge CFTypeRef)@{ @"StillImage": @{ @"BufferPool": (__bridge id)pool } }) == 0);
+    CHECK(sv->base->set(stream, CFSTR("VideoOutputHandlers"), (__bridge CFTypeRef)@{ @"StillImage": @{ @"PixelBufferHandler": still_handler } }) == 0);
+    CHECK(sv->base->set(stream, CFSTR("VideoOutputsEnabled"), (__bridge CFTypeRef)@{ @"PrimaryScaler": @NO, @"StillImage": @YES }) == 0);
+    CHECK(sv->base->set(stream, CFSTR("StillImageCaptureNow"), (__bridge CFTypeRef)@{
+          @"BracketedCaptureOverrides": @[ @{ @"ExposureBias": @-1.0 }, @{ @"ExposureBias": @0.0 } ],
+          @"ProvidePreBracketedFrame": @YES }) == 0);
+    CHECK(sc->start(stream) == 0);
+    for (int f = 1; f < 3; f++) {
+      for (int i = 0; i < 300 && still_got < f; i++) usleep(10000);
+      wire.sequence = (uint64_t)(10 + f);
+      oca_header(&header, &wire, OC_FACING_BACK, mach_absolute_time());
+      CHECK(write(append_fd, &header, sizeof header) == (ssize_t)sizeof header &&
+            write(append_fd, picture, sizeof picture) == (ssize_t)sizeof picture);
+    }
+    for (int i = 0; i < 300 && still_got < 3; i++) usleep(10000);
+    if (append_fd >= 0) close(append_fd);
+    CHECK(still_got == 3);
+    CHECK(pre_seen == YES);
+    CHECK([seq_nums isEqualToArray:(@[@1, @2, @3])]);
     CHECK(sc->stop(stream) == 0);
     CHECK(dc->request(device, streams, NULL) == 0 && dc->relinquish(device, streams, NULL) == 0);
     CHECK(sc->stop(stream) == 0);

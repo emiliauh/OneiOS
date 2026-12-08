@@ -1,0 +1,6 @@
+#ifndef ONEIOS_CELL_TEST_FILIO_H
+#define ONEIOS_CELL_TEST_FILIO_H
+#ifndef FIONREAD
+#define FIONREAD 0x4004667fUL
+#endif
+#endif

@@ -154,14 +154,15 @@ runtime's `sensorctl`, or this machine's copy pushed to `/data/local/tmp/oneios-
 phone prints `qrtr: SSC: service 400 version 1 at node N port 0x.. answers: accel lookup gave 1 SUID(s): sensors=auto
 takes the hub` and `ok`; a closed one `qrtr: socket(AF_QIPCRTR): ...` or `qrtr: SSC: no service 400 ...` and `failed`.
 
-## Tests
+## Tests and Treble AIDL fallback (`sensors::hal`, `hal/fmq.rs`)
+
+SM-S938U (`pa3q`, SM8750, Android 17) verified 2026-12-06:
+- QRTR (`sensorctl qrtr --sensors` & `stream`): `156` services on `6` nodes, service `400` v1 at node `5` port `0x12` streams `lsm6dsv_0` accel/gyro, `ak0991x_0` mag, `STK33F11` light/prox, and `bmp5` baro cleanly (`233` accel frames/s with `sensorservice` active).
+- Treble AIDL (`android.hardware.sensors.ISensors/default` v2, hash `8cdc9f2ea08fd57e6c60a600fea28a51a2ff12f9`, `40` sensors): implemented in [`hal.rs`](hal.rs) backed by [`../hal/fmq.rs`](../hal/fmq.rs) (`MQDescriptor<Event, SynchronizedReadWrite>`, `GrantorDescriptor`, `NativeHandle` `BINDER_TYPE_FD`, 96-byte `@FixedSize Event` decoder, `EventFlag` `SYS_futex` `FUTEX_WAIT_BITSET`/`FUTEX_WAKE_BITSET`, wake-lock queue acks, and automatic `activate(handle, false)` deactivation on `Drop`). `sensors::hal::probe()` runs strictly read-only (`getSensorsList()`, never `initialize()`) while `sensorservice` owns the HAL. See [`docs/sensors-gnss.md`](../../../docs/sensors-gnss.md).
 
 ```sh
 cd runtime
-cargo test -p onebridges sensors::      # 8 tests: protobuf coder, redfin byte vectors, responses/lookups/attributes/
-                                        # samples/errors, QRTR control packets, guest units, front light selection,
-                                        # barometer + proximity (769 & 1025 fallback) + pick_rate + error_name,
-                                        # listener fan-out and 60 s stats line
+cargo test -p onebridges sensors::      # QRTR + protobuf + ISensors v2 + FMQ tests
 cargo test -p onebridges brightness::external_light   # the hub's light through the brightness bridge
 cargo test -p xnuhost motion            # the guest's motion device: its frames, the drop when the guest is behind
 ```

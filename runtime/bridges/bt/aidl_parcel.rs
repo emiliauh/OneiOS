@@ -231,5 +231,13 @@ mod tests {
         assert_eq!(callback_transact(aidl::GET_HASH, &mut p.reader(), &mut reply), Ok(Callback::Base));
         let mut r = reply.reader();
         assert!(r.status().is_ok() && r.string(95).as_deref() == Some(HASH));
+        // Matches frozen android.hardware.bluetooth v1 (also verified live on SM-S938U).
+        assert_eq!(VERSION, 1);
+        assert_eq!(HASH, "f0eb2eb6d3b970cef8fb1b6e22c4ec39a4da5119");
+        assert_eq!(send_code(1), Some(HCI_SEND_COMMAND));
+        assert_eq!(send_code(2), Some(HCI_SEND_ACL));
+        assert_eq!(send_code(3), Some(HCI_SEND_SCO));
+        assert_eq!(send_code(5), Some(HCI_SEND_ISO));
+        assert_eq!(send_code(4), None);
     }
 }

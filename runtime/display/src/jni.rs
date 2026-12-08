@@ -368,10 +368,19 @@ struct AHardwareBufferDesc {
 /// CPU_WRITE_RARELY | CPU_READ_NEVER | GPU_SAMPLED_IMAGE | COMPOSER_OVERLAY (hardware_buffer.h): the CPU only writes, so
 /// the buffer is not in the CPU's caches and no lock or post maintains them.
 const AHB_USAGE_WRITE_ONLY: u64 = (2 << 4) | (1 << 8) | (1 << 11); // CPU_READ_NEVER is 0
+/// AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER (hardware_buffer.h, Step 2 zero-copy panel pool): allows GPU 2D blit output.
+const AHB_USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
 const AHB_USAGE_CPU_WRITE_RARELY: u64 = 2 << 4;
 const VISIBILITY_HIDE: i8 = 0;
 const VISIBILITY_SHOW: i8 = 1;
 const TRANSPARENCY_OPAQUE: i8 = 2;
+
+#[repr(C)]
+struct NativeHandle {
+    version: i32,
+    num_fds: i32,
+    num_ints: i32,
+}
 
 type OnComplete = extern "C" fn(context: *mut c_void, stats: *mut ASurfaceTransactionStats);
 
@@ -381,6 +390,7 @@ extern "C" {
     fn AHardwareBuffer_isSupported(desc: *const AHardwareBufferDesc) -> i32;
     fn AHardwareBuffer_allocate(desc: *const AHardwareBufferDesc, out: *mut *mut AHardwareBuffer) -> i32;
     fn AHardwareBuffer_describe(buffer: *const AHardwareBuffer, desc: *mut AHardwareBufferDesc);
+    fn AHardwareBuffer_getNativeHandle(buffer: *const AHardwareBuffer) -> *const NativeHandle;
     fn AHardwareBuffer_lock(
         buffer: *mut AHardwareBuffer,
         usage: u64,
@@ -484,6 +494,7 @@ struct Ahb {
     sc: *mut ASurfaceControl,
     buffers: [*mut AHardwareBuffer; xhd::present::SLOTS],
     hz: i32,
+    zero_copy: bool,
 }
 
 // SAFETY: the raw pointers are the NDK's thread-safe objects (AHardwareBuffer, ASurfaceControl are reference counted);
@@ -493,18 +504,22 @@ unsafe impl Send for Ahb {}
 impl Ahb {
     /// window: the layer's (owned by its Window, which outlives this: both are in nRun's Present, the window last).
     fn new(window: *mut ANativeWindow, hz: i32, parent: *mut ASurfaceControl) -> Ahb {
-        Ahb { window, parent, sc: std::ptr::null_mut(), buffers: [std::ptr::null_mut(); xhd::present::SLOTS], hz }
+        Ahb {
+            window,
+            parent,
+            sc: std::ptr::null_mut(),
+            buffers: [std::ptr::null_mut(); xhd::present::SLOTS],
+            hz,
+            zero_copy: false,
+        }
     }
 
-    fn desc(width: u32, height: u32, format: i32) -> AHardwareBufferDesc {
-        AHardwareBufferDesc {
-            width,
-            height,
-            layers: 1,
-            format: format as u32,
-            usage: AHB_USAGE_WRITE_ONLY,
-            ..Default::default()
+    fn desc(&self, width: u32, height: u32, format: i32) -> AHardwareBufferDesc {
+        let mut usage = AHB_USAGE_WRITE_ONLY;
+        if self.zero_copy {
+            usage |= AHB_USAGE_GPU_FRAMEBUFFER;
         }
+        AHardwareBufferDesc { width, height, layers: 1, format: format as u32, usage, ..Default::default() }
     }
 }
 
@@ -513,8 +528,35 @@ fn rect(r: &xhd::Rect) -> ARect {
 }
 
 impl xhd::present::Backend for Ahb {
+    fn set_zero_copy(&mut self, on: bool) {
+        self.zero_copy = on;
+    }
+
+    fn dmabuf_fd(&self, slot: usize) -> Option<OwnedFd> {
+        let buf = *self.buffers.get(slot)?;
+        if buf.is_null() {
+            return None;
+        }
+        // SAFETY: `buf` is a live AHardwareBuffer allocated for this slot; getNativeHandle returns a borrowed
+        // `native_handle_t` whose ABI starts with `{ int version; int numFds; int numInts; }` followed by `numFds`
+        // raw fds. We duplicate `data[0]` with `F_DUPFD_CLOEXEC` so ownership stays separate from `AHardwareBuffer`.
+        unsafe {
+            let nh = AHardwareBuffer_getNativeHandle(buf);
+            if nh.is_null() || (*nh).version != std::mem::size_of::<NativeHandle>() as i32 || (*nh).num_fds < 1 {
+                return None;
+            }
+            let fds_ptr = (nh as *const u8).add(std::mem::size_of::<NativeHandle>()) as *const i32;
+            let raw_fd = *fds_ptr;
+            if raw_fd < 0 {
+                return None;
+            }
+            let dup_fd = libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0);
+            (dup_fd >= 0).then(|| <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(dup_fd))
+        }
+    }
+
     fn supported(&mut self, width: u32, height: u32, format: i32) -> bool {
-        let d = Ahb::desc(width, height, format);
+        let d = self.desc(width, height, format);
         // SAFETY: a filled descriptor, read only.
         unsafe { AHardwareBuffer_isSupported(&d) == 1 }
     }
@@ -533,7 +575,7 @@ impl xhd::present::Backend for Ahb {
     }
 
     fn allocate(&mut self, slot: usize, width: u32, height: u32, format: i32) -> Result<u32, i32> {
-        let d = Ahb::desc(width, height, format);
+        let d = self.desc(width, height, format);
         let mut b = std::ptr::null_mut();
         // SAFETY: a filled descriptor; b is written by the call.
         let error = unsafe { AHardwareBuffer_allocate(&d, &mut b) };
@@ -700,8 +742,10 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     let raw = window.0;
     let env_jni = env;
     let env = std::env::var(xhd::present::ENV).ok();
+    let env_zc = std::env::var(xhd::present::ENV_ZERO_COPY).ok();
     let parent = surface_control_from_java(env_jni, layer);
-    let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz, parent), f.format, env);
+    let present =
+        xhd::present::Present::new(window, Ahb::new(raw, c.hz, parent), f.format, env).with_zero_copy_env(env_zc);
     let end = run::run(c.fd.as_fd(), f, &mut c.direct, &present, format, dataspace, ready, signal_fd, &stopping);
     drop(present); // the child hidden and let go, then the window
     end as Jint

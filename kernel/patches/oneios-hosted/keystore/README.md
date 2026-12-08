@@ -8,8 +8,10 @@ is encrypted by the guest. The store is protected by what One UI gives the file 
 encryption of `/data`), nothing more. There is no passcode, no lock and no Secure Enclave. It exists so that iOS's
 daemons find the service they expect and the keychain can store items.
 
-`OneiOSKeyStoreTEE.inc` adds opt-in new writes through an Android KeyMint key and can still read legacy software
-wraps. The kernel validates the class and both buffer lengths before each call. An authenticated unwrap error is
+`OneiOSKeyStoreTEE.inc` adds opt-in new writes through an Android KeyMint key (`oneios-keystore-tee=1`), still reads legacy software
+wraps, and exposes `oneios_keystore_tee_seal_master` / `oneios_keystore_tee_open_master` (`OB_KS_SEAL_MASTER = 3` / `OB_KS_OPEN_MASTER = 4`,
+`OP_SEAL_MASTER` / `OP_OPEN_MASTER` in `oneios-keystore-tee`, `scope = 255`). `OneiOSKeyStorePasscode.inc` adds opt-in guest passcode and lock/unlock state (`oneios-aks-passcode=1`, default `0`).
+The kernel validates the class and both buffer lengths before each call. An authenticated unwrap error is
 returned to the caller. The guest's Data file protection still comes from One UI. See the
 [KeyMint build and test notes](../../../../docs/keystore-tee.md) for the experimental prerequisites.
 
@@ -30,7 +32,7 @@ in the prelink.
 | Piece | From | What |
 |---|---|---|
 | `AppleKeyStore` (IOService on IOResources) and `AppleKeyStoreUserClient` | UniXNU's **AppleKeyStoreState**, `NativeKeyStoreEvents.cpp`, BSD-2-Clause-Patent, at the kernel base's submodule commit (`external/Droid-VM-UniXNU/drivers/AppleKeyStoreState`, 42ff83e), compiled with hosted dispatch and logging edits | The matching class MobileKeyBag's event registration looks for, and the answers to libaks's state queries |
-| `OneiOSKeyStore.cpp` | here, after Droid-VM's `package/KeyStoreProbe.cpp` and `KeyStoreWrap.inc` | the start, the class keys, wrap and unwrap, migration replies, and selector logging |
+| `OneiOSKeyStore.cpp`, `OneiOSKeyStoreTEE.inc`, `OneiOSKeyStorePasscode.inc` | here, after Droid-VM's `package/KeyStoreProbe.cpp` and `KeyStoreWrap.inc` | the start, class keys, wrap and unwrap, TEE bridge & master seal/open, opt-in passcode state machine, migration replies, and selector logging |
 | `oneios-tool kernel gen keystore` | `tools/oneios-tool/crates/oneios-kernel/src/build_oneios_keystore.rs` (was `build-oneios-keystore.py` here), after `kernel gen aes` | `build/oneios-keystore/liboneioskeystore.a` in the kernel build tree |
 | `0022-keystore.patch` | here | `oneios_keystore_start()` called from `oneios_board_late_start` (`osfmk/arm64/oneios_host.c`); `owner-dataprotect` on by default (`bsd/vfs/kpi_vfs.c`) |
 
@@ -39,11 +41,15 @@ an original class of the collection is generated, and nothing depends on the ker
 
 What the guest gets:
 
-- **A system keybag that is always loaded, with no passcode.** `aks_get_system` (selector 14) answers handle 0;
+- **By default (`oneios-aks-passcode=0`), a system keybag that is always loaded, with no passcode.** `aks_get_system` (selector 14) answers handle 0;
   keybagd needs no `systembag.kb`, and `/private/var/keybags` stays empty (`docs/userland.md`, tweak `keybag`).
   The lock state (selector 7) is "unlocked since boot"; the device state (17, 35) is the DER set libaks parses,
   with `sls` = 3 (MobileKeyBag's "no passcode set", Droid-VM's iPadOS 27 value; boot argument `oneios-aks-sls=N`
   for another). Selectors 0, 4, 5, 9, 12, 13, 26, 27, 55, 101 and 102 succeed with no output.
+- **Opt-in passcode and lock state (`oneios-aks-passcode=1`):** implemented in `OneiOSKeyStorePasscode.inc` (`oneios_keystore_passcode`) and wired into `OneiOSKeyStore.cpp` (`native_aks_lock_state()` and `oneios_keystore_wrap()`), checking `oneios_aks_passcode == 1` before reading any caller arguments or state so off-default boots match the default path bit-for-bit. Requires a build-laptop follow-up in `tools/oneios-tool/crates/oneios-kernel/src/build_oneios_keystore.rs` (`REQUIRED` + `EDITS` routing selectors `7, 8, 9, 12, 13, 15, 17, 26, 32, 35, 40, 105` in `NativeKeyStoreEvents.cpp`): because `NativeKeyStoreEvents.cpp` already defines `case 7, 9, 12, 13, 17, 26, 35` inside its `switch (selector)`, those selectors must be intercepted before the switch rather than duplicated inside it.
+  - *State & notifications:* starts in no-passcode (`sls = 3`, `ss = 0x6`), transitions to unlocked (`sls = 0`, `ss = 0x4`) when `aks_change_secret` (15) sets a non-empty passcode (returning temporary handle `0x51` for iOS 27 `keybagd`), locks (`sls = 1`, `ss = 0x5`) on `aks_lock_bag` (13) / `aks_lock_device` (8) / `aks_lock_device_now` (32), rejects `aks_assert_hold` (26) with `0xe00002e2` while locked, and posts `messageClients(0xe3ffd00d)` on lock/unlock/change transitions. Selectors 17 and 35 prepare/complete out-of-line `IOMemoryDescriptor`s cleanly.
+  - *Verification & retry backoff:* 16-byte random salt (`read_random`), PBKDF2-HMAC-SHA256 (`1000` iterations, constant-time compare, wiped scratch buffers, startup self-test in `passcodeStart()`), supporting `copyin` pointer ABIs (selectors 9/12 `in[1..2]`, selector 15 `in[3..6]`) and structure-input ABIs (`ns == 1/2/3`). Wrong passcodes return `0xe007c008`; 5 consecutive failures arm exponential backoff (`60` s doubling up to `900` s), returning `0xe00002d5` (`kAksBusy`) during cooldown and reporting `sb`/`sfa` in device-state DER.
+  - *Class A/B gating & TEE master sealing:* when `oneios-aks-passcode=1` and locked, `oneios_keystore_wrap()` (`selector 11`) denies unwrap for protection classes `1, 2, 6, 9, 12` (`keyclass % 32`) with `0xe00002e2` before touching KeyMint or software class keys (Class C `3, 7, 10` remains available after first unlock, and Class D remains unlocked). When `oneios_keystore_tee_ready()` is true, setting a passcode seals a 32-byte random master key via `oneios_keystore_tee_seal_master()` (`OB_KS_SEAL_MASTER = 3`, `scope = 255`), locking wipes the in-memory `master_key`, and unlocking unseals it via `oneios_keystore_tee_open_master()` (`OB_KS_OPEN_MASTER = 4`, `scope = 255`) before clearing lock state. Master state is in-memory only (lost across guest reboots).
 - **Class keys.** One 256-bit key per protection class (a class is the low five bits of the number libaks passes:
   A to D are 1 to 4, the keychain's classes 6 to 12), made at start as AES-256 of a label and the class number under
   the constant root key. The same on every boot and every phone: keys wrapped on one start unwrap on the next.
@@ -67,10 +73,10 @@ What the guest gets:
   scalar input count and values, structure input size, scalar output count and structure output size.
   Selectors 256 and higher share the existing rate limit.
 
-Boot arguments: `oneios-keystore=0` (no service: the old failure), `oneios-aks-sls=N`, `owner-dataprotect=0`. None is
+Boot arguments: `oneios-keystore=0` (no service: the old failure), `oneios-aks-passcode=1` (opt-in passcode & keybag lock/unlock, default `0`), `oneios-aks-sls=N` (only when `oneios-aks-passcode=0`), `oneios-keystore-tee=1` (opt-in KeyMint wrap/master sealing), `owner-dataprotect=0`. None is
 needed; xnuhost's default boot arguments are unchanged.
 
-Not provided: keybags other than the system one (backup, escrow, per-user), passcode change, the reference-key
+Not provided: persistent `systembag.kb` / cross-reboot master-key storage, keybags other than the system one (backup, escrow, per-user), the reference-key
 operations (`aks_ref_key_*`: selectors that reach the Secure Enclave's own keys, used for attestation and some
 `SecKey` items), per-file keys in the kernel (the Data volume is unencrypted, APFS asks for none), any in-kernel
 caller of the original kext's exported functions (none is in the collection's closure).
@@ -93,6 +99,7 @@ archive and 24B156 kernel built with `HOSTED_OUT=airfix ONEIOS_CRYPTO=original k
 On the 2026-12-04 S24 Ultra upgrade boot, both replies returned success to datamigrator and iOS
 reported `Keybag loaded successfully`. See the [migration timings and proof lines](../../../../docs/migration-24b156-2026-12-04.md).
 
+- On 2026-12-06, host unit tests in `tests/migration.cpp`, `tests/tee.cpp`, and `tests/passcode.cpp` passed under `-std=c++11 -Wall -Wextra -Werror` (and `-fsanitize=address,undefined` via `kernel/tests/host.sh` covering off-gate equivalence, `OP_SEAL_MASTER`/`OP_OPEN_MASTER`, PBKDF2-HMAC-SHA256 RFC vectors, constant-time verify, `0x51` temp handle, `IOMemoryDescriptor::prepare()`/`complete()`, lock/unlock/`aks_assert_hold` transitions, Class A/B/C/D gating, and 5-failure 60s..900s exponential backoff). Not yet built into a kernel collection or booted on a phone (`tools/oneios-tool/crates/oneios-kernel/src/build_oneios_keystore.rs` still needs build-laptop pre-`switch` routing for `oneios_keystore_passcode` in kernel builds).
 - The key wrap, on the host once (not a committed test): `wrapKey` and `unwrapKey` as they are in
   `OneiOSKeyStore.cpp`, compiled against OpenSSL's AES, give the bytes of OpenSSL's `aes-256-wrap-pad` for every
   key length from 1 to 512, unwrap them, and refuse a changed byte.

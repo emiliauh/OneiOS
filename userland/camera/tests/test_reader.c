@@ -73,7 +73,11 @@ int main(void)
   // And the kernel's command code takes them.
   struct oca_state state;
   oca_defaults(&state);
-  CHECK(oca_command(&state, &sent[0]) == 0 && oca_command(&state, &sent[1]) == 0 && state.sensor == ONEIOS_CAMERA_FRONT && state.fps == 30);
+  CHECK(oca_command(&state, &sent[0]) == 0 && oca_command(&state, &sent[1]) == 0 && oca_command(&state, &sent[2]) == 0 &&
+        oca_command(&state, &sent[3]) == 0 && state.sensor == ONEIOS_CAMERA_FRONT && state.fps == 30);
+  struct oc_request torch_req;
+  oca_torch_request(&state, &sent[2], &torch_req);
+  CHECK(torch_req.code == OC_CMD_TORCH && torch_req.role == OC_ROLE_WIDE && torch_req.width == 1000);
 
   // What is not a frame is refused: a short read, another magic, a raw-sensor frame, sizes that do not fit.
   struct oneios_camera_frame bad = made;

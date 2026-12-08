@@ -168,13 +168,15 @@ labels = ["com.apple.aned"]
 # of 2026-12-04 launchd itself had dropped every one of the 120 enable-list keys (it rewrites the file keeping the
 # entries that differ from the job's own state; oneios-jobs: "0 of 120 labels enabled in disabled.plist, 120 not
 # disabled there (0092)") and every job of the list whose cache entry has no Disabled key ran anyway - including
-# fairplayd.H2, which the pulled iOS log shows spawning 132 times. What it does not do is stay up: it exit(0)s 0.2-1 s
-# after its container lookup (containermanagerd class 12, create = 1, "container_system_path_for_identifier: success")
-# without once opening the FairPlayIOKit bridge (zero `oneios-fairplay: selector` lines in the staged boot of
-# 2026-12-04, whose kernel does start the bridge) - KeepAlive then respawns it, the droidvm no-kext shape (see the
-# original reason it was kept below) with the bridge already running. Chasing the exit guard is the next fairplay
-# step. The other three of UniXNU's iPad list are covered: watchdogd (replace), identityservicesd and
-# accessoryupdaterd (base). Its fourth, CommCenter, is kept here: see [idle].
+# fairplayd.H2, which the pulled 2026-12-04 iOS log showed spawning 132 times: it exited 0 0.2-1 s after its
+# containermanagerd lookup (class 12, create = 1, "container_system_path_for_identifier: success") without opening
+# the bridge. With 0124 + tools/sapd/fairplay_serve.c (`liboneios-fairplay.dylib`), boot 12 (2026-12-06) caught
+# `fairplayd.H2` opening `com_apple_driver_FairPlayIOKitUserClient` (selectors 22/23 fixed for 4-byte outputs in 0118),
+# and boot 13 caught its clean 4,993 ms return in `destructor(0)` so `fairplay_serve` keeps `com.apple.fairplayd*`
+# resident with zero respawn loop (docs/sapd.md); meanwhile `fairplaydeviceidentityd` opens `AvpFairPlayUserClient` and
+# `adid`/`akd` remain gated by `containermanagerd_system` Sandbox container mapping (`bsd 381 ENOTSUP`, addressed by
+# opt-in `oneios-container-fix=1` in 0127). The other three of UniXNU's iPad list are covered: watchdogd (replace),
+# identityservicesd and accessoryupdaterd (base). Its fourth, CommCenter, is kept here: see [idle].
 # Why it must not be disabled: without the FairPlayIOKit kext, which the kernel collection does not carry, UniXNU-
 # droidvm saw it exit on iPadOS 27.0.1 with its Mach services registered and lockdownd, accountsd and the apps behind
 # them hang; on iOS 16 iOSPlus10 saw locationd deadlock the same way. Costs: App Store apps do not start.

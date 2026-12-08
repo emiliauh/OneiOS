@@ -33,8 +33,10 @@ struct IOExternalMethodArguments {
 
 struct IOLock {};
 static IOLock lock;
-static bool requested, success = true, respond = true;
+static bool requested, success = true, respond = true, badMasterScope = false;
 static unsigned sends;
+static uint16_t lastOp;
+static uint8_t lastScope;
 static IOLock *IOLockAlloc() { return &lock; }
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
@@ -60,6 +62,8 @@ static int oneios_bridge_send(uint16_t channel, uint16_t type, const void *data,
     ob_keystore_header request;
     memcpy(&request, data, sizeof(request));
     assert(request.length + sizeof(request) == length);
+    lastOp = request.code;
+    lastScope = request.scope;
     if (!respond) return 0;
 
     struct {
@@ -75,6 +79,19 @@ static int oneios_bridge_send(uint16_t channel, uint16_t type, const void *data,
         memcpy(reply.body, "OKS\x01", 4);
         reply.body[4] = request.scope;
         reply.body[6] = 32;
+    } else if (success && request.code == OB_KS_SEAL_MASTER) {
+        assert(request.scope == OB_KS_MASTER_SCOPE && request.length == 32);
+        reply.header.length = 68;
+        memcpy(reply.body, "OKS\x01", 4);
+        reply.body[4] = badMasterScope ? 6 : OB_KS_MASTER_SCOPE;
+        reply.body[6] = 32;
+        const uint8_t *in = reinterpret_cast<const uint8_t *>(data) + sizeof(request);
+        for (unsigned i = 0; i < 32; ++i) reply.body[20 + i] = in[i] ^ 0x5a;
+    } else if (success && request.code == OB_KS_OPEN_MASTER) {
+        assert(request.scope == OB_KS_MASTER_SCOPE && request.length == 68);
+        reply.header.length = 32;
+        const uint8_t *in = reinterpret_cast<const uint8_t *>(data) + sizeof(request);
+        for (unsigned i = 0; i < 32; ++i) reply.body[i] = in[20 + i] ^ 0x5a;
     } else if (success) {
         assert(request.code == OB_KS_UNWRAP && request.length == 68);
         reply.header.length = 32;
@@ -90,10 +107,17 @@ static int oneios_bridge_send(uint16_t channel, uint16_t type, const void *data,
 int main()
 {
     assert(teeStart());
+    assert(!oneios_keystore_tee_ready());
     assert(oneios_keystore_tee_wrap(true, nullptr, 32, 6) == kIOReturnNotReady);
+    uint8_t master[32] = {};
+    uint8_t masterEnv[68] = {};
+    uint32_t outLen = 999;
+    assert(oneios_keystore_tee_seal_master(master, sizeof(master), masterEnv, sizeof(masterEnv), &outLen) == kIOReturnNotReady);
+    assert(oneios_keystore_tee_open_master(masterEnv, sizeof(masterEnv), master, sizeof(master), &outLen) == kIOReturnNotReady);
+    assert(outLen == 999);
     assert(!receiver && sends == 0);
     requested = true;
-    assert(teeStart() && receiver);
+    assert(teeStart() && receiver && oneios_keystore_tee_ready());
 
     const uint8_t key[32] = {};
     uint8_t envelope[68] = {};
@@ -124,4 +148,35 @@ int main()
     success = respond = true;
     assert(oneios_keystore_tee_wrap(false, &args, sizeof(envelope), 6) == kIOReturnSuccess);
     assert(sends == 4 && plaintext[0] == 0xa5 && plaintext[31] == 0xa5);
+
+    // Master seal / open (OB_KS_SEAL_MASTER = 3, OB_KS_OPEN_MASTER = 4, scope = OB_KS_MASTER_SCOPE).
+    for (unsigned i = 0; i < sizeof(master); ++i) master[i] = static_cast<uint8_t>(i + 1);
+    assert(oneios_keystore_tee_seal_master(master, 31, masterEnv, sizeof(masterEnv), &outLen) == kIOReturnBadArgument);
+    assert(oneios_keystore_tee_seal_master(master, 32, masterEnv, 67, &outLen) == kIOReturnNoSpace);
+    assert(sends == 4);
+
+    badMasterScope = true;
+    assert(oneios_keystore_tee_seal_master(master, sizeof(master), masterEnv, sizeof(masterEnv), &outLen) == kAksError);
+    assert(sends == 5 && lastOp == OB_KS_SEAL_MASTER && lastScope == OB_KS_MASTER_SCOPE && masterEnv[0] == 0);
+    badMasterScope = false;
+
+    assert(oneios_keystore_tee_seal_master(master, sizeof(master), masterEnv, sizeof(masterEnv), &outLen) == kIOReturnSuccess);
+    assert(sends == 6 && outLen == 68 && lastOp == OB_KS_SEAL_MASTER && lastScope == OB_KS_MASTER_SCOPE);
+
+    uint8_t openedMaster[32] = {};
+    assert(oneios_keystore_tee_open_master(masterEnv, 67, openedMaster, sizeof(openedMaster), &outLen) == kIOReturnBadArgument);
+    masterEnv[4] = 6; // wrong scope in envelope
+    assert(oneios_keystore_tee_open_master(masterEnv, sizeof(masterEnv), openedMaster, sizeof(openedMaster), &outLen) == kIOReturnBadArgument);
+    masterEnv[4] = OB_KS_MASTER_SCOPE;
+    assert(oneios_keystore_tee_open_master(masterEnv, sizeof(masterEnv), openedMaster, 31, &outLen) == kIOReturnNoSpace);
+    assert(sends == 6);
+
+    success = false;
+    assert(oneios_keystore_tee_open_master(masterEnv, sizeof(masterEnv), openedMaster, sizeof(openedMaster), &outLen) == kAksError);
+    assert(sends == 7 && openedMaster[0] == 0);
+    success = true;
+
+    assert(oneios_keystore_tee_open_master(masterEnv, sizeof(masterEnv), openedMaster, sizeof(openedMaster), &outLen) == kIOReturnSuccess);
+    assert(sends == 8 && outLen == 32 && lastOp == OB_KS_OPEN_MASTER && lastScope == OB_KS_MASTER_SCOPE);
+    assert(memcmp(openedMaster, master, sizeof(master)) == 0);
 }

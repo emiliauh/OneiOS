@@ -265,6 +265,16 @@ addon).** Verified live on the phone:
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`
      plus receive-right validation and invalid-port exit in `serve_one_port()`, verified live in boot 13 (`destructor(0)`
      caught `fairplayd.H2`'s exit at 4,993 ms and cleanly served `com.apple.fairplayd*` with zero respawn loop).
+- **Anisette / `ADIProvisioningEnd -43004` and Sandbox system container mapping (`0127`, not yet booted):** while
+  Mescal signing via `sapd` works end-to-end, authenticated account provisioning (`akd` / `adid` ->
+  `ADIProvisioningEnd failed. Error: -43004`) fails beside `containermanagerd_system[105]` `bsd 381 errno 45`
+  (`ENOTSUP` in `__mac_syscall("Sandbox", ...)`) and 26 `Sandbox: no system container path found for ID ...`
+  rejections (including `com.apple.adid` `Error A14: 2` and `com.apple.akd`, forcing `akd` SQLite temp probes to
+  `/var/mobile/tmp/` `EPERM` and `/var/tmp` `ENOENT`). Hosted patch `0127-container-map-and-dataprotect.patch`
+  adds opt-in `oneios-container-fix=1` (marking `/private/var` `MNTK_SYSTEM | MNTK_SYSTEMDATA`, exposing
+  `MNT_CPROTECT` on userland `statfs`/`ATTR_VOL_MOUNTFLAGS` when `owner-dataprotect != 0`, and creating missing
+  `/private/var/tmp` `01777` + `/private/var/containers/*` dirs before `launchd`) plus a bounded 32-line
+  `oneios-mac-syscall: ... -> ENOTSUP (...)` logger (`docs/userland.md` §4c).
 
 Before Wi-Fi connects sapd retries warm-up up to 90 times (3 s interval) without spinning up Unicorn until the
 certificate fetch succeeds. After a successful warm-up, requests reuse the same signer held by the listener,

@@ -26,6 +26,7 @@ pub const DEVICE_V3_HASH: &str = "ac7c7f74993871015f73daff1ea0c7f4d4f85ca7";
 pub const PROVIDER_GET_ID_LIST: u32 = 2;
 pub const PROVIDER_GET_DEVICE: u32 = 3;
 pub const DEVICE_GET_CHARACTERISTICS: u32 = 0;
+pub const DEVICE_GET_PHYSICAL_CHARACTERISTICS: u32 = 1;
 pub const DEVICE_OPEN: u32 = 4;
 /// `ICameraDevice::setTorchMode(boolean on)` (verified from S24U `camx.device-impl.so` vtable).
 pub const DEVICE_SET_TORCH_MODE: u32 = 6;
@@ -220,8 +221,9 @@ pub fn put_stream_buffer(p: &mut impl Parcel, stream: i32, id: i64, h: Option<&N
     put_end(p, s);
 }
 
-/// configureStreams' StreamConfiguration: one YCbCr_420_888 output stream of width x height that the CPU reads.
-pub fn write_configuration(p: &mut impl Parcel, width: i32, height: i32) {
+/// configureStreams' StreamConfiguration: one YCbCr_420_888 output stream of width x height that the CPU reads
+/// (empty `physical_camera_id` for a normal camera, or the member id when opening a physical stream of a logical one).
+pub fn write_configuration_for(p: &mut impl Parcel, width: i32, height: i32, physical_camera_id: &str) {
     let config = put_begin(p); // StreamConfiguration
     p.write_i32(1); //   streams: one
     let stream = put_begin(p); //   Stream
@@ -233,7 +235,7 @@ pub fn write_configuration(p: &mut impl Parcel, width: i32, height: i32) {
     p.write_i64(USAGE_CPU_READ_OFTEN); //     usage: the consumer's
     p.write_i32(DATASPACE_JFIF);
     p.write_i32(0); //     rotation 0
-    p.write_string(""); //     physicalCameraId
+    p.write_string(physical_camera_id); //     physicalCameraId
     p.write_i32(0); //     bufferSize
     p.write_i32(-1); //     groupId: none
     p.write_i32_array(&[0]); //     sensorPixelModesUsed: DEFAULT
@@ -247,6 +249,11 @@ pub fn write_configuration(p: &mut impl Parcel, width: i32, height: i32) {
     p.write_bool(false); //   multiResolutionInputImage
     p.write_i64(0); //   logId
     put_end(p, config);
+}
+
+/// configureStreams' StreamConfiguration for a plain camera (`physicalCameraId = ""`).
+pub fn write_configuration(p: &mut impl Parcel, width: i32, height: i32) {
+    write_configuration_for(p, width, height, "");
 }
 
 /// The output buffer of a request: the HAL's to ask for (HAL buffer management), or one of ours (id 1..; its handle
@@ -1033,5 +1040,20 @@ pub(crate) mod tests {
         assert_eq!(sysfs_torch_brightness(1000, 500), 500);
         assert_eq!(sysfs_torch_brightness(1500, 500), 500);
         assert_eq!(sysfs_torch_brightness(500, 0), 0);
+
+        let mut cfg = Fake::default();
+        write_configuration_for(&mut cfg, 1280, 720, "6");
+        cfg.rewind();
+        let _config_end = get_begin(&mut cfg).unwrap();
+        assert_eq!(cfg.read_i32(), Some(1));
+        let _stream_end = get_begin(&mut cfg).unwrap();
+        for _ in 0..4 {
+            let _ = cfg.read_i32().unwrap();
+        }
+        assert_eq!(cfg.read_i32(), Some(FORMAT_YCBCR_420_888));
+        assert_eq!(cfg.read_i64(), Some(USAGE_CPU_READ_OFTEN));
+        assert_eq!(cfg.read_i32(), Some(DATASPACE_JFIF));
+        assert_eq!(cfg.read_i32(), Some(0));
+        assert_eq!(cfg.read_string().as_deref(), Some("6"));
     }
 }

@@ -19,7 +19,7 @@ pub mod registry;
 pub mod uplink;
 
 use registry::{DataState, Reg};
-use uplink::{Kind, Uplink};
+use uplink::{IpFamily, Kind, Uplink};
 
 /// Everything read before a switch (or in-session from `getprop` + `ip route get` when zygote is stopped).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,8 +59,12 @@ impl CellUplink {
 
 impl Snapshot {
     pub fn parse(getprop: &str, registry: &str, isub: &str, route_get: &str) -> Snapshot {
+        Self::parse_with_v6(getprop, registry, isub, route_get, "")
+    }
+
+    pub fn parse_with_v6(getprop: &str, registry: &str, isub: &str, route_v4: &str, route_v6: &str) -> Snapshot {
         let props = props::Props::from_getprop(getprop);
-        let uplink = uplink::parse_route_get(route_get, props.data_prefix.as_deref());
+        let uplink = uplink::parse_dual_stack_route_get(route_v4, route_v6, props.data_prefix.as_deref());
         Snapshot { props, registry: registry::Registry::parse(registry), subs: isub::Subs::parse(isub), uplink }
     }
 
@@ -68,6 +72,11 @@ impl Snapshot {
     /// uses only `getprop` and `ip -4 route get 1.1.1.1`.
     pub fn parse_session(getprop: &str, route_get: &str) -> Snapshot {
         Self::parse(getprop, "", "", route_get)
+    }
+
+    /// Session snapshot with both `ip -4 route get` and `ip -6 route get`.
+    pub fn parse_session_with_v6(getprop: &str, route_v4: &str, route_v6: &str) -> Snapshot {
+        Self::parse_with_v6(getprop, "", "", route_v4, route_v6)
     }
 
     pub fn slot_count(&self) -> usize {
@@ -103,6 +112,11 @@ impl Snapshot {
         if let Some(up) = &self.uplink {
             return match up.kind {
                 Kind::Cellular => {
+                    if up.family == IpFamily::V6 {
+                        return CellUplink::None {
+                            reason: format!("{} has IPv6 only (no IPv4/464XLAT uplink for NAT)", up.dev),
+                        };
+                    }
                     if self.registry.slots.is_empty() {
                         // In a session (zygote stopped) or without dumpsys: infer active slot and RAT from getprop.
                         let ready_slot = self.data_slot().unwrap_or(0);
@@ -217,7 +231,23 @@ impl Snapshot {
             );
         }
         match &self.uplink {
-            Some(u) => out += &format!("; default network {}", u.dev),
+            Some(u) => {
+                let mut tags = Vec::new();
+                if u.xlat464 {
+                    tags.push("464XLAT".to_owned());
+                }
+                if let Some(mtu) = u.mtu {
+                    tags.push(format!("mtu {mtu}"));
+                }
+                if u.family != IpFamily::V4 {
+                    tags.push(u.family.label().to_owned());
+                }
+                if tags.is_empty() {
+                    out += &format!("; default network {}", u.dev);
+                } else {
+                    out += &format!("; default network {} ({})", u.dev, tags.join(", "));
+                }
+            }
             None => out += "; no default network",
         }
         out += &format!("; wifi=cell: {}", self.cell_uplink().line());
@@ -267,7 +297,17 @@ impl Snapshot {
         lines.push(format!("  eSIM/eUICC: {euicc}; slot-switch {slot_switch}; {}", self.subs.esim_counts()));
         if let Some(u) = &self.uplink {
             let tbl = u.table.as_deref().unwrap_or("-");
-            lines.push(format!("  uplink: dev {} (table {tbl}, kind {:?})", u.dev, u.kind));
+            let mut extra = String::new();
+            if let Some(mtu) = u.mtu {
+                extra += &format!(", mtu {mtu}");
+            }
+            if u.xlat464 {
+                extra += ", 464XLAT";
+            }
+            if u.family != IpFamily::V4 {
+                extra += &format!(", {}", u.family.label());
+            }
+            lines.push(format!("  uplink: dev {} (table {tbl}, kind {:?}{extra})", u.dev, u.kind));
         } else {
             lines.push("  uplink: none".into());
         }

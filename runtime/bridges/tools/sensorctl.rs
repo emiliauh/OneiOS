@@ -7,6 +7,9 @@
 //!                                    answers a lookup. With --sensors also each data type's SUIDs and attributes (name,
 //!                                    vendor, stream type, rates, range): lookups only, no stream is started. Nothing on
 //!                                    the phone changes; the sockets close at the exit.
+//!   sensorctl hal [--device PATH]    read only: probes AIDL android.hardware.sensors.ISensors/default
+//!                                    (version, hash, getSensorsList()) without calling initialize() or starting
+//!                                    streams. Nothing on the phone changes; the binder handle drops at exit.
 //!   sensorctl stream [--seconds N] [--hz N]
 //!                                    the bridge itself for N s (default 10, at most 600): the accelerometer, gyroscope,
 //!                                    magnetometer and front light streamed from the hub as a session does, one line a
@@ -224,6 +227,41 @@ fn stream(args: &[String]) -> i32 {
     0
 }
 
+fn hal_cmd(args: &[String]) -> i32 {
+    let mut device: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--device" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("hal: --device requires a path");
+                    return 2;
+                };
+                device = Some(val.as_str());
+                i += 2;
+            }
+            arg if arg.starts_with("--device=") => {
+                device = Some(&arg["--device=".len()..]);
+                i += 1;
+            }
+            other => {
+                eprintln!("hal: unknown argument {other}");
+                return 2;
+            }
+        }
+    }
+    match sensors::hal::probe(device) {
+        Ok(report) => {
+            println!("{}", sensors::hal::format_probe_summary(&report));
+            0
+        }
+        Err(why) => {
+            println!("sensors-hal: {why}");
+            1
+        }
+    }
+}
+
 fn main() {
     set_sink(Sink::Custom(Arc::new(|level: Level, line: &str| {
         println!("  {}{line}", if level == Level::Error { "error: " } else { "" })
@@ -231,9 +269,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let rc = match args.get(1).map(String::as_str) {
         Some("qrtr") => qrtr_cmd(&args[2..]),
+        Some("hal") => hal_cmd(&args[2..]),
         Some("stream") => stream(&args[2..]),
         _ => {
-            eprintln!("usage: sensorctl qrtr [--sensors] | stream [--seconds N] [--hz N]");
+            eprintln!("usage: sensorctl qrtr [--sensors] | hal [--device PATH] | stream [--seconds N] [--hz N]");
             std::process::exit(2);
         }
     };

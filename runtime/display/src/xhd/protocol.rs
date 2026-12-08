@@ -14,7 +14,10 @@
 //!   options { "XHDO", flags, 0, 0, 0 }  (xnuhost -> helper, after the hello; an older helper ignores it) bit 0
 //!          (OPTION_SERIAL_POST, xnuhost's display-post=serial): the reader reads no further frame until the poster has
 //!          posted the last (the one loop before 2026-11-24, docs/switches.md); bit 1 (OPTION_PRESENT_AHB, display-present=ahb,
-//!          2026-11-25): the poster posts into write-only buffers on a child of the layer (xhd::present), else the window
+//!          2026-11-25): the poster posts into write-only buffers on a child of the layer (xhd::present), else the window;
+//!          bit 2 (OPTION_ZERO_COPY, display-zero-copy=1, step 2): allocate GPU_FRAMEBUFFER panel buffers and send their
+//!          dma-buf fds back in "XHDB" after the hello
+//!   buffers { "XHDB", width, height, stride, format } + the panel pool's dma-buf fds (SCM_RIGHTS, helper -> xnuhost)
 //!
 //! The session's folder is writable by the guest, so nothing from the socket is trusted.
 use super::direct::Direct;
@@ -34,6 +37,7 @@ pub enum Kind {
     Frame,
     Done,
     Options,
+    Buffers,
 }
 
 impl Kind {
@@ -46,11 +50,12 @@ impl Kind {
             Kind::Frame => *b"XHDS",
             Kind::Done => *b"XHDA",
             Kind::Options => *b"XHDO",
+            Kind::Buffers => *b"XHDB",
         }
     }
 
     pub fn from_magic(magic: [u8; 4]) -> Option<Kind> {
-        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::Frame, Kind::Done, Kind::Options]
+        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::Frame, Kind::Done, Kind::Options, Kind::Buffers]
             .into_iter()
             .find(|k| k.magic() == magic)
     }
@@ -66,6 +71,9 @@ pub const DONE_UNCHANGED: u32 = 2;
 pub const OPTION_SERIAL_POST: u32 = 1;
 /// The options' flags: the frames go in write-only buffers on a child of the layer (display-present=ahb, xhd::present).
 pub const OPTION_PRESENT_AHB: u32 = 2;
+/// The options' flags: opt-in zero-copy panel pool (`display-zero-copy=1`): allocate GPU_FRAMEBUFFER buffers and send
+/// their dma-buf fds back in `XHDB`.
+pub const OPTION_ZERO_COPY: u32 = 4;
 
 /// One message: a magic and four little-endian words (struct xhd_message, 20 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +239,64 @@ pub fn no_stop() -> bool {
 /// Tell xnuhost the panel's mode (and PANEL_DIRECT in flags: direct frames are welcome).
 pub fn send_panel(fd: BorrowedFd<'_>, width: u32, height: u32, hz: u32, flags: u32) -> Result<()> {
     Message::new(Kind::Panel, width, height, hz, flags).send(fd, &[], 0)
+}
+
+/// Helper -> xnuhost `XHDB` panel pool buffers (all slot dma-buf fds sent via `SCM_RIGHTS`).
+pub struct PoolBuffers {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub fds: Vec<OwnedFd>,
+}
+
+/// Send the helper's allocated AHB panel pool dma-buf fds to xnuhost (`XHDB`).
+pub fn send_buffers(
+    fd: BorrowedFd<'_>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    fds: &[BorrowedFd<'_>],
+) -> Result<()> {
+    if width == 0
+        || height == 0
+        || width > MAX_SIDE
+        || height > MAX_SIDE
+        || stride < width
+        || stride > MAX_SIDE
+        || fds.is_empty()
+        || fds.len() > sys::MAX_FDS
+    {
+        return Err(Errno(libc::EINVAL));
+    }
+    Message::new(Kind::Buffers, width, height, stride, format).send(fd, fds, libc::MSG_DONTWAIT)
+}
+
+/// Receive the helper's `XHDB` panel pool dma-buf fds on the xnuhost side (and tests).
+pub fn recv_buffers(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<PoolBuffers> {
+    let revents = sys::poll_one(fd, libc::POLLIN, timeout_ms, true)?;
+    if revents == 0 {
+        return Err(Errno(libc::ETIMEDOUT));
+    }
+    let mut packet = [0u8; Message::BYTES];
+    let got = loop {
+        match sys::recv_packet(fd, &mut packet, 0) {
+            Err(Errno(libc::EINTR)) => continue,
+            r => break r?,
+        }
+    };
+    if got.length == 0 {
+        return Err(Errno(libc::ECONNRESET));
+    }
+    if got.truncated || got.length != Message::BYTES {
+        return Err(Errno(libc::EPROTO));
+    }
+    let m = Message::parse(&packet).filter(|m| m.is(Kind::Buffers)).ok_or(Errno(libc::EPROTO))?;
+    if m.a == 0 || m.b == 0 || m.a > MAX_SIDE || m.b > MAX_SIDE || m.c < m.a || m.c > MAX_SIDE || got.fds.is_empty() {
+        return Err(Errno(libc::EPROTO));
+    }
+    Ok(PoolBuffers { width: m.a, height: m.b, stride: m.c, format: m.d, fds: got.fds })
 }
 
 /// Every frame up to seq is in the layer (or, with DONE_FAILED, the last could not be copied).

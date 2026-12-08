@@ -733,7 +733,13 @@ impl HalBackend {
     }
 
     /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
-    fn open(&mut self, camera: &CamInfo, device: *mut AIBinder, fps: [i32; 2]) -> Result<(), &'static str> {
+    fn open(
+        &mut self,
+        camera: &CamInfo,
+        device: *mut AIBinder,
+        physical_id: &str,
+        fps: [i32; 2],
+    ) -> Result<(), &'static str> {
         let callback = self.callback as *mut AIBinder;
         let reply = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).ok_or("")?;
         let session = AParcelRef(reply.0 .0).read_binder().ok_or("open")?;
@@ -770,7 +776,8 @@ impl HalBackend {
             (st.width as i32, st.height as i32)
         };
         let reply =
-            call(session, SESSION_CONFIGURE_STREAMS, step, |p| write_configuration(p, width, height)).ok_or(step)?;
+            call(session, SESSION_CONFIGURE_STREAMS, step, |p| write_configuration_for(p, width, height, physical_id))
+                .ok_or(step)?;
         let Some(hal) = read_hal_stream(&mut AParcelRef(reply.0 .0)) else {
             cam_log!("hal: configureStreams: the answer could not be read");
             return Err(step);
@@ -872,6 +879,7 @@ impl Backend for HalBackend {
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
         }
         let mut out = Vec::new();
+        let mut logical_parents: Vec<(String, *mut AIBinder, Vec<String>)> = Vec::new();
         for name in names.names.iter().take(names.count) {
             if out.len() >= max.min(CAM_MAX_LIST) {
                 break;
@@ -903,8 +911,37 @@ impl Backend for HalBackend {
             };
             let mut c = CamInfo::named(&id, "");
             c.read(&meta[..]);
+            if c.logical {
+                let members = CamInfo::physical_ids(&meta[..]);
+                if !members.is_empty() {
+                    logical_parents.push((id.clone(), device, members));
+                }
+            }
             out.push(c);
             self.devices.push((crate::util::truncate(&id, 31).to_owned(), device as usize));
+        }
+        // Physical sub-cameras behind logical ones (e.g. Samsung S24U/S25U 3x & 5x behind logical "0") that are
+        // not listed by getCameraIdList: query getPhysicalCameraCharacteristics so HAL matches NDK's camera list.
+        let limit = max.min(CAM_MAX_LIST);
+        for (parent, device, members) in logical_parents {
+            for pid in members {
+                if out.len() >= limit {
+                    break;
+                }
+                if out.iter().any(|c| c.id == pid) {
+                    continue;
+                }
+                let pmeta =
+                    call(device, DEVICE_GET_PHYSICAL_CHARACTERISTICS, "getPhysicalCameraCharacteristics", |p| {
+                        p.write_string(&pid)
+                    })
+                    .and_then(|reply| get_metadata(&mut AParcelRef(reply.0 .0)));
+                if let Some(pmeta) = pmeta {
+                    let mut c = CamInfo::named(&pid, &parent);
+                    c.read(&pmeta[..]);
+                    out.push(c);
+                }
+            }
         }
         Ok(out)
     }
@@ -919,17 +956,20 @@ impl Backend for HalBackend {
         sink: Arc<dyn FrameSink>,
     ) -> Result<(), i32> {
         self.init()?;
+        let physical = !camera.parent.is_empty();
+        let open_id = if physical { &camera.parent } else { &camera.id };
+        let physical_id = if physical { camera.id.as_str() } else { "" };
         let device =
-            self.devices.iter().find(|(id, _)| *id == camera.id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
+            self.devices.iter().find(|(id, _)| id == open_id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
         {
             let mut st = stream();
             (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
-            st.active_id = camera.id.clone();
+            st.active_id = open_id.clone();
             st.lock_err_logged = false;
             st.sink = Some(sink);
             st.stamps = [(u32::MAX, u64::MAX); 64];
         }
-        let failed = match self.open(camera, device, [fps_lo, fps_hi]) {
+        let failed = match self.open(camera, device, physical_id, [fps_lo, fps_hi]) {
             Err("") => {
                 stream().sink = None;
                 return Err(libc::EBUSY); // open refused: in use, or the HAL said no
@@ -980,11 +1020,12 @@ impl Backend for HalBackend {
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
         self.init()?;
         let level = level_milli.min(1000);
-        // If this camera is currently streaming, patch CAM_TAG_FLASH_MODE in the capture request settings
-        // (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
+        let torch_id = if !camera.parent.is_empty() { &camera.parent } else { &camera.id };
+        // If this camera (or its parent logical camera) is currently streaming, patch CAM_TAG_FLASH_MODE in the
+        // capture request settings (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
         {
             let mut st = stream();
-            if st.running && st.active_id == camera.id {
+            if st.running && (st.active_id == camera.id || st.active_id == *torch_id) {
                 st.torch_level = level;
                 if !st.base_settings.is_empty() {
                     let mut patched = st.base_settings.clone();
@@ -999,7 +1040,7 @@ impl Backend for HalBackend {
             }
         }
         let device =
-            self.devices.iter().find(|(id, _)| *id == camera.id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
+            self.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
         if level == 0 {
             let aidl_ok =
                 call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some();
@@ -1025,7 +1066,7 @@ impl Backend for HalBackend {
             call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
         };
         if aidl_ok {
-            self.torch_device_id = Some(camera.id.clone());
+            self.torch_device_id = Some(torch_id.clone());
             cam_log!(
                 "hal: camera {} torch {level}/1000 (strength {strength}/{})",
                 camera.id,

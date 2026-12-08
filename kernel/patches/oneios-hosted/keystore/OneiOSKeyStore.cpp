@@ -21,19 +21,21 @@
 // The collection's own AppleSEPKeyStore kext (the real class of this name) is left out of kernel.kc
 // (kernel/prelink/roots.py): with it in, this class could not register.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/crypto/aes.h>
 #include <libkern/crypto/crypto_internal.h>
+#include <libkern/crypto/sha2.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/proc.h>
 
 #if XNU_HOSTED
-#include <IOKit/IOLocks.h>
-#include <kern/clock.h>
 #include <kern/thread.h>
 #include "../../../../drivers/bridge/oneios_bridge.h"
 #endif
@@ -42,6 +44,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void oneios_late_init_keystore(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" void proc_selfname(char *buf, int size);
+extern "C" void read_random(void *buffer, unsigned int numbytes);
 
 extern "C" {
 // 1 classes registered, 2 class keys made and checked, 3 started; 0x80 | n refused at step n; 0x40 switched off.
@@ -50,6 +53,7 @@ volatile uint32_t oneios_keystore_opens, oneios_keystore_calls, oneios_keystore_
 void oneios_keystore_start(void);
 IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);
 IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);
+IOReturn oneios_keystore_passcode(uint32_t selector, IOExternalMethodArguments *args);
 // NativeKeyStoreEvents.cpp's hooks.
 void native_keyevents_open_refused(void);
 bool native_aks_state_enabled(void);
@@ -181,6 +185,60 @@ volatile uint32_t gHighSelectorLogged;           // rate-limits selectors >= kSe
 #include "OneiOSKeyStoreTEE.inc"
 #endif
 
+namespace {
+IOService *gKeyStoreService = nullptr;
+
+uint64_t aksPasscodeNowNs(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+int aksPasscodeCopyIn(uint64_t uaddr, uint32_t len, uint8_t *out)
+{
+    return copyin(static_cast<user_addr_t>(uaddr), out, len);
+}
+
+void aksPasscodeNotify(void)
+{
+    if (gKeyStoreService) gKeyStoreService->messageClients(0xe3ffd00du);
+}
+
+bool aksPasscodeTeeActive(void)
+{
+#if XNU_HOSTED
+    return oneios_keystore_tee_ready();
+#else
+    return false;
+#endif
+}
+
+IOReturn aksPasscodeTeeSealMaster(const uint8_t *master, uint32_t masterLen,
+                                  uint8_t *outEnv, uint32_t outCap, uint32_t *outLen)
+{
+#if XNU_HOSTED
+    return oneios_keystore_tee_seal_master(master, masterLen, outEnv, outCap, outLen);
+#else
+    (void)master; (void)masterLen; (void)outEnv; (void)outCap; (void)outLen;
+    return kIOReturnNotReady;
+#endif
+}
+
+IOReturn aksPasscodeTeeOpenMaster(const uint8_t *env, uint32_t envLen,
+                                  uint8_t *outMaster, uint32_t outCap, uint32_t *outLen)
+{
+#if XNU_HOSTED
+    return oneios_keystore_tee_open_master(env, envLen, outMaster, outCap, outLen);
+#else
+    (void)env; (void)envLen; (void)outMaster; (void)outCap; (void)outLen;
+    return kIOReturnNotReady;
+#endif
+}
+} // namespace
+
+#include "OneiOSKeyStorePasscode.inc"
+
 IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args)
 {
     if (!native_aks_state_enabled()) return kAksError;
@@ -196,13 +254,17 @@ IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args
     if (!args) return kIOReturnBadArgument;
     if (args->scalarInputCount != 2 || !args->scalarInput) return kIOReturnBadArgument;
     if (wrap ? (args->scalarOutputCount < 1 || !args->scalarOutput) : args->scalarOutputCount != 0) return kIOReturnBadArgument;
+    const uint32_t keyclass = (uint32_t)args->scalarInput[1];
+    if (oneios_aks_passcode_enabled() && !wrap && keystorePasscodeUnwrapLocked(keyclass)) {
+        return kAksNoPermission;
+    }
 #if XNU_HOSTED
     if (gTeeRequested) {
         const IOByteCount length = args->structureInputDescriptor
             ? args->structureInputDescriptor->getLength() : args->structureInputSize;
         // RFC 5649 blobs are always a multiple of eight. Tee errors never retry with the legacy key.
         if (wrap || length % 8 == 4)
-            return oneios_keystore_tee_wrap(wrap, args, length, (uint32_t)args->scalarInput[1]);
+            return oneios_keystore_tee_wrap(wrap, args, length, keyclass);
     }
 #endif
     uint8_t in[kMaxKey + 8], out[kMaxKey + 8];
@@ -216,7 +278,6 @@ IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args
         if (length > sizeof in || (length && !args->structureInput)) return kIOReturnBadArgument;
         memcpy(in, args->structureInput, length);
     }
-    const uint32_t keyclass = (uint32_t)args->scalarInput[1];
     const uint8_t *kek = gClassKey[keyclass % kClasses];
     IOReturn rc = kIOReturnSuccess;
     if (wrap) {
@@ -256,9 +317,14 @@ bool native_aks_state_enabled(void)
 }
 
 // What the device state's "sls" says: 3 is MobileKeyBag's "no passcode set" (Droid-VM's iPadOS 27 value);
-// oneios-aks-sls=<0..7> overrides it.
+// oneios-aks-sls=<0..7> overrides it when oneios-aks-passcode is off; when on, reflects live passcode state.
 uint32_t native_aks_lock_state(void)
 {
+    if (oneios_aks_passcode_enabled()) {
+        uint32_t ss, sls, sfa, sb;
+        passcodeSnapshot(&ss, &sls, &sfa, &sb);
+        return sls;
+    }
     static int cached = -1;
     if (cached < 0) {
         uint32_t value = 3;
@@ -358,6 +424,11 @@ void oneios_keystore_start(void)
         return;
     }
 #endif
+    if (!passcodeStart()) {
+        oneios_keystore_stage = 0x83;
+        IOLog("oneios-keystore: unable to initialize the requested passcode state\n");
+        return;
+    }
     IOService *resources = IOService::getResourceService();
     IOService *service = native_keyevents_allocate();
     if (!service || !resources || !service->init() || !service->attach(resources)) {
@@ -374,15 +445,21 @@ void oneios_keystore_start(void)
         IOLog("oneios-keystore: the service did not start\n");
         return;
     }
+    gKeyStoreService = service;
     service->setProperty("OneiOSSoftwareKeyStore", true);
+    if (oneios_aks_passcode_enabled()) {
+        service->setProperty("OneiOSPasscodeEnabled", true);
+    }
 #if XNU_HOSTED
     if (gTeeRequested) {
         service->release();
-        IOLog("oneios-keystore: AppleKeyStore started with KeyMint wrapping requested; software reads legacy keys\n");
+        IOLog("oneios-keystore: AppleKeyStore started with KeyMint wrapping requested%s; software reads legacy keys\n",
+              oneios_aks_passcode_enabled() ? " and opt-in passcode" : "");
         return;
     }
 #endif
     service->release();
-    IOLog("oneios-keystore: AppleKeyStore started in software: system keybag loaded, no passcode, %u class keys, "
-          "wrap and unwrap by AES key wrap. Not a security boundary.\n", kClasses - 1);
+    IOLog("oneios-keystore: AppleKeyStore started in software: system keybag loaded, %s, %u class keys, "
+          "wrap and unwrap by AES key wrap. Not a security boundary.\n",
+          oneios_aks_passcode_enabled() ? "opt-in passcode enabled" : "no passcode", kClasses - 1);
 }

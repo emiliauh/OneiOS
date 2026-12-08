@@ -43,6 +43,7 @@
  * Boot arguments: oneios_bl=0 (no service), oneios_bl_conform=0.
  */
 #include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
@@ -92,6 +93,7 @@ private:
 	void publish(uint32_t value, uint32_t nits16);
 	void sendSet(const struct ob_bright_set *set);
 	bool calibration();
+	void aabCalibration();
 	void logRequest(OSDictionary *d, uint32_t level, uint32_t ms, bool linear);
 	/* Whether the next request is logged: the first 64, then every 64th (a slider drag sends some 550 a second). */
 	bool logged() const { uint32_t n = fRequests + 1; return n <= 64 || n % 64 == 0; }
@@ -376,6 +378,84 @@ OneiOSBacklight::calibration()
 	OSSafeReleaseNULL(d);
 	OSSafeReleaseNULL(t);
 	return ok;
+}
+
+static bool
+obl_set_u32_data(IORegistryEntry *target, const char *key, uint32_t value)
+{
+	OSData *d = OSData::withBytes(&value, sizeof(value));
+	bool ok = d != NULL && target->setProperty(key, d);
+	OSSafeReleaseNULL(d);
+	return ok;
+}
+
+/*
+ * Opt-in scaled V54 AAB constraint and 4-point capping properties (`oneios_bl_aab=1`, default 0):
+ * attaches only to `this` and to a pure metadata `IORegistryEntry` at `IODeviceTree:/backlight`
+ * (not an `IOPlatformDevice`, so `AppleARMPlatform` never attaches). Off by default until A/B phone-booted.
+ */
+void
+OneiOSBacklight::aabCalibration(void)
+{
+	uint32_t aab = 0;
+	(void)PE_parse_boot_argn("oneios_bl_aab", &aab, sizeof(aab));
+	if (aab == 0) {
+		return;
+	}
+	struct obl_aab_curve curve;
+	obl_aab_curve_for(fNits, fMinNits16, &curve);
+
+	IORegistryEntry *targets[2] = { this, NULL };
+	IORegistryEntry *dtBacklight = NULL;
+	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+	if (root != NULL) {
+		IORegistryEntry *existing = root->childFromPath("backlight", gIODTPlane);
+		if (existing != NULL) {
+			dtBacklight = existing;
+		} else {
+			IORegistryEntry *node = new IORegistryEntry;
+			if (node != NULL && node->init((OSDictionary *)NULL) && node->setName("backlight", gIODTPlane)) {
+				node->setName("backlight");
+				if (node->attachToParent(root, gIODTPlane)) {
+					dtBacklight = node;
+					dtBacklight->retain();
+				}
+			}
+			OSSafeReleaseNULL(node);
+		}
+		root->release();
+	}
+	targets[1] = dtBacklight;
+
+	for (size_t i = 0; i < 2; i++) {
+		IORegistryEntry *t = targets[i];
+		if (t == NULL) {
+			continue;
+		}
+		(void)obl_set_u32_data(t, "user-accessible-max-nits", curve.constraint_lmax_16);
+		(void)obl_set_u32_data(t, "aab-constraint-e2", curve.constraint_e2_16);
+		(void)obl_set_u32_data(t, "aab-constraint-l2", curve.constraint_l2_16);
+		(void)obl_set_u32_data(t, "aab-constraint-l0b", curve.constraint_l0b_16);
+		(void)obl_set_u32_data(t, "aab-constraint-emax", curve.constraint_emax_16);
+		(void)obl_set_u32_data(t, "aab-constraint-lmax", curve.constraint_lmax_16);
+		OSData *cape = OSData::withBytes(curve.cap_e_16, sizeof(curve.cap_e_16));
+		OSData *capl = OSData::withBytes(curve.cap_l_16, sizeof(curve.cap_l_16));
+		if (cape != NULL) {
+			(void)t->setProperty("aab-cap-e", cape);
+			cape->release();
+		}
+		if (capl != NULL) {
+			(void)t->setProperty("aab-cap-l", capl);
+			capl->release();
+		}
+	}
+	bool hasDt = dtBacklight != NULL;
+	OSSafeReleaseNULL(dtBacklight);
+	IOLog("ONEIOS BACKLIGHT: AAB curve enabled (oneios_bl_aab=%u): e2=%u lux, l0b=%u.%u, l2=%u.%u, lmax=%u nits%s\n",
+	    aab, curve.constraint_e2_16 >> 16, curve.constraint_l0b_16 >> 16,
+	    (uint32_t)(((uint64_t)(curve.constraint_l0b_16 & 0xffffu) * 10u) >> 16), curve.constraint_l2_16 >> 16,
+	    (uint32_t)(((uint64_t)(curve.constraint_l2_16 & 0xffffu) * 10u) >> 16), curve.constraint_lmax_16 >> 16,
+	    hasDt ? ", DT /backlight populated" : "");
 }
 
 /* Every request, who sent it and which keys (2026-11-12: the slider moved in iOS and no request came; until it is known
@@ -705,6 +785,7 @@ OneiOSBacklight::start(IOService *provider)
 		IOLog("ONEIOS BACKLIGHT: off: no memory for the calibration properties (CoreBrightness would fault without them)\n");
 		return false;
 	}
+	aabCalibration();
 	gOneiOSBacklight = this;
 	registerService();
 	IOLog("ONEIOS BACKLIGHT: on: the host's panel, %u nits at the top, %u/1000 at the bottom, now at %u of %u; brightness 0..%u "

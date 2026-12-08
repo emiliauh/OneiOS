@@ -25,7 +25,7 @@
 //! The way back to One UI: the child is hidden and taken off the layer when the run ends ([`Present`]'s drop), and
 //! the Java half then removes the layer itself (which takes its children with it); every buffer goes with the process.
 use super::run::{Layer, Locked};
-use super::{Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB};
+use super::{PoolBuffers, Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB, OPTION_ZERO_COPY};
 use crate::sys;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -40,6 +40,8 @@ pub const IN_FLIGHT_WAIT: Duration = Duration::from_secs(1);
 pub const RELEASE_WAIT_MS: i32 = 200;
 /// The environment's word (the helper's own, for a test by hand; it wins over xnuhost's option): `ahb` or `window`.
 pub const ENV: &str = "ONEIOS_DISPLAY_PRESENT";
+/// Opt-in environment override for Step 2 zero-copy panel pool (`1`/`true`/`yes` or `0`/`false`/`no`).
+pub const ENV_ZERO_COPY: &str = "ONEIOS_DISPLAY_ZERO_COPY";
 
 /// Called once when a post's transaction is complete, with the release fence of the buffer that post replaced (None:
 /// none, or nothing was replaced).
@@ -48,6 +50,12 @@ pub type Done = Box<dyn FnOnce(Option<OwnedFd>) + Send>;
 /// The NDK's half (jni.rs: AHardwareBuffer and ASurfaceTransaction on the layer's window; the host tests: a fake).
 /// Only the poster's thread calls it; `done` may run on any thread.
 pub trait Backend: Send {
+    /// Opt-in Step 2: include `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER` in subsequent `supported`/`allocate` calls.
+    fn set_zero_copy(&mut self, _on: bool) {}
+    /// Opt-in Step 2: duplicate the primary dma-buf fd backing allocated `slot` for `XHDB` (`SCM_RIGHTS`).
+    fn dmabuf_fd(&self, _slot: usize) -> Option<OwnedFd> {
+        None
+    }
     /// AHardwareBuffer_isSupported for a write-only buffer of this size and format.
     fn supported(&mut self, width: u32, height: u32, format: i32) -> bool;
     /// The child surface of the layer. Err: why not.
@@ -79,6 +87,16 @@ pub fn wanted(options: u32, env: Option<&str>) -> bool {
         Some("ahb") => true,
         Some("window") => false,
         _ => options & OPTION_PRESENT_AHB != 0,
+    }
+}
+
+/// Whether Step 2 (`GPU_FRAMEBUFFER` + `XHDB` dma-buf fd exchange) is opted into; default is always false unless
+/// `OPTION_ZERO_COPY` or `ONEIOS_DISPLAY_ZERO_COPY=1` is set.
+pub fn zero_copy_wanted(options: u32, env: Option<&str>) -> bool {
+    match env {
+        Some("1") | Some("true") | Some("yes") => true,
+        Some("0") | Some("false") | Some("no") => false,
+        _ => options & OPTION_ZERO_COPY != 0,
     }
 }
 
@@ -188,6 +206,8 @@ struct Inner<B: Backend> {
     layout: i32,
     dataspace: i32,
     stride: [u32; SLOTS],
+    zero_copy: bool,
+    exported_pool: Option<PoolBuffers>,
     shown: Option<usize>,
     locked: Option<usize>,
     posts: u64,
@@ -204,6 +224,7 @@ pub struct Present<W: Layer, B: Backend> {
     inner: Mutex<Inner<B>>,
     flights: Arc<Flights>,
     env: Option<String>,
+    env_zero_copy: Option<String>,
 }
 
 impl<W: Layer, B: Backend> Present<W, B> {
@@ -221,6 +242,8 @@ impl<W: Layer, B: Backend> Present<W, B> {
                 layout: BUFFER_BGRA_8888,
                 dataspace: 0,
                 stride: [0; SLOTS],
+                zero_copy: false,
+                exported_pool: None,
                 shown: None,
                 locked: None,
                 posts: 0,
@@ -231,7 +254,14 @@ impl<W: Layer, B: Backend> Present<W, B> {
             }),
             flights: Arc::new(Flights::default()),
             env,
+            env_zero_copy: None,
         }
+    }
+
+    /// Opt-in Step 2 environment override (`ONEIOS_DISPLAY_ZERO_COPY`).
+    pub fn with_zero_copy_env(mut self, env_zero_copy: Option<String>) -> Self {
+        self.env_zero_copy = env_zero_copy;
+        self
     }
 
     #[cfg(test)]
@@ -248,6 +278,57 @@ impl<W: Layer, B: Backend> Present<W, B> {
         matches!(self.inner().mode, Mode::Ahb)
     }
 
+    /// Whether Step 2 (`GPU_FRAMEBUFFER` buffers + `XHDB` dma-buf export) succeeded.
+    pub fn is_zero_copy(&self) -> bool {
+        let i = self.inner();
+        matches!(i.mode, Mode::Ahb) && i.zero_copy
+    }
+
+    /// Allocate `SLOTS` AHardwareBuffers for `w`x`h` and, when `zero_copy`, extract their primary dma-buf fds.
+    fn try_open_ahb(&self, i: &mut Inner<B>, zero_copy: bool) -> Result<(i32, Option<PoolBuffers>), String> {
+        let (w, h) = (i.width, i.height);
+        i.backend.set_zero_copy(zero_copy);
+        let layout = if i.backend.supported(w, h, i.format) {
+            i.format
+        } else if i.format != BUFFER_RGBX_8888 && i.backend.supported(w, h, BUFFER_RGBX_8888) {
+            BUFFER_RGBX_8888
+        } else {
+            return Err(format!("no write-only buffers of {w}x{h} here (AHardwareBuffer_isSupported)"));
+        };
+        if let Err(why) = i.backend.open_child() {
+            return Err(format!("no child surface of the layer ({why})"));
+        }
+        for slot in 0..SLOTS {
+            match i.backend.allocate(slot, w, h, layout) {
+                Ok(stride) if stride >= w => i.stride[slot] = stride,
+                Ok(stride) => {
+                    i.backend.close();
+                    return Err(format!("buffer {slot} has a stride of {stride} pixels for {w}"));
+                }
+                Err(e) => {
+                    i.backend.close();
+                    return Err(format!("buffer {slot} of {w}x{h} could not be made (AHardwareBuffer_allocate {e})"));
+                }
+            }
+        }
+        if !zero_copy {
+            return Ok((layout, None));
+        }
+        if i.stride.iter().any(|&s| s != i.stride[0]) {
+            i.backend.close();
+            return Err(format!("slot strides differ ({:?})", i.stride));
+        }
+        let mut fds = Vec::with_capacity(SLOTS);
+        for slot in 0..SLOTS {
+            let Some(fd) = i.backend.dmabuf_fd(slot) else {
+                i.backend.close();
+                return Err(format!("buffer {slot} has no dma-buf fd"));
+            };
+            fds.push(fd);
+        }
+        Ok((layout, Some(PoolBuffers { width: w, height: h, stride: i.stride[0], format: layout as u32, fds })))
+    }
+
     /// The buffers and the child, or why not (the window path then). Said once either way.
     fn open(&self, i: &mut Inner<B>, options: u32) {
         if !wanted(options, self.env.as_deref()) {
@@ -260,6 +341,8 @@ impl<W: Layer, B: Backend> Present<W, B> {
         }
         let refuse = |i: &mut Inner<B>, why: String| {
             i.backend.close();
+            i.zero_copy = false;
+            i.exported_pool = None;
             i.mode = Mode::Window;
             eprintln!("oneios-display: display-present=ahb: {why}: the window path");
         };
@@ -267,35 +350,42 @@ impl<W: Layer, B: Backend> Present<W, B> {
             return refuse(i, format!("the frame is not 8-bit (buffer format {})", i.format));
         }
         let (w, h) = (i.width, i.height);
-        let layout = if i.backend.supported(w, h, i.format) {
-            i.format
-        } else if i.format != BUFFER_RGBX_8888 && i.backend.supported(w, h, BUFFER_RGBX_8888) {
-            BUFFER_RGBX_8888
-        } else {
-            return refuse(i, format!("no write-only buffers of {w}x{h} here (AHardwareBuffer_isSupported)"));
-        };
-        if let Err(why) = i.backend.open_child() {
-            return refuse(i, format!("no child surface of the layer ({why})"));
-        }
-        for slot in 0..SLOTS {
-            match i.backend.allocate(slot, w, h, layout) {
-                Ok(stride) if stride >= w => i.stride[slot] = stride,
-                Ok(stride) => return refuse(i, format!("buffer {slot} has a stride of {stride} pixels for {w}")),
-                Err(e) => {
-                    return refuse(
-                        i,
-                        format!("buffer {slot} of {w}x{h} could not be made (AHardwareBuffer_allocate {e})"),
-                    )
+        let want_zc = zero_copy_wanted(options, self.env_zero_copy.as_deref());
+        let (layout, pool) = if want_zc {
+            match self.try_open_ahb(i, true) {
+                Ok(ok) => ok,
+                Err(why) => {
+                    eprintln!("oneios-display: display-zero-copy=1: {why}: falling back to AHB CPU copy");
+                    match self.try_open_ahb(i, false) {
+                        Ok(ok) => ok,
+                        Err(why2) => return refuse(i, why2),
+                    }
                 }
             }
-        }
+        } else {
+            match self.try_open_ahb(i, false) {
+                Ok(ok) => ok,
+                Err(why) => return refuse(i, why),
+            }
+        };
         i.layout = layout;
+        i.zero_copy = pool.is_some();
+        i.exported_pool = pool;
         i.mode = Mode::Ahb;
-        eprintln!(
-            "oneios-display: display-present=ahb: {SLOTS} write-only buffers ({w}x{h} {}, CPU_WRITE_RARELY: no CPU cache to \
-             maintain) on a child surface of the layer; at most {IN_FLIGHT} posts in flight",
-            super::run::format_name(layout)
-        );
+        if i.zero_copy {
+            eprintln!(
+                "oneios-display: display-zero-copy=1: {SLOTS} GPU_FRAMEBUFFER buffers ({w}x{h} {}, stride {} px) \
+                 exported via XHDB",
+                super::run::format_name(layout),
+                i.stride[0]
+            );
+        } else {
+            eprintln!(
+                "oneios-display: display-present=ahb: {SLOTS} write-only buffers ({w}x{h} {}, CPU_WRITE_RARELY: no CPU cache to \
+                 maintain) on a child surface of the layer; at most {IN_FLIGHT} posts in flight",
+                super::run::format_name(layout)
+            );
+        }
     }
 
     /// The write-only path given up for the window's (said once).
@@ -456,6 +546,10 @@ impl<W: Layer, B: Backend> Layer for Present<W, B> {
         if matches!(i.mode, Mode::Open) {
             self.open(&mut i, options);
         }
+    }
+
+    fn take_pool(&self) -> Option<PoolBuffers> {
+        self.inner().exported_pool.take()
     }
 
     fn lock(&self, width: u32, height: u32) -> Result<Locked, i32> {

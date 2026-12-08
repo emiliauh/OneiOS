@@ -1,51 +1,130 @@
 // SPDX-License-Identifier: MIT
-//! Frozen Android Stable AIDL v2 wire protocol for Samsung S24 Ultra `rild` (`docs/cellular.md`):
+//! Frozen Android Stable AIDL v2 (Samsung S24 Ultra, vendor SDK 34) and v3 (Samsung S25 Ultra, Android 17 / One UI 9.0)
+//! wire protocol for Samsung `rild` (`docs/cellular.md`):
 //! - `android.hardware.radio.modem.IRadioModem` / `IRadioModemResponse` / `IRadioModemIndication`
 //! - `android.hardware.radio.sim.IRadioSim` / `IRadioSimResponse` / `IRadioSimIndication`
 //! - `android.hardware.radio.network.IRadioNetwork` / `IRadioNetworkResponse` / `IRadioNetworkIndication`
 //! - `android.hardware.radio.data.IRadioData` / `IRadioDataResponse` / `IRadioDataIndication`
+//! - `android.hardware.radio.messaging.IRadioMessaging` / `IRadioMessagingResponse` / `IRadioMessagingIndication`
 //!
-//! Transaction codes and parcelable field layouts match AOSP's frozen `aidl_api/.../2/` snapshots,
-//! whose SHA-1 hashes were verified directly against SM-S928B (`S928BXXS6EZJ1`, Android 17 / vendor SDK 34)
-//! `rild` via `GET_VERSION` (2) and `GET_HASH`.
+//! Transaction codes and parcelable field layouts match AOSP's frozen `aidl_api/.../{2,3}/` snapshots,
+//! whose SHA-1 hashes were verified directly against live SM-S928B (`S928BXXS6EZJ1`, v2) and SM-S938U (Android 17 /
+//! One UI 9.0, v3) `rild` via `GET_VERSION` (2/3) and `GET_HASH`. All v2 method ordinals remain unchanged in v3; v3
+//! only appends new methods at the end of `IRadioModemIndication`, `IRadioNetwork{,Response,Indication}`,
+//! `IRadioConfig`, and appends `infrastructureBitmap` at the end of `DataProfileInfo`.
 //!
-//! Privacy invariant: ICCID, EID, ATR, SIM AID/labels, and `CellIdentity` (MCC/MNC/CI/TAC/PCI/LAC)
-//! are never stored in decoded structs; they are skipped or reduced to presence booleans (`has_iccid`,
-//! `has_eid`) during parcel decoding.
+//! Privacy invariant: ICCID, EID, ATR, SIM AID/labels, `CellIdentity` (MCC/MNC/CI/TAC/PCI/LAC), SMSC numbers, sender
+//! phone numbers, and SMS bodies/raw PDUs are never stored in decoded structs; they are skipped or reduced to presence
+//! booleans (`has_iccid`, `has_eid`, `has_ack_pdu`) or structural header counts during parcel decoding.
 
 use onebridges::hal::aidl::{Parcel, Reader};
+use std::fmt;
 
-/// Frozen AIDL version served by Samsung `rild` on SM-S928B (vendor SDK 34).
+/// Default frozen AIDL version served by Samsung `rild` on SM-S928B (vendor SDK 34).
 pub const RADIO_AIDL_VERSION: i32 = 2;
+/// Frozen AIDL version served by Samsung `rild` on SM-S938U (Android 17 / One UI 9.0).
+pub const RADIO_AIDL_VERSION_V3: i32 = 3;
 
-// ---- Service descriptors & verified S24 Ultra v2 hashes -----------------------------------------------------------
+// ---- Service descriptors & verified S24 Ultra (v2) / S25 Ultra (v3) hashes ----------------------------------------
 pub const RADIO_MODEM: &str = "android.hardware.radio.modem.IRadioModem";
 pub const RADIO_MODEM_RESPONSE: &str = "android.hardware.radio.modem.IRadioModemResponse";
 pub const RADIO_MODEM_INDICATION: &str = "android.hardware.radio.modem.IRadioModemIndication";
 pub const RADIO_MODEM_HASH: &str = "09927560afccc75a063944fbbab3af48099261ca";
+pub const RADIO_MODEM_V3_HASH: &str = "8586a5528f0085c15cff4b6628f1b8153aca29ad";
 
 pub const RADIO_SIM: &str = "android.hardware.radio.sim.IRadioSim";
 pub const RADIO_SIM_RESPONSE: &str = "android.hardware.radio.sim.IRadioSimResponse";
 pub const RADIO_SIM_INDICATION: &str = "android.hardware.radio.sim.IRadioSimIndication";
 pub const RADIO_SIM_HASH: &str = "4f348cc7aca716cc41c09ea95895c4b261231035";
+pub const RADIO_SIM_V3_HASH: &str = "ea7be3035be8d4869237a6478d2e0bb0efcc1e87";
 
 pub const RADIO_NETWORK: &str = "android.hardware.radio.network.IRadioNetwork";
 pub const RADIO_NETWORK_RESPONSE: &str = "android.hardware.radio.network.IRadioNetworkResponse";
 pub const RADIO_NETWORK_INDICATION: &str = "android.hardware.radio.network.IRadioNetworkIndication";
 pub const RADIO_NETWORK_HASH: &str = "1b6608f238bd0b1c642df315621a7b605eafc883";
+pub const RADIO_NETWORK_V3_HASH: &str = "c45c122528c07c449ea08f6eacaace17bb7abc38";
 
 pub const RADIO_DATA: &str = "android.hardware.radio.data.IRadioData";
 pub const RADIO_DATA_RESPONSE: &str = "android.hardware.radio.data.IRadioDataResponse";
 pub const RADIO_DATA_INDICATION: &str = "android.hardware.radio.data.IRadioDataIndication";
 pub const RADIO_DATA_HASH: &str = "cb458326b02e0e87143f24118543e8cc7d6a9e8e";
+pub const RADIO_DATA_V3_HASH: &str = "cd8913a3f9d39f1cc0a5fcf9e90257be94ec38df";
+
+pub const RADIO_MESSAGING: &str = "android.hardware.radio.messaging.IRadioMessaging";
+pub const RADIO_MESSAGING_RESPONSE: &str = "android.hardware.radio.messaging.IRadioMessagingResponse";
+pub const RADIO_MESSAGING_INDICATION: &str = "android.hardware.radio.messaging.IRadioMessagingIndication";
+pub const RADIO_MESSAGING_HASH: &str = "50aefda34c9dd40090c8d5925e71d5b84530c3d0";
+pub const RADIO_MESSAGING_V3_HASH: &str = "30b0bc0e84679bc3b5ccb3a52da34c47cda6b7eb";
 
 pub const RADIO_CONFIG: &str = "android.hardware.radio.config.IRadioConfig";
 pub const RADIO_CONFIG_INSTANCE: &str = "android.hardware.radio.config.IRadioConfig/default";
 pub const RADIO_CONFIG_HASH: &str = "0be135cf3de9586d6aab5b8cb6af0ba425431743";
+pub const RADIO_CONFIG_V3_HASH: &str = "1e3dcfffc1e90fc886cf5a22ecaa94601b115710";
 
-// ---- Frozen v2 transaction codes (1-based method order in AOSP aidl_api/.../2/*.aidl) -----------------------------
+/// Result of comparing a live service's `(version, hash)` against our pinned AOSP v2 (S24U) / v3 (S25U) snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioVersionMatch {
+    V2S24U,
+    V3S25U,
+    Other,
+}
 
-// IRadioModem
+impl RadioVersionMatch {
+    pub fn label(self) -> &'static str {
+        match self {
+            RadioVersionMatch::V2S24U => "S24U v2 match",
+            RadioVersionMatch::V3S25U => "S25U v3 match",
+            RadioVersionMatch::Other => "different hash",
+        }
+    }
+}
+
+/// Returns `(v2_hash, v3_hash)` for any supported `IRadio*` interface or callback descriptor.
+pub fn expected_hashes(descriptor: &str) -> Option<(&'static str, &'static str)> {
+    match descriptor {
+        RADIO_MODEM | RADIO_MODEM_RESPONSE | RADIO_MODEM_INDICATION => Some((RADIO_MODEM_HASH, RADIO_MODEM_V3_HASH)),
+        RADIO_SIM | RADIO_SIM_RESPONSE | RADIO_SIM_INDICATION => Some((RADIO_SIM_HASH, RADIO_SIM_V3_HASH)),
+        RADIO_NETWORK | RADIO_NETWORK_RESPONSE | RADIO_NETWORK_INDICATION => {
+            Some((RADIO_NETWORK_HASH, RADIO_NETWORK_V3_HASH))
+        }
+        RADIO_DATA | RADIO_DATA_RESPONSE | RADIO_DATA_INDICATION => Some((RADIO_DATA_HASH, RADIO_DATA_V3_HASH)),
+        RADIO_MESSAGING | RADIO_MESSAGING_RESPONSE | RADIO_MESSAGING_INDICATION => {
+            Some((RADIO_MESSAGING_HASH, RADIO_MESSAGING_V3_HASH))
+        }
+        RADIO_CONFIG => Some((RADIO_CONFIG_HASH, RADIO_CONFIG_V3_HASH)),
+        _ => None,
+    }
+}
+
+/// Classifies a probed `(version, hash)` against frozen AOSP v2 (S24 Ultra) and v3 (S25 Ultra) snapshots.
+pub fn classify_service_version(descriptor: &str, version: i32, hash: &str) -> RadioVersionMatch {
+    let Some((v2, v3)) = expected_hashes(descriptor) else {
+        return RadioVersionMatch::Other;
+    };
+    if version == RADIO_AIDL_VERSION && hash == v2 {
+        RadioVersionMatch::V2S24U
+    } else if version == RADIO_AIDL_VERSION_V3 && hash == v3 {
+        RadioVersionMatch::V3S25U
+    } else {
+        RadioVersionMatch::Other
+    }
+}
+
+/// Returns the `(version, hash)` pair our local callback object should report for `GET_VERSION` / `GET_HASH`.
+pub fn callback_version_and_hash(descriptor: &str, version: i32) -> (i32, &'static str) {
+    let Some((v2, v3)) = expected_hashes(descriptor) else {
+        return (RADIO_AIDL_VERSION, "");
+    };
+    if version >= RADIO_AIDL_VERSION_V3 {
+        (RADIO_AIDL_VERSION_V3, v3)
+    } else {
+        (RADIO_AIDL_VERSION, v2)
+    }
+}
+
+// ---- Frozen v2/v3 transaction codes (1-based method order in AOSP aidl_api/.../{2,3}/*.aidl) ----------------------
+
+// IRadioModem (v2 & v3 identical; v3 IRadioModemIndication appends onImeiMappingChanged at 11)
 pub const MODEM_GET_BASEBAND_VERSION: u32 = 2;
 pub const MODEM_GET_MODEM_STACK_STATUS: u32 = 6;
 pub const MODEM_RESPONSE_ACK: u32 = 13;
@@ -58,8 +137,9 @@ pub const MODEM_RESP_GET_MODEM_STACK_STATUS: u32 = 7;
 pub const MODEM_IND_MODEM_RESET: u32 = 2;
 pub const MODEM_IND_RADIO_STATE_CHANGED: u32 = 4;
 pub const MODEM_IND_RIL_CONNECTED: u32 = 5;
+pub const MODEM_IND_ON_IMEI_MAPPING_CHANGED: u32 = 11; // v3 only (ignored, zero IMEI stored)
 
-// IRadioSim
+// IRadioSim (v2 & v3 identical)
 pub const SIM_GET_ICC_CARD_STATUS: u32 = 9;
 pub const SIM_RESPONSE_ACK: u32 = 20;
 pub const SIM_SET_RESPONSE_FUNCTIONS: u32 = 28;
@@ -69,7 +149,7 @@ pub const SIM_RESP_GET_ICC_CARD_STATUS: u32 = 10;
 // IRadioSimIndication
 pub const SIM_IND_SIM_STATUS_CHANGED: u32 = 6;
 
-// IRadioNetwork
+// IRadioNetwork (v3 appends methods 30..=33, responses 32..=35, indications 16..=17; all v2 ordinals unchanged)
 pub const NET_GET_DATA_REG_STATE: u32 = 7;
 pub const NET_GET_OPERATOR: u32 = 10;
 pub const NET_GET_SIGNAL_STRENGTH: u32 = 11;
@@ -84,8 +164,10 @@ pub const NET_RESP_GET_SIGNAL_STRENGTH: u32 = 12;
 pub const NET_IND_CURRENT_SIGNAL_STRENGTH: u32 = 6;
 pub const NET_IND_NETWORK_STATE_CHANGED: u32 = 9;
 pub const NET_IND_VOICE_RADIO_TECH_CHANGED: u32 = 14;
+pub const NET_IND_CELLULAR_IDENTIFIER_DISCLOSED: u32 = 16; // v3 only (ignored)
+pub const NET_IND_SECURITY_ALGORITHMS_UPDATED: u32 = 17; // v3 only (ignored)
 
-// IRadioData
+// IRadioData (v2 & v3 identical)
 pub const DATA_DEACTIVATE_DATA_CALL: u32 = 3;
 pub const DATA_GET_DATA_CALL_LIST: u32 = 4;
 pub const DATA_RESPONSE_ACK: u32 = 7;
@@ -98,6 +180,21 @@ pub const DATA_RESP_GET_DATA_CALL_LIST: u32 = 5;
 pub const DATA_RESP_SETUP_DATA_CALL: u32 = 12;
 // IRadioDataIndication
 pub const DATA_IND_DATA_CALL_LIST_CHANGED: u32 = 1;
+
+// IRadioMessaging (v2 & v3 identical)
+pub const MSG_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS: u32 = 3;
+pub const MSG_RESPONSE_ACK: u32 = 10;
+pub const MSG_SEND_SMS: u32 = 14;
+pub const MSG_SET_RESPONSE_FUNCTIONS: u32 = 20;
+// IRadioMessagingResponse (alphabetical: acknowledgeRequest is #4)
+pub const MSG_RESP_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS: u32 = 3;
+pub const MSG_RESP_ACK_REQUEST: u32 = 4;
+pub const MSG_RESP_SEND_SMS: u32 = 15;
+// IRadioMessagingIndication
+pub const MSG_IND_NEW_SMS: u32 = 4;
+pub const MSG_IND_NEW_SMS_ON_SIM: u32 = 5;
+pub const MSG_IND_NEW_SMS_STATUS_REPORT: u32 = 6;
+pub const MSG_IND_SIM_SMS_STORAGE_FULL: u32 = 7;
 
 /// Dual-SIM logical radio slot served by Samsung `rild` (`slot1` / `slot2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1227,6 +1324,10 @@ impl DataProfileInfo {
     }
 
     pub fn encode(&self, p: &mut Parcel) {
+        self.encode_for_version(p, RADIO_AIDL_VERSION);
+    }
+
+    pub fn encode_for_version(&self, p: &mut Parcel, aidl_version: i32) {
         p.put_parcelable(|p| {
             p.put_i32(self.profile_id);
             p.put_str(&self.apn);
@@ -1252,6 +1353,9 @@ impl DataProfileInfo {
                 p.put_string(if self.apn.is_empty() { None } else { Some(&self.apn) });
                 p.put_i32(0); // null OsAppId
             });
+            if aidl_version >= RADIO_AIDL_VERSION_V3 {
+                p.put_i32(0); // infrastructureBitmap = INFRASTRUCTURE_UNKNOWN (v3)
+            }
         });
     }
 
@@ -1470,6 +1574,134 @@ impl SetupDataCallResult {
     }
 }
 
+// ---- IRadioMessaging: SmsAcknowledgeFailCause, GsmSmsMessage, SendSmsResult, privacy-safe PDU header -----------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SmsAcknowledgeFailCause {
+    MemoryCapacityExceeded = 0xD3,
+    #[default]
+    UnspecifiedError = 0xFF,
+}
+
+impl SmsAcknowledgeFailCause {
+    pub fn from_i32(v: i32) -> SmsAcknowledgeFailCause {
+        match v {
+            0xD3 => SmsAcknowledgeFailCause::MemoryCapacityExceeded,
+            _ => SmsAcknowledgeFailCause::UnspecifiedError,
+        }
+    }
+}
+
+/// `android.hardware.radio.messaging.GsmSmsMessage` (v2 & v3).
+/// Custom [`fmt::Debug`] redacts raw `smsc_pdu` and `pdu` to byte lengths so phone numbers and bodies never log.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct GsmSmsMessage {
+    pub smsc_pdu: String,
+    pub pdu: String,
+}
+
+impl fmt::Debug for GsmSmsMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GsmSmsMessage")
+            .field("smsc_len", &self.smsc_pdu.len())
+            .field("pdu_len", &self.pdu.len())
+            .finish()
+    }
+}
+
+impl GsmSmsMessage {
+    pub fn encode(&self, p: &mut Parcel) {
+        p.put_parcelable(|p| {
+            p.put_str(&self.smsc_pdu);
+            p.put_str(&self.pdu);
+        });
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<GsmSmsMessage, i32> {
+        let end = r.parcelable().ok_or(-libc::EPROTO)?;
+        let smsc_pdu = r.string(512).ok_or(-libc::EPROTO)?;
+        let pdu = r.string(1024).ok_or(-libc::EPROTO)?;
+        if r.is_bad() || r.position() > end {
+            return Err(-libc::EPROTO);
+        }
+        r.set_position(end);
+        Ok(GsmSmsMessage { smsc_pdu, pdu })
+    }
+}
+
+/// `android.hardware.radio.messaging.SendSmsResult` (v2 & v3) with `ackPDU` reduced to `has_ack_pdu`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SendSmsResult {
+    pub message_ref: i32,
+    /// True if `ackPDU` was non-empty on the wire (raw PDU discarded for privacy).
+    pub has_ack_pdu: bool,
+    pub error_code: i32,
+}
+
+impl SendSmsResult {
+    pub fn encode_for_test(&self, p: &mut Parcel, ack_pdu: &str) {
+        p.put_parcelable(|p| {
+            p.put_i32(self.message_ref);
+            p.put_str(ack_pdu);
+            p.put_i32(self.error_code);
+        });
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<SendSmsResult, i32> {
+        let end = r.parcelable().ok_or(-libc::EPROTO)?;
+        let message_ref = r.i32();
+        let has_ack_pdu = !r.string(1024).ok_or(-libc::EPROTO)?.is_empty();
+        let error_code = r.i32();
+        if r.is_bad() || r.position() > end {
+            return Err(-libc::EPROTO);
+        }
+        r.set_position(end);
+        Ok(SendSmsResult { message_ref, has_ack_pdu, error_code })
+    }
+}
+
+/// Privacy-safe summary of a GSM 03.40 `newSms(RadioIndicationType, byte[] pdu)` indication.
+/// SMSC digits, originating phone number (`TP-OA`), timestamp, and user payload are never retained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NewSmsSummary {
+    pub pdu_len: usize,
+    pub valid_tpdu: bool,
+    /// GSM 03.40 TP-MTI (`0` = SMS-DELIVER, `1` = SMS-SUBMIT, `2` = SMS-STATUS-REPORT).
+    pub mti: u8,
+    /// GSM 03.38 alphabet (`0` = 7-bit, `1` = 8-bit, `2` = UCS-2, `3` = reserved).
+    pub dcs_alphabet: u8,
+    /// Declared TP-UDL length units.
+    pub user_data_len: u8,
+}
+
+/// Extracts only non-identifying GSM 03.40 structural metadata from raw `newSms` TPDU bytes.
+pub fn decode_new_sms_pdu(pdu: &[u8]) -> NewSmsSummary {
+    let mut summary = NewSmsSummary { pdu_len: pdu.len(), ..Default::default() };
+    let Some(&smsc_len) = pdu.first() else { return summary };
+    let tpdu_off = 1 + usize::from(smsc_len);
+    let Some(&tp_first) = pdu.get(tpdu_off) else { return summary };
+    summary.mti = tp_first & 0x03;
+    if summary.mti != 0 {
+        return summary;
+    }
+    let Some(&oa_digits) = pdu.get(tpdu_off + 1) else { return summary };
+    if oa_digits > 20 {
+        return summary;
+    }
+    let oa_octets = usize::from(oa_digits).div_ceil(2);
+    // TP-OA: len (1) + TOA (1) + address octets; followed by TP-PID (1), TP-DCS (1), TP-SCTS (7), TP-UDL (1).
+    let dcs_off = tpdu_off + 1 + 1 + 1 + oa_octets + 1;
+    let udl_off = dcs_off + 1 + 7;
+    let (Some(&tp_dcs), Some(&tp_udl)) = (pdu.get(dcs_off), pdu.get(udl_off)) else {
+        return summary;
+    };
+    summary.valid_tpdu = true;
+    summary.dcs_alphabet = if (tp_dcs & 0xC0) == 0 { (tp_dcs >> 2) & 0x03 } else { 0 };
+    summary.user_data_len = tp_udl;
+    summary
+}
+
 // ---- Outgoing request parcel builders -----------------------------------------------------------------------------
 
 /// Encodes `setResponseFunctions(response, indication)` for any `IRadio*` interface.
@@ -1504,9 +1736,9 @@ pub fn encode_response_ack(descriptor: &str) -> Parcel {
     Parcel::with_token(descriptor)
 }
 
-/// Encodes `IRadioData.setupDataCall` (frozen v2 signature: 10 parameters, no separate `trafficDescriptor`).
+/// Encodes `IRadioData.setupDataCall` (v2 and v3 signatures match; `DataProfileInfo` carries v3 tail when `aidl_version >= 3`).
 #[allow(clippy::too_many_arguments)]
-pub fn encode_setup_data_call(
+pub fn encode_setup_data_call_for_version(
     serial: i32,
     access_network: AccessNetwork,
     profile: &DataProfileInfo,
@@ -1516,11 +1748,12 @@ pub fn encode_setup_data_call(
     dnses: &[String],
     pdu_session_id: i32,
     match_all_rule_allowed: bool,
+    aidl_version: i32,
 ) -> Parcel {
     let mut p = Parcel::with_token(RADIO_DATA);
     p.put_i32(serial);
     p.put_i32(access_network as i32);
-    profile.encode(&mut p);
+    profile.encode_for_version(&mut p, aidl_version);
     p.put_i32(roaming_allowed as i32);
     p.put_i32(reason as i32);
     p.put_i32(addresses.len() as i32);
@@ -1534,11 +1767,55 @@ pub fn encode_setup_data_call(
     p
 }
 
+/// Encodes `IRadioData.setupDataCall` (frozen v2 signature: 10 parameters, no separate `trafficDescriptor`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_setup_data_call(
+    serial: i32,
+    access_network: AccessNetwork,
+    profile: &DataProfileInfo,
+    roaming_allowed: bool,
+    reason: DataRequestReason,
+    addresses: &[LinkAddress],
+    dnses: &[String],
+    pdu_session_id: i32,
+    match_all_rule_allowed: bool,
+) -> Parcel {
+    encode_setup_data_call_for_version(
+        serial,
+        access_network,
+        profile,
+        roaming_allowed,
+        reason,
+        addresses,
+        dnses,
+        pdu_session_id,
+        match_all_rule_allowed,
+        RADIO_AIDL_VERSION,
+    )
+}
+
 /// Encodes `IRadioData.deactivateDataCall(serial, cid, reason)`.
 pub fn encode_deactivate_data_call(serial: i32, cid: i32, reason: DataRequestReason) -> Parcel {
     let mut p = Parcel::with_token(RADIO_DATA);
     p.put_i32(serial);
     p.put_i32(cid);
     p.put_i32(reason as i32);
+    p
+}
+
+/// Encodes `IRadioMessaging.sendSms(serial, GsmSmsMessage)` (v2 & v3).
+pub fn encode_send_sms(serial: i32, message: &GsmSmsMessage) -> Parcel {
+    let mut p = Parcel::with_token(RADIO_MESSAGING);
+    p.put_i32(serial);
+    message.encode(&mut p);
+    p
+}
+
+/// Encodes `IRadioMessaging.acknowledgeLastIncomingGsmSms(serial, success, cause)` (v2 & v3).
+pub fn encode_acknowledge_last_incoming_gsm_sms(serial: i32, success: bool, cause: SmsAcknowledgeFailCause) -> Parcel {
+    let mut p = Parcel::with_token(RADIO_MESSAGING);
+    p.put_i32(serial);
+    p.put_i32(success as i32);
+    p.put_i32(cause as i32);
     p
 }

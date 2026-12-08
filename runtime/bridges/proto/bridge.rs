@@ -38,7 +38,8 @@ pub const OB_CH_BATTERY: u16 = 5;
 pub const OB_CH_THERMAL: u16 = 6;
 pub const OB_CH_KEYSTORE: u16 = 7; // advertised only for a ready, opted-in helper
 pub const OB_CH_OSLOG: u16 = 8; // guest -> host: live iOS os_log text chunks
-pub const OB_CH_COUNT: u16 = 9;
+pub const OB_CH_CELL: u16 = 9; // host -> guest: sanitized cellular status
+pub const OB_CH_COUNT: u16 = 10;
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels } where bit n of
@@ -224,9 +225,12 @@ pub const KEYSTORE_MAX_BODY: usize = KEYSTORE_MAX_KEY + KEYSTORE_OVERHEAD;
 pub const KEYSTORE_MAX_PACKET: usize = KeystoreHeader::SIZE + KEYSTORE_MAX_BODY;
 pub const KEYSTORE_WRAP: u16 = 1;
 pub const KEYSTORE_UNWRAP: u16 = 2;
+pub const KEYSTORE_SEAL_MASTER: u16 = 3;
+pub const KEYSTORE_OPEN_MASTER: u16 = 4;
 pub const KEYSTORE_OK: u16 = 0;
 pub const KEYSTORE_INVALID: u16 = 1;
 pub const KEYSTORE_FAILED: u16 = 2;
+pub const KEYSTORE_MASTER_SCOPE: u8 = 255;
 pub const KEYSTORE_ALIAS_PREFIX: &str = "oneios.wrap.v1.";
 
 wire_struct! {
@@ -244,4 +248,62 @@ pub fn keystore_alias_valid(alias: &str) -> bool {
     alias.strip_prefix(KEYSTORE_ALIAS_PREFIX).is_some_and(|suffix| {
         suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+// ---- Stage 4 cellular status (drivers/cell/oneios_cell_proto.h) -----------------------------
+pub const ONEIOS_CH_CELL: u16 = OB_CH_CELL;
+pub const OB_CELL_PROTO_VERSION: u32 = 1;
+pub const OB_CELL_OPERATOR_MAX: usize = 32;
+pub const OB_CELL_SIGNAL_UNKNOWN: i16 = -32768;
+
+pub const OB_CELL_QUERY: u16 = 1;
+pub const OB_CELL_STATE: u16 = 2;
+
+pub const OB_CELL_FLAG_SIM_PRESENT: u32 = 1 << 0;
+pub const OB_CELL_FLAG_SIM_READY: u32 = 1 << 1;
+pub const OB_CELL_FLAG_ESIM: u32 = 1 << 2;
+pub const OB_CELL_FLAG_ROAMING: u32 = 1 << 3;
+pub const OB_CELL_FLAG_DATA_CONNECTED: u32 = 1 << 4;
+pub const OB_CELL_FLAG_RADIO_ON: u32 = 1 << 5;
+pub const OB_CELL_FLAG_DUAL_SIM: u32 = 1 << 6;
+pub const OB_CELL_FLAG_XLAT464: u32 = 1 << 7;
+
+pub const OB_CELL_SIM_ABSENT: u8 = 0;
+pub const OB_CELL_SIM_NOT_READY: u8 = 1;
+pub const OB_CELL_SIM_PIN_LOCKED: u8 = 2;
+pub const OB_CELL_SIM_PUK_LOCKED: u8 = 3;
+pub const OB_CELL_SIM_READY: u8 = 4;
+pub const OB_CELL_SIM_ERROR: u8 = 5;
+
+pub const OB_CELL_REG_NOT_REG: u8 = 0;
+pub const OB_CELL_REG_HOME: u8 = 1;
+pub const OB_CELL_REG_SEARCHING: u8 = 2;
+pub const OB_CELL_REG_DENIED: u8 = 3;
+pub const OB_CELL_REG_ROAMING: u8 = 4;
+pub const OB_CELL_REG_EMERGENCY: u8 = 5;
+
+pub const OB_CELL_RAT_NONE: u8 = 0;
+pub const OB_CELL_RAT_GSM: u8 = 1;
+pub const OB_CELL_RAT_EDGE: u8 = 2;
+pub const OB_CELL_RAT_3G: u8 = 3;
+pub const OB_CELL_RAT_LTE: u8 = 4;
+pub const OB_CELL_RAT_LTE_CA: u8 = 5;
+pub const OB_CELL_RAT_5G_NR: u8 = 6;
+pub const OB_CELL_RAT_IWLAN: u8 = 7;
+
+wire_struct! {
+    /// Sanitized cellular telemetry (52 bytes, zero PII) shared with `drivers/cell/OneiOSCell.c`.
+    pub struct ObCellState {
+        pub version: u32,
+        pub flags: u32,
+        pub active_slot: u8,
+        pub slot_count: u8,
+        pub sim_state: u8,
+        pub reg_state: u8,
+        pub rat: u8,
+        pub bars: u8,
+        pub signal_dbm: i16,
+        pub seq: u32,
+        pub operator_name: [u8; 32],
+    }
 }

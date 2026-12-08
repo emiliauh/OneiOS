@@ -1,0 +1,24 @@
+# onegnss: Project Treble Stable AIDL android.hardware.gnss.IGnss (v1..v4) host client & gnssctl probe.
+[package]
+name = "onegnss"
+description = "Android Stable AIDL android.hardware.gnss.IGnss (v1..v4) host client and gnssctl probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gnssctl"
+path = "src/bin/gnssctl.rs"
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+libc.workspace = true
+onebridges.workspace = true
+xh-core.workspace = true
+
+[lints]
+workspace = true

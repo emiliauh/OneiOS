@@ -6,23 +6,35 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
 **[E]** an effort estimate (a guess, in working days of one agent with phone access).
 
 **Status (2026-12-06).** iOS still has no Apple baseband node in the device tree, so CommCenter runs as
-`CommCenter-noncellular` ([userland.md](userland.md) section 4). What is now built and host-tested for the S24 Ultra:
-1. **Stage 1 (`phone sim` + `xnuhost` `cell:` line):** `onecell-parse` (`runtime/bridges/cell/parse/`) is wired into
-   `oneios-tool phone sim [status|esim|probe]` (privacy-safe SIM1/SIM2 + active/stored eSIM counts + `wifi=cell`
-   verdict; strips all ICCID/IMSI/EID/phone numbers/cell IDs) and into `xnuhost` (`runtime/xnuhost/src/session/bridges.rs`)
-   so `wifi=cell` logs a lasting `cell:` summary & uplink verdict at session start (safe with zygote stopped).
-2. **Stage 2 (Direct Android Stable AIDL `IRadio*` v2 host client):** `runtime/bridges/cell/` (`onecell` + `cellctl`)
-   implements a static AIDL client over `onebridges::hal::{aidl, binder}` for Samsung `rild`'s
-   `android.hardware.radio.{modem,sim,network,data}.IRadio*/slot1` & `/slot2` (version 2, exact SHA-1 hashes verified
-   read-only against live SM-S928B `rild` on 2026-12-06), covering `setResponseFunctions`, `getBasebandVersion`,
-   `getIccCardStatus` (SIM + eUICC `has_eid`/`slotMap`/`supportedMepMode`), `getOperator`, `getDataRegistrationState`,
-   `getSignalStrength`, `getDataCallList`, `setupDataCall`, `deactivateDataCall`, unsolicited `IRadio*Indication` /
-   `IRadio*Response`, `*_ACK_EXP` wakelock acknowledgements, and clean detach (`setResponseFunctions(null, null)`) on
-   shutdown. Opt-in in `xnuhost` via `ONEIOS_CELL_IRADIO=1` (no S24 Ultra default flipped unbooted).
-3. **Stage 3 (iOS 27.2.1 `24B156` selector audit):** verified against the `24B156` dyld shared cache index
-   (`out/dsc-index`): `STTelephonyStateProvider`'s key ObjC readers (`subscriptionInfoForSlot:`,
+`CommCenter-noncellular` ([userland.md](userland.md) section 4). What is now built and tested across S24 Ultra (`SM-S928B`, AIDL v2) and S25 Ultra (`SM-S938U`, `pa3q`, Android 17 / One UI 9.0, AIDL v3):
+1. **Stage 1 (`phone sim` + `xnuhost` `cell:` line + 464XLAT/IPv6 uplink):** `onecell-parse` (`runtime/bridges/cell/parse/`)
+   is wired into `oneios-tool phone sim [status|esim|probe]` (privacy-safe SIM1/SIM2 + active/stored eSIM counts +
+   `wifi=cell` verdict; strips all ICCID/IMSI/EID/phone numbers/cell IDs) and into `xnuhost`
+   (`runtime/xnuhost/src/session/bridges.rs`) so `wifi=cell` logs a lasting `cell:` summary & uplink verdict at session
+   start (safe with zygote stopped). `onecell-parse::uplink` and `runtime/bridges/net/oneios-net.sh` also handle
+   464XLAT (`192.0.0.0/24`, MTU 1436, `TCPMSS --clamp-mss-to-pmtu`, `/data/misc/net/rt_tables` fallback) and
+   dual-stack IPv4/IPv6 cellular routes.
+2. **Stage 2 (Direct Android Stable AIDL `IRadio*` v2 + v3 host client & `IRadioMessaging`):** `runtime/bridges/cell/`
+   (`onecell` + `cellctl`) implements a static AIDL client over `onebridges::hal::{aidl, binder}` for Samsung
+   `rild`'s `android.hardware.radio.{modem,sim,network,data,messaging}.IRadio*/slot1` & `/slot2` plus
+   `IRadioConfig/default` — accepting **both version 2** (verified read-only against live `SM-S928B` `rild`, 2026-12-06)
+   **and version 3** (verified read-only against live `SM-S938U` `rild`, 2026-12-06), keeping S24 Ultra v2 defaults 100%
+   intact. Covers `setResponseFunctions`, `getBasebandVersion`, `getIccCardStatus` (SIM + eUICC
+   `has_eid`/`slotMap`/`supportedMepMode`), `getOperator`, `getDataRegistrationState`, `getSignalStrength`,
+   `getDataCallList`, `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` (`newSms`,
+   `acknowledgeLastIncomingGsmSms`, `sendSms`), unsolicited `IRadio*Indication` / `IRadio*Response`, `*_ACK_EXP` wakelock
+   acknowledgements, and clean detach (`setResponseFunctions(null, null)`) on shutdown. Opt-in in `xnuhost` via
+   `cell-iradio=1` / `ONEIOS_CELL_IRADIO=1` (no S24 Ultra default flipped unbooted).
+3. **Stage 3 (iOS 27.2.1 `24B156` selector audit + `en1` integration plan):** verified against the `24B156` dyld
+   shared cache index (`out/dsc-index`): `STTelephonyStateProvider`'s key ObjC readers (`subscriptionInfoForSlot:`,
    `isSIMPresentForSlot:`, `isDualSIMEnabled`, `carrierBundleInfoForSlot:`, `signalStrengthChanged:info:`, etc.) remain
-   present in `24B156` (section 2).
+   present in `24B156` (section 2), and `en1` (`DroidVMVirtioEthernet`) integration steps are documented in section 9a.
+4. **Stage 4 (Guest cellular status protocol & driver scaffolding, host-tested):** `drivers/cell/`
+   (`oneios_cell_proto.h`, `OneiOSCell.c`, `tests/host.sh`) defines the fixed 52-byte zero-PII `OB_CH_CELL` (`9`)
+   protocol (`struct ob_cell_state`), registers `oneios_bridge_listen(ONEIOS_CH_CELL, ...)` with boot-arg gate
+   `oneios-cell=0`, and exposes read-only `sysctl kern.oneios_cell_state` and `/dev/oneios-cell` (`0444`) for
+   SpringBoard's `STTelephonyStateProvider` ObjC hook (section 9a; shared `drivers/bridge` and `onebridges` channel
+   wiring kept separate for integration).
 
 **Why cellular and eSIM do not work in iOS on the owner's phone (traced 2026-12-06, read-only, beside a running
 session) [F]:**
@@ -50,8 +62,10 @@ session) [F]:**
    not feasible (section 6); a status-bar SIM/operator/bars display is stage 4 (not built).
 
 **Phone vs host status:** Samsung `rild`'s live AIDL v2 versions and interface hashes were read-only verified on the
-owner's SM-S928B (2026-12-06); `wifi=cell`, `phone sim`, `cellctl`, and the `IRadio*` client are host-tested only
-(**not booted** in a cellular `wifi=cell` session yet).
+owner's `SM-S928B` (2026-12-06), and live AIDL v3 versions/hashes plus live `rmnet_data7` 464XLAT/dual-stack snapshot
+and `onecell`/`onecell-parse` Rust unit tests were verified on-device on `SM-S938U` (2026-12-06). `wifi=cell`, active
+`RadioClient` sessions (`cellctl status`), `oneios-net.sh` NAT, `drivers/cell/`, and Stage 3/4 guest integration are
+host-tested only (**not booted** in a cellular `wifi=cell` iOS session yet).
 
 ## 1. The phone's telephony (SM-S928B, S928BXXS6EZJ1, Android 17 / SDK 37, vendor SDK 34) [F, 2026-12-05]
 
@@ -72,6 +86,16 @@ Read with adb beside One UI, nothing changed (`adb -s <serial> shell ...`; `su -
 | Routing | netd's per-network table is 1000 + ifindex, named after the interface (`1044 wlan0`; wlan0's ifindex 44): what `oneios-net.sh` assumes. Default now: `1.1.1.1 via 192.168.1.1 dev wlan0 table wlan0` | `su -c 'cat /data/misc/net/rt_tables; ip -4 route get 1.1.1.1'` |
 | tun | `/dev/tun` and `/dev/net/tun` exist | `ls` |
 | QRTR | the kernel has `AF_QIPCRTR` (`/proc/net/protocols`); the modem's QMI services are on it (`glink_modem`) [F for the socket family; I that rild is their client] | `cat /proc/net/protocols` |
+
+## 1b. Second target phone: SM-S938U (Galaxy S25 Ultra, `pa3q`, SM8750, Android 17 / One UI 9.0, AIDL v3) [F, 2026-12-06]
+
+Read-only verified via adb beside One UI on `R5CXC3LHCEZ` (`su -c` where marked):
+
+| Fact | Value | Command |
+|---|---|---|
+| SIMs & baseband | `gsm.sim.state=ABSENT,LOADED` (SIM2 active), `persist.radio.multisim.config=dsds`, `gsm.version.ril-impl=Samsung RIL Preload`, `ril.data.intfprefix=rmnet_data`, baseband `S938USQUDDZJB`; `cellctl snapshot`: `SIM2 ready, NR_SA (T-Mobile)` | `getprop`, `cellctl snapshot` |
+| Data uplink & 464XLAT | `rmnet_data7@rmnet_ipa0` UP (`ifindex=37`, `mtu=1436`), IPv4 `192.0.0.8/27` via `192.0.0.7` (RFC 7335 464XLAT directly on `rmnet_data7`) + global IPv6; `ip -4 route get 1.1.1.1` reports `via 192.0.0.7 dev rmnet_data7 table rmnet_data7 src 192.0.0.8 uid 0` + `\n cache mtu 1436`; `/data/misc/net/rt_tables` maps `1037 rmnet_data7` (no `/etc/iproute2/rt_tables`); `/proc/net/ip_tables_targets` includes `TCPMSS` | `su -c 'ip -4 route get 1.1.1.1; ip -6 route get 2606:4700:4700::1111; cat /data/misc/net/rt_tables; cat /proc/net/ip_tables_targets'` |
+| Radio HALs (AIDL v3, served by `rild`) | `IRadioConfig/default` and `IRadio{Modem,Sim,Network,Data,Messaging}/slot1,2` all at **version 3**; live `GET_VERSION` (3) and `GET_HASH` verified read-only via `cellctl probe` matching AOSP frozen `aidl_api/.../3/`: `modem`=`8586a5528f0085c15cff4b6628f1b8153aca29ad`, `sim`=`ea7be3035be8d4869237a6478d2e0bb0efcc1e87`, `network`=`c45c122528c07c449ea08f6eacaace17bb7abc38`, `data`=`cd8913a3f9d39f1cc0a5fcf9e90257be94ec38df`, `messaging`=`30b0bc0e84679bc3b5ccb3a52da34c47cda6b7eb`, `config`=`1e3dcfffc1e90fc886cf5a22ecaa94601b115710` (note: AOSP v3 keeps all v2 method ordinals intact and only appends new methods at interface ends + `infrastructureBitmap` at end of `DataProfileInfo`) | `su -c 'cellctl probe'` |
 
 ## 2. What iOS 27 needs (`24A446` & `24B156`) [F unless marked]
 
@@ -120,20 +144,26 @@ since netd keeps running and nothing tells it otherwise), or deactivates it. Thi
 |---|---|---|
 | (a) `pdp_ip0` through CommCenter | an Apple-style cellular interface | **No**: needs the cellular CommCenter and so the Apple baseband stack of section 2 [I: months, no reference] |
 | (b) `wifi=cell` (exists) | iOS's en0 is a made-up joined open network "OneiOS uplink"; its frames go to a tap; `oneios-net.sh` NATs the tap to the phone's default network, rmnet included | **First.** Built, host-tested, never run on the phone. Cost: in that mode iOS has no real Wi-Fi (the Wi-Fi bridge does not run), and iOS believes it is on Wi-Fi (no cellular icon, no data-saving logic) |
-| (c) a second plain Ethernet `en1` | a second virtio-net device without the 802.11 subclass (UniXNU-droidvm's `DroidVMVirtioEthernet`), backed by the same tap + NAT, beside the real Wi-Fi on en0 | **Second.** configd takes an Ethernet service with DHCP from the bridge; [U] its service order against en0 (iOS ranks Ethernet above Wi-Fi [I]): the bridge would hold en1's link down while en0 is joined. Needs a guest kernel archive change and a device-tree node [E 3-5] |
+| (c) a second plain Ethernet `en1` | a second virtio-net device without the 802.11 subclass (UniXNU's `DroidVMVirtioEthernet`), backed by the same tap + NAT, beside real Wi-Fi on `en0` | **Stage 3.** `configd` brings up an Ethernet service with DHCP from the bridge; because iOS prefers Ethernet over Wi-Fi [I], the host bridge must hold `en1`'s link down while `en0` is joined (section 9a) |
 
 What (b) needs on the Android side, in order of risk:
 1. A data call up at the switch: mobile data on in One UI and the SIM's network the default (no Wi-Fi joined), so
    `ip -4 route get 1.1.1.1` names `rmnet_dataN`. `onecell` says so in one line before the switch (section 9).
-2. **The call surviving zygote's stop** [U]. If rild tears it down, the fix is our own IRadio client (stage 3): the
+2. **The call surviving zygote's stop** [U]. If rild tears it down, the fix is our own IRadio client (stage 2/3): the
    same static AIDL client the Wi-Fi bridge uses for the supplicant (`runtime/bridges/hal/aidl.rs`, `binder.rs`;
    callbacks from a vendor HAL into our `ksu` process are proven by the Wi-Fi join of 2026-11-12,
    [hardware.md](hardware.md) 3) calling `IRadioData.setupDataCall` with the APN One UI used, then giving the
    interface the address and routes from `SetupDataCallResult` (the framework's job on Android).
-3. `oneios-net.sh up` with the rmnet uplink: the rules use netd's table of the uplink, `iptables` MASQUERADE. rmnet
-   is raw IP (no Ethernet header) [F: `ip -br link` shows no address]; NAT does not care.
-4. IPv6-only carriers (464XLAT, `v4-rmnet_data*` clat): netd's clatd is started by the framework, which is gone [I];
-   the IPv4 NAT then has no IPv4 uplink. [U] on the owner's carrier; `onecell` treats `v4-rmnet*` as cellular.
+3. `oneios-net.sh up` with the rmnet uplink: the rules use netd's table (`ip rule ... lookup <tbl>` resolving named tables
+   such as `rmnet_data7` via `/data/misc/net/rt_tables` when Android lacks `/etc/iproute2/rt_tables`), `iptables`
+   MASQUERADE, and MSS clamping (`-t mangle ... TCPMSS --clamp-mss-to-pmtu`). rmnet is raw IP (no Ethernet header)
+   [F: `ip -br link` shows no address]; NAT does not care.
+4. 464XLAT & dual-stack IPv6 carriers: on `SM-S938U` (`T-Mobile`), 464XLAT binds RFC 7335 IPv4 `192.0.0.8` via
+   `192.0.0.7` directly on `rmnet_data7` (`mtu 1436`) alongside native IPv6 [F, 2026-12-06]; other carriers use a
+   synthetic `v4-rmnet_data*` clat interface created by `netd`/`clatd`. `onecell-parse::uplink` handles both styles
+   (`192.0.0.0/24` + `v4-rmnet*` + `cache mtu` + dual-stack `ip -6 route get`), rejects IPv6-only cellular links with
+   no IPv4 route, and `runtime/bridges/net/oneios-net.sh` sets `oneios0` MTU + TCPMSS clamping while omitting `192.0.0.*`
+   synthetic XLAT peers from `gateway:` DNS relay probes.
 
 ## 5. Item 2: SIM status, SIM control, SMS, calls
 
@@ -149,12 +179,13 @@ What (b) needs on the Android side, in order of risk:
   reads CommCenter's XPC and stays empty [I]. [E 5-8 for status bar + host tests, after the 24A446 selector check]
 - **SIM PIN unlock / SIM on-off:** `IRadioSim.supplyIccPinForApp`, `setUiccSubscription` exist; an iOS UI for them
   does not (CommCenter's). Feasible only as an `oneios-tool`/app action, not in iOS's Settings. [E 2 after status]
-- **SMS:** `IRadioMessaging` gives received PDUs (`newSms`, which must be acknowledged with
-  `acknowledgeLastIncomingGsmSms` or the network re-sends) and `sendSms`. Showing them in iOS's Messages needs IMCore
-  /CommCenter: not feasible. Realistic: the bridge acknowledges and stores SMS during a session so none is lost, and
-  One UI's Messages gets them at the return [I: needs writing to telephony's provider; E 4-6]. **Risk today:** an
-  SMS that arrives during a session is not acknowledged by anyone [I]; whether the network re-delivers it after the
-  return is [U].
+- **SMS:** `IRadioMessaging` (now implemented in `onecell` for both AIDL v2 & v3: `newSms`, `newSmsOnSim`,
+  `newSmsStatusReport`, `simSmsStorageFull`, `acknowledgeLastIncomingGsmSms`, `sendSms`, `setResponseFunctions`) gives
+  received PDUs (which must be acknowledged with `acknowledgeLastIncomingGsmSms` or the network re-sends) and `sendSms`.
+  Showing them in iOS's Messages needs IMCore/CommCenter: not feasible. Realistic: the bridge acknowledges and stores
+  SMS metadata/PDUs during a session (strictly zero PII in host logs) so none is lost, and One UI's Messages gets them
+  at the return [I: needs writing to telephony's provider; E 3-5]. **Risk today:** an SMS that arrives during a session
+  without `cell-iradio=1` / spooling is not acknowledged; whether the network re-delivers it after the return is [U].
 - **Calls:** voice needs IMS (VoLTE/VoNR, `imsd` + `com.sec.imsservice`, gone in a session) or CS fallback,
   plus the modem's audio path (AudioReach voice graph) and CallKit-less iOS UI. **Not feasible** in this design.
   Incoming calls during a session are missed [I]; One UI shows them after the return only if the network leaves a
@@ -180,12 +211,12 @@ Another helper adds the config keys and `oneios-tool phone identity imei --from-
 
 | Stage | What | Status / Needs | [E] |
 |---|---|---|---|
-| 0 | `onecell-parse`: SIM / registration / data / uplink line and `wifi=cell` verdict from Android's text | **done** (host-tested) | done |
-| 1 | `oneios-tool phone sim [status\|esim\|probe]` + `xnuhost` `wifi=cell` `cell:` startup line (`Snapshot::parse_session`, safe with zygote stopped) | **built & host-tested** (needs first phone session with a SIM/eSIM, mobile data on, Wi-Fi off, `wifi=cell`: proof lines `cell: ... wifi=cell: over mobile data (rmnet_dataN, SIM1 ...)`, `oneios-net: up: oneios0 192.168.77.1/24 -> rmnet_dataN`) | done (code) |
-| 2 | Direct static AIDL `IRadio{Modem,Sim,Network,Data}` v2 host client (`runtime/bridges/cell/src/{iradio,client}.rs`) + `cellctl` binary + opt-in `ONEIOS_CELL_IRADIO=1` xnuhost hook (with `setupDataCall`/`deactivateDataCall` and clean `setResponseFunctions(null, null)` detach on shutdown) | **built & host-tested** (hashes/versions verified read-only on live SM-S928B `rild`; needs first session boot to check whether `rild` keeps One UI's call alive or requires `setupDataCall` + rmnet route setup) | done (client) |
-| 3 | `en1` plain Ethernet (`DroidVMVirtioEthernet`) beside real Wi-Fi on `en0`, link held down while `en0` is joined | next: hosted kernel archive change + device-tree node | 3-5 |
-| 4 | SpringBoard `STTelephonyStateProvider` status-bar hook (bars, operator, RAT, No SIM) fed by Stage 2's `IRadio*` client via a guest bridge/sysctl | next (`24B156` selectors confirmed intact in section 2) | 5-8 |
-| 5 | SMS preservation during a session (`IRadioMessaging` acknowledge + store, hand to One UI at return) | future (builds on Stage 2's `IRadio*` client) | 4-6 |
+| 0 | `onecell-parse`: SIM / registration / data / 464XLAT & dual-stack IPv6 uplink line and `wifi=cell` verdict from Android's text | **done** (host & SM-S938U tested) | done |
+| 1 | `oneios-tool phone sim [status\|esim\|probe]` + `xnuhost` `wifi=cell` `cell:` startup line (`Snapshot::parse_session`, safe with zygote stopped) + `oneios-net.sh` 464XLAT/MTU/`rt_tables` support | **built & host-tested** (needs first phone session with a SIM/eSIM, mobile data on, Wi-Fi off, `wifi=cell`: proof lines `cell: ... wifi=cell: over mobile data (rmnet_dataN, SIMn ...)`, `oneios-net: up: oneios0 192.168.77.1/24 -> rmnet_dataN [mtu M]`) | done (code) |
+| 2 | Direct static AIDL `IRadio{Modem,Sim,Network,Data,Messaging}` v2 (S24U) & v3 (S25U) host client (`runtime/bridges/cell/src/{iradio,client}.rs`) + `cellctl` binary + opt-in `cell-iradio=1` xnuhost hook (`setupDataCall`/`deactivateDataCall`, `IRadioMessaging` codecs, clean `setResponseFunctions(null, null)` detach) | **built & host/device-tested** (v2 verified read-only on SM-S928B; v3 + `cellctl snapshot` + `onecell` Rust tests verified on live SM-S938U; needs first session boot for live `RadioClient` `status` / `setupDataCall`) | done (client) |
+| 3 | `en1` plain Ethernet (`DroidVMVirtioEthernet`) beside real Wi-Fi on `en0`, link held down while `en0` is joined | next: guest kernel/DT node + `onebridges` `virtio_net` wiring (section 9a) | 3-5 |
+| 4 | Guest `drivers/cell/` (`OneiOSCell.c`, `oneios_cell_proto.h`, `OB_CH_CELL = 9`, `sysctl kern.oneios_cell_state`, `/dev/oneios-cell`) + SpringBoard `STTelephonyStateProvider` ObjC hook | **protocol & guest driver host-tested** (`drivers/cell/tests/host.sh`); next: wire `OB_CH_CELL` into shared `drivers/bridge` & `onebridges`/`xnuhost`, plus `24B156` ObjC hook (section 9a) | 3-5 |
+| 5 | SMS preservation during a session (`IRadioMessaging` acknowledge + spool, hand to One UI at return) | codecs **done** (`onecell`); next: session spool + Android telephony handoff | 3-5 |
 | Architectural limits (not feasible in this design) | Apple's proprietary `AppleBaseband*` / `IOAppleConvergedIPCBBUserClient` / QMUX / ARI / `libBBUpdaterDynamic.dylib` stack, on-iOS eSIM LPA installation (`CellularPlanDaemon.xpc` + carrier/Apple activation), VoLTE/VoNR IMS calls (`com.sec.imsservice` + AudioReach voice graph), iOS Messages SMS | Apple baseband + carrier/IMS stack | - |
 
 ## 9. What is built: `runtime/bridges/cell` (`onecell`, `onecell-parse`, `cellctl`)
@@ -195,38 +226,61 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
   `onecell` (`runtime/`) and `oneios-phone` (`tools/oneios-tool/`). Inputs are Android's own text; ICCID, IMSI, EID,
   phone numbers, cell identities and emergency numbers are never kept (verified by privacy regression tests).
 - **`runtime/bridges/cell` (`onecell` + `cellctl` binary):** re-exports `onecell-parse`, and adds the static Android
-  Stable AIDL v2 client over `onebridges::hal::{aidl, binder}` (`src/iradio.rs`, `src/client.rs`, `src/bin/cellctl.rs`).
+  Stable AIDL v2 (S24 Ultra) & v3 (S25 Ultra) client over `onebridges::hal::{aidl, binder}` (`src/iradio.rs`,
+  `src/client.rs`, `src/bin/cellctl.rs`).
 
 | Module / Command | What it covers | Keeps / Guarantees |
 |---|---|---|
 | `onecell-parse::props` | `getprop` | SIM state per slot, baseband, multi-SIM mode, `ril.data.intfprefix`, `gsm.network.type`, `gsm.operator.alpha`, `persist.radio.esim.slotswitch`, `gsm.version.ril-impl`, airplane mode |
 | `onecell-parse::registry` | `dumpsys telephony.registry` (state block only) | per slot: voice/data registration, data connection, data RAT, operator short name, mobile data switch, in a call; `mActiveDataSubId`, `mRadioPowerState` |
 | `onecell-parse::isub` | `dumpsys isub` | modem count, active subscriptions (slot, eSIM or not), stored and eSIM counts, data sub ids, `Euicc enabled` |
-| `onecell-parse::uplink` | `ip -4 route get 1.1.1.1` | default network interface and table; Wi-Fi, cellular (`rmnet*`, `v4-rmnet*`, `ccmni*`, `v4-ccmni*`, `seth_*`, prefix property) or other |
-| `onecell-parse::Snapshot` | all four (or `parse_session` with `getprop` + route alone) | `summary()` (one `cell:` line), `detail_lines()`, `cell_uplink()` verdict |
-| `onecell::iradio` | Frozen AOSP v2 AIDL codecs for `IRadio{Modem,Sim,Network,Data}` | Verified S24U v2 hashes, exact method codes, `CardStatus` (strips ICCID/EID to `has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity` union), `SignalStrength` (`best_dbm()`/`bars()`), `DataProfileInfo`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall` |
-| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only probe safe beside One UI; active session client with 8 callback objects, `Condvar` reply waiting (no polling), automatic `*_ACK_EXP` `responseAcknowledgement()`, and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
-| `cellctl` | `cellctl probe \| snapshot \| status` | `probe` is read-only beside One UI; `status` refuses while `com.android.phone` is running unless `--force` |
+| `onecell-parse::uplink` | `ip -4 route get 1.1.1.1` & `ip -6 route get` | default network interface, table, `cache mtu`, 464XLAT detection (`192.0.0.0/24` / `v4-rmnet*`), IPv4 / IPv6 / dual-stack (`IpFamily`) classification; rejects IPv6-only cellular with no IPv4 route |
+| `onecell-parse::Snapshot` | all four (or `parse_session` / `parse_session_with_v6` with `getprop` + route alone) | `summary()` (one `cell:` line with 464XLAT/MTU/dual-stack tags), `detail_lines()`, `cell_uplink()` verdict |
+| `onecell::iradio` | Frozen AOSP v2 & v3 AIDL codecs for `IRadio{Modem,Sim,Network,Data,Messaging,Config}` | Verified S24U v2 & S25U v3 hashes (`classify_service_version`), `DataProfileInfo` v3 `infrastructureBitmap`, `CardStatus` (`has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity`), `SignalStrength`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` (`sendSms`, `acknowledgeLastIncomingGsmSms`, `newSms` GSM 03.40 header summary) |
+| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client with 10 callback objects (Modem, Sim, Network, Data, Messaging per slot), `Condvar` reply waiting (no polling), automatic `*_ACK_EXP` `responseAcknowledgement()`, and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
+| `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` -> `/data/misc/net/rt_tables` numeric table `1037`), configures `oneios0` MTU (`1436` on 464XLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, omits `192.0.0.*` XLAT peer from `gateway:` DNS relay |
+| `cellctl` | `cellctl probe \| snapshot \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `status` refuses while `com.android.phone` is running unless `--force` |
+| `drivers/cell/` | Stage 4 guest cellular status protocol & BSD driver | `oneios_cell_proto.h` (`OB_CH_CELL = 9`, 52-byte `struct ob_cell_state`, zero PII) + `OneiOSCell.c` (`oneios-cell=0` gate, `sysctl kern.oneios_cell_state`, `/dev/oneios-cell`) |
 | `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` gracefully during an open session), privacy-safe summary + eSIM readiness + `cellctl` probe wrapper |
 
-Host tests (2026-12-06):
-- (2026-12-06, the cellular fixes) `cargo test --manifest-path runtime/Cargo.toml -p onecell -p onecell-parse -p oneios-switches -p xnuhost`
-  (`session_detail_says_esim_counts_unknown`, `iradio_slot_is_the_ready_sims`, `conf_key_over_env`, the config keys) and
-  `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone sim`
-- `cargo test --manifest-path runtime/Cargo.toml -p onecell -p onecell-parse` (snapshot, session-mode, privacy, AIDL v2
-  wire round-trips, callback dispatcher lifecycle, ACK_EXP handling, malformed parcel rejection)
-- `cargo test --manifest-path runtime/Cargo.toml -p xnuhost` (includes `cell_startup_line` test in `session/bridges.rs`)
-- `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone` (includes `phone sim` section/privacy/CLI tests)
+Host & device verification (2026-12-06):
+- `runtime/bridges/net/test-oneios-net.sh` (464XLAT MTU 1436 + TCPMSS + `/data/misc/net/rt_tables` + `gateway: none` + `1500` restore + IPv6-only uplink rejection).
+- `drivers/cell/tests/host.sh` (52-byte wire layout, sanitizer scrubbing of control chars/non-ASCII, `oneios-cell=0` boot-arg gate, `sysctl kern.oneios_cell_state`, `/dev/oneios-cell` 0444).
+- `cargo test --manifest-path runtime/Cargo.toml -p onecell-parse` and `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone sim`.
+- Cross-compiled `aarch64-linux-android` `onecell` + `onecell-parse` test binaries (`test_iradio`, `test_snapshot`, `test_parse`) plus read-only `cellctl probe` and `cellctl snapshot` executed on live `SM-S938U` (`R5CXC3LHCEZ`).
+- `cargo clippy --manifest-path runtime/Cargo.toml --target aarch64-linux-android -p onecell -p onecell-parse --all-targets --no-deps -- -D warnings` (clean).
 
-Phone proof commands (when ready for a cellular session on SM-S928B):
-- Beside One UI (read-only): `oneios-tool phone sim` / `oneios-tool phone sim esim` / `oneios-tool phone sim probe --binary <path-to-cellctl>`
+## 9a. Stage 4 (`STTelephonyStateProvider` ObjC hook) & Stage 3 (`en1`) integration
+
+**Stage 4 (`STTelephonyStateProvider` ObjC hook over `OB_CH_CELL`):**
+1. Wire `OB_CH_CELL = 9` in shared bridge definitions:
+   - `drivers/bridge/oneios_bridge_proto.h`: add `OB_CH_CELL = 9`, bump `OB_CH_COUNT = 10`.
+   - `drivers/bridge/oneios_bridge.h` / `OneiOSBridge.c` / `drivers/sources.txt`: declare & call `oneios_cell_start()` and compile `bsd cell/OneiOSCell.c`.
+   - `runtime/bridges/proto/bridge.rs` & `runtime/xnuhost/src/session/bridges.rs`: serve `OB_CELL_QUERY` / push `OB_CELL_STATE` (52-byte `ObCellState`) whenever `onecell::RadioClient` updates `RadioSlotState` or `xnuhost` parses `Snapshot::parse_session_with_v6` (`OB_CELL_FLAG_XLAT464`).
+2. In iOS 27.2.1 (`24B156`) userland (`SystemStatusServer` / `SpringBoard`, injected into SpringBoard alongside existing userland tweaks):
+   - Poll `sysctlbyname("kern.oneios_cell_state", &st, &sz, NULL, 0)` on a `dispatch_source` / observer (or open `/dev/oneios-cell`, checking `st.version == OB_CELL_PROTO_VERSION && st.seq != 0`).
+   - Hook `STTelephonyStateProvider`:
+     - `isCellularRadioCapabilityActive` / `isRadioModuleDead` -> `YES` / `NO` when `OB_CELL_FLAG_RADIO_ON` is set.
+     - `isSIMPresentForSlot:` -> `YES` when `(slot == st.active_slot)` and `(st.flags & OB_CELL_FLAG_SIM_PRESENT)` is set; `isDualSIMEnabled` -> `(st.flags & OB_CELL_FLAG_DUAL_SIM) != 0`.
+     - Populate `STTelephonySubscriptionInfo` (`operatorName`, `SIMStatus`, `registrationStatus`, `dataConnectionType` from `st.rat`, `signalStrengthBars` from `st.bars`, `isNetworkRegistrationEnabled`) and call `signalStrengthChanged:info:`, `operatorNameChanged:name:`, `simStatusDidChange:status:`, and `STTelephonyStatusDomainDataProvider` `_updateDataForSlot:` whenever `st.seq` advances.
+   - **Alternative / companion on iOS 27.2 (`SystemStatus.framework`, observed in `coreycusick/ios-guacamole` MIT `sweet-bars.m`):** publish `STStatusBarDataCellularEntry` under key `@"cellularEntry"` via `STStatusBarOverridesStatusDomainPublisher` (`"status-bar-overrides"`, keeping the publisher XPC connection alive, with `com.apple.systemstatus.publisher` + `com.apple.systemstatus.publisher.domains = ["status-bar-overrides"]` entitlements). Because `com.apple.systemstatus.publisher` is vended by SpringBoard in the **user-session bootstrap namespace** (connecting from root's system domain hits `systemstatusd` and fails entitlement validation), run either in-process inside SpringBoard or re-exec under SpringBoard's bootstrap port (`task_for_pid`).
+   - Keep zero PII in logs (`st` contains no ICCID, IMSI, EID, IMEI, MSISDN, or cell ID).
+
+**Stage 3 (`en1` plain Ethernet `DroidVMVirtioEthernet` beside `en0`):**
+1. Guest kernel & ADT: add a second virtio-net MMIO/PCI node (`/arm-io/ethernet` + `chosen/mac-address-ethernet0`) bound to UniXNU's `DroidVMVirtioEthernet` class (without `IO80211Controller` subclassing) so iOS creates `en1` alongside `en0`.
+2. Host bridge (`runtime/bridges/hal` / `onebridges` `virtio_net`): back `en1` with the `oneios-net.sh` tap + DHCP server when `en0` carries real Wi-Fi (`OneiOS` `OW_*` station).
+3. Service-order arbitration: iOS ranks wired Ethernet above Wi-Fi (`en0`) [I], so the host bridge must keep `en1`'s virtio link status down whenever `en0`'s station is joined, raising `en1` only when `en0` has no Wi-Fi association (`wifi=auto` fallback) or when the user chooses cellular uplink without disrupting `en0`'s real Wi-Fi driver.
+
+Phone proof commands (when ready for a cellular session on `SM-S928B` or `SM-S938U`):
+- Beside One UI (read-only): `oneios-tool phone sim` / `oneios-tool phone sim esim` / `oneios-tool phone sim probe --binary <path-to-cellctl>` (or `cellctl probe` / `cellctl snapshot` on device).
 - The first mobile-data session (not booted yet): in One UI enable a SIM or eSIM profile and Mobile data, turn Wi-Fi
   off, `oneios-tool phone conf set wifi-cell-if-no-wifi=1` (and `cell-iradio=1` for the IRadio lines), then switch.
   Proof lines in `xnuhost.log`: `net: the phone's IPv4 interfaces at the start: ... rmnet_dataN ...`, `wifi: One UI had
   no Wi-Fi connection and mobile data on rmnet_dataN: iOS gets the made-up network over it (wifi=cell;
-  wifi-cell-if-no-wifi=1)`, `cell: SIMn ready, ... wifi=cell: over mobile data (rmnet_dataN, SIMn ...)`, `oneios-net: up:
-  oneios0 192.168.77.1/24 -> rmnet_dataN`, and with `cell-iradio=1` `cell: iradio SIMn: ...` on the READY slot. Take
-  the keys out again with `phone conf unset` if the session shows a fault.
+  wifi-cell-if-no-wifi=1)`, `cell: SIMn ready, ... wifi=cell: over mobile data (rmnet_dataN, ...)`, `oneios-net: up:
+  oneios0 192.168.77.1/24 -> rmnet_dataN (table ..., mtu 1436)`, on 464XLAT links `oneios-net: gateway: none` /
+  `oneios-net: 464xlat: peer ...`, and with `cell-iradio=1` `cell: iradio SIMn: ...` on the READY slot. Take the keys out
+  again with `phone conf unset` if the session shows a fault.
 
 ## 10. Risks and rules
 

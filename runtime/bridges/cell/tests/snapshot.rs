@@ -6,12 +6,24 @@
 
 use onecell::props::SimState;
 use onecell::registry::{DataState, Reg};
-use onecell::uplink::{self, Kind};
+use onecell::uplink::{self, IpFamily, Kind};
 use onecell::{CellUplink, Snapshot};
 
 fn fixture(name: &str) -> String {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    match name {
+        "esim-data.getprop" => include_str!("fixtures/esim-data.getprop").to_owned(),
+        "esim-data.isub" => include_str!("fixtures/esim-data.isub").to_owned(),
+        "esim-data.registry" => include_str!("fixtures/esim-data.registry").to_owned(),
+        "esim-data.route" => include_str!("fixtures/esim-data.route").to_owned(),
+        "s24u-nosim.getprop" => include_str!("fixtures/s24u-nosim.getprop").to_owned(),
+        "s24u-nosim.isub" => include_str!("fixtures/s24u-nosim.isub").to_owned(),
+        "s24u-nosim.registry" => include_str!("fixtures/s24u-nosim.registry").to_owned(),
+        "s24u-wifi.route" => include_str!("fixtures/s24u-wifi.route").to_owned(),
+        other => {
+            let path = format!("{}/tests/fixtures/{other}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+        }
+    }
 }
 
 fn snap(prefix: &str, route: &str) -> Snapshot {
@@ -173,4 +185,62 @@ fn session_detail_says_esim_counts_unknown() {
     assert!(joined.contains("eSIM profile counts unknown"), "{joined}");
     assert!(!joined.contains("0 active eSIM"), "{joined}");
     assert!(snap("s24u-nosim", "s24u-wifi.route").subs.known());
+}
+
+#[test]
+fn s25u_464xlat_and_dual_stack_ipv6_uplink() {
+    // Live SM-S938U observed 2026-12-06: SIM2 LOADED (`ABSENT,LOADED`), rmnet_data7 with 464XLAT 192.0.0.8 via
+    // 192.0.0.7 (`table rmnet_data7`, `cache mtu 1436`) + native IPv6 on rmnet_data7.
+    let gp = "[gsm.sim.state]: [ABSENT,LOADED]\n\
+              [gsm.network.type]: [Unknown,NR]\n\
+              [gsm.operator.alpha]: [,ExMo]\n\
+              [persist.radio.multisim.config]: [dsds]\n\
+              [ril.data.intfprefix]: [rmnet_data]\n\
+              [gsm.version.baseband]: [S938USQU1AYB1,S938USQU1AYB1]\n";
+    let v4 = "1.1.1.1 via 192.0.0.7 dev rmnet_data7 table rmnet_data7 src 192.0.0.8 uid 0 \n    cache mtu 1436 \n";
+    let v6 = "2606:4700:4700::1111 via fe80::1 dev rmnet_data7 table rmnet_data7 proto ra src 2607:fb91:1234::1 metric 1024 hoplimit 255 pref medium\n";
+
+    let s = Snapshot::parse_session_with_v6(gp, v4, v6);
+    assert_eq!(s.data_slot(), Some(1));
+    let up = s.uplink.as_ref().expect("dual-stack 464XLAT uplink");
+    assert_eq!(up.dev, "rmnet_data7");
+    assert_eq!(up.table.as_deref(), Some("rmnet_data7"));
+    assert_eq!(up.kind, Kind::Cellular);
+    assert_eq!(up.mtu, Some(1436));
+    assert!(up.xlat464);
+    assert_eq!(up.family, IpFamily::DualStack);
+    assert_eq!(s.cell_uplink(), CellUplink::MobileData { dev: "rmnet_data7".into(), slot: 1, rat: Some("NR".into()) });
+    let summary = s.summary();
+    assert!(summary.contains("464XLAT, mtu 1436, dual-stack"), "{summary}");
+    assert!(summary.contains("wifi=cell: over mobile data (rmnet_data7, SIM2 NR)"), "{summary}");
+    let details = s.detail_lines().join("\n");
+    assert!(
+        details.contains("uplink: dev rmnet_data7 (table rmnet_data7, kind Cellular, mtu 1436, 464XLAT, dual-stack)"),
+        "{details}"
+    );
+    // Privacy check: source/gateway IPs must never be stored or printed.
+    assert!(!details.contains("192.0.0.8") && !details.contains("192.0.0.7") && !details.contains("2607:fb91"));
+
+    // Standard Android clatd `v4-rmnet_data2` + IPv6 `rmnet_data2` dual-stack pairing.
+    let v4_clat = "1.1.1.1 dev v4-rmnet_data2 table 1020 src 192.0.0.4 uid 0\n    cache mtu 1280\n";
+    let v6_clat = "2606:4700:4700::1111 via fe80::1 dev rmnet_data2 table rmnet_data2 src 2001:db8::1\n";
+    let up_clat = uplink::parse_dual_stack_route_get(v4_clat, v6_clat, Some("rmnet_data")).unwrap();
+    assert_eq!(up_clat.dev, "v4-rmnet_data2");
+    assert_eq!(up_clat.kind, Kind::Cellular);
+    assert!(up_clat.xlat464);
+    assert_eq!(up_clat.mtu, Some(1280));
+    assert_eq!(up_clat.family, IpFamily::DualStack);
+
+    // IPv6-only cellular without IPv4/464XLAT: cannot carry IPv4 NAT yet.
+    let s_v6_only = Snapshot::parse_session_with_v6(gp, "RTNETLINK answers: Network is unreachable\n", v6);
+    assert_eq!(
+        s_v6_only.cell_uplink(),
+        CellUplink::None { reason: "rmnet_data7 has IPv6 only (no IPv4/464XLAT uplink for NAT)".into() }
+    );
+
+    // Helper boundary checks for RFC 7335 / carrier 192.0.0.0/24 XLAT range.
+    assert!(uplink::is_464xlat_ipv4("192.0.0.8"));
+    assert!(uplink::is_464xlat_ipv4("192.0.0.7/27"));
+    assert!(!uplink::is_464xlat_ipv4("192.0.1.1"));
+    assert!(!uplink::is_464xlat_ipv4("192.168.1.41"));
 }

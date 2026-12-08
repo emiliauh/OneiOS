@@ -226,7 +226,7 @@ void tuneChannelLocked(uint16_t freq)
         return;
     ow_awdl_channel ch = {};
     ch.freq_mhz = freq;
-    ch.dwell_us = 0;
+    ch.dwell_us = 65536; // one 4-AW social slot hint for Wonder 1.6+ SET_CHANNEL_SCHEDULE_REQ
     if (oneios_wifi_send_msg(OW_AWDL_CHANNEL, &ch, sizeof ch) == 0)
         gActiveFreq = freq;
 }
@@ -698,6 +698,8 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
         IOLockLock(gLock);
         if (ifp != gIf) {
             e = ENXIO;
+        } else if (set && rq.req_type == A80211_IOC_COMPANION_SKYWALK_IF_CREATE) {
+            e = EOPNOTSUPP;
         } else {
             e = a80211_awdl_request(&gFacade, static_cast<int>(set), rq.req_type, &rq.req_val, data, &length, capacity,
                                     nowTsf());

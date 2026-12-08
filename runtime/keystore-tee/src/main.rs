@@ -124,8 +124,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let service = keymint::Keystore::connect()?;
     match args[0].as_str() {
         "probe" => {
-            service.probe()?;
-            println!("oneios-keystore-tee: Keystore 2 returned TRUSTED_ENVIRONMENT");
+            let info = service.probe_info()?;
+            println!(
+                "oneios-keystore-tee: Keystore 2 returned TRUSTED_ENVIRONMENT (service v{} {}, level v{} {})",
+                info.service_version, info.service_hash, info.level_version, info.level_hash
+            );
         }
         "check" => {
             service.key(&args[1])?;
@@ -175,6 +178,88 @@ mod tests {
         let received = fd::recv_with_fds(parent.as_fd(), &mut buf, 0, 0).unwrap();
         assert_eq!(received.length, protocol::HEADER);
         assert_eq!((buf[0], buf[8], buf[10], buf[12]), (76, 2, 6, 0));
+        drop(parent);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn socket_serves_master_seal_and_open_and_rejects_bad_scope() {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::Aes256Gcm;
+        use onebridges::proto::{KeystoreHeader, Wire, KEYSTORE_INVALID, KEYSTORE_OK};
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct FakeAes(Cell<u32>);
+        impl Backend for FakeAes {
+            fn seal(&self, aad: &[u8], plain: &[u8]) -> Result<([u8; NONCE_SIZE], Vec<u8>), Error> {
+                let mut nonce = [0; NONCE_SIZE];
+                let next = self.0.get();
+                self.0.set(next + 1);
+                nonce[..4].copy_from_slice(&next.to_le_bytes());
+                let aes = Aes256Gcm::new(&[0x42; 32].into());
+                let cipher = aes.encrypt(&nonce.into(), Payload { msg: plain, aad }).map_err(|_| Error::Backend)?;
+                Ok((nonce, cipher))
+            }
+            fn open(&self, aad: &[u8], nonce: &[u8; NONCE_SIZE], cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+                let aes = Aes256Gcm::new(&[0x42; 32].into());
+                aes.decrypt(nonce.into(), Payload { msg: cipher, aad }).map(Zeroizing::new).map_err(|_| Error::Backend)
+            }
+        }
+
+        let (parent, child) = fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let worker = std::thread::spawn(move || serve(child.as_fd(), &FakeAes::default()));
+        let mut buf = [0; protocol::MAX_PACKET];
+        let ready = fd::recv_with_fds(parent.as_fd(), &mut buf, 0, 0).unwrap();
+        assert_eq!(&buf[..ready.length], READY);
+
+        let master = [0x33u8; protocol::MASTER_KEY_SIZE];
+        let mut req = KeystoreHeader {
+            id: 1,
+            code: protocol::OP_SEAL_MASTER,
+            scope: protocol::SCOPE_MASTER,
+            reserved: 0,
+            length: master.len() as u32,
+        }
+        .to_bytes();
+        req.extend_from_slice(&master);
+        send(parent.as_fd(), &req).unwrap();
+        let sealed_reply = fd::recv_with_fds(parent.as_fd(), &mut buf, 0, 0).unwrap();
+        let hdr = KeystoreHeader::read_from(&buf[..sealed_reply.length]);
+        assert_eq!((hdr.id, hdr.code, hdr.scope), (1, KEYSTORE_OK, protocol::SCOPE_MASTER));
+        let envelope = buf[protocol::HEADER..sealed_reply.length].to_vec();
+        assert_eq!(envelope.len(), protocol::MASTER_ENVELOPE_SIZE);
+
+        let mut open_req = KeystoreHeader {
+            id: 2,
+            code: protocol::OP_OPEN_MASTER,
+            scope: protocol::SCOPE_MASTER,
+            reserved: 0,
+            length: envelope.len() as u32,
+        }
+        .to_bytes();
+        open_req.extend_from_slice(&envelope);
+        send(parent.as_fd(), &open_req).unwrap();
+        let opened_reply = fd::recv_with_fds(parent.as_fd(), &mut buf, 0, 0).unwrap();
+        let hdr = KeystoreHeader::read_from(&buf[..opened_reply.length]);
+        assert_eq!((hdr.id, hdr.code, hdr.scope), (2, KEYSTORE_OK, protocol::SCOPE_MASTER));
+        assert_eq!(&buf[protocol::HEADER..opened_reply.length], &master);
+
+        // OP_SEAL_MASTER with non-master scope must fail cleanly without dropping connection.
+        let mut bad_req = KeystoreHeader {
+            id: 3,
+            code: protocol::OP_SEAL_MASTER,
+            scope: 6,
+            reserved: 0,
+            length: master.len() as u32,
+        }
+        .to_bytes();
+        bad_req.extend_from_slice(&master);
+        send(parent.as_fd(), &bad_req).unwrap();
+        let bad_reply = fd::recv_with_fds(parent.as_fd(), &mut buf, 0, 0).unwrap();
+        let hdr = KeystoreHeader::read_from(&buf[..bad_reply.length]);
+        assert_eq!((hdr.id, hdr.code, hdr.length), (3, KEYSTORE_INVALID, 0));
+
         drop(parent);
         worker.join().unwrap().unwrap();
     }

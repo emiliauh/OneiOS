@@ -582,11 +582,14 @@ iOS's log (`phone pull-log`):
 If cameracaptured still crashes, boot with `sheng-exc-name=newfs_apfs,cameracaptured` in `xnuhost.conf`'s boot
 arguments: the kernel logs each exception's pc, lr, far and return addresses (give them to `oneios-tool sym`).
 
+- **2026-12-06 host fixes (`tests/host.sh`):**
+  - Fixed `pb_is_in_use()` (`IOSurfaceGetUseCount(surf) > 1` instead of `IOSurfaceIsInUse`, because `CVPixelBufferPoolCreatePixelBuffer` retains 1 use count of its own per pool buffer, which caused `ocp_acquire` to drop frames) and updated `test_device_mac.m` raw-format check to `PF_BVC8` (`0x62766338u`).
+  - Control Center & Camera torch plumbing: `TorchLevel` -> `TorchActive` (global rear torch state), `TorchOverheated` (`false`), transient `AppleH9CamIn` `ONEIOS_CAMERA_TORCH` without locking the active stream (plus cross-stream fallback queue when using `/dev/oneios-camera`).
+  - iOS 27.2.1 3A/exposure/focus/zoom/still-bracket fixes: added `ImagerUnlockAWBNow` (matching macOS/iOS 27 `CMCaptureCore` `kFigCaptureStreamProperty_UnlockAWBNow`), `AEEnabled`/`AWBEnabled` (synced with Lock/Unlock commands), `MinIntegrationTime`, `ExposureMode`, readback state for all advertised `ReadWrite` stream & device properties (`ExposureBias`, `AEMinGain`/`AEMaxGain`, `MaxIntegrationTime`, `AutoFocusMode`, `ColorSpace`, `DeviceOrientation`, `ZoomFactor`, `ClientIsActive`, `MemoryPoolID`, ROI/AF/FD dictionaries), `StreamStopped` notification when preempting an active stream, and `StillImageCaptureNow` bracket count parsing (`BracketedCaptureOverrides`, `UnifiedBracketedCaptureParams`, `PreBracketFrameCaptureParams`/`ProvidePreBracketedFrame` with `PreBracketingFrame` and `BracketedCaptureSequenceNumber` metadata attachments). Verified on Mac (`tests/host.sh`: 29 reader, 126 format/pool/scaler, 88 Mac CMCapture checks, 0 failed).
+
 ## Not done
 
-1. Run in iOS. Whether the 27 capture graph takes this device as it is, what it asks that is missing (the log
-   lists it), and whether it needs more of HakiOS's replaced methods (stabilisation, noise reduction, the portrait
-   prewarm): not known.
+1. Run the 2026-12-06 torch, 3A state, IOSurface use-count, and NRF bracket fixes in iOS on the phone (host-tested only against macOS 27 CMCapture).
 2. The front camera: since 2026-11-23 the port `PortTypeFrontSuperWide` and the formats of V54's three front devices
    with their device info bases (4896x4896 sensor formats of a square sensor; the phone's front camera gives 4:3 pictures
    up to 1920x1080, scaled). Not run with the bases (boot-jobs ran it with the 8 session formats only: no front format).
@@ -594,7 +597,7 @@ arguments: the kernel logs each exception's pc, lr, far and return addresses (gi
    `/product unique-model`): added 2026-11-22 (the Camera icon was not there without them: Camera.app's `SBAppTags`
    is `still-camera`). iOSPlus10 saw the app hang with the nodes and no frames on iOS 16; on 27 the source list needs
    `unique-model` first. Not run on the phone yet.
-4. Stills above 1920x1080; focus, exposure and zoom from the sensor; the torch; two cameras at once.
+4. Stills above 1920x1080; forwarding manual exposure/focus/zoom parameters to Android camera requests; two cameras at once.
 5. The other cameras, mapped to the iPhone18,2's (V54's plist): the ultra-wide (the helper's `ultrawide`, camera 2) as
    a `PortTypeBackSuperWide` stream with "Back Ultra Wide Camera"'s formats; a telephoto (the 5x `tele5`, a physical
    camera behind logical camera 0) as `PortTypeBackTelephoto` with "Back Telephoto Camera"'s formats (V54's telephoto

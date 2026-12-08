@@ -451,6 +451,7 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
 #endif
         case A80211_IOC_AWDL_CTL:
         case A80211_IOC_AWDL_ADVERTISERS:
+        case A80211_IOC_COMPANION_SKYWALK_IF_CREATE:
         case A80211_IOC_AWDL_UMI_TX_PEER:
         case A80211_IOC_GATEWAY_ADDRESS:
         case A80211_IOC_UNICAST_INFRA_PEER_ADDRESS:

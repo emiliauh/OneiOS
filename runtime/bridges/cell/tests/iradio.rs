@@ -5,7 +5,7 @@
 use onebridges::hal::aidl::{self, Object, Parcel, Reader};
 use onecell::client::{
     RadioClientError, RadioDispatcher, RadioDomain, ResponsePayload, OBJ_DATA_IND, OBJ_DATA_RESP, OBJ_MODEM_IND,
-    OBJ_MODEM_RESP, OBJ_NET_IND, OBJ_NET_RESP, OBJ_SIM_IND, OBJ_SIM_RESP,
+    OBJ_MODEM_RESP, OBJ_MSG_IND, OBJ_MSG_RESP, OBJ_NET_IND, OBJ_NET_RESP, OBJ_SIM_IND, OBJ_SIM_RESP,
 };
 use onecell::iradio::*;
 use std::sync::Arc;
@@ -391,4 +391,179 @@ fn malformed_and_truncated_parcels_are_rejected_safely() {
     let mut bad = Parcel::new();
     bad.put_i32(10_000);
     assert_eq!(SetupDataCallResult::decode_list(&mut bad.reader()), Err(-libc::EPROTO));
+    assert_eq!(GsmSmsMessage::decode(&mut Reader::new(empty, &[])), Err(-libc::EPROTO));
+    assert_eq!(SendSmsResult::decode(&mut Reader::new(empty, &[])), Err(-libc::EPROTO));
+}
+
+#[test]
+fn verified_s25u_v3_hashes_and_version_classification() {
+    assert_eq!(RADIO_AIDL_VERSION_V3, 3);
+    assert_eq!(RADIO_MODEM_V3_HASH, "8586a5528f0085c15cff4b6628f1b8153aca29ad");
+    assert_eq!(RADIO_SIM_V3_HASH, "ea7be3035be8d4869237a6478d2e0bb0efcc1e87");
+    assert_eq!(RADIO_NETWORK_V3_HASH, "c45c122528c07c449ea08f6eacaace17bb7abc38");
+    assert_eq!(RADIO_DATA_V3_HASH, "cd8913a3f9d39f1cc0a5fcf9e90257be94ec38df");
+    assert_eq!(RADIO_MESSAGING_HASH, "50aefda34c9dd40090c8d5925e71d5b84530c3d0");
+    assert_eq!(RADIO_MESSAGING_V3_HASH, "30b0bc0e84679bc3b5ccb3a52da34c47cda6b7eb");
+    assert_eq!(RADIO_CONFIG_V3_HASH, "1e3dcfffc1e90fc886cf5a22ecaa94601b115710");
+
+    for (desc, v2_hash, v3_hash) in [
+        (RADIO_MODEM, RADIO_MODEM_HASH, RADIO_MODEM_V3_HASH),
+        (RADIO_SIM, RADIO_SIM_HASH, RADIO_SIM_V3_HASH),
+        (RADIO_NETWORK, RADIO_NETWORK_HASH, RADIO_NETWORK_V3_HASH),
+        (RADIO_DATA, RADIO_DATA_HASH, RADIO_DATA_V3_HASH),
+        (RADIO_MESSAGING, RADIO_MESSAGING_HASH, RADIO_MESSAGING_V3_HASH),
+        (RADIO_CONFIG, RADIO_CONFIG_HASH, RADIO_CONFIG_V3_HASH),
+    ] {
+        assert_eq!(classify_service_version(desc, 2, v2_hash), RadioVersionMatch::V2S24U);
+        assert_eq!(classify_service_version(desc, 3, v3_hash), RadioVersionMatch::V3S25U);
+        assert_eq!(classify_service_version(desc, 3, v2_hash), RadioVersionMatch::Other);
+    }
+    assert_eq!(RadioVersionMatch::V2S24U.label(), "S24U v2 match");
+    assert_eq!(RadioVersionMatch::V3S25U.label(), "S25U v3 match");
+    assert_eq!(callback_version_and_hash(RADIO_MESSAGING_RESPONSE, 3), (3, RADIO_MESSAGING_V3_HASH));
+    assert_eq!(callback_version_and_hash(RADIO_MESSAGING_RESPONSE, 2), (2, RADIO_MESSAGING_HASH));
+
+    // DataProfileInfo v3 appends infrastructureBitmap=0 and decodes identically.
+    let profile = DataProfileInfo::internet("fast.t-mobile.com");
+    let mut p3 = Parcel::new();
+    profile.encode_for_version(&mut p3, 3);
+    assert_eq!(DataProfileInfo::decode(&mut p3.reader()).unwrap(), profile);
+}
+
+#[test]
+fn dispatcher_v3_callbacks_and_ignored_v3_indications() {
+    let slot = RadioSlot::Slot2;
+    let disp = RadioDispatcher::new_with_version(slot, 3);
+
+    let (reply, _) = disp
+        .dispatch(
+            slot_obj(slot, OBJ_DATA_RESP),
+            aidl::GET_VERSION,
+            &mut Parcel::with_token(RADIO_DATA_RESPONSE).reader(),
+        )
+        .unwrap();
+    let mut r = reply.reader();
+    assert_eq!(r.status(), Ok(()));
+    assert_eq!(r.i32(), 3);
+
+    let (reply, _) = disp
+        .dispatch(
+            slot_obj(slot, OBJ_MSG_IND),
+            aidl::GET_HASH,
+            &mut Parcel::with_token(RADIO_MESSAGING_INDICATION).reader(),
+        )
+        .unwrap();
+    let mut r = reply.reader();
+    assert_eq!(r.status(), Ok(()));
+    assert_eq!(r.string(64).as_deref(), Some(RADIO_MESSAGING_V3_HASH));
+
+    // v3-only indications with sensitive IMEI/cell data are ignored safely while still honouring ACK_EXP.
+    let mut p = Parcel::with_token(RADIO_MODEM_INDICATION);
+    p.put_i32(RadioIndicationType::UnsolicitedAckExp as i32);
+    p.put_str("359999000012345"); // fake IMEI payload
+    let (_, ack) =
+        disp.dispatch(slot_obj(slot, OBJ_MODEM_IND), MODEM_IND_ON_IMEI_MAPPING_CHANGED, &mut p.reader()).unwrap();
+    assert_eq!(ack, Some(RadioDomain::Modem));
+
+    let mut p = Parcel::with_token(RADIO_NETWORK_INDICATION);
+    p.put_i32(RadioIndicationType::UnsolicitedAckExp as i32);
+    let (_, ack) =
+        disp.dispatch(slot_obj(slot, OBJ_NET_IND), NET_IND_CELLULAR_IDENTIFIER_DISCLOSED, &mut p.reader()).unwrap();
+    assert_eq!(ack, Some(RadioDomain::Network));
+
+    let dbg = format!("{:?}", disp.snapshot());
+    assert!(!dbg.contains("359999000012345"));
+}
+
+#[test]
+fn messaging_wire_parcels_privacy_and_dispatcher() {
+    assert_eq!(MSG_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS, 3);
+    assert_eq!(MSG_RESPONSE_ACK, 10);
+    assert_eq!(MSG_SEND_SMS, 14);
+    assert_eq!(MSG_SET_RESPONSE_FUNCTIONS, 20);
+    assert_eq!(MSG_RESP_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS, 3);
+    assert_eq!(MSG_RESP_ACK_REQUEST, 4);
+    assert_eq!(MSG_RESP_SEND_SMS, 15);
+    assert_eq!(MSG_IND_NEW_SMS, 4);
+
+    // setResponseFunctions binds and detaches cleanly on IRadioMessaging.
+    let bind = encode_set_response_functions(RADIO_MESSAGING, Some(OBJ_MSG_RESP), Some(OBJ_MSG_IND));
+    let mut r = bind.reader();
+    assert!(r.token(RADIO_MESSAGING));
+    assert_eq!(r.binder(), Object::Local(OBJ_MSG_RESP));
+    assert_eq!(r.binder(), Object::Local(OBJ_MSG_IND));
+    let detach = encode_set_response_functions(RADIO_MESSAGING, None, None);
+    assert!(detach.object_offsets().is_empty());
+
+    // sendSms parcel encoding + redacted Debug.
+    let msg = GsmSmsMessage { smsc_pdu: "07915155551234F0".into(), pdu: "01000B915155559876F0000005C8329BFD06".into() };
+    let msg_dbg = format!("{msg:?}");
+    assert!(!msg_dbg.contains("515555"));
+    assert!(!msg_dbg.contains("C8329BFD06"));
+    let send_p = encode_send_sms(77, &msg);
+    let mut r = send_p.reader();
+    assert!(r.token(RADIO_MESSAGING));
+    assert_eq!(r.i32(), 77);
+    assert_eq!(GsmSmsMessage::decode(&mut r).unwrap(), msg);
+
+    // acknowledgeLastIncomingGsmSms parcel encoding.
+    let ack_p = encode_acknowledge_last_incoming_gsm_sms(78, false, SmsAcknowledgeFailCause::MemoryCapacityExceeded);
+    let mut r = ack_p.reader();
+    assert!(r.token(RADIO_MESSAGING));
+    assert_eq!(r.i32(), 78);
+    assert_eq!(r.i32(), 0);
+    assert_eq!(r.i32(), SmsAcknowledgeFailCause::MemoryCapacityExceeded as i32);
+
+    // SendSmsResult strips raw ackPDU into has_ack_pdu.
+    let expected = SendSmsResult { message_ref: 42, has_ack_pdu: true, error_code: 0 };
+    let mut res_p = Parcel::new();
+    expected.encode_for_test(&mut res_p, "000102SECRET_ACK");
+    let decoded = SendSmsResult::decode(&mut res_p.reader()).unwrap();
+    assert_eq!(decoded, expected);
+    assert!(!format!("{decoded:?}").contains("SECRET_ACK"));
+
+    // Dispatcher handles newSms (GSM 03.40 SMS-DELIVER) without retaining SMSC or sender digits, plus ACK_EXP.
+    let slot = RadioSlot::Slot2;
+    let disp = RadioDispatcher::new_with_version(slot, 3);
+    // SMSC (7 bytes: 07 91 51 55 55 12 34 F0), SMS-DELIVER (0x04), TP-OA len 11 digits (0x0B, TOA 0x91, 6 bytes),
+    // TP-PID (0x00), TP-DCS (0x00 -> GSM 7-bit), TP-SCTS (7 bytes), TP-UDL (5 septets), 5 bytes payload.
+    let deliver_pdu: Vec<u8> = vec![
+        0x07, 0x91, 0x51, 0x55, 0x55, 0x12, 0x34, 0xf0, // SMSC
+        0x04, // TP-MTI=0 (SMS-DELIVER)
+        0x0b, 0x91, 0x51, 0x55, 0x55, 0x98, 0x76, 0xf0, // TP-OA (+15555589670)
+        0x00, // TP-PID
+        0x00, // TP-DCS (7-bit)
+        0x62, 0x21, 0x60, 0x12, 0x00, 0x00, 0x00, // TP-SCTS
+        0x05, // TP-UDL = 5
+        0xc8, 0x32, 0x9b, 0xfd, 0x06, // "Hello"
+    ];
+    let mut p = Parcel::with_token(RADIO_MESSAGING_INDICATION);
+    p.put_i32(RadioIndicationType::UnsolicitedAckExp as i32);
+    p.put_bytes(&deliver_pdu);
+    let (_, ack) = disp.dispatch(slot_obj(slot, OBJ_MSG_IND), MSG_IND_NEW_SMS, &mut p.reader()).unwrap();
+    assert_eq!(ack, Some(RadioDomain::Messaging));
+
+    let st = disp.snapshot();
+    assert_eq!(st.incoming_sms_count, 1);
+    assert_eq!(
+        st.last_sms,
+        Some(NewSmsSummary { pdu_len: deliver_pdu.len(), valid_tpdu: true, mti: 0, dcs_alphabet: 0, user_data_len: 5 })
+    );
+    let st_dbg = format!("{st:?} {}", st.summary_line());
+    assert!(!st_dbg.contains("515555"));
+    assert!(!st_dbg.contains("c832"));
+    assert!(st.summary_line().contains("; sms 1 received"));
+
+    // Solicited sendSmsResponse + acknowledgeLastIncomingGsmSmsResponse wake wait_reply cleanly.
+    let mut p = Parcel::with_token(RADIO_MESSAGING_RESPONSE);
+    RadioResponseInfo { response_type: RadioResponseType::SolicitedAckExp, serial: 81, error: 0 }.encode(&mut p);
+    expected.encode_for_test(&mut p, "00AA");
+    let (_, ack) = disp.dispatch(slot_obj(slot, OBJ_MSG_RESP), MSG_RESP_SEND_SMS, &mut p.reader()).unwrap();
+    assert_eq!(ack, Some(RadioDomain::Messaging));
+    assert_eq!(disp.wait_reply(81, Duration::from_millis(50)).unwrap().payload, ResponsePayload::SendSms(expected));
+
+    let mut p = Parcel::with_token(RADIO_MESSAGING_RESPONSE);
+    RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 82, error: 0 }.encode(&mut p);
+    disp.dispatch(slot_obj(slot, OBJ_MSG_RESP), MSG_RESP_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS, &mut p.reader()).unwrap();
+    assert_eq!(disp.wait_reply(82, Duration::from_millis(50)).unwrap().payload, ResponsePayload::Void);
 }

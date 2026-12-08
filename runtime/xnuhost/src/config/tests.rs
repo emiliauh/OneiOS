@@ -1577,6 +1577,8 @@ fn host_device() {
     c.side_button_location = off.side_button_location;
     c.s25u_ui = false;
     c.cell_ui = false;
+    c.cell_pdp = false;
+    c.display_bgrx_opaque = false;
     c.container_fix = false;
     c.disable_jobs_add = None;
     c.ram_fit = off.ram_fit;
@@ -3771,7 +3773,11 @@ fn cell_pdp_baseband_and_display_switches_defaults_and_overrides() {
 
     // Opt-in switches append matching boot-args, while explicit boot-args overrides win per key.
     let s24_opt = rig
-        .finish(Some(&props_s24), None, Some("cell-pdp=1 cell-baseband=1 display-bgrx-opaque=1 display-rotation=1"))
+        .finish(
+            Some(&props_s24),
+            None,
+            Some("cell-pdp=1\ncell-baseband=1\ndisplay-bgrx-opaque=1\ndisplay-rotation=1\n"),
+        )
         .unwrap();
     assert!(s24_opt.cell_pdp && s24_opt.cell_baseband && s24_opt.display_bgrx_opaque && s24_opt.display_rotation);
     assert!(words(&s24_opt.boot_args).any(|w| w == "oneios-pdp=1"));
@@ -3779,7 +3785,7 @@ fn cell_pdp_baseband_and_display_switches_defaults_and_overrides() {
     assert!(words(&s24_opt.boot_args).any(|w| w == "oneios-display-rotation=1"));
 
     let s24_override =
-        rig.finish(Some(&props_s24), None, Some("cell-pdp=1 boot-args=debug=0x14e oneios-pdp=0")).unwrap();
+        rig.finish(Some(&props_s24), None, Some("cell-pdp=1\nboot-args=debug=0x14e oneios-pdp=0\n")).unwrap();
     assert!(words(&s24_override.boot_args).any(|w| w == "oneios-pdp=0"));
     assert!(!words(&s24_override.boot_args).any(|w| w == "oneios-pdp=1"));
 

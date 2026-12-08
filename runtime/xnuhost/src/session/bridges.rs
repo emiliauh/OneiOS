@@ -2333,7 +2333,6 @@ impl Bridges {
                                 settled = true;
                                 break;
                             }
-                            let mut should_retry = false;
                             match onecell::ims::probe::probe_ims_pdn_with_cache(
                                 rc,
                                 imsi_prefix.as_deref(),
@@ -2392,19 +2391,15 @@ impl Bridges {
                                             }
                                             Err(e) => {
                                                 logi!("cell: ims: REGISTER transient error (attempt {}/4): {e}", attempt + 1);
-                                                should_retry = true;
                                             }
                                         }
-                                    } else {
-                                        should_retry = true;
                                     }
                                 }
                                 Err(e) => {
                                     logi!("cell: ims: PDN probe failed (attempt {}/4): {e}", attempt + 1);
-                                    should_retry = true;
                                 }
                             }
-                            if !should_retry || attempt + 1 >= IMS_RETRY_BACKOFFS.len() {
+                            if attempt + 1 >= IMS_RETRY_BACKOFFS.len() {
                                 break;
                             }
                             let (lock, cv) = &*stop_worker;
@@ -4322,7 +4317,8 @@ mod uplink_tests {
         st.operator_name = onebridges::devices::bridge_dev::encode_cell_operator("T-Mobile");
         let status = Arc::new(CellStatus::new(Some(st)));
         assert!(status.update_pdp_config(up_wire));
-        let sent: Arc<Mutex<Vec<(u16, Vec<u8>)>>> = Arc::default();
+        type SentIpc = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
+        let sent: SentIpc = Arc::default();
         let sent_cb = Arc::clone(&sent);
         status.set_ipc_sender(Some(Arc::new(move |kind, bytes| {
             sent_cb.lock().unwrap_or_else(PoisonError::into_inner).push((kind, bytes.to_vec()));

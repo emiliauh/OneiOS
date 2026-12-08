@@ -136,7 +136,7 @@ pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 		return ifnet_set_mtu(ifp, (uint32_t)ifr->ifr_mtu);
 	}
 	case SIOCGIFMEDIA:
-	case SIOCGIFMEDIA64:
+		/* SIOCGIFMEDIA64 shares the same encoded value on LP64 arm64 XNU. */
 		return EOPNOTSUPP;
 	case SIOCAIFADDR:
 	case SIOCDIFADDR:

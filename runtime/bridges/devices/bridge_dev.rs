@@ -1865,7 +1865,7 @@ mod gnss_bridge_tests {
         let qmux_tx = frame(OB_CH_CELL, OB_CELL_QMUX_TX, &tx_payload);
         ram.write(BUF, &qmux_tx);
         drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), qmux_tx.len() as u32, false)]);
-        assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert_eq!(drv.reap(OB_QUEUE_TX), Some((1, 0)));
         assert_eq!(*qmux_rx_events.lock().unwrap(), vec![(OB_CELL_QMUX_CH_QMUX1, vec![0x01, 0x0f, 0x00, 0x80, 0x00])]);
 
         assert!(cell.send_qmux(OB_CELL_QMUX_CH_QMUX1, &[0x01, 0x10, 0x00]));

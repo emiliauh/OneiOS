@@ -110,6 +110,8 @@ fn host_device() {
                     | "host-storage-statfs"
                     | "cpufreq-classes"
                     | "disable-jobs-add"
+                    | "cell-pdp"
+                    | "display-bgrx-opaque"
                     | "gnss"
                     | "bio"
                     | "sensors-hz"

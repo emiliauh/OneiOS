@@ -1140,7 +1140,7 @@ mod counts_tests {
             .unwrap();
 
         // 1. Raw IPv4 TX -> encapsulated with 14-byte Ethernet header (ethertype 0x0800).
-        let mut ip4 = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 8, 8, 8, 8];
+        let mut ip4 = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x60, 0xc0, 10, 0, 0, 2, 8, 8, 8, 8];
         ip4.extend_from_slice(&[0u8; 8]);
         assert_eq!(net.send(&ip4), Ok(()));
         let mut wire_buf = [0u8; 2048];

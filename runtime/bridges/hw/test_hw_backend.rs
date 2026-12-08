@@ -150,16 +150,16 @@ fn host_device() {
             && t[0].takeover
     );
     // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8;
-    // since 2026-12-08 the cooler @3x frame (1179x2556 @3x subtype 2556 corner-radius 19 at 60 Hz, gpu-level=deadline) and the earlier step.
+    // Boot 10/11 iPhone 17 Pro Max @3x geometry (1320x2860 @3x subtype 2868 corner-radius 17 at 60 Hz, gpu-level=deadline) and the earlier step.
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")
             && [
-                "width=1179",
-                "height=2556",
+                "width=1320",
+                "height=2860",
                 "scale=3",
-                "artwork-subtype=2556",
-                "corner-radius=19",
+                "artwork-subtype=2868",
+                "corner-radius=17",
                 "hz=60",
                 "gpu-level=deadline",
                 "thermal-cap-uclamp-max=320",

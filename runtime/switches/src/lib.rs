@@ -344,7 +344,7 @@ pub const SWITCHES: &[Switch] = &[
             conf("display-resolution", Kind::Choice(&["auto", "balanced", "native"]), "auto", None),
             "Display",
             "Display resolution",
-            "auto: this phone's default (1179x2556 @3x on S25 Ultra; native 1440x3120 @3x on S24 Ultra). \
+            "auto: this phone's default (1320x2860 @3x on S25 Ultra; native 1440x3120 @3x on S24 Ultra). \
              balanced: 1179x2556 @3x (iPhone Pro @3x status bar, 33% fewer pixels than QHD+). \
              native: full panel resolution at @3x (sharper, hotter). Explicit width/height still win.",
         )

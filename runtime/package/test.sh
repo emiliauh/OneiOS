@@ -85,6 +85,22 @@ ok "lib/switches.json: the switch catalog ($N switches)"
 grep -q '"path": "lib/devices.json"' "$T/x/runtime.json" || fail "lib/devices.json is not in runtime.json"
 "$ONEIOS_TOOL" devices --json | cmp -s - "$T/x/lib/devices.json" || fail "lib/devices.json is not this tree's host table"
 ok "lib/devices.json: the supported host phones"
+grep -q '"path": "lib/checks.json"' "$T/x/runtime.json" || fail "lib/checks.json is not in runtime.json"
+"$ONEIOS_TOOL" checks --json | cmp -s - "$T/x/lib/checks.json" || fail "lib/checks.json is not this tree's checks catalog"
+ok "lib/checks.json: the hardware checks catalog"
+# The prelink pairing tables live in the runtime package (lib/kb/<build>/) so they stay atomic with xnu.macho.
+for kb_build in 24A446 24B156; do
+  grep -q "\"path\": \"lib/kb/$kb_build/kb.json\"" "$T/x/runtime.json" || fail "lib/kb/$kb_build/kb.json is not in runtime.json"
+  cmp -s "$T/x/lib/kb/$kb_build/pairs.json" "$ROOT/kernel/prelink/pairs-$kb_build.json" || fail "lib/kb/$kb_build/pairs.json differs from kernel/prelink/"
+  [ "$("${J[@]}" get "$T/x/runtime.json" "kbs.$kb_build.path")" = "lib/kb/$kb_build" ] || fail "runtime.json kbs.$kb_build missing"
+done
+ok "lib/kb/: 24A446 and 24B156 prelink pairing files in runtime.json"
+for script in oneios_switch.sh oneios_return.sh; do
+  [ -x "$T/x/scripts/$script" ] || fail "scripts/$script is missing or not executable"
+  cmp -s "$T/x/scripts/$script" "$ROOT/runtime/scripts/$script" || fail "scripts/$script differs from runtime/scripts/"
+  [ "$("${J[@]}" get "$M" "files[path=scripts/$script].mode")" = 0755 ] || fail "scripts/$script is not 0755 in runtime.json"
+done
+ok "scripts/: oneios_switch.sh and oneios_return.sh packed (0755) in runtime.json"
 # Its dynamic ELF files were checked against the NDK's API 30 stubs (elf-check.sh), twice: oneios-tool build runtime on its
 # stage, then oneios-tool build package on the package's content.
 [ "$(grep -c '^elf-check: .* 0 failures$' "$T/log")" = 2 ] || { cat "$T/log"; fail "oneios-tool build package did not run elf-check.sh twice"; }

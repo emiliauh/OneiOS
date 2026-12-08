@@ -238,7 +238,7 @@ check "cycle --force app, none found: refused" 1 "--force app: no OneOS checkout
 mkdir "$R/app"
 check "cycle, app/ empty: said with the command" 0 "^would: app: no source to compare \(no OneOS checkout .*: $R/app is empty: the app submodule is not initialised \(in $R: $sub\)" cycle_app --dry-run --only build --name a3
 check "cycle --force app, app/ empty: refused with the command" 1 "--force app: no OneOS checkout .*: $R/app is empty: the app submodule is not initialised \(in $R: $sub\)" cycle_app --dry-run --only build --force app --name a4
-mkdir -p "$R/app/app-android/app" "$R/app/switcher/assets"; echo "# stand-in" > "$R/app/switcher/assets/oneios_switch.sh"
+mkdir -p "$R/app/app-android/app/src/full/assets/root"; echo "# stand-in" > "$R/app/app-android/app/src/full/assets/root/oneios_root.sh"
 printf 'android {\n    defaultConfig {\n        applicationId = "com.fahadali.oneos"\n        versionCode = 199\n        versionName = "0.4.99"\n    }\n}\n' > "$R/app/app-android/app/build.gradle.kts"
 printf '#!/bin/sh\necho "$PWD: gradlew $*" >> "%s"\necho "FAILURE: Build failed with an exception."; exit 1\n' "$W/gradle.log" > "$R/app/app-android/gradlew"; chmod +x "$R/app/app-android/gradlew"
 check "cycle, app/ present: its version, and where it is" 0 "^would: app: the source is 0.4.99 \(versionCode 199\) in $R/app \(app/ of the OneiOS checkout\); " cycle_app --dry-run --only build --name a5

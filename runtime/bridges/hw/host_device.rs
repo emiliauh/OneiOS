@@ -150,16 +150,18 @@ static TABLE: [HostDevice; 10] = [
     // ONEIOS_BRIGHT_MAX=2550 [I] (S25U Boot 3, panel0-backlight max 12750): SDR manual-top cap (matching One UI's SDR ceiling
     // without driving HBM current/heat); ONEIOS_AUDIO_PROBE_PREFILL=1: silent zero-PCM prefill before MMAP AU_PROBE start
     // (S25U Boot 3 had `speaker latency not measured (I/O error)` without prefill).
-    // Boot 3 regression fixes (2026-12-08):
+    // Boot 3..11 tuning:
     // - display-zero-copy=0: use `display-present=ahb` AES tile diffing (~0.4 ms + unchanged-frame skip) instead of
     //   `XHDB`'s unconditional 9.64 MiB/frame CPU copy (`1.61-2.75 ms`).
-    // - gpu-level=hold, gpu-anim-hold-ms=1200: prevent KGSL governor/deadline clock dips during animations/scrolling.
-    // - ram-session-reserve=2048M, ram-tasks-awake=150, task-trim-idle=30: eliminate Boot 3's 75 s memory shortage
-    //   (`MemAvailable 1485 MiB < 1792 MiB`, +207 pressure trims).
-    // - artwork-subtype=2868: Dynamic Island / status bar subtype; host-storage-statfs=1: opt-in host statfs metrics.
-    // - cpufreq-classes=968 (`0x3c8`): passed via `/chosen/xnuhost` (DT property `cpufreq-classes`) rather than
-    //   `boot-args-add` because Boot 3's rendered `boot-args` is already 974 B (~1000 B with `oneios-audio-latency=...`),
-    //   and adding `oneios-cpufreq-classes=0x3c8` (+29 B) overflows `BOOT_ARGS_SIZE=1024` (breaking tail parsing).
+    // - ram-session-reserve=1536M, ram-view=auto, memory-class=auto, task-trim-idle=30, ram-tasks-awake=150: preserve
+    //   1.5 GiB One UI / return headroom while eliminating memory pressure trims on 12 GiB SM8750.
+    // - artwork-subtype=2868, corner-radius=17, width=1320, height=2860, scale=3, hz=60: Boot 10/11 iPhone 17 Pro Max
+    //   @3x scale (440x953.3 pt, matching iPhone18,2 geometry without 480 pt scaling shrinkage), combined with upstream's
+    //   60 Hz default to reduce heat (users can opt into display-hz=120 / display-resolution=native).
+    // - host-storage-statfs=1, cpufreq-classes=968 (`0x3c8` via DT property), wifi-cell-if-no-wifi=1, wifi-mac=host,
+    //   cell-iradio=1, cell-pdp=1, display-bgrx-opaque=1, s25u-ui=1, cell-ui=1, container-fix=1, and DT identity
+    //   properties (`product-*`, `board-id`, `soc-generation`, `island-notch-location`, `oled-display`,
+    //   `front-cam-offset`, `side-button-location`); `cell-baseband` and `display-rotation` remain off by default.
     // DriftCore647/OneiOS-S25-Ultra (2c07baaf, SM-S938B sessions 1-19 on 2026-11-29..12-01, backported on metal2vulkan-rt):
     // - ONEIOS_CPU_FAST_FIRST=1 [F]: XNU fills P vCPUs from the lowest index, so placing P vCPUs fastest-first puts the
     //   busiest UI vCPUs on the 4.47 GHz Oryon prime cores instead of 3.53 GHz cores.
@@ -167,12 +169,17 @@ static TABLE: [HostDevice; 10] = [
     //   cluster masks pushed host IRQ time to 98% and slowed syscalls 3-8x on SM8750, whereas single-core pins held cleanly.
     // - ONEIOS_CPU_ALL_P=1 [F] (session 19): eight P vCPUs with no Oryon cores lent as fake E vCPUs, eliminating
     //   20,000-28,000/30 s E/P spill preemptions and 13,000-20,000/30 s pull-back IPIs across homogeneous Oryon cores.
-    // - oneios-malloc-reclaim=backboardd,SpringBoard [F] (hosted 0117) and oneios-disable-jobs-add=... [F] (hosted 0125):
+    // - oneios-malloc-reclaim=backboardd,SpringBoard [F] (hosted 0117) and disable-jobs-add=... [F] (hosted 0125):
     //   deferred libmalloc reclamation for UI servers plus disabling non-applicable background jobs (mediaanalysisd,
-    //   intelligenceflowd, intelligenceplatformd, PerfPowerServices, plus Boot 1 additions biomed/sirittsd/modelcatalogd
-    //   compacted via 0125's leading '.' -> com.apple. shorthand; biomed spawned IntelligencePlatformComputeService
-    //   to 86-99% CPU / 726k traps / 703k page fills+unmaps per 30 s). Camera stays enabled (metal2vulkan-rt, not
-    //   legacy 624bab3), native 120 Hz panel-fallback, S Pen, and hardware encoder stay enabled.
+    //   intelligenceflowd, intelligenceplatformd, PerfPowerServices, plus biomed/sirittsd/modelcatalogd/gpsd compacted
+    //   via 0125's leading '.' -> com.apple. shorthand). Camera stays enabled (metal2vulkan-rt, not legacy 624bab3),
+    //   native 120 Hz panel-fallback, S Pen, and hardware encoder stay enabled.
+    // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log): maps up to 8 adjacent
+    //   resident pages on a fill, cutting page-fault churn on SM8750.
+    // Heat & clock tuning (2026-12-08, issue #121 SM-S938B v0.1.64..v0.1.66 + SM-S938U Boots 1-11):
+    // - gpu-level=deadline (the built-in default): Adreno 830 draws a frame in 1.2-1.5 ms without pinning 1200 MHz hold.
+    // - ONEIOS_THERMAL_SKIN=39,42,44,46,47, thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, and
+    //   clocks-top=oneui: lower thermal step and One UI policy caps keep skin temperatures in range.
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -185,15 +192,17 @@ static TABLE: [HostDevice; 10] = [
             "width=1320",
             "height=2860",
             "scale=3",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "hz=60",
+            "artwork-subtype=2868",
+            "corner-radius=17",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
             "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
             "display-zero-copy=0",
-            "gpu-level=hold",
-            "gpu-anim-hold-ms=1200",
+            "gpu-level=deadline",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=1536M",
@@ -221,15 +230,14 @@ static TABLE: [HostDevice; 10] = [
             "s25u-ui=1",
             "cell-ui=1",
             "container-fix=1",
-            "corner-radius=17",
-            "artwork-subtype=2868",
-            "thermal-cap-uclamp-max=448",
+            "thermal-cap-uclamp-max=320",
             "thermal-cap-dwell-ms=120000",
+            "clocks-top=oneui",
         ],
         env: &[
-            "ONEIOS_THERMAL_SKIN=39,42,45,48,51",
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_THERMAL_SKIN=39,42,44,46,47",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
@@ -305,6 +313,8 @@ static TABLE: [HostDevice; 10] = [
         config: &[
             "panel-fallback=1440x3120@120",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
@@ -338,6 +348,15 @@ static TABLE: [HostDevice; 10] = [
     // not a default here: session-mode=takeover turns it on (xnuhost's config), session-mode=hosted keeps it off on every
     // phone. The native-touchscreen priority (xnuhost's input::accept_touch) and the cpu-hw-trip-* exclusion (thermal)
     // already apply on every phone.
+    // hz=60 and clocks-top=oneui [F YMGPwcca/OneiOS integration/sm8850-upstream, deploy/sm8850-upstream/README.md,
+    // SM-S948B S948BXXS4BZIG, 2026-12-07; not booted with this row]: the fork's physical sessions of upstream's runtime
+    // run the guest at hz=60 (its session.conf) with One UI's CPU ceilings kept through the takeover (2ced4b8a).
+    // Session 27060: guest ready, two 1440x3120 scanouts, and its thermal guard still returned at a 91.1 C CPU zone
+    // (cpu-1-1-1) with the stock ceilings; at 80% of them the guest ran 155.4 s to a normal in-place return (13584);
+    // Metal ran in 22370 (26.6-31.2 guest frames/s at 1440x3120 @3x). The hardware tops (clocks-top=hardware: the
+    // switch lifts One UI's caps) would run this phone hotter than any session it has had. hz=120 or
+    // clocks-top=hardware in xnuhost.conf take them back. The fork's 80% ceiling has no key here (clocks-top=oneui
+    // keeps One UI's, never under 60% of the top).
     HostDevice {
         name: "galaxy-s26-ultra",
         label: "Galaxy S26 Ultra (SM-S948, SM8850)",
@@ -356,6 +375,8 @@ static TABLE: [HostDevice; 10] = [
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
+            "hz=60",
+            "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &[
@@ -366,11 +387,20 @@ static TABLE: [HostDevice; 10] = [
         ],
         takeover: true,
     },
-    // Galaxy S26 (base model, Snapdragon 8 Elite Gen 2 / SM8850; burugou05-wq/OneiOS e85405f1).
-    // [F] SC-51G (docomo SM-S942D), m1q, SM8850, platform canoe, One UI 9.0 / Android 17 (6.12.69, 4 KiB pages),
-    // 1080x2340@120 Hz panel (mMaxLuminance 1275.0), Oryon 8 cores, Adreno 840 KGSL + /dev/udmabuf, thermal passive
-    // 105-114 C / hot 125 C. Placed after galaxy-s26-ultra so bare SM8850/canoe without a model or device keeps
-    // matching galaxy-s26-ultra.
+    // Galaxy S26 (base model, Snapdragon 8 Elite Gen 5 / SM8850; burugou05-wq/OneiOS e85405f1 + community S26 tuning
+    // 2026-12-07/08). [F] SC-51G (docomo SM-S942D) & SM-S942U1, m1q, SM8850, platform canoe, One UI 9.0 / Android 17
+    // (6.12.69, 4 KiB pages), 1080x2340@120 Hz panel (mMaxLuminance 1275.0), Oryon 8 cores, Adreno 840 KGSL +
+    // /dev/udmabuf, thermal passive 105-114 C / hot 125 C. Placed after galaxy-s26-ultra so bare SM8850/canoe without a
+    // model or device keeps matching galaxy-s26-ultra.
+    // Guest frame 1179x2556 @3x (artwork-subtype=2556, corner-radius=39, hz=120) scales cleanly onto the 1080x2340
+    // physical panel so iOS 27 SpringBoard keeps the modern status bar instead of clipping the clock into the rounded
+    // corner. hw-backend-haptics=treble avoids evdev FF EINVAL errors on the S26 actuator; cpu-pin=1, display-ack=send,
+    // brightness-hold-off=1, memory-class=auto, task-trim-idle=20, wifi-cell-if-no-wifi=1, cell-iradio=1 lock 120 Hz
+    // pacing, 12 GB memory management, and cellular fallback. Real SM-S942U1 v0.1.66 telemetry (2026-12-08) dropped
+    // 120 Hz battery temp from 51.0 C to 43.5 C (2.3-5.1 ms mean GPU frame times, 0 fence timeouts, 0 dropped frames)
+    // with gpu-level=deadline, gpu-anim-hold-ms=400, cpu-ui-hold-ms=100, thermal-cap-uclamp-max=320,
+    // thermal-cap-dwell-ms=60000, oneios-fault-around=8, and 14 vetted background daemon trims. Keep clocks-top=hardware
+    // (do NOT set clocks-top=oneui: One UI idles policy6 at cpufreq_max_limit=1747200 / 1.75 GHz on S26).
     HostDevice {
         name: "galaxy-s26",
         label: "Galaxy S26 (SM-S942 / SM-S941 / SC-51G, SM8850)",
@@ -380,17 +410,30 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["canoe"],
         config: &[
             "panel-fallback=1080x2340@120",
+            "width=1179",
+            "height=2556",
+            "scale=3",
+            "hz=120",
+            "artwork-subtype=2556",
+            "corner-radius=39",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
-            "gpu-level=hold",
-            "gpu-anim-hold-ms=1200",
-            "cpu-ui-hold-ms=250",
-            "sensors-hz=20",
+            "cpu-pin=1",
+            "brightness-hold-off=1",
+            "memory-class=auto",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "task-trim-idle=20",
+            "hw-backend-haptics=treble",
+            "wifi-cell-if-no-wifi=1",
+            "cell-iradio=1",
+            "gpu-level=deadline",
+            "gpu-anim-hold-ms=400",
+            "cpu-ui-hold-ms=100",
+            "sensors-hz=20",
+            "thermal-cap-uclamp-max=320",
+            "thermal-cap-dwell-ms=60000",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.biomed,com.apple.modelcatalogd,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.suggestd,com.apple.siriknowledged,com.apple.spotlightknowledged,com.apple.spotlightknowledged.updater,com.apple.tipsd,com.apple.triald,com.apple.tailspind,com.apple.followupd,com.apple.gamed,com.apple.parsec-fbf oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",
@@ -404,6 +447,7 @@ static TABLE: [HostDevice; 10] = [
     // Galaxy S26 (base model, Exynos 2600 / s5e9965, m1s; burugou05-wq/OneiOS e85405f1). No KGSL on Exynos
     // (Xclipse 960 on amdgpu), so gpu=2d and FHD+ 1080x2340@120 panel fallback until an m1s unit is captured and verified.
     // Asymmetric prime/big Exynos cluster gets ONEIOS_CPU_FAST_FIRST=1 (no Qualcomm core_ctl on Exynos); takeover stays false.
+    // Haptics default to the Treble IVibrator HAL (with evdev fallback) until native FF is verified on m1s.
     HostDevice {
         name: "galaxy-s26-exynos",
         label: "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
@@ -411,7 +455,7 @@ static TABLE: [HostDevice; 10] = [
         devices: &["m1s"],
         socs: &["s5e9965"],
         platforms: &["s5e9965", "erd9965"],
-        config: &["gpu=2d", "panel-fallback=1080x2340@120"],
+        config: &["gpu=2d", "panel-fallback=1080x2340@120", "hw-backend-haptics=treble", "hw-backend-fallback=1"],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
@@ -523,6 +567,8 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2340@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
             "session-mode=takeover",
             "display-ack=send",
             "gpu-level=hold",
@@ -817,7 +863,25 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
         let line = if setting.eq_ignore_ascii_case("none") {
             "host: detection off (ONEIOS_HOST_DEVICE=none): today's defaults".to_owned()
         } else {
-            format!("host: unknown phone ({}): today's defaults", host_describe(&f))
+            let mut haptics_default = false;
+            if f.props
+                && hw.all == super::hw_backend::Backend::Unset
+                && hw.one[super::hw_backend::Bridge::Haptics as usize] == super::hw_backend::Backend::Unset
+            {
+                hw.one[super::hw_backend::Bridge::Haptics as usize] = super::hw_backend::Backend::Treble;
+                if hw.fallback.is_none() {
+                    hw.fallback = Some(true);
+                }
+                haptics_default = true;
+            }
+            if haptics_default {
+                format!(
+                    "host: unknown phone ({}): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1",
+                    host_describe(&f)
+                )
+            } else {
+                format!("host: unknown phone ({}): today's defaults", host_describe(&f))
+            }
         };
         return Ok((None, line));
     };

@@ -323,17 +323,37 @@ are at the top of this file.
     `helper.rs`), `Core::set_torch` (`core.rs`), and `camctl torch off|1..100` (`camctl.rs`, with `camctl list` showing
     `flash(1..N)` from `ANDROID_FLASH_INFO_AVAILABLE` / `ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL`).
   - `backend_hal.rs` / `backend_hal/ffi.rs`: calls AIDL v2 `ICameraDevice::turnOnTorchWithStrengthLevel` (method 7,
-    vtable-verified in S24 Ultra `camx.device-impl.so`) or `setTorchMode` (method 6) when idle, patches
-    `ANDROID_FLASH_MODE` (`0x40002`) in capture request settings when the rear camera is streaming, and falls back to
-    Qualcomm `pm8350c-flash-led` (`/sys/class/leds/led:torch_0/brightness`) or `/sys/class/camera/flash/rear_flash`.
-  - Cleanup guarantee: `HalBackend::drop`, `NdkBackend::drop`, `Core::drop`, `helper.rs` exit, and `virtio_camera::reset`
-    all turn torch OFF so returning to One UI never leaves the flashlight stuck on.
-- **Galaxy S25 Ultra (SM-S938U, Android 17 / One UI 9.0) AIDL v3 verification & physical sub-camera parity (2026-12-06):**
-  - Verified live read-only against `ICameraProvider/internal/0` v3 (`261437c3d7d6ad09d5560eee5196a28c0b27106e`) and `vendor/lib64/android.hardware.camera.device-V3-ndk.so` (`DEVICE_V3_HASH` `ac7c7f74993871015f73daff1ea0c7f4d4f85ca7`): `ICameraProvider`, `ICameraDevice` (`0..=8`), `ICameraDeviceSession` (`0..=7`), `StreamConfiguration`, and `HalStream` ordinals and parcel fields match v2.
-  - `meta.rs` (`CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS`, `physical_ids`) + `backend_hal.rs` (`DEVICE_GET_PHYSICAL_CHARACTERISTICS = 1`, `write_configuration_for`) + `backend_hal/ffi.rs`: `HalBackend::list` now queries `getPhysicalCameraCharacteristics` for hidden physical sub-cameras behind logical cameras, and `start`/`set_torch` route through the logical `parent` with `physicalCameraId` set (`camctl -v --backend hal list` on SM-S938U shows 8 cameras including `tele3` id `6` 61mm eq and `tele5` id `7` 113mm eq behind logical `0`, matching `ndk`). S24 Ultra plain and logical paths unchanged.
-- **Galaxy S25 Ultra Boot 1 torch wedge & quad-LED sysfs cleanup fix (2026-12-07, unit/Android-test verified + live `camctl` on SM-S938U, not yet phone-booted):**
-  - Root cause from Boot 1 (`out/session-logs/2026-12-07-s25u-boot1/`): `mode takeover` stopped `cameraserver` while `vendor.samsung.hardware.camera.provider-service_64` stayed up, `HalBackend::init()` never called `ICameraProvider::setCallback`, and `helper.rs` executed `core.set_torch(0, 850)` synchronously inside `poll()`. `turnOnTorchWithStrengthLevel` lit `/sys/class/leds/led:torch_0..3/brightness = 40` and wedged inside `AIBinder_transact`, leaving 7 subsequent toggles unread and `oneios-camera` requiring `SIGKILL` on return with `led:torch_0..3` still ON. Also `SYSFS_TORCH_LEDS` only cleared `led:torch_0` / `torch-light0` rather than `led:torch_0..3`.
-  - Fix:
-    - `backend_hal.rs` / `backend_hal/ffi.rs`: define VINTF `android.hardware.camera.provider.ICameraProviderCallback` (`PROVIDER_CALLBACK`, `PROVIDER_SET_CALLBACK = 0`, `PROVIDER_V3_HASH`) and call `ICameraProvider::setCallback` when `!system_server_running()` (session takeover only, leaving One UI `cameraserver`'s callback untouched during manual `camctl` under One UI).
-    - `core.rs` (`TorchControl`, `TorchWorker`) + `backend_hal/ffi.rs` (`HalTorchControl`) + `helper.rs`: move `Kind::Torch` execution onto a dedicated latest-wins `TorchWorker` thread off `poll()` so rapid toggles coalesce cleanly and shutdown waits up to 250 ms before forcing `clear_sysfs_torch()` and returning cleanly.
-    - `backend_hal.rs` (`SYSFS_TORCH_LEDS_ALL`, `clear_sysfs_torch`, `clear_sysfs_torch_in`): clear every nonzero `/sys/class/leds/led:torch_0..3/brightness`, `torch-light0/brightness`, and `/sys/class/camera/flash/rear_flash` on turn-off, `Drop`, and worker timeout. S24 Ultra behavior and `camctl` synchronous path preserved.
+    vtable-verified in S24 Ultra `camx.device-impl.so`) or `setTorchMode` (method 6) when idle (resolving physical
+    sub-cameras to their parent logical camera), patches `ANDROID_FLASH_MODE` (`0x40002`) in capture request settings
+    when the rear camera is streaming, and falls back to Qualcomm `pm8350c-flash-led`
+    (`/sys/class/leds/led:torch_{0..3}/brightness`, `torch-light0`) or `/sys/class/camera/flash/rear_flash`.
+  - Logical multi-camera physical sub-camera discovery (`2026-12-06`/`2026-12-07`, host-tested + live `camctl` on
+    SM-S938U): `meta.rs` parses `ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS` (`0x1a0000`, `CamInfo::physical_ids()`),
+    `backend_hal/ffi.rs` queries `getPhysicalCameraCharacteristics` (method 1) for hidden physical sub-cameras, opens
+    them through their parent logical camera with `write_configuration_for(..., physical_camera_id)`, and routes torch
+    control through the parent logical camera (`camctl -v --backend hal list` on SM-S938U shows 8 cameras including
+    `tele3` id `6` and `tele5` id `7` behind logical `0`, matching `ndk`). S24 Ultra plain and logical paths unchanged.
+  - Galaxy S25 Ultra Boot 1 torch wedge & quad-LED sysfs cleanup fix (`2026-12-07`, unit/Android-test verified + live
+    `camctl` on SM-S938U):
+    - Root cause from Boot 1 (`out/session-logs/2026-12-07-s25u-boot1/`): `mode takeover` stopped `cameraserver` while
+      `vendor.samsung.hardware.camera.provider-service_64` stayed up, `HalBackend::init()` never called
+      `ICameraProvider::setCallback`, and `helper.rs` executed `core.set_torch(0, 850)` synchronously inside `poll()`.
+      `turnOnTorchWithStrengthLevel` lit `/sys/class/leds/led:torch_0..3/brightness = 40` and wedged inside
+      `AIBinder_transact`, leaving 7 subsequent toggles unread and `oneios-camera` requiring `SIGKILL` on return.
+    - Fix: define VINTF `android.hardware.camera.provider.ICameraProviderCallback` (`PROVIDER_CALLBACK`,
+      `PROVIDER_SET_CALLBACK = 0`, `PROVIDER_V3_HASH`) and call `ICameraProvider::setCallback` when
+      `!system_server_running()`, move `Kind::Torch` execution onto a dedicated latest-wins `TorchWorker` thread
+      (`core.rs` `TorchControl`, `backend_hal/ffi.rs` `HalTorchControl`, `helper.rs`) off `poll()`, and coalesce
+      rapid toggles cleanly.
+  - Stuck-ON failsafe & cleanup guarantee: `force_sysfs_torch_off()` sweeps `led:torch_{0..3}`, `torch-light0`,
+    `led:switch_{0..1}`, and `rear_flash` whenever AIDL `setTorchMode(off)` fails (in `set_torch_with(..., 0)` or
+    `torch_drop_cleanup`), `HalBackend::drop`, `HalTorchControl::drop`/`emergency_off`, `NdkBackend::drop`,
+    `Core::drop`, `helper.rs` exit, `virtio_camera::reset`, and `runtime/scripts/oneios_return.sh` (`torch_off`) all
+    turn torch OFF so returning to One UI never leaves the flashlight stuck on.
+    Since 2026-12-08 (issue #121) both leave `led:torch_N/brightness` alone where a `led:switch_N` node exists: on a
+    Qualcomm flash driver the switch lights the LED and `torch_N` holds the torch current One UI's camera HAL set (10
+    with the torch off on an SM-S938B), and zeroing it left One UI's flashlight dead until a restart. The switch saves
+    every flash node in `control/base/torch` and the return writes One UI's values back (`torch: ... -> 10 (One UI's
+    value)` in `return.log`); a lit switch node or `rear_flash` is still zeroed, and `torch_N` only on a phone without
+    switch nodes. Host-tested (`force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch`, the return's
+    `torch_off` on a fake sysfs); not booted.

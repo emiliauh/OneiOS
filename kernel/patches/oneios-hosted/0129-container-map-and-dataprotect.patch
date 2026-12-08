@@ -1,15 +1,16 @@
 # Remediate Sandbox system container mapping and akd/adid temp paths (opt-in), plus bounded __mac_syscall ENOTSUP diagnostics.
-# 1. With oneios-container-fix=1 (default 0 preserves S24 Ultra behavior):
+# 1. With oneios-container-fix=1 (or oneios-cf=1, or DT /chosen/xnuhost container-fix=1; default 0 preserves S24 Ultra behavior):
 #    - Mark /private/var Data mount with MNTK_SYSTEM | MNTK_SYSTEMDATA (vfs_setmntsystem/data -> MNT_EXT_ROOT_DATA_VOL).
 #    - Expose MNT_CPROTECT in userland statfs/fstatfs/getfsstat/VFS_CTL_STATFS64/ATTR_VOL_MOUNTFLAGS for rw APFS when
-#      owner-dataprotect != 0, keeping mp->mnt_flag unchanged so apfs.kext never attempts SEP key wrapping.
+#      owner-dataprotect != 0, keeping mp->mnt_flag unchanged so apfs.kext never attempts SEP key wrapping and 0127's
+#      oneios_data_volume_unencrypted() continues to work identically.
 #    - Idempotently ensure /private/var/tmp (0:0 01777), /private/var/mobile/tmp (501:501 01777), and
 #      /private/var/containers/* + keybags exist pre-launchd, and permit mac_vnode_check_access on those two tmp dirs
 #      (while POSIX vnode_authorize still enforces 01777) so sandboxed daemons like akd pass access(..., W_OK)
 #      instead of EPERM.
-# 2. Always (unless oneios-mac-enotsup=0): log up to 32 __mac_syscall ENOTSUP (45) failures with process, policy, call, and stage.
+# 2. Always (unless oneios-mac-enotsup=0): log up to 32 __mac_syscall ENOTSUP (45) failures (filtering cfprefsd Sandbox op 4) with process, policy, call, and stage.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index d1834f0..437f532 100644
+index d1834f0..3934670 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -10001,6 +10001,145 @@ oneios_swap_folder(void)
@@ -17,7 +18,7 @@ index d1834f0..437f532 100644
  }
  
 +/*
-+ * 0127: Ensure Data volume container hierarchy, /private/var/tmp, and
++ * 0129: Ensure Data volume container hierarchy, /private/var/tmp, and
 + * /private/var/mobile/tmp exist before launchd runs (when
 + * oneios-container-fix=1). Existing containers keep their ownership and
 + * contents; /private/var/tmp (0:0) and /private/var/mobile/tmp (501:501) are
@@ -162,7 +163,7 @@ index d1834f0..437f532 100644
  	oneios_feature_flags_off(p, scratch);         /* 0048 */
  	oneios_jobs_disable();                        /* 0053 */
  	oneios_swap_folder();                         /* 0057 */
-+	oneios_container_dirs();                      /* 0127 */
++	oneios_container_dirs();                      /* 0129 */
  	oneios_log_persist();                         /* 0070 */
  	oneios_audio_tunings(p, scratch);             /* 0078 */
  	oneios_cmcapture_model(p, scratch);           /* 0088 */
@@ -236,16 +237,16 @@ index 088b616..6207474 100644
  /* For a debugger and the boot log. */
  volatile int oneios_data_format_status = -1;      /* 0 formatted this start; -1 not needed */
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
-index 857a480..208d9ac 100644
+index 3f519b3..48d13c7 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -3778,6 +3778,59 @@ native_dataprotect_emulated(vnode_t vp)
+@@ -3823,6 +3823,59 @@ native_dataprotect_emulated(vnode_t vp)
  	       (vnode_isreg(vp) || vnode_isdir(vp));
  }
  
 +#if XNU_HOSTED
 +/*
-+ * 0127: Opt-in container mapping and MNT_CPROTECT visibility fix
++ * 0129: Opt-in container mapping and MNT_CPROTECT visibility fix
 + * (oneios-container-fix=1, oneios-cf=1, or /chosen/xnuhost container-fix=1).
 + * Default 0 keeps S24 Ultra behavior unchanged.
 + */
@@ -344,10 +345,10 @@ index 5b038ca..a1acc96 100644
  
  			/*
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 2f8d5d8..4e57d90 100644
+index 17aafb5..c89fa68 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -3830,7 +3830,11 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+@@ -3844,7 +3844,11 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
  	sfs->f_fsid = vsfs->f_fsid;
  	sfs->f_owner = vsfs->f_owner;
  	sfs->f_type = mp->mnt_vtable->vfc_typenum;
@@ -359,7 +360,7 @@ index 2f8d5d8..4e57d90 100644
  	sfs->f_fssubtype = vsfs->f_fssubtype;
  	sfs->f_flags_ext = vfs_getextflags(mp);
  	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
-@@ -14624,7 +14628,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14654,7 +14658,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		struct user64_statfs sfs;
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
@@ -371,7 +372,7 @@ index 2f8d5d8..4e57d90 100644
  		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
-@@ -14650,7 +14658,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14680,7 +14688,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
  
@@ -384,7 +385,7 @@ index 2f8d5d8..4e57d90 100644
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  
 diff --git a/security/mac_base.c b/security/mac_base.c
-index 9f90247..10a9b9c 100644
+index 9f90247..c78ca38 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
 @@ -96,6 +96,10 @@
@@ -404,7 +405,7 @@ index 9f90247..10a9b9c 100644
  
 +#if XNU_HOSTED
 +/*
-+ * 0127: Bounded lasting diagnostic for __mac_syscall ENOTSUP (errno 45) failures.
++ * 0129: Bounded lasting diagnostic for __mac_syscall ENOTSUP (errno 45) failures.
 + */
 +#define ONEIOS_MAC_ENOTSUP_LOG_CAP 32
 +static int oneios_mac_enotsup_logged = 0;
@@ -488,12 +489,14 @@ index 9f90247..10a9b9c 100644
  				error = mpc->mpc_ops->mpo_policy_syscall(p,
  				    uap->call, uap->arg);
  				break;
-@@ -1614,6 +1667,9 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,6 +1667,11 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
 +#if XNU_HOSTED
-+	oneios_log_mac_syscall_enotsup(p, target, uap->call, oneios_stage, error);
++	if (error == ENOTSUP) {
++		oneios_log_mac_syscall_enotsup(p, target, uap->call, oneios_stage, error);
++	}
 +#endif
  	return error;
  }

@@ -312,10 +312,12 @@ gzip -1 -c "$S/data/data.img" | "$TOOL" phone sparse-write "$W/swz.img" --gunzip
   && ok "sparse-write --gunzip --expect-size" || bad "sparse-write --gunzip" "$(cat "$W/sw.out")"
 check "sparse-write --expect-size that does not match" 1 "50331648 bytes came, 5 were expected" sh -c "'$TOOL' phone sparse-write '$W/sw2.img' --expect-size 5 < '$S/data/data.img'"
 
-# ---- USB and adb during a session: the fork's switch and return scripts (tests/phone/usb.sh)
-if [ -z "$FORK" ]; then echo "skipped usb (no fork checkout: its switch and return scripts)"
-elif ! grep -q -- '--usb-watch)' "$FORK/switcher/assets/oneios_switch.sh"; then
-  echo "skipped usb (the fork checkout $FORK has no USB watcher yet: OneOS branch fix-usb-adb)"
+# ---- USB and adb during a session: OneiOS's switch and return scripts (tests/phone/usb.sh)
+USB_SW=$ROOT/runtime/scripts/oneios_switch.sh
+[ -f "$USB_SW" ] || USB_SW=${FORK:+$FORK/switcher/assets/oneios_switch.sh}
+if [ -z "$USB_SW" ] || [ ! -f "$USB_SW" ]; then echo "skipped usb (no switch and return scripts)"
+elif ! grep -q -- '--usb-watch)' "$USB_SW"; then
+  echo "skipped usb ($USB_SW has no USB watcher yet)"
 else . "$HERE/usb.sh"; usb_checks; fi
 
 no_session_left "phone suite"

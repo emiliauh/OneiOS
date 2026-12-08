@@ -99,18 +99,33 @@ pub fn sysfs_torch_brightness(level_milli: u32, max_brightness: u32) -> u32 {
     scaled.clamp(1, max_brightness)
 }
 
-/// Linux LED class torch nodes (Qualcomm `pm8350c-flash-led` on S24 Ultra exposes `led:torch_0` .. `led:torch_3`).
-pub const SYSFS_TORCH_LEDS: [&str; 2] = ["/sys/class/leds/led:torch_0", "/sys/class/leds/torch-light0"];
-/// All LED class torch nodes checked on turn-off/exit (SM8650/SM8750 quad-LED torches expose `led:torch_0..3`).
-pub const SYSFS_TORCH_LEDS_ALL: [&str; 5] = [
+/// Linux LED class torch nodes (Qualcomm `pm8350c-flash-led` / S24 & S25 Ultra expose `led:torch_0` .. `led:torch_3`).
+pub const SYSFS_TORCH_LEDS: [&str; 5] = [
     "/sys/class/leds/led:torch_0",
     "/sys/class/leds/led:torch_1",
     "/sys/class/leds/led:torch_2",
     "/sys/class/leds/led:torch_3",
     "/sys/class/leds/torch-light0",
 ];
+/// All LED class torch nodes checked on turn-off/exit (alias of [`SYSFS_TORCH_LEDS`]).
+pub const SYSFS_TORCH_LEDS_ALL: [&str; 5] = SYSFS_TORCH_LEDS;
+/// Linux LED class torch switch nodes (Qualcomm flash LED drivers latch the torch enable via `led:switch_*`).
+pub const SYSFS_TORCH_SWITCHES: [&str; 2] = ["/sys/class/leds/led:switch_0", "/sys/class/leds/led:switch_1"];
 /// Samsung camera flash sysfs fallback (`0` = off, `1` = torch on).
 pub const SYSFS_SAMSUNG_REAR_FLASH: &str = "/sys/class/camera/flash/rear_flash";
+
+fn sysfs_path(root: &str, path: &str) -> String {
+    if root.is_empty() || path.starts_with(root) {
+        path.to_owned()
+    } else {
+        format!("{root}{path}")
+    }
+}
+
+fn zero_if_nonzero(path: &str) -> bool {
+    let nonzero = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|v| v > 0);
+    nonzero && std::fs::write(path, "0\n").is_ok()
+}
 
 /// Resets `active_path` (if any) and every nonzero torch sysfs node under `dirs` / `rear_flash` back to `0`.
 pub fn clear_sysfs_torch_in(dirs: &[&str], rear_flash: &str, active_path: Option<&str>) {
@@ -119,29 +134,61 @@ pub fn clear_sysfs_torch_in(dirs: &[&str], rear_flash: &str, active_path: Option
     }
     for dir in dirs {
         let brightness = format!("{dir}/brightness");
-        let is_lit =
-            std::fs::read_to_string(&brightness).ok().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|v| v > 0);
-        if is_lit {
-            let _ = std::fs::write(&brightness, "0\n");
-        }
+        let _ = zero_if_nonzero(&brightness);
     }
-    if let Ok(val) = std::fs::read_to_string(rear_flash) {
-        if val.trim() != "0" && !val.trim().is_empty() {
-            let _ = std::fs::write(rear_flash, "0\n");
-        }
-    }
+    let _ = zero_if_nonzero(rear_flash);
 }
 
-/// Resets `active_path` and any nonzero hardware torch LED sysfs node back to `0`.
+/// Emergency sysfs torch-off sweep under `root` (pass `""` on device, temp dir in unit tests): writes `"0\n"` to
+/// `active_path` (if any) and zeroes any non-zero brightness in [`SYSFS_TORCH_SWITCHES`] and
+/// [`SYSFS_SAMSUNG_REAR_FLASH`], and in [`SYSFS_TORCH_LEDS`] only on a phone with no switch node. On a Qualcomm flash
+/// driver the switch lights the LED and `led:torch_N/brightness` holds the torch current One UI's camera HAL set (10
+/// with the torch off on an SM-S938B): zeroing it left One UI's flashlight dead until a restart (issue #121,
+/// 2026-12-08). Returns `true` if at least one node was written.
+pub fn force_sysfs_torch_off_at(root: &str, active_path: Option<&str>) -> bool {
+    let has_switch =
+        SYSFS_TORCH_SWITCHES.iter().any(|dir| std::path::Path::new(&format!("{root}{dir}/brightness")).is_file());
+    let mut wrote = false;
+    if let Some(p) = active_path {
+        let full = sysfs_path(root, p);
+        if std::fs::write(&full, "0\n").is_ok() {
+            wrote = true;
+        }
+    }
+    for dir in SYSFS_TORCH_LEDS {
+        let brightness = format!("{root}{dir}/brightness");
+        if !has_switch && zero_if_nonzero(&brightness) {
+            wrote = true;
+        }
+    }
+    for dir in SYSFS_TORCH_SWITCHES {
+        let brightness = format!("{root}{dir}/brightness");
+        if zero_if_nonzero(&brightness) {
+            wrote = true;
+        }
+    }
+    let rear_flash = format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}");
+    if zero_if_nonzero(&rear_flash) {
+        wrote = true;
+    }
+    wrote
+}
+
+/// Emergency sysfs torch-off sweep on the live filesystem (used when AIDL `setTorchMode(off)` fails or on cleanup).
+pub fn force_sysfs_torch_off(active_path: Option<&str>) -> bool {
+    force_sysfs_torch_off_at("", active_path)
+}
+
+/// Resets `active_path` and any lit hardware torch sysfs node while preserving switch-gated `led:torch_N` current.
 pub fn clear_sysfs_torch(active_path: Option<&str>) {
-    clear_sysfs_torch_in(&SYSFS_TORCH_LEDS_ALL, SYSFS_SAMSUNG_REAR_FLASH, active_path);
+    let _ = force_sysfs_torch_off(active_path);
 }
 
 /// Best-effort sysfs torch fallback when AIDL/NDK torch control is unavailable. Returns the sysfs path written
 /// (`Some(path)`) so callers can always restore it to `0` on turn-off or exit.
 pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<String> {
     if level_milli == 0 {
-        clear_sysfs_torch(active_path);
+        let _ = force_sysfs_torch_off(active_path);
         return None;
     }
     for dir in SYSFS_TORCH_LEDS {
@@ -269,8 +316,8 @@ pub fn put_stream_buffer(p: &mut impl Parcel, stream: i32, id: i64, h: Option<&N
     put_end(p, s);
 }
 
-/// configureStreams' StreamConfiguration: one YCbCr_420_888 output stream of width x height that the CPU reads
-/// (empty `physical_camera_id` for a normal camera, or the member id when opening a physical stream of a logical one).
+/// configureStreams' StreamConfiguration: one YCbCr_420_888 output stream of width x height that the CPU reads,
+/// optionally targeting `physical_camera_id` (empty string for a standalone or logical camera stream).
 pub fn write_configuration_for(p: &mut impl Parcel, width: i32, height: i32, physical_camera_id: &str) {
     let config = put_begin(p); // StreamConfiguration
     p.write_i32(1); //   streams: one
@@ -1134,5 +1181,73 @@ pub(crate) mod tests {
         }
         assert_eq!(std::fs::read_to_string(&rear).unwrap().trim(), "0");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_configuration_for_physical_camera() {
+        let mut p = Fake::default();
+        write_configuration_for(&mut p, 1920, 1080, "58");
+        p.rewind();
+        let config_end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i32(), Some(1));
+        let stream_end = get_begin(&mut p).unwrap();
+        let ints: Vec<_> = (0..5).map(|_| p.read_i32().unwrap()).collect();
+        assert_eq!(ints, [0, 0, 1920, 1080, FORMAT_YCBCR_420_888]);
+        assert_eq!(p.read_i64(), Some(USAGE_CPU_READ_OFTEN));
+        assert_eq!(p.read_i32(), Some(DATASPACE_JFIF));
+        assert_eq!(p.read_i32(), Some(0)); // rotation
+        assert_eq!(p.read_string().as_deref(), Some("58"));
+        assert!(p.set_position(stream_end));
+        assert_eq!(p.read_i32(), Some(0)); // NORMAL_MODE
+        assert_eq!(get_metadata(&mut p), Some(Vec::new()));
+        assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(0), Some(false), Some(0)));
+        assert_eq!(p.position(), config_end);
+    }
+
+    #[test]
+    fn physical_camera_ids() {
+        use crate::meta::tests::Builder;
+        use crate::meta::{CamInfo, CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS};
+
+        let meta = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\x005\x0052\x0058\x00").finish();
+        assert_eq!(CamInfo::physical_ids(&meta[..]), vec!["2", "5", "52", "58"]);
+    }
+
+    #[test]
+    fn force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch() {
+        let dir = std::env::temp_dir().join(format!("oneios-cam-torch-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.display().to_string();
+
+        let t0 = dir.join("sys/class/leds/led:torch_0/brightness");
+        let t2 = dir.join("sys/class/leds/led:torch_2/brightness");
+        let sw0 = dir.join("sys/class/leds/led:switch_0/brightness");
+        let rear = dir.join("sys/class/camera/flash/rear_flash");
+        let custom = dir.join("sys/class/leds/custom/brightness");
+        for p in [&t0, &t2, &sw0, &rear, &custom] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&t0, "150\n").unwrap();
+        std::fs::write(&t2, "0\n").unwrap();
+        std::fs::write(&sw0, "1\n").unwrap();
+        std::fs::write(&rear, "1\n").unwrap();
+        std::fs::write(&custom, "80\n").unwrap();
+
+        // A switch node lights the LED: it and rear_flash go to 0, the torch current (One UI's 150) stays.
+        assert!(force_sysfs_torch_off_at(&root, Some("/sys/class/leds/custom/brightness")));
+        assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "150");
+        assert_eq!(std::fs::read_to_string(&t2).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&sw0).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&rear).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&custom).unwrap().trim(), "0");
+
+        // Second sweep with no active_path and all nodes already 0 does nothing and returns false.
+        assert!(!force_sysfs_torch_off_at(&root, None));
+        // No switch node: led:torch_N lights the LED itself and is zeroed.
+        std::fs::remove_dir_all(dir.join("sys/class/leds/led:switch_0")).unwrap();
+        assert!(force_sysfs_torch_off_at(&root, None));
+        assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "0");
+        assert!(!force_sysfs_torch_off_at(&root, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

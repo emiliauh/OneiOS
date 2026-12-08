@@ -77,11 +77,8 @@ pub fn parcel_string(reply: &str) -> Option<String> {
     if status != 0 || len == u32::MAX || len as usize > chars.len() * 2 {
         return None;
     }
-    let units: Vec<u16> = chars
-        .iter()
-        .flat_map(|w| [(*w & 0xffff) as u16, (*w >> 16) as u16])
-        .take(len as usize)
-        .collect();
+    let units: Vec<u16> =
+        chars.iter().flat_map(|w| [(*w & 0xffff) as u16, (*w >> 16) as u16]).take(len as usize).collect();
     String::from_utf16(&units).ok()
 }
 
@@ -93,9 +90,7 @@ pub fn dumpsys_imei(text: &str) -> Option<String> {
             continue;
         };
         let key = k.trim();
-        if (key.eq_ignore_ascii_case("Device ID") || key.eq_ignore_ascii_case("IMEI"))
-            && identity::imei_ok(v.trim())
-        {
+        if (key.eq_ignore_ascii_case("Device ID") || key.eq_ignore_ascii_case("IMEI")) && identity::imei_ok(v.trim()) {
             return Some(v.trim().to_owned());
         }
     }
@@ -137,9 +132,7 @@ fn shown(value: &str, reveal: bool) -> String {
 
 /// The Data store's unique chip ID (STAGE/data/unique-chip-id, 8 bytes little-endian, made by xnuhost once).
 fn kept_ecid(adb: &Adb) -> Result<Option<u64>> {
-    let r = adb.root(&format!(
-        "f={STAGE}/data/unique-chip-id; [ -f $f ] || exit 42; xxd -p $f\n"
-    ))?;
+    let r = adb.root(&format!("f={STAGE}/data/unique-chip-id; [ -f $f ] || exit 42; xxd -p $f\n"))?;
     if r.status == 42 {
         return Ok(None);
     }
@@ -147,9 +140,7 @@ fn kept_ecid(adb: &Adb) -> Result<Option<u64>> {
     if !r.ok() || hex.len() != 16 {
         bail!("reading {STAGE}/data/unique-chip-id: {}", r.err.trim());
     }
-    let bytes: Vec<u8> = (0..8)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16))
-        .collect::<Result<_, _>>()?;
+    let bytes: Vec<u8> = (0..8).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)).collect::<Result<_, _>>()?;
     Ok(Some(u64::from_le_bytes(bytes.try_into().expect("8 bytes"))))
 }
 
@@ -170,23 +161,14 @@ pub fn show(adb: &Adb, reveal: bool) -> Result<()> {
     adb.need_root()?;
     let conf = phone::read_user_conf(adb)?.unwrap_or_default();
     let set = profile(&conf);
-    println!(
-        "# the device-identity profile in {STAGE}/{} (xnuhost's identity-* keys)",
-        phone::USER_CONF
-    );
+    println!("# the device-identity profile in {STAGE}/{} (xnuhost's identity-* keys)", phone::USER_CONF);
     for line in format_profile_lines(&set, reveal) {
         println!("{line}");
     }
-    let given = set
-        .iter()
-        .find(|(k, _)| *k == "identity-ecid")
-        .and_then(|(_, v)| identity::parse_ecid(v));
+    let given = set.iter().find(|(k, _)| *k == "identity-ecid").and_then(|(_, v)| identity::parse_ecid(v));
     let kept = kept_ecid(adb)?;
     match (given, kept) {
-        (Some(e), _) => println!(
-            "ecid: identity-ecid {}",
-            shown(&format!("{e:016X}"), reveal)
-        ),
+        (Some(e), _) => println!("ecid: identity-ecid {}", shown(&format!("{e:016X}"), reveal)),
         (None, Some(e)) => println!(
             "ecid: kept with the Data store ({STAGE}/data/unique-chip-id) {}",
             shown(&format!("{e:016X}"), reveal)
@@ -197,9 +179,7 @@ pub fn show(adb: &Adb, reveal: bool) -> Result<()> {
     }
     if let Some(e) = given.or(kept) {
         let udid = identity::udid_v2(CHIP, e);
-        let v2 = set
-            .iter()
-            .any(|(k, v)| *k == "identity-udid-version" && v == "2");
+        let v2 = set.iter().any(|(k, v)| *k == "identity-udid-version" && v == "2");
         println!(
             "udid: {} {}",
             shown(&udid, reveal),
@@ -211,10 +191,7 @@ pub fn show(adb: &Adb, reveal: bool) -> Result<()> {
         );
     }
     match phone_imei(adb) {
-        Ok(imei) => println!(
-            "phone IMEI: {} (`phone identity imei --from-phone` copies it)",
-            shown(&imei, reveal)
-        ),
+        Ok(imei) => println!("phone IMEI: {} (`phone identity imei --from-phone` copies it)", shown(&imei, reveal)),
         Err(e) => println!("phone IMEI: not read ({e:#})"),
     }
     Ok(())
@@ -222,9 +199,7 @@ pub fn show(adb: &Adb, reveal: bool) -> Result<()> {
 
 fn random_bytes(n: usize) -> Result<Vec<u8>> {
     let mut b = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .context("reading /dev/urandom")?;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).context("reading /dev/urandom")?;
     Ok(b)
 }
 
@@ -247,25 +222,14 @@ fn build_generate_plan(
     rand_model: &[u8],
     rand_reg: &[u8],
 ) -> Result<GeneratedIdentity> {
-    if !force
-        && set
-            .iter()
-            .any(|(k, _)| *k == "identity-serial" || *k == "identity-mlb")
-    {
+    if !force && set.iter().any(|(k, _)| *k == "identity-serial" || *k == "identity-mlb") {
         bail!("the session config has a serial or MLB already (`phone identity show`): --force makes new ones (iOS then sees another device)");
     }
-    let serial =
-        identity::random_serial(rand_serial).ok_or_else(|| anyhow!("too few random bytes"))?;
+    let serial = identity::random_serial(rand_serial).ok_or_else(|| anyhow!("too few random bytes"))?;
     let mlb = identity::random_mlb(rand_mlb).ok_or_else(|| anyhow!("too few random bytes"))?;
-    let model =
-        identity::random_model(rand_model).ok_or_else(|| anyhow!("too few random bytes"))?;
-    let existing_reg = (!force)
-        .then(|| {
-            set.iter()
-                .find(|(k, _)| *k == "identity-regulatory-model")
-                .map(|(_, v)| v.clone())
-        })
-        .flatten();
+    let model = identity::random_model(rand_model).ok_or_else(|| anyhow!("too few random bytes"))?;
+    let existing_reg =
+        (!force).then(|| set.iter().find(|(k, _)| *k == "identity-regulatory-model").map(|(_, v)| v.clone())).flatten();
     let (regulatory_model, kept_regulatory_model) = match existing_reg {
         Some(existing) => (existing, true),
         None => (identity::random_regulatory_model(rand_reg), false),
@@ -276,29 +240,16 @@ fn build_generate_plan(
         ("identity-model".to_owned(), Some(model.clone())),
     ];
     if !kept_regulatory_model {
-        changes.push((
-            "identity-regulatory-model".to_owned(),
-            Some(regulatory_model.clone()),
-        ));
+        changes.push(("identity-regulatory-model".to_owned(), Some(regulatory_model.clone())));
     }
     if udid {
         changes.push(("identity-udid-version".to_owned(), Some("2".to_owned())));
     }
-    Ok(GeneratedIdentity {
-        serial,
-        mlb,
-        model,
-        regulatory_model,
-        kept_regulatory_model,
-        changes,
-    })
+    Ok(GeneratedIdentity { serial, mlb, model, regulatory_model, kept_regulatory_model, changes })
 }
 
 fn clear_changes(conf: &str) -> Vec<(String, Option<String>)> {
-    profile(conf)
-        .into_iter()
-        .map(|(k, _)| (k.to_owned(), None))
-        .collect()
+    profile(conf).into_iter().map(|(k, _)| (k.to_owned(), None)).collect()
 }
 
 /// `phone identity generate [--force] [--no-udid]`: a made-up serial, MLB, model, regulatory model, and identity-udid-version=2.
@@ -337,13 +288,13 @@ pub fn imei(adb: &Adb, value: Option<&str>, from_phone: bool) -> Result<()> {
         _ => bail!("phone identity imei --from-phone, or phone identity imei VALUE"),
     };
     if !identity::imei_ok(&imei) {
-        bail!(
-            "{} is not an IMEI: 15 digits whose last is the Luhn check digit",
-            identity::masked(&imei)
-        );
+        bail!("{} is not an IMEI: 15 digits whose last is the Luhn check digit", identity::masked(&imei));
     }
     phone::conf_edit(adb, &[("identity-imei".to_owned(), Some(imei.clone()))])?;
-    println!("identity: imei {} written to the session config (/baseband device-imei at the next switch)", identity::masked(&imei));
+    println!(
+        "identity: imei {} written to the session config (/baseband device-imei at the next switch)",
+        identity::masked(&imei)
+    );
     Ok(())
 }
 
@@ -369,10 +320,7 @@ mod tests {
         let p = profile(conf);
         assert_eq!(
             p,
-            vec![
-                ("identity-serial", "BCDFGH2345".to_owned()),
-                ("identity-imei", "352099001761481".to_owned())
-            ]
+            vec![("identity-serial", "BCDFGH2345".to_owned()), ("identity-imei", "352099001761481".to_owned())]
         );
     }
 
@@ -385,14 +333,8 @@ mod tests {
             0x00000020: 00380034 00000031                   '4.8.1...        ')\n";
         assert_eq!(parcel_string(reply).as_deref(), Some("352099001761481"));
         // an exception (fffffffe...) or a null string is no IMEI
-        assert_eq!(
-            parcel_string("Result: Parcel(\n0x00000000: fffffffe 0000001f 00610050 '....P.a.'\n"),
-            None
-        );
-        assert_eq!(
-            parcel_string("Result: Parcel(00000000 ffffffff   '........')\n"),
-            None
-        );
+        assert_eq!(parcel_string("Result: Parcel(\n0x00000000: fffffffe 0000001f 00610050 '....P.a.'\n"), None);
+        assert_eq!(parcel_string("Result: Parcel(00000000 ffffffff   '........')\n"), None);
         assert_eq!(parcel_string("service: not found"), None);
     }
 
@@ -453,13 +395,8 @@ mod tests {
         assert!(fresh.model.ends_with("LL/A"), "{}", fresh.model);
         assert_eq!(fresh.regulatory_model, "A3942");
         assert!(!fresh.kept_regulatory_model);
-        assert!(fresh.changes.contains(&(
-            "identity-regulatory-model".to_owned(),
-            Some("A3942".to_owned())
-        )));
-        assert!(fresh
-            .changes
-            .contains(&("identity-udid-version".to_owned(), Some("2".to_owned()))));
+        assert!(fresh.changes.contains(&("identity-regulatory-model".to_owned(), Some("A3942".to_owned()))));
+        assert!(fresh.changes.contains(&("identity-udid-version".to_owned(), Some("2".to_owned()))));
 
         // Refuses without --force when serial or MLB already exists.
         let existing_serial = [("identity-serial", "BCDFGH2345".to_owned())];
@@ -470,22 +407,13 @@ mod tests {
         let kept = build_generate_plan(&existing_reg, false, false, &r1, &r2, &r3, &r4).unwrap();
         assert_eq!(kept.regulatory_model, "A3256");
         assert!(kept.kept_regulatory_model);
-        assert!(!kept
-            .changes
-            .iter()
-            .any(|(k, _)| k == "identity-regulatory-model"));
-        assert!(!kept
-            .changes
-            .iter()
-            .any(|(k, _)| k == "identity-udid-version"));
+        assert!(!kept.changes.iter().any(|(k, _)| k == "identity-regulatory-model"));
+        assert!(!kept.changes.iter().any(|(k, _)| k == "identity-udid-version"));
 
         // Overwrites all identity fields including regulatory-model when --force is set.
         let forced = build_generate_plan(&existing_serial, true, true, &r1, &r2, &r3, &r4).unwrap();
         assert_eq!(forced.regulatory_model, "A3942");
         assert!(!forced.kept_regulatory_model);
-        assert!(forced.changes.contains(&(
-            "identity-regulatory-model".to_owned(),
-            Some("A3942".to_owned())
-        )));
+        assert!(forced.changes.contains(&("identity-regulatory-model".to_owned(), Some("A3942".to_owned()))));
     }
 }

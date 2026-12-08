@@ -122,13 +122,14 @@ oca_request(const struct oca_state *s, struct oc_request *r)
 	*r = (struct oc_request){ .code = OC_CMD_START, .role = s->sensor, .width = s->width, .height = s->height, .fps = s->fps };
 }
 
-/* Builds a host OC_CMD_TORCH request; role 0 selects the active non-front sensor or lets the host pick default rear. */
+/* Torch command to the host: role 0 selects the active non-front sensor, else OC_ROLE_NONE (host default rear). */
 static inline void
 oca_torch_request(const struct oca_state *s, const struct oneios_camera_command *c, struct oc_request *r)
 {
 	uint32_t role = c->a;
 
-	if (role == 0 && s != NULL && s->started && s->sensor != ONEIOS_CAMERA_FRONT) {
+	if (role == 0 && s != NULL && s->sensor >= ONEIOS_CAMERA_WIDE && s->sensor <= ONEIOS_CAMERA_TELE5 &&
+	    s->sensor != ONEIOS_CAMERA_FRONT) {
 		role = s->sensor;
 	}
 	*r = (struct oc_request){ .code = OC_CMD_TORCH, .role = role, .width = c->b };

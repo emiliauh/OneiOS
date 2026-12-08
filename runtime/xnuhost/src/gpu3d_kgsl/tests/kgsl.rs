@@ -279,8 +279,9 @@ pub struct Stand {
     pub queue_flags: Vec<u32>,
     pub constraints: Vec<Constraint>,
     pub l3_constraints: Vec<Constraint>,
-    pub l3_calls: u32,
-    pub l3_errno: c_int,
+    /// Optional errno returned by `IOCTL_KGSL_SETPROPERTY(KGSL_PROP_L3_PWR_CONSTRAINT)` (e.g. `ENODEV` on SM8750/A830).
+    pub l3_constraint_errno: i32,
+    pub l3_constraint_attempts: u32,
     /// Ordered lifecycle events (`drawctxt_destroy`, `unbind`, `free`) for teardown ordering tests (patch 0012).
     pub events: Vec<(&'static str, u32)>,
     /// When true, `DRAWCTXT_DESTROY` returns the id to `free_queues` for reuse (mimics KGSL's IDR reuse).
@@ -304,8 +305,8 @@ static STAND: Mutex<Stand> = Mutex::new(Stand {
     queue_flags: Vec::new(),
     constraints: Vec::new(),
     l3_constraints: Vec::new(),
-    l3_calls: 0,
-    l3_errno: 0,
+    l3_constraint_errno: 0,
+    l3_constraint_attempts: 0,
     events: Vec::new(),
     reuse_queues: false,
     free_queues: Vec::new(),
@@ -486,9 +487,9 @@ impl Stand {
                         self.constraints.push(Constraint { context: c.context_id, kind: c.kind, level });
                     } else if p.kind == PROP_L3_PWR_CONSTRAINT && p.sizebytes == std::mem::size_of::<DeviceConstraint>()
                     {
-                        self.l3_calls += 1;
-                        if self.l3_errno != 0 {
-                            return fail(self.l3_errno);
+                        self.l3_constraint_attempts += 1;
+                        if self.l3_constraint_errno != 0 {
+                            return fail(self.l3_constraint_errno);
                         }
                         if self.l3_constraints.len() < 64 {
                             let c = &*(p.value as *const DeviceConstraint);

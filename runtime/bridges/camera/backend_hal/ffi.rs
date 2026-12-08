@@ -825,6 +825,7 @@ impl HalBackend {
             let st = stream();
             (st.width as i32, st.height as i32)
         };
+        let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
         let reply =
             call(session, SESSION_CONFIGURE_STREAMS, step, |p| write_configuration_for(p, width, height, physical_id))
                 .ok_or(step)?;
@@ -930,8 +931,9 @@ impl Backend for HalBackend {
         }
         let mut out = Vec::new();
         let mut logical_parents: Vec<(String, *mut AIBinder, Vec<String>)> = Vec::new();
+        let limit = max.min(CAM_MAX_LIST);
         for name in names.names.iter().take(names.count) {
-            if out.len() >= max.min(CAM_MAX_LIST) {
+            if out.len() >= limit {
                 break;
             }
             let name = xh_core::text::nul_text(name);
@@ -962,35 +964,36 @@ impl Backend for HalBackend {
             let mut c = CamInfo::named(&id, "");
             c.read(&meta[..]);
             if c.logical {
-                let members = CamInfo::physical_ids(&meta[..]);
-                if !members.is_empty() {
-                    logical_parents.push((id.clone(), device, members));
+                let phys = CamInfo::physical_ids(&meta[..]);
+                if !phys.is_empty() {
+                    logical_parents.push((c.id.clone(), device, phys));
                 }
             }
             out.push(c);
             self.devices.push((crate::util::truncate(&id, 31).to_owned(), device as usize));
         }
-        // Physical sub-cameras behind logical ones (e.g. Samsung S24U/S25U 3x & 5x behind logical "0") that are
-        // not listed by getCameraIdList: query getPhysicalCameraCharacteristics so HAL matches NDK's camera list.
-        let limit = max.min(CAM_MAX_LIST);
-        for (parent, device, members) in logical_parents {
-            for pid in members {
+        // Discover physical sub-cameras hidden behind logical multi-cameras (e.g. Samsung S24U/S25U 3x & 5x
+        // exposed only via their logical parent's getPhysicalCameraCharacteristics so HAL matches NDK's list).
+        for (parent, device, phys_ids) in logical_parents {
+            if verbose() != 0 {
+                cam_log!("hal: logical camera {parent} has {} physical cameras", phys_ids.len());
+            }
+            for phys_id in phys_ids {
                 if out.len() >= limit {
                     break;
                 }
-                if out.iter().any(|c| c.id == pid) {
+                if out.iter().any(|c| c.id == phys_id) {
                     continue;
                 }
                 let pmeta =
                     call(device, DEVICE_GET_PHYSICAL_CHARACTERISTICS, "getPhysicalCameraCharacteristics", |p| {
-                        p.write_string(&pid)
+                        p.write_string(&phys_id)
                     })
                     .and_then(|reply| get_metadata(&mut AParcelRef(reply.0 .0)));
-                if let Some(pmeta) = pmeta {
-                    let mut c = CamInfo::named(&pid, &parent);
-                    c.read(&pmeta[..]);
-                    out.push(c);
-                }
+                let Some(pmeta) = pmeta else { continue };
+                let mut c = CamInfo::named(&phys_id, &parent);
+                c.read(&pmeta[..]);
+                out.push(c);
             }
         }
         Ok(out)
@@ -1007,14 +1010,14 @@ impl Backend for HalBackend {
     ) -> Result<(), i32> {
         self.init()?;
         let physical = !camera.parent.is_empty();
-        let open_id = if physical { &camera.parent } else { &camera.id };
+        let open_id = if physical { camera.parent.as_str() } else { camera.id.as_str() };
         let physical_id = if physical { camera.id.as_str() } else { "" };
         let device =
             self.devices.iter().find(|(id, _)| id == open_id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
         {
             let mut st = stream();
             (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
-            st.active_id = open_id.clone();
+            st.active_id = open_id.to_owned();
             st.lock_err_logged = false;
             st.sink = Some(sink);
             st.stamps = [(u32::MAX, u64::MAX); 64];
@@ -1098,12 +1101,12 @@ fn set_torch_with(
     level_milli: u32,
 ) -> Result<(), i32> {
     let level = level_milli.min(1000);
-    let torch_id = if !camera.parent.is_empty() { &camera.parent } else { &camera.id };
+    let torch_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
     // If this camera (or its parent logical camera) is currently streaming, patch CAM_TAG_FLASH_MODE in the
     // capture request settings (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
     {
         let mut st = stream();
-        if st.running && (st.active_id == camera.id || st.active_id == *torch_id) {
+        if st.running && (st.active_id == camera.id || st.active_id == torch_id) {
             st.torch_level = level;
             if !st.base_settings.is_empty() {
                 let mut patched = st.base_settings.clone();
@@ -1119,14 +1122,18 @@ fn set_torch_with(
     }
     let device = devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder);
     if level == 0 {
-        let aidl_ok = device
-            .and_then(|dev| call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)))
-            .is_some();
+        let aidl_ok = device.is_some_and(|dev| {
+            call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some()
+        });
         *torch_device_id = None;
         let prev_sysfs = torch_sysfs.take();
-        clear_sysfs_torch(prev_sysfs.as_deref());
-        if aidl_ok || prev_sysfs.is_some() {
-            cam_log!("hal: camera {} torch off", camera.id);
+        // Failsafe: if AIDL setTorchMode(off) failed (or sysfs was used), sweep all LED/switch/rear_flash
+        // sysfs nodes so the physical flashlight is never left permanently stuck ON (while keeping
+        // switch-gated `led:torch_N` current intact).
+        let sysfs_ok =
+            if !aidl_ok || prev_sysfs.is_some() { force_sysfs_torch_off(prev_sysfs.as_deref()) } else { false };
+        if aidl_ok || prev_sysfs.is_some() || sysfs_ok {
+            cam_log!("hal: camera {torch_id} torch off{}", if !aidl_ok && sysfs_ok { " (sysfs failsafe)" } else { "" });
             return Ok(());
         }
         return Err(if device.is_none() { libc::ENODEV } else { libc::EIO });
@@ -1144,7 +1151,7 @@ fn set_torch_with(
         None => false,
     };
     if aidl_ok {
-        *torch_device_id = Some(torch_id.clone());
+        *torch_device_id = Some(torch_id.to_owned());
         cam_log!(
             "hal: camera {} torch {level}/1000 (strength {strength}/{})",
             camera.id,
@@ -1165,12 +1172,16 @@ fn torch_drop_cleanup(
     torch_device_id: &mut Option<String>,
     torch_sysfs: &mut Option<String>,
 ) {
+    let mut aidl_ok = true;
     if let Some(id) = torch_device_id.take() {
-        if let Some(device) = devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder) {
-            drop(call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false)));
-        }
+        aidl_ok = devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder).is_some_and(|device| {
+            call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false)).is_some()
+        });
     }
-    clear_sysfs_torch(torch_sysfs.take().as_deref());
+    let prev_sysfs = torch_sysfs.take();
+    if !aidl_ok || prev_sysfs.is_some() {
+        let _ = force_sysfs_torch_off(prev_sysfs.as_deref());
+    }
     for (_, ptr) in devices.drain(..) {
         if ptr != 0 {
             // SAFETY: each owned device binder reference released once on drop.
@@ -1191,7 +1202,9 @@ impl TorchControl for HalTorchControl {
     }
 
     fn emergency_off(&self) -> Arc<dyn Fn() + Send + Sync> {
-        Arc::new(|| clear_sysfs_torch(None))
+        Arc::new(|| {
+            let _ = force_sysfs_torch_off(None);
+        })
     }
 }
 

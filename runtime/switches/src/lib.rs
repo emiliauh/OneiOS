@@ -337,6 +337,31 @@ pub const SWITCHES: &[Switch] = &[
          first encode.",
     ),
     Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        warning: Some("native runs full panel resolution (1440x3120 on S25 Ultra) and runs hotter than balanced."),
+        ..text(
+            conf("display-resolution", Kind::Choice(&["auto", "balanced", "native"]), "auto", None),
+            "Display",
+            "Display resolution",
+            "auto: this phone's default (1179x2556 @3x on S25 Ultra; native 1440x3120 @3x on S24 Ultra). \
+             balanced: 1179x2556 @3x (iPhone Pro @3x status bar, 33% fewer pixels than QHD+). \
+             native: full panel resolution at @3x (sharper, hotter). Explicit width/height still win.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        warning: Some("120 Hz draws twice as many frames per second and runs hotter on the S25 Ultra."),
+        ..text(
+            conf("display-hz", Kind::Choice(&["auto", "60", "120"]), "auto", None),
+            "Display",
+            "Refresh rate",
+            "auto: this phone's default (60 Hz on S25 Ultra; 120 Hz on S24 Ultra). 60: cooler 60 Hz cap. \
+             120: 120 Hz ProMotion (experimental on S25 Ultra). Explicit hz= still wins.",
+        )
+    },
+    Switch {
         part: "display",
         ..text(
             conf("display-post", Kind::Choice(&["apart", "serial"]), "apart", Some("serial")),
@@ -439,6 +464,14 @@ pub const SWITCHES: &[Switch] = &[
          locked panel. 0: write immediately, as before.",
     ),
     text(
+        conf("clocks-top", Kind::Choice(&["hardware", "oneui"]), "hardware", None),
+        "Thermal",
+        "CPU clock ceiling at the switch",
+        "hardware: the switch lifts One UI's CPU caps to the hardware's top for the session (every phone before \
+         2026-12-08). oneui: One UI's scaling_max_freq and cpufreq_max_limit stay as they were at the switch (the \
+         S25 Ultra's default: its prime cores 3.28 instead of 4.47 GHz).",
+    ),
+    text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",
         "Haptics minimum intensity",
@@ -509,6 +542,18 @@ pub const SWITCHES: &[Switch] = &[
             "Force Gunyah VM start",
             "1: bypass host probe checks when testing Gunyah on an experimental unlocked kernel. 0: respect probe \
              verdict (default).",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            conf("identity-production-fuses", BOOL, "0", Some("0")),
+            "iOS",
+            "Production-fused DT identity",
+            "0: dev-fused default so mobileactivationd hactivates natively and skips Setup.app without shims. \
+             1: opt-in production fuses in /chosen + root region-info (LL/A) and regulatory-model-number \
+             (requires liboneios-activation.dylib staged in the guest addon).",
         )
     },
     Switch {
@@ -856,6 +901,18 @@ pub const SWITCHES: &[Switch] = &[
         "Kernel CPU & madvise diagnostics",
         "1: aggregate madvise and Mach timeout diagnostics in the kernel log (hosted 0114). 0: off.",
     ),
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-appleid-compat", BOOL, "1", Some("0")),
+            "iOS",
+            "Apple ID & activation shims",
+            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 for \
+             akd/accountsd/store daemons, mobileactivationd, and locationd (default, gated on each dylib existing). \
+             0: off.",
+        )
+    },
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {
@@ -896,8 +953,8 @@ pub const KEYS: &[Key] = &[
     path("session"),
     path("kernel"),
     path("identity"),
-    key("boot-args", Kind::Text { max_len: 1024 }),
-    path("boot-args-add"),
+    key("boot-args", Kind::Text { max_len: 4096 }),
+    key("boot-args-add", Kind::Text { max_len: 4096 }),
     key("display", Kind::Text { max_len: 16 }),
     key("display-format", Kind::Choice(&["bgrx", "rgba16f"])),
     key("gpu", Kind::Choice(&["auto", "3d", "2d"])),
@@ -1328,6 +1385,34 @@ mod tests {
         let w = switch("oneios-disable-allowed").unwrap().rule();
         assert!(check(&w, "iPhone18,2").is_ok() && check(&w, "0").is_ok());
         assert!(check(&w, "a b").is_err());
+        let pf = switch("identity-production-fuses").unwrap();
+        assert_eq!(pf.place, Place::Conf);
+        assert_eq!(pf.default, "0");
+        assert!(!pf.line);
+        assert!(check(&pf.rule(), "0").is_ok() && check(&pf.rule(), "1").is_ok() && check(&pf.rule(), "yes").is_ok());
+        assert!(check(&pf.rule(), "2").is_err());
+        let dr = switch("display-resolution").unwrap();
+        assert_eq!(dr.place, Place::Conf);
+        assert_eq!(dr.default, "auto");
+        assert!(
+            check(&dr.rule(), "auto").is_ok()
+                && check(&dr.rule(), "balanced").is_ok()
+                && check(&dr.rule(), "native").is_ok()
+        );
+        assert!(check(&dr.rule(), "4k").is_err());
+        let dh = switch("display-hz").unwrap();
+        assert_eq!(dh.place, Place::Conf);
+        assert_eq!(dh.default, "auto");
+        assert!(
+            check(&dh.rule(), "auto").is_ok() && check(&dh.rule(), "60").is_ok() && check(&dh.rule(), "120").is_ok()
+        );
+        assert!(check(&dh.rule(), "90").is_err());
+        let compat = switch("oneios-appleid-compat").unwrap();
+        assert_eq!(compat.place, Place::BootArg);
+        assert_eq!(compat.default, "1");
+        assert!(!compat.line);
+        assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
+        assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
     }
 
     #[test]

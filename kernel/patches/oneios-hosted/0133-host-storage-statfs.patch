@@ -7,7 +7,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 437f532..d7a2b18 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -12063,6 +12063,9 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -12567,6 +12567,9 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  		    vfs_getextflags(data_mount), oneios_cp_emul_visflags(data_mount));
  	}
  #endif
@@ -36,13 +36,13 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 index 208d9ac..e8f42c1 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -3829,6 +3829,120 @@ oneios_cp_emul_visflags(mount_t mp)
+@@ -3874,6 +3874,120 @@ oneios_cp_emul_visflags(mount_t mp)
  	}
  	return MNT_CPROTECT;
  }
 +
 +/*
-+ * 0130: Opt-in host-available storage clamping on /private/var Data mount
++ * 0133: Opt-in host-available storage clamping on /private/var Data mount
 + * (oneios-host-storage-statfs=1 or DT /chosen/xnuhost host-storage-statfs=1).
 + * Default 0 preserves S24 Ultra behavior unchanged. Never inflates f_blocks.
 + */
@@ -197,7 +197,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 index 4e57d90..8b4c2d0 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -3834,8 +3834,11 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+@@ -3848,8 +3848,11 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
  #if XNU_HOSTED
  	sfs->f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | oneios_cp_emul_visflags(mp);
 +	if (oneios_host_statfs_enabled()) {
@@ -209,7 +209,7 @@ index 4e57d90..8b4c2d0 100644
  	sfs->f_fssubtype = vsfs->f_fssubtype;
  	sfs->f_flags_ext = vfs_getextflags(mp);
  	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
-@@ -14628,8 +14631,15 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14658,8 +14661,15 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		struct user64_statfs sfs;
 +#if XNU_HOSTED
 +		struct vfsstatfs oneios_sfs;
@@ -225,7 +225,7 @@ index 4e57d90..8b4c2d0 100644
  #else
  		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
  #endif
-@@ -14658,8 +14668,13 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14688,8 +14698,13 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
  

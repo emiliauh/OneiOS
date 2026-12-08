@@ -27,6 +27,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/crypto/aes.h>
 #include <libkern/crypto/crypto_internal.h>
@@ -56,6 +57,7 @@ void oneios_keystore_start(void);
 IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);
 IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);
 IOReturn oneios_keystore_passcode(uint32_t selector, IOExternalMethodArguments *args);
+IOReturn oneios_keystore_selector(uint32_t selector, IOExternalMethodArguments *args);
 // NativeKeyStoreEvents.cpp's hooks.
 void native_keyevents_open_refused(void);
 bool native_aks_state_enabled(void);
@@ -180,14 +182,68 @@ constexpr unsigned kSelectors = 256;
 volatile uint32_t gSelectorCount[kSelectors];
 volatile uint32_t gSelectorLogged[kSelectors];   // 1 the first call was logged, 2 its first failure too
 volatile uint32_t gHighSelectorLogged;           // rate-limits selectors >= kSelectors
+uint32_t gNotifyState;                           // selector 102/103 first-unlock notification latch
+uint8_t gSystemBagUuid[16];                      // selector 23 stable per-device system keybag UUID (RFC 9562 v8)
 }  // namespace
 
 #include "OneiOSKeyStoreMigration.inc"
+#include "OneiOSKeyStoreSelectors.inc"
 #if XNU_HOSTED
 #include "OneiOSKeyStoreTEE.inc"
 #endif
 
 namespace {
+IOReturn writeStructOutput(IOExternalMethodArguments *args, const uint8_t *bytes, uint32_t length)
+{
+    if (args->structureOutputDescriptor) {
+        IOMemoryDescriptor *const desc = args->structureOutputDescriptor;
+        if (length > desc->getLength()) return kIOReturnNoSpace;
+        const IOReturn prep = desc->prepare(kIODirectionIn);
+        if (prep != kIOReturnSuccess) return prep;
+        const IOByteCount wrote = desc->writeBytes(0, bytes, length);
+        (void)desc->complete(kIODirectionIn);
+        if (wrote != length) return kIOReturnVMError;
+        args->structureOutputDescriptorSize = length;
+        return kIOReturnSuccess;
+    }
+    if (!args->structureOutput || length > args->structureOutputSize) return kIOReturnNoSpace;
+    memcpy(args->structureOutput, bytes, length);
+    args->structureOutputSize = length;
+    return kIOReturnSuccess;
+}
+
+// Stable per-device 16-byte system keybag UUID derived from /arm-io/data-store's volume UUID and seed hash
+// (written by xnuhost's loader), falling back to kRoot when absent.
+void makeSystemBagUuid()
+{
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    static const char label[] = "OneiOS AppleKeyStore bag uuid v1";
+    const uint8_t handleBe[4] = {0, 0, 0, 0};
+    SHA256_Update(&ctx, label, sizeof label - 1);
+    SHA256_Update(&ctx, handleBe, sizeof handleBe);
+
+    bool fromStore = false;
+    if (IORegistryEntry *dt = IORegistryEntry::fromPath("/arm-io/data-store", gIODTPlane)) {
+        OSData *uuid = OSDynamicCast(OSData, dt->getProperty("oneios,volume-uuid"));
+        OSData *sha = OSDynamicCast(OSData, dt->getProperty("oneios,sha256"));
+        if (uuid && uuid->getLength() > 0 && sha && sha->getLength() > 0) {
+            SHA256_Update(&ctx, uuid->getBytesNoCopy(), uuid->getLength());
+            SHA256_Update(&ctx, sha->getBytesNoCopy(), sha->getLength());
+            fromStore = true;
+        }
+        dt->release();
+    }
+    if (!fromStore) {
+        SHA256_Update(&ctx, kRoot, sizeof kRoot);
+    }
+
+    uint8_t digest[32];
+    SHA256_Final(digest, &ctx);
+    oneios_aks::formatBagUuidV8(digest, gSystemBagUuid);
+    memset(digest, 0, sizeof digest);
+}
+
 IOService *gKeyStoreService = nullptr;
 
 uint64_t aksPasscodeNowNs(void)
@@ -258,7 +314,7 @@ IOReturn aksPasscodeTeeOpenMaster(const uint8_t *env, uint32_t envLen,
     return kIOReturnNotReady;
 #endif
 }
-} // namespace
+}  // namespace
 
 #include "OneiOSKeyStorePasscode.inc"
 #include "OneiOSCredentialManager.inc"
@@ -267,6 +323,12 @@ IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments 
 {
     if (!native_aks_state_enabled()) return kAksError;
     return keystoreMigrationReply(selector, args);
+}
+
+IOReturn oneios_keystore_selector(uint32_t selector, IOExternalMethodArguments *args)
+{
+    if (!native_aks_state_enabled()) return kAksError;
+    return oneios_aks::dispatchExtendedSelector(selector, args, &gNotifyState, gSystemBagUuid, writeStructOutput);
 }
 
 // Selectors 10 (wrap) and 11 (unwrap), as libaks calls them: scalars in {keybag handle, class}, the key in and out
@@ -440,6 +502,7 @@ void oneios_keystore_start(void)
               g_crypto_funcs ? "registered" : "not registered");
         return;
     }
+    makeSystemBagUuid();
     oneios_keystore_stage = 2;
 #if XNU_HOSTED
     if (!teeStart()) {

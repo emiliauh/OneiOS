@@ -148,7 +148,7 @@ int main(void)
     CHECK(vt(stream)->base->set(stream, CFSTR("SceneClassifierVersion"), (__bridge CFTypeRef)@1282) == 0);
     NSNumber *scene = (__bridge_transfer NSNumber *)prop(stream, "SceneClassifierVersion");
     CHECK(scene != nil && scene.intValue == 1282);
-    // Exposure / 3A / focus / zoom / color state readback and Lock/Unlock state transitions.
+    // Exposure / 3A / focus / zoom / color state readback, Lock/Unlock transitions, and TorchOverheated read-only check.
     CHECK(vt(stream)->base->set(stream, CFSTR("ZoomFactor"), (__bridge CFTypeRef)@0.5) == 0 &&
           [((__bridge_transfer NSNumber *)prop(stream, "ZoomFactor")) doubleValue] == 1.0);
     CHECK(vt(stream)->base->set(stream, CFSTR("ZoomFactor"), (__bridge CFTypeRef)@12.0) == 0 &&
@@ -183,7 +183,9 @@ int main(void)
           [((__bridge_transfer NSNumber *)prop(stream, "AWBEnabled")) boolValue] == NO &&
           vt(stream)->base->set(stream, CFSTR("ImagerUnlockAWBNow"), (__bridge CFTypeRef)@YES) == 0 &&
           [((__bridge_transfer NSNumber *)prop(stream, "AWBEnabled")) boolValue] == YES);
-    CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchOverheated")) boolValue] == NO);
+    CHECK([supported[@"TorchOverheated"][@"ReadWriteStatus"] isEqual:@"ReadOnly"]);
+    NSNumber *overheated = (__bridge_transfer NSNumber *)prop(stream, "TorchOverheated");
+    CHECK(overheated != nil && !overheated.boolValue);
     CHECK(vt(device)->base->set(device, CFSTR("ClientIsActive"), (__bridge CFTypeRef)@NO) == 0 &&
           [((__bridge_transfer NSNumber *)prop(device, "ClientIsActive")) boolValue] == NO &&
           vt(device)->base->set(device, CFSTR("ClientIsActive"), (__bridge CFTypeRef)@YES) == 0 &&

@@ -14,7 +14,9 @@
 #   - the session's order: the record in step 1, the watcher after the framework's stop, the watcher ended in the
 #     return's first step and the restore before One UI's zygote starts; no listing of /sys/class/udc or the gadget.
 usb_checks() {
-  local SW="$FORK/switcher/assets/oneios_switch.sh" RT="$FORK/switcher/assets/oneios_return.sh"
+  local SW="$ROOT/runtime/scripts/oneios_switch.sh" RT="$ROOT/runtime/scripts/oneios_return.sh"
+  [ -f "$SW" ] || SW="$FORK/switcher/assets/oneios_switch.sh"
+  [ -f "$RT" ] || RT="$FORK/switcher/assets/oneios_return.sh"
   local U=$W/usbphone C=$W/usbphone/data/local/tmp/oneios/control CTRL=a600000.dwc3
   rm -rf "$U"; mkdir -p "$U/bin" "$U/log" "$U/.fake" "$C/base" "$U/config/usb_gadget/g1" "$U/sys/class/udc/$CTRL" "$U/sys/class/power_supply/usb"
   cat > "$U/bin/getprop" <<'SH'

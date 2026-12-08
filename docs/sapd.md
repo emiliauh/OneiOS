@@ -79,8 +79,12 @@ is `host,assets`. `build guest all` requires the **complete** kit (`host,ios,ass
    `out/sapd/sapd-home/.../apple-assets-v2` and reuses a complete, SHA-256-verified cache. It pulls byte ranges
    from Apple's OS X 10.9 update package only when that cache is absent or invalid, then verifies and installs it.
 4. **The inject dylibs** (`--component inject`, needs the iOS SDK + ldid) — hakios's `inject_mescal.m` +
-   `inject_store.c`, fetched from a pinned hakios commit and compiled with the repo's `scripts/ios`
-   toolchain into `out/sapd/lib/libhakios-mescal.dylib` / `libhakios-store.dylib`.
+   `inject_store.c` (fetched from a pinned hakios commit), OneiOS's `tools/sapd/fairplay_serve.c`, and the
+   in-tree `BSD-2-Clause-Patent` compatibility shims under `tools/sapd/compat/` (`OneiOSAppleID.mm`,
+   `OneiOSActivation.mm`, `OneiOSLocation.mm`, ported from `brunostjohn/ios-on-switch-lmao` `9f681c3358`),
+   compiled with `scripts/ios/ios-clang` / `ios-clang++` and signed with `ldid -S` into
+   `out/sapd/lib/libhakios-mescal.dylib`, `libhakios-store.dylib`, `liboneios-fairplay.dylib`,
+   `liboneios-appleid.dylib`, `liboneios-activation.dylib`, and `liboneios-location.dylib`.
 
 Result (`out/sapd`, the reference's `SAPD_DIR`): `sapd-ios`, `sapd-host`, the four Apple files under
 `sapd-home/`, and the inject dylibs under `lib/`. `build guest all` also validates the local FairPlay
@@ -167,6 +171,37 @@ The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-
 `/private/var/oneios/enabled/sapd` marker. On a store without sapd the marker is absent and the patch is
 inert — no S24 Ultra default changes for a non-sapd boot. Each gated exec logs
 `OneiOS sapd-inject: <leaf> gets DYLD_INSERT_LIBRARIES=/System/Library/Extensions/...` to `xnuhost.log`.
+
+**Apple ID, Scoped Activation, and Location compatibility shims (`oneios-appleid-compat=1` by default, opt-out
+`oneios-appleid-compat=0`; owner-approved default on 2026-12-07, host-tested only, not yet phone-booted).** Ported from
+`brunostjohn/ios-on-switch-lmao` (`9f681c3358`, merged in `90764160f4`, `BSD-2-Clause-Patent`) into `tools/sapd/compat/`
+and staged into the same NGPUADD2 addon under `addons/` (union-mounted at `/System/Library/Extensions/` by hosted 0031).
+Each shim is injected automatically when its dylib is present in `/System/Library/Extensions/` unless disabled via
+`boot-args-add=oneios-appleid-compat=0`:
+
+- `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
+  `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
+  `libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib` when `sapd` is also active):
+  - In `akd` and `accountsd`: interposes `SecItemAdd` / `SecItemUpdate` and hooks `ACDKeychain` /
+    `ACDKeychainManager` to downgrade passcode-bound (`akpu` / `kSecAttrAccessControl`) writes to
+    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`cku`) and clear `requiresTouchID`.
+  - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
+    `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
+    `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
+  - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
+    `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
+    so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).
+- `/System/Library/Extensions/liboneios-activation.dylib` (`tools/sapd/compat/OneiOSActivation.mm`) ->
+  `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
+  (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,
+  `EffectiveSecurityModeSEP=1`) and hooks `-[DeviceType should_hactivate]` -> `YES` (leaving
+  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Opt-in pair with
+  `identity-production-fuses=1` in `xnuhost.conf` (default `0`, docs/userland.md section 4c) only when
+  `liboneios-activation.dylib` is actually staged in the guest addon (without it, `identity-production-fuses=1`
+  causes `Setup.app` to loop on "Unable to Activate", issue #109).
+- `/System/Library/Extensions/liboneios-location.dylib` (`tools/sapd/compat/OneiOSLocation.mm`) -> `locationd`:
+  hooks `-[CLMescalSigner initInSilo:]` -> `nil` so `locationd` takes its own SAP-init failure path instead of
+  blocking its silo on `fairplayd`.
 
 ### Reading sapd's output
 

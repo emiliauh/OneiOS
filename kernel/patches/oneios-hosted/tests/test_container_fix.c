@@ -1,6 +1,6 @@
 /*
- * Host test of hosted 0127 (kernel/tests/host.sh extracts functions directly from
- * 0127-container-map-and-dataprotect.patch into extract.c).
+ * Host test of hosted 0129 (kernel/tests/host.sh extracts functions directly from
+ * 0129-container-map-and-dataprotect.patch into extract.c).
  * Uses fork() per scenario because the kernel helpers cache boot-arg state in
  * function-local statics just like native_dataprotect_emulated().
  */
@@ -163,6 +163,7 @@ case_default_off(void)
 	struct mount apfs_data = { 0, MNTK_SYSTEMDATA, { "apfs" } };
 	CHECK(oneios_container_fix_enabled() == 0);
 	CHECK(oneios_cp_emul_visflags(&apfs_data) == 0);
+	CHECK(apfs_data.mnt_flag == 0);
 }
 
 static void
@@ -179,7 +180,9 @@ case_fix_enabled_visflags(void)
 	CHECK(oneios_container_fix_enabled() == 1);
 	CHECK(oneios_cp_emul_visflags(NULL) == 0);
 	CHECK(oneios_cp_emul_visflags(&apfs_sysdata) == MNT_CPROTECT);
+	CHECK(apfs_sysdata.mnt_flag == 0); /* mp->mnt_flag stays clear so 0127 & apfs.kext stay unaffected */
 	CHECK(oneios_cp_emul_visflags(&apfs_rw) == MNT_CPROTECT);
+	CHECK(apfs_rw.mnt_flag == 0);
 	CHECK(oneios_cp_emul_visflags(&apfs_ro) == 0);
 	CHECK(oneios_cp_emul_visflags(&apfs_rootfs) == 0);
 	CHECK(oneios_cp_emul_visflags(&apfs_cprotect) == 0);
@@ -272,7 +275,7 @@ main(void)
 	bad += run_child(case_bootarg_zero_overrides_dt);
 	bad += run_child(case_short_alias_cf);
 	if (bad == 0) {
-		printf("0127: container fix + CPROTECT visflags + mac ENOTSUP diag: 8 cases\n");
+		printf("0129: container fix + CPROTECT visflags + mac ENOTSUP diag: 8 cases\n");
 	}
 	return bad != 0;
 }

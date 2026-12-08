@@ -727,23 +727,45 @@
 # Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
 # and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0126".
 0126-reusable-keep-mapped.patch
-
-# 0127: Opt-in container mapping & MNT_CPROTECT visibility fix (oneios-container-fix=1, oneios-cf=1, or
-# /chosen/xnuhost container-fix=1) + bounded __mac_syscall ENOTSUP diagnostics (filters cfprefsd Sandbox op 4)
-0127-container-map-and-dataprotect.patch
-# 0128: Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection (Stage 4 liboneios-cell{ui,sms,voice}.dylib + S25U UI
-# liboneios-s25u-ui.dylib incl. InputUI + GNSS liboneios-gnss.dylib + BIO + Anisette) with DT/marker gating & missing-dylib guard.
-0128-hosted-dyld-inject-multi.patch
-# 0129: Skip duplicate bindfs mounts in oneios_cryptex_views only when both f_mntonname and f_mntfromname match
+# Clean-room Data volume VFS content-protection ops (2026-12-07, #if XNU_HOSTED, active while owner-dataprotect=1):
+# on the writable unencrypted APFS Data volume (MNT_CPROTECT clear), strips FENCRYPTED in vn_open_auth (create,
+# compound open, open) and CN_RAW_ENCRYPTED in VNOP_LOOKUP / lookup_handle_rsrc_fork; answers APFSIOC_VOLUME_CLASSKB_OP
+# (_IOW('J', 90, ...), 0x80284a5a) in fsctl_internal (op 5 WAIT_UNLOCKED -> 0; op 4 WAIT_LOCKED / other -> ENOTSUP);
+# answers F_ASSERT_BG_ACCESS and F_RELEASE_BG_ACCESS with 0 in sys_fcntl_nocancel after existing platform-binary,
+# regular-file, read-access and copyin checks. Volumes with MNT_CPROTECT or MNT_RDONLY stay untouched. README.md, "0127".
+0127-data-vfs-protection-ops.patch
+# Opt-in 24B156 IOMobileFramebufferRelbufInfo (2026-12-07, oneios-display-relbuf=1, default 0): routes notification
+# port type 7 (is_io_connect_set_notification_port/_64), EnableNotifications selector 72 type 7 (is_io_connect_method),
+# and client close/free detach in IOUserClient.cpp to OneiOSDisplay.cpp's lock-free OneiOSRelbufInfo table
+# (SupportRelbufInfoCb, sendAsyncResult64WithOptions with kIOUserNotifyOptionCanDrop on swap retirement), avoiding
+# unsigned vtable cloning on arm64e PAC. Boot-arg gate checked before any dereference; S24 Ultra default stays 0 until
+# A/B phone-booted. README.md, "0128".
+0128-display-relbuf-info.patch
+# 0129 (2026-12-07, ported from emiliauh/OneiOS@10fc36d8d9 + extended): opt-in system container mapping & MNT_CPROTECT
+# userland visibility fix (oneios-container-fix=1, oneios-cf=1, or DT /chosen/xnuhost container-fix=1; default 0
+# preserves S24 Ultra behavior; keeps mp->mnt_flag clear so apfs.kext never attempts SEP key wrapping and 0127's
+# oneios_data_volume_unencrypted() stays intact), pre-launchd /private/var/tmp + /private/var/mobile/tmp (01777) +
+# mac_vnode_check_access + container dir seeding, plus bounded __mac_syscall ENOTSUP (45) diagnostics (filtering
+# cfprefsd Sandbox op 4; oneios-mac-enotsup=0 opt-out). README.md, "0129".
+0129-container-map-and-dataprotect.patch
+# 0130 (2026-12-08): a 4096-byte boot-args line (BOOT_LINE_LENGTH under XNU_HOSTED, 4x 1024) and the exported
+# oneios_boot_line_length xnuhost checks before it writes boot_args; an older kernel keeps the 1024-byte layout. Room for
+# the S25 Ultra's longer job list. README.md, "0130".
+0130-boot-line-4096.patch
+# 0131: Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection (Stage 4 liboneios-cell{ui,sms,voice}.dylib + S25U UI
+# liboneios-s25u-ui.dylib incl. InputUI + GNSS liboneios-gnss.dylib + FairPlay + BIO + Anisette) with DT/marker gating
+# & missing-dylib guard.
+0131-hosted-dyld-inject-multi.patch
+# 0132: Skip duplicate bindfs mounts in oneios_cryptex_views only when both f_mntonname and f_mntfromname match
 # (so UniXNU's bare /private/preboot bindfs mount never skips /private/var/oneios/preboot AppCryptex/jetsam).
-0129-cryptex-bindfs-dedup.patch
-# 0130: Opt-in host-available statfs clamping on /private/var (oneios-host-storage-statfs=1 or DT
+0132-cryptex-bindfs-dedup.patch
+# 0133: Opt-in host-available statfs clamping on /private/var (oneios-host-storage-statfs=1 or DT
 # /chosen/xnuhost host-storage-statfs=1; default 0 preserves S24 Ultra behavior), backing OneiOSHostedDisk
 # VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Clamps f_bfree/f_bavail to
 # safe_blocks (host_avail - reserve) without ever inflating real APFS container capacity (f_blocks).
-0130-host-storage-statfs.patch
-# 0131: Opt-in Sandbox allowlist for Stage 4/5 cellular IPC, pdp_ip0, biometrics & GNSS IPC (oneios-cell-sms=1 / DT
+0133-host-storage-statfs.patch
+# 0134: Opt-in Sandbox allowlist for Stage 4/5 cellular IPC, pdp_ip0, biometrics & GNSS IPC (oneios-cell-sms=1 / DT
 # cell-sms=1 for imagent/MobileSMS on /dev/oneios-cell-sms; oneios-cell-voice=1 / DT cell-voice=1 for
 # callservicesd/MobilePhone on /dev/oneios-cell-voice; read-only sysctl kern.oneios_cell_state / kern.oneios_cell_pdp
 # for UI procs + oneios-pdpd; bio/gnss for biometrickitd/locationd; default 0 leaves S24U unchanged).
-0131-hosted-cell-ipc-sandbox.patch
+0134-hosted-cell-ipc-sandbox.patch

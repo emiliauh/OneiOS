@@ -22,32 +22,52 @@ use crate::gen::{self, Compile, Ctx};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-pub const REQUIRED: [&str; 12] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_passcode",
-                                  "_oneios_acm_arm_biometry",
-                                  "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", "__GLOBAL__sub_I_OneiOSKeyStore.cpp",
-                                  "_native_keyevents_allocate", "_native_aks_encode_state",
-                                  "__ZN13AppleKeyStore10gMetaClassE", "__ZN22AppleCredentialManager10gMetaClassE",
-                                  "__ZN32AppleCredentialManagerUserClient10gMetaClassE"];
-pub const EDITS: [(&str, &str); 5] = [
+pub const REQUIRED: [&str; 13] = [
+    "_oneios_keystore_start",
+    "_oneios_keystore_wrap",
+    "_oneios_keystore_migration",
+    "_oneios_keystore_passcode",
+    "_oneios_keystore_selector",
+    "_oneios_acm_arm_biometry",
+    "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
+    "__GLOBAL__sub_I_OneiOSKeyStore.cpp",
+    "_native_keyevents_allocate",
+    "_native_aks_encode_state",
+    "__ZN13AppleKeyStore10gMetaClassE",
+    "__ZN22AppleCredentialManager10gMetaClassE",
+    "__ZN32AppleCredentialManagerUserClient10gMetaClassE",
+];
+pub const EDITS: [(&str, &str); 6] = [
     ("namespace {\n",
-     "extern \"C\" volatile uint32_t oneios_aks_passcode;\nextern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_passcode(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
+     "extern \"C\" volatile uint32_t oneios_aks_passcode;\nextern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_passcode(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_selector(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
     ("        else switch (selector) {\n",
      "        else if (oneios_aks_passcode == 1 && (selector == 7 || selector == 8 || selector == 9 || selector == 12 || selector == 13 || selector == 15 || selector == 17 || selector == 26 || selector == 31 || selector == 32 || selector == 35 || selector == 40 || selector == 42 || selector == 105)) {\n            rc = oneios_keystore_passcode(selector, args);\n        }\n        else switch (selector) {\n"),
+    ("case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102:\n",
+     "case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101:\n"),
     ("        default: break;\n",
-     "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 65: case 93: case 107: rc = oneios_keystore_migration(selector, args); break;\n        default: break;\n"),
+     "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 65: case 93: rc = oneios_keystore_migration(selector, args); break;\n        case 8: case 23: case 31: case 32: case 40: case 100: case 102: case 103: case 107: case 115: case 139: rc = oneios_keystore_selector(selector, args); break;\n        default: break;\n"),
     ("void native_aks_call(uint32_t selector, int32_t result);",
      "void native_aks_call(uint32_t selector, int32_t result, IOExternalMethodArguments *args);"),
-    ("native_aks_call(selector, (int32_t)rc);", "native_aks_call(selector, (int32_t)rc, args);"),
+    ("native_aks_call(selector, (int32_t)rc);",
+     "if (rc == kIOReturnSuccess && args && args->asyncWakePort != MACH_PORT_NULL) releaseAsyncReference64(args->asyncReference);\n        native_aks_call(selector, (int32_t)rc, args);"),
 ];
 
 pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-keystore", "run through the kernel build")?;
     let here = ctx.repo.join("kernel/patches/oneios-hosted/keystore");
     let component = ctx.repo.join("external/Droid-VM-UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp");
-    gen::need_files(&[ctx.repo.join("drivers/sources.txt"), component.clone(), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
-                      here.join("OneiOSKeyStore.cpp")],
-                    |path| format!("build-oneios-keystore: {} missing (external/Droid-VM-UniXNU: git submodule update --init drivers/AppleKeyStoreState)",
-                                   path.display()))?;
+    gen::need_files(
+        &[
+            ctx.repo.join("drivers/sources.txt"),
+            component.clone(),
+            ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+            here.join("OneiOSKeyStore.cpp"),
+        ],
+        |path| {
+            format!("build-oneios-keystore: {} missing (external/Droid-VM-UniXNU: git submodule update --init drivers/AppleKeyStoreState)",
+                                   path.display())
+        },
+    )?;
     let out = ctx.tree.join("build/oneios-keystore");
     gen::mkdirs(&out)?;
     let record = ctx.record("iokit")?;
@@ -60,12 +80,22 @@ pub fn main() -> Result<()> {
     // oneios_keystore_start's module loads, not with the kernel's own initializers. Out of __mod_init_func, and global.
     let objcopy = gen::which("llvm-objcopy", "objcopy");
     let ks_late = out.join("OneiOSKeyStore.late.o");
-    gen::late_object(&objcopy, &out.join("OneiOSKeyStore.o"), &ks_late, &["__DATA,__mod_init_func"],
-                     "__GLOBAL__sub_I_OneiOSKeyStore.cpp")?;
+    gen::late_object(
+        &objcopy,
+        &out.join("OneiOSKeyStore.o"),
+        &ks_late,
+        &["__DATA,__mod_init_func"],
+        "__GLOBAL__sub_I_OneiOSKeyStore.cpp",
+    )?;
     objects[0] = ks_late;
     let late = out.join("NativeKeyStoreEvents.late.o");
-    gen::late_object(&objcopy, &out.join("NativeKeyStoreEvents.o"), &late, &["__DATA,__mod_init_func"],
-                     "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp")?;
+    gen::late_object(
+        &objcopy,
+        &out.join("NativeKeyStoreEvents.o"),
+        &late,
+        &["__DATA,__mod_init_func"],
+        "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
+    )?;
     objects[1] = late;
     let archive = out.join("liboneioskeystore.a");
     gen::archive(&archive, &objects)?;
@@ -77,7 +107,9 @@ pub fn main() -> Result<()> {
 
 /// NativeKeyStoreEvents.cpp with the hosted dispatch and logging edits.
 pub fn staged_text(text: String) -> Result<String> {
-    gen::replace_once(text, &EDITS, |anchor| format!("build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one {}", anchor.trim()))
+    gen::replace_once(text, &EDITS, |anchor| {
+        format!("build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one {}", anchor.trim())
+    })
 }
 
 fn staged_component(component: &Path, out: &Path) -> Result<PathBuf> {

@@ -88,32 +88,32 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   one, and the native one, which is the largest the panel has at its highest refresh rate. With `--takeover` (a
   session: system_server is gone) the panel is asked for the native mode in **every** takeover: the display's
   desired mode specs are read, their default mode replaced and their refresh ranges opened to that mode's rate,
-  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`). Asked even when the panel is already in that
+  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`; where that signature is gone, Android 17 / One UI 9,
+  a static overload on `SurfaceControl` or `DisplayControl` taking the specs, the specs and `false`, or an array of
+  specs with their `displayToken` set: the SM-S938U's One UI 9.0, emiliauh/OneiOS `df01af70`, ported 2026-12-08; the
+  line then says `via CLASS.setDesiredDisplayModeSpecs(2 args, array)`; `tests/TestModes.java` host-tests the three,
+  not booted). Asked even when the panel is already in that
   mode, because One UI can leave it at its native resolution with the refresh ranges capped at 60 Hz (Motion
   smoothness: Standard), which neither the size nor the mode id shows (ported 2026-11-25 from
   orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size
   (1440x3120 at 60 Hz is another mode than 1440x3120 at 120 Hz): when the active id or size differs (FHD+
   1080x2340 is One UI's default resolution setting) the helper waits up to a second (20 x 50 ms) for the mode to
-  become active; when it is already active it does not wait. Android 17+ (`SM-S938U` / One UI 9.0, SDK 37) replaced
-  `SurfaceControl.setDesiredDisplayModeSpecs(IBinder, DesiredDisplayModeSpecs)` with the array overload
-  `(IBinder, DesiredDisplayModeSpecs[])` and requires each element's `displayToken` field to be non-null; `applyModeSpecs`
-  tries the single-object signature first and falls back to populating `displayToken` and passing a 1-element array
-  (`TestModes.java` host-tested on JVM). When `project` is enabled and the active mode is smaller than the panel's
-  native mode (`!isNative(mode)`), `nativeMode()` also signals Samsung's Android 17
-  `Transaction.startChangeResolution(token, true)` (if present) before setting specs, stages
-  `Transaction.setDisplaySize(token, W, H)` (if present) and `setDisplayProjection(token, 0, targetRect, targetRect)`
-  for `mode[3]xmode[4]` on the `Transaction` before `tx.apply()`, polls up to 500 ms + 150 ms after clearing
-  `startChangeResolution(token, false)` for `isNative(mode)`, falls back once to SurfaceFlinger binder backdoor
-  transaction `1035` (`setActiveModeFromBackdoor` + projection/size + 500 ms poll) in takeover if `SurfaceFlinger`
-  still holds a smaller resolution (safe because `oneios_return.sh` restarts `surfaceflinger` on return), and rolls
-  `setDisplaySize` + `setDisplayProjection` back to `mode[0]xmode[1]` if the panel still stays below native resolution.
-  `oneios-tool phone switch` also checks `dumpsys display` before stopping One UI and issues a non-persistent
-  `cmd display set-user-preferred-display-mode <W> <H> <HZ> 0 false`
-  (recording `/data/local/tmp/oneios/control/display_mode.restore`) when One UI is below native resolution, then
-  clears it with `cmd display reset-user-preferred-display-mode 0` on `oneios-tool phone return` (`cmd display`
-  alone on Samsung SM-S938U Android 17 stayed at `1080x2340` because `WindowManager` skipped `startChangeResolution`
-  and `setDisplaySize`; Samsung 17 `startChangeResolution` + `setDisplaySize` + `1035` sequence host-tested in
-  `TestModes.java`, awaiting Boot 4 on phone). Otherwise the display's projection is set to the active
+  `become active; when it is already active it does not wait. Android 17+ (`SM-S938U` / One UI 9.0, SDK 37) replaced
+  `SurfaceControl.setDesiredDisplayModeSpecs(IBinder, DesiredDisplayModeSpecs)` with the array overload (and
+  `DisplayControl` / `defaultApplyToken` paths), requiring each element's `displayToken` field to be non-null;
+  `setModeSpecsFallback` / `applyModeSpecs` tries the single-object signature first and falls back across declared
+  `SurfaceControl`/`DisplayControl` overloads including `(IBinder, DesiredDisplayModeSpecs[])` with `displayToken`
+  populated (`TestModes.java` host-tested on JVM). On Samsung Android 17, a projected takeover that changes display size
+  also brackets the request with `Transaction.startChangeResolution(token, true/false)`, stages
+  `Transaction.setDisplaySize(token, W, H)` and projection, polls after clearing `startChangeResolution(token, false)`
+  for `isNative(mode)`, falls back once to SurfaceFlinger binder backdoor transaction `1035` (`setActiveModeFromBackdoor`
+  + projection/size + poll) in takeover if `SurfaceFlinger` still holds a smaller resolution (safe because
+  `oneios_return.sh` restarts `surfaceflinger` on return), and reapplies the dimensions actually reported by
+  SurfaceFlinger if the panel stays below native resolution. `oneios-tool phone switch` also checks `dumpsys display`
+  before stopping One UI and issues a non-persistent `cmd display set-user-preferred-display-mode <W> <H> <HZ> 0 false`
+  (recording `/data/local/tmp/oneios/control/display_mode.restore`) when One UI is below native resolution, then clears
+  it with `cmd display reset-user-preferred-display-mode 0` on `oneios-tool phone return`. Missing methods fall back to
+  the existing path. Otherwise the display's projection is set to the active
   mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
   refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display

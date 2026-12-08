@@ -8,6 +8,7 @@
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 public final class OneiOSDisplay {
     private static native long nOpen(String socket, int waitMs);
@@ -25,7 +26,8 @@ public final class OneiOSDisplay {
     private static final String[] DATASPACE_NAMES = {"auto", "unknown", "srgb", "p3", "scrgb", "scrgb-linear"};
     private static final int[] DATASPACES = {-1, 0, 142671872, 143261696, 411107328, 406913024};
     private static final int TOP = Integer.MAX_VALUE - 1;
-    private static Class<?> SC, TX;
+    private static Class<?> SC, TX, DC;
+    private static boolean dcTried;
 
     private static void log(String line) { System.err.println("oneios-display: " + line); }
 
@@ -227,8 +229,7 @@ public final class OneiOSDisplay {
     private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical) {
         Object token = null;
         int[] mode = null;                 // pick(): active width, height, hz; native width, height, hz, id; active id
-        boolean preStagedProjection = false;
-        int projW = 0, projH = 0;
+        boolean stagedSize = false;
         try {
             Object[] display = display();
             token = display[1];
@@ -240,43 +241,39 @@ public final class OneiOSDisplay {
                 // resolution with the refresh ranges capped at 60 Hz (Motion smoothness: Standard), which neither the
                 // size nor the mode id shows (the port of orumanayurpanjayat-ux/OneiOS 84cb2ef).
                 boolean was = isNative(mode);
-                if (project && !was) {
-                    projW = mode[3];
-                    projH = mode[4];
-                    preStagedProjection = projW > 0 && projH > 0;
+                long displayId = (Long) display[0];
+                // Samsung Android 17 needs a paired resolution-change transaction when moving between sizes,
+                // even after it accepts the desired mode specs. Do not alter a hosted or refresh-only session.
+                Class<?> binder = Class.forName("android.os.IBinder");
+                Class<?> rect = Class.forName("android.graphics.Rect");
+                boolean tryResize = project && (mode[0] != mode[3] || mode[1] != mode[4]) && mode[3] > 0 && mode[4] > 0;
+                boolean signal = tryResize && signalResolutionChange(TX, binder, transaction, token, true);
+                stagedSize = signal;
+                boolean asked;
+                try {
+                    asked = nativeMode(SC, TX, binder, tryResize ? rect : null, transaction, token,
+                        mode[6], mode[5], tryResize ? mode[3] : 0, tryResize ? mode[4] : 0, false);
+                    if (asked && tryResize) stagedSize = true;
+                    if (asked && !was) {
+                        mode = waitForNative(displayId, token, mode, signal ? 10 : 20);
+                    }
+                } finally {
+                    if (signal) signalResolutionChange(TX, binder, transaction, token, false);
                 }
-                boolean asked = nativeMode(transaction, token, mode[6], mode[5], projW, projH);
-                boolean clearedResolutionChange = false;
-                if (asked && !was) {
-                    Class<?> binder = Class.forName("android.os.IBinder");
-                    Class<?> rect = Class.forName("android.graphics.Rect");
-                    // SurfaceFlinger switches asynchronously on vsync; poll briefly, clear startChangeResolution if
-                    // needed, and fall back to root backdoor 1035 in takeover if Samsung SF still holds the old mode.
-                    for (int tries = 0; tries < 10 && !isNative(mode); tries++) {
-                        Thread.sleep(50);
-                        mode = mode((Long) display[0], token);
-                    }
-                    if (!isNative(mode) && preStagedProjection) {
-                        if (setChangeResolution(TX, binder, transaction, token, false)) {
-                            clearedResolutionChange = true;
-                        }
-                        for (int tries = 0; tries < 3 && !isNative(mode); tries++) {
-                            Thread.sleep(50);
-                            mode = mode((Long) display[0], token);
+                if (asked && signal && !isNative(mode)) {
+                    // Some versions publish the mode only after the resolution-change flag is cleared.
+                    mode = waitForNative(displayId, token, mode, 10);
+                }
+                if (asked && !isNative(mode) && setActiveModeBackdoor(mode[6])) {
+                    if (project) {
+                        try {
+                            projectMode(transaction, token, mode[3], mode[4], true);
+                            stagedSize = true;
+                        } catch (Exception refused) {
+                            log("the native display projection could not be staged (" + refused + ")");
                         }
                     }
-                    if (!isNative(mode) && setActiveModeBackdoor(mode[6])) {
-                        if (project) {
-                            applyProjection(TX, binder, rect, transaction, token, mode[3], mode[4]);
-                        }
-                        for (int tries = 0; tries < 10 && !isNative(mode); tries++) {
-                            Thread.sleep(50);
-                            mode = mode((Long) display[0], token);
-                        }
-                    }
-                    if (preStagedProjection && !clearedResolutionChange) {
-                        setChangeResolution(TX, binder, transaction, token, false);
-                    }
+                    mode = waitForNative(displayId, token, mode, 10);
                 }
                 log(takeoverLine(mode, asked, was));
             }
@@ -286,14 +283,13 @@ public final class OneiOSDisplay {
         int hz = mode != null && mode[2] > 0 ? mode[2] : 120;
         if (project && token != null && mode != null) {
             try {
-                Class<?> rect = Class.forName("android.graphics.Rect");
-                Class<?> binder = Class.forName("android.os.IBinder");
-                boolean rolledBack = preStagedProjection && (mode[0] != projW || mode[1] != projH);
-                if (applyProjection(TX, binder, rect, transaction, token, mode[0], mode[1])) {
-                    log((rolledBack ? "display projection rolled back to the active mode "
-                            : "display projection set to the active mode ") + mode[0] + "x" + mode[1]);
-                    return new int[]{mode[0], mode[1], hz};
-                }
+                // The active dimensions are authoritative; if the native mode was refused, restore
+                // the previous size as well as the projection before placing the guest layer.
+                projectMode(transaction, token, mode[0], mode[1], stagedSize);
+                log((stagedSize && (mode[0] != mode[3] || mode[1] != mode[4])
+                        ? "display projection rolled back to the active mode "
+                        : "display projection set to the active mode ") + mode[0] + "x" + mode[1]);
+                return new int[]{mode[0], mode[1], hz};
             } catch (Throwable refused) {
                 log("the display projection could not be set (" + refused + ")");
             }
@@ -310,6 +306,60 @@ public final class OneiOSDisplay {
         if (mode != null) return new int[]{mode[0], mode[1], hz};
         log("panel size unknown: assuming 1440x3120");
         return new int[]{1440, 3120, hz};
+    }
+
+    private static int[] waitForNative(long id, Object token, int[] mode, int tries) throws Exception {
+        for (int i = 0; i < tries && !isNative(mode); i++) {
+            Thread.sleep(50);
+            mode = mode(id, token);
+        }
+        return mode;
+    }
+
+    static boolean signalResolutionChange(Class<?> tx, Class<?> binder, Object transaction, Object token, boolean start) {
+        try {
+            Method apply = tx.getMethod("apply");
+            Method change = tx.getMethod("startChangeResolution", binder, boolean.class);
+            change.invoke(transaction, token, start);
+            try {
+                apply.invoke(transaction);
+            } catch (Exception refused) {
+                if (start) { // An unsuccessful apply can still leave the flag staged on the transaction.
+                    change.invoke(transaction, token, false);
+                    apply.invoke(transaction);
+                }
+                throw refused;
+            }
+            return true;
+        } catch (NoSuchMethodException older) {
+            return false;
+        } catch (Exception refused) {
+            log("startChangeResolution(" + start + ") failed (" + refused + ")");
+            return false;
+        }
+    }
+
+    private static void projectMode(Object transaction, Object token, int width, int height, boolean setSize) throws Exception {
+        applyProjection(TX, Class.forName("android.os.IBinder"), Class.forName("android.graphics.Rect"),
+            transaction, token, width, height, setSize);
+    }
+
+    static void applyProjection(Class<?> tx, Class<?> binder, Class<?> rect,
+            Object transaction, Object token, int width, int height, boolean setSize) throws Exception {
+        Object full = rect.getConstructor(int.class, int.class, int.class, int.class).newInstance(0, 0, width, height);
+        Method apply = tx.getMethod("apply");
+        Method projection = tx.getMethod("setDisplayProjection", binder, int.class, rect, rect);
+        if (setSize) {
+            try {
+                tx.getMethod("setDisplaySize", binder, int.class, int.class).invoke(transaction, token, width, height);
+            } catch (NoSuchMethodException older) {
+                // Only present on some Samsung releases. Projection can still work without it.
+            } catch (Exception refused) {
+                log("setDisplaySize failed (" + refused + ")");
+            }
+        }
+        projection.invoke(transaction, token, 0, full, full);
+        apply.invoke(transaction);
     }
 
     /**
@@ -336,9 +386,14 @@ public final class OneiOSDisplay {
 
     static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Class<?> rect,
             Object transaction, Object token, int id, int hz, int projW, int projH) {
+        return nativeMode(sc, tx, binder, rect, transaction, token, id, hz, projW, projH, projW > 0 && projH > 0);
+    }
+
+    private static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Class<?> rect,
+            Object transaction, Object token, int id, int hz, int projW, int projH, boolean startChange) {
         try {
-            if (projW > 0 && projH > 0 && transaction != null && tx != null) {
-                setChangeResolution(tx, binder, transaction, token, true);
+            if (startChange && projW > 0 && projH > 0 && transaction != null && tx != null) {
+                signalResolutionChange(tx, binder, transaction, token, true);
             }
             Object specs = sc.getMethod("getDesiredDisplayModeSpecs", binder).invoke(null, token);
             if (specs == null) throw new IllegalStateException("no desired mode specs");
@@ -359,28 +414,25 @@ public final class OneiOSDisplay {
                     specs.getClass().getField(prefix + "Max").setFloat(specs, (float) hz);
                 }
             }
-            boolean arrayApi = applyModeSpecs(sc, tx, binder, token, specs);
-            if (transaction != null && tx != null) {
-                if (projW > 0 && projH > 0) {
-                    if (applyDisplaySize(tx, binder, transaction, token, projW, projH)) {
-                        log("pre-staged native display size " + projW + "x" + projH);
-                    }
-                    if (rect != null) {
-                        try {
-                            Object targetRect = rect.getConstructor(int.class, int.class, int.class, int.class)
-                                .newInstance(0, 0, projW, projH);
-                            tx.getMethod("setDisplayProjection", binder, int.class, rect, rect)
-                                .invoke(transaction, token, 0, targetRect, targetRect);
-                            log("pre-staged native display projection " + projW + "x" + projH);
-                        } catch (Throwable refused) {
-                            log("the native display projection could not be pre-staged (" + refused + ")");
-                        }
-                    }
-                }
-                tx.getMethod("apply").invoke(transaction);
+            String[] via = new String[1];
+            Object set = invokeSetDesiredDisplayModeSpecs(sc, tx, binder, token, specs, via);
+            if (set instanceof Boolean && !((Boolean) set)) {
+                throw new IllegalStateException("surfaceflinger refused the mode specs");
             }
-            log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz"
-                    + (arrayApi ? ", array api" : "") + ")");
+            if (transaction != null && tx != null) {
+                if (projW > 0 && projH > 0 && rect != null) {
+                    try {
+                        applyProjection(tx, binder, rect, transaction, token, projW, projH, true);
+                    } catch (Throwable refused) {
+                        log("the native display projection could not be pre-staged (" + refused + ")");
+                        tx.getMethod("apply").invoke(transaction);
+                    }
+                } else {
+                    tx.getMethod("apply").invoke(transaction);
+                }
+            }
+            log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz)"
+                + (via[0] != null ? " via " + via[0] : ""));
             return true;
         } catch (Throwable refused) {
             log("the native mode could not be asked for (" + refused + ")");
@@ -392,32 +444,7 @@ public final class OneiOSDisplay {
         if (tx == null || binder == null || transaction == null || token == null) {
             return false;
         }
-        try {
-            tx.getMethod("startChangeResolution", binder, boolean.class).invoke(transaction, token, enable);
-            tx.getMethod("apply").invoke(transaction);
-            log("signaled startChangeResolution(" + enable + ")");
-            return true;
-        } catch (NoSuchMethodException older) {
-            return false;
-        } catch (Throwable refused) {
-            log("startChangeResolution(" + enable + ") could not be set (" + refused + ")");
-            return false;
-        }
-    }
-
-    static boolean applyDisplaySize(Class<?> tx, Class<?> binder, Object transaction, Object token, int width, int height) {
-        if (tx == null || binder == null || transaction == null || token == null || width <= 0 || height <= 0) {
-            return false;
-        }
-        try {
-            tx.getMethod("setDisplaySize", binder, int.class, int.class).invoke(transaction, token, width, height);
-            return true;
-        } catch (NoSuchMethodException older) {
-            return false;
-        } catch (Throwable refused) {
-            log("the display size could not be set (" + refused + ")");
-            return false;
-        }
+        return signalResolutionChange(tx, binder, transaction, token, enable);
     }
 
     static boolean setActiveModeBackdoor(int modeId) {
@@ -458,11 +485,7 @@ public final class OneiOSDisplay {
             return false;
         }
         try {
-            applyDisplaySize(tx, binder, transaction, token, width, height);
-            Object full = rect.getConstructor(int.class, int.class, int.class, int.class).newInstance(0, 0, width, height);
-            tx.getMethod("setDisplayProjection", binder, int.class, rect, rect)
-                .invoke(transaction, token, 0, full, full);
-            tx.getMethod("apply").invoke(transaction);
+            applyProjection(tx, binder, rect, transaction, token, width, height, true);
             return true;
         } catch (Throwable refused) {
             log("the display projection could not be set (" + refused + ")");
@@ -471,34 +494,18 @@ public final class OneiOSDisplay {
     }
 
     static boolean applyModeSpecs(Class<?> sc, Class<?> binder, Object token, Object specs)
-            throws ReflectiveOperationException {
+            throws Exception {
         return applyModeSpecs(sc, TX, binder, token, specs);
     }
 
     static boolean applyModeSpecs(Class<?> sc, Class<?> tx, Class<?> binder, Object token, Object specs)
-            throws ReflectiveOperationException {
-        boolean arrayApi = false;
-        Object set;
-        try {
-            set = sc.getMethod("setDesiredDisplayModeSpecs", binder, specs.getClass()).invoke(null, token, specs);
-        } catch (NoSuchMethodException arrayOverload) {
-            Object arr = Array.newInstance(specs.getClass(), 1);
-            Array.set(arr, 0, specs);
-            try {
-                specs.getClass().getField("displayToken").set(specs, token);
-            } catch (NoSuchFieldException ignored) { /* Android 11-16 specs have no displayToken */ }
-            Object applyToken = defaultApplyToken(tx, token);
-            try {
-                set = sc.getMethod("setDesiredDisplayModeSpecs", binder, arr.getClass()).invoke(null, applyToken, arr);
-            } catch (NoSuchMethodException singleArgArray) {
-                set = sc.getMethod("setDesiredDisplayModeSpecs", arr.getClass()).invoke(null, arr);
-            }
-            arrayApi = true;
-        }
+            throws Exception {
+        String[] via = new String[1];
+        Object set = invokeSetDesiredDisplayModeSpecs(sc, tx, binder, token, specs, via);
         if (set instanceof Boolean && !((Boolean) set)) {
             throw new IllegalStateException("surfaceflinger refused the mode specs");
         }
-        return arrayApi;
+        return via[0] != null && via[0].contains("array");
     }
 
     static Object defaultApplyToken(Class<?> tx, Object fallback) {
@@ -511,24 +518,161 @@ public final class OneiOSDisplay {
         }
     }
 
+    /**
+     * Calls SurfaceControl.setDesiredDisplayModeSpecs(IBinder, specs) first (Android 14-16 / S24 Ultra unchanged).
+     * On NoSuchMethodException (Android 17 / One UI 9), falls back to declared (including non-public) static
+     * overloads on SurfaceControl and DisplayControl (services.jar): (IBinder, specs), (IBinder, specs, boolean=false),
+     * (IBinder, specs[]), then (specs[]) with the specs' displayToken set to the display's token (the SM-S938U's
+     * One UI 9.0, SDK 37: emiliauh/OneiOS df01af70).
+     */
+    private static Object invokeSetDesiredDisplayModeSpecs(Class<?> sc, Class<?> tx, Class<?> binder,
+            Object token, Object specs, String[] via) throws Exception {
+        try {
+            return sc.getMethod("setDesiredDisplayModeSpecs", binder, specs.getClass()).invoke(null, token, specs);
+        } catch (NoSuchMethodException missing) {
+            Class<?>[] targets = new Class<?>[]{sc, displayControl()};
+            Object set = setModeSpecsFallback(targets, tx, binder, token, specs, via);
+            if (via[0] != null) return set;
+            throw new NoSuchMethodException(missing.getMessage()
+                + "; discovered setDesiredDisplayModeSpecs: " + describeDesiredModeSpecsSetters(targets));
+        }
+    }
+
+    /**
+     * The fallback overloads of setDesiredDisplayModeSpecs on `targets`, in order: (token, specs), (token, specs,
+     * false), (applyToken, {specs}), ({specs}) with specs.displayToken = token when the specs have that field.
+     * via[0] says which ran (null: none was found, nothing called). Package-private for tests/TestModes.java.
+     */
+    static Object setModeSpecsFallback(Class<?>[] targets, Class<?> binder, Object token, Object specs, String[] via) throws Exception {
+        return setModeSpecsFallback(targets, TX, binder, token, specs, via);
+    }
+
+    static Object setModeSpecsFallback(Class<?>[] targets, Class<?> tx, Class<?> binder, Object token, Object specs, String[] via) throws Exception {
+        Method m = findDesiredModeSpecsSetter(targets, binder, token, specs, 2, false);
+        if (m != null) {
+            via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(2 args)";
+            m.setAccessible(true);
+            return m.invoke(null, token, specs);
+        }
+        m = findDesiredModeSpecsSetter(targets, binder, token, specs, 3, false);
+        if (m != null) {
+            via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(3 args)";
+            m.setAccessible(true);
+            return m.invoke(null, token, specs, Boolean.FALSE);
+        }
+        m = findDesiredModeSpecsSetter(targets, binder, token, specs, 2, true);
+        if (m != null) {
+            via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(2 args, array)";
+            setDisplayToken(specs, token);
+            Object one = Array.newInstance(specs.getClass(), 1);
+            Array.set(one, 0, specs);
+            m.setAccessible(true);
+            return m.invoke(null, defaultApplyToken(tx, token), one);
+        }
+        m = findDesiredModeSpecsSetter(targets, binder, token, specs, 1, true);
+        if (m != null) {
+            via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(1 arg, array)";
+            setDisplayToken(specs, token);
+            Object one = Array.newInstance(specs.getClass(), 1);
+            Array.set(one, 0, specs);
+            m.setAccessible(true);
+            return m.invoke(null, one);
+        }
+        return null;
+    }
+
+    private static void setDisplayToken(Object specs, Object token) throws IllegalAccessException {
+        try {
+            specs.getClass().getField("displayToken").set(specs, token);
+        } catch (NoSuchFieldException older) { /* Android 11-16 specs have no displayToken */ }
+    }
+
+    private static Method findDesiredModeSpecsSetter(Class<?>[] targets, Class<?> binder, Object token, Object specs, int arity, boolean array) {
+        for (Class<?> cls : targets) {
+            if (cls == null) continue;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!m.getName().equals("setDesiredDisplayModeSpecs")) continue;
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != arity) continue;
+                if (arity == 1) {
+                    if (array && p[0].isArray() && p[0].getComponentType().isInstance(specs)) return m;
+                    continue;
+                }
+                boolean ok0 = token != null ? p[0].isInstance(token) : p[0].isAssignableFrom(binder);
+                boolean ok1 = array ? p[1].isArray() && p[1].getComponentType().isInstance(specs) : p[1].isInstance(specs);
+                if (!ok0 || !ok1) continue;
+                if (arity == 3 && p[2] != boolean.class && p[2] != Boolean.class) continue;
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static String describeDesiredModeSpecsSetters(Class<?>[] targets) {
+        String exact = formatMethods(targets, true);
+        if (!exact.isEmpty()) return exact;
+        String related = formatMethods(targets, false);
+        return related.isEmpty() ? "none" : "none (other *DisplayModeSpecs*: " + related + ")";
+    }
+
+    private static String formatMethods(Class<?>[] targets, boolean exactName) {
+        StringBuilder sb = new StringBuilder();
+        for (Class<?> cls : targets) {
+            if (cls == null) continue;
+            for (Method m : cls.getDeclaredMethods()) {
+                String name = m.getName();
+                if (exactName ? !name.equals("setDesiredDisplayModeSpecs") : !name.contains("DisplayModeSpecs")) continue;
+                if (sb.length() > 0) sb.append("; ");
+                sb.append(cls.getSimpleName()).append('.').append(name).append('(');
+                Class<?>[] p = m.getParameterTypes();
+                for (int i = 0; i < p.length; i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(p[i].getName());
+                }
+                sb.append(')');
+                if (!Modifier.isPublic(m.getModifiers())) sb.append(" [non-public]");
+                if (!Modifier.isStatic(m.getModifiers())) sb.append(" [instance]");
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Loads com.android.server.display.DisplayControl from services.jar once (Android 14+). */
+    private static Class<?> displayControl() {
+        if (!dcTried) {
+            dcTried = true;
+            try {
+                String jars = System.getenv("SYSTEMSERVERCLASSPATH");
+                if (jars == null || jars.isEmpty()) jars = "/system/framework/services.jar";
+                ClassLoader loader = (ClassLoader) Class.forName("dalvik.system.PathClassLoader")
+                    .getConstructor(String.class, ClassLoader.class).newInstance(jars, ClassLoader.getSystemClassLoader());
+                Class<?> control = loader.loadClass("com.android.server.display.DisplayControl");
+                Method load = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+                load.setAccessible(true);
+                load.invoke(Runtime.getRuntime(), control, "android_servers");
+                DC = control;
+            } catch (Throwable unavailable) {
+                DC = null;
+            }
+        }
+        return DC;
+    }
+
     /** The built-in display: {Long id, IBinder token}. */
     private static Object[] display() throws Exception {
-        try {
-            // Android 14 and later: the calls moved to DisplayControl in services.jar (scrcpy's way in).
-            String jars = System.getenv("SYSTEMSERVERCLASSPATH");
-            if (jars == null || jars.isEmpty()) jars = "/system/framework/services.jar";
-            ClassLoader loader = (ClassLoader) Class.forName("dalvik.system.PathClassLoader")
-                .getConstructor(String.class, ClassLoader.class).newInstance(jars, ClassLoader.getSystemClassLoader());
-            Class<?> control = loader.loadClass("com.android.server.display.DisplayControl");
-            Method load = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
-            load.setAccessible(true);
-            load.invoke(Runtime.getRuntime(), control, "android_servers");
-            long[] ids = (long[]) control.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
-        } catch (Throwable older) {
-            long[] ids = (long[]) SC.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+        Class<?> control = displayControl();
+        if (control != null) {
+            try {
+                // Android 14 and later: the calls moved to DisplayControl in services.jar (scrcpy's way in).
+                long[] ids = (long[]) control.getMethod("getPhysicalDisplayIds").invoke(null);
+                return new Object[]{ids[0], control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+            } catch (Throwable older) {
+                // Fall back to SurfaceControl below.
+            }
         }
+        long[] ids = (long[]) SC.getMethod("getPhysicalDisplayIds").invoke(null);
+        return new Object[]{ids[0], SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
     }
 
     /**

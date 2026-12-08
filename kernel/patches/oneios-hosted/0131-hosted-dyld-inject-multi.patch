@@ -605,7 +605,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	oneios_lsd_first_boot_done(p, scratch);       /* 0037 */
  	oneios_store_report(p, scratch);              /* 0060 */
 -	oneios_jobs_enable(oneios_telemetry_jobs() ? oneios_jobs_telemetry() : NULL); /* 0044; 0096 */
-+	oneios_jobs_enable(oneios_extra_enable_jobs(oneios_telemetry_jobs() ? oneios_jobs_telemetry() : NULL)); /* 0044; 0096; 0128 */
++	oneios_jobs_enable(oneios_extra_enable_jobs(oneios_telemetry_jobs() ? oneios_jobs_telemetry() : NULL)); /* 0044; 0096; 0131 */
  	oneios_feature_flags_off(p, scratch);         /* 0048 */
  	oneios_jobs_disable();                        /* 0053 */
  	oneios_swap_folder();                         /* 0057 */

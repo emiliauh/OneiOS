@@ -30,8 +30,9 @@
  * AppleH9CamIn"); a /dev node is not known to be allowed. So the plug-in reads frames through this user client,
  * with the same session as /dev/oneios-camera (oneios_camera_dev.c): one client at a time.
  *
- *   selector 0  INFO     out: struct oneios_camera_info (the host's cameras)
- *   selector 1  COMMAND  in: struct oneios_camera_command (oneios_camera_abi.h): which camera, what size
+ *   selector 0  INFO     out: struct oneios_camera_info (the host's cameras; does not acquire the exclusive session)
+ *   selector 1  COMMAND  in: struct oneios_camera_command (oneios_camera_abi.h): which camera, what size, or torch
+ *                        (ONEIOS_CAMERA_TORCH on a non-streaming client goes straight to oneios_camera_session_torch)
  *   selector 2  READ     in: scalar 0 = 1 for "do not wait"; out: the frame as the node gives it (header, then the
  *                        picture) into the caller's structure buffer; scalar 0 = bytes given
  *
@@ -167,7 +168,8 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 	(void)dispatch;
 	(void)target;
 	(void)reference;
-	if (selector == 0) {
+	switch (selector) {
+	case 0: {
 		struct oneios_camera_info info = {};
 		if (args->structureOutputDescriptor != nullptr || args->structureOutputSize < sizeof(info)) {
 			return kIOReturnBadArgument;
@@ -177,7 +179,7 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 		args->structureOutputSize = sizeof(info);
 		return kIOReturnSuccess;
 	}
-	if (selector == 1) {
+	case 1: {
 		struct oneios_camera_command command;
 		if (args->structureInputDescriptor != nullptr || args->structureInputSize != sizeof(command)) {
 			return kIOReturnBadArgument;
@@ -196,17 +198,14 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 		}
 		return errno_to_ioreturn(oneios_camera_session_command(&command));
 	}
-	if (!fOpen) {
-		int e = oneios_camera_session_open();
-		if (e) {
-			return errno_to_ioreturn(e);
+	case 2: {
+		if (!fOpen) {
+			int e = oneios_camera_session_open();
+			if (e) {
+				return errno_to_ioreturn(e);
+			}
+			fOpen = true;
 		}
-		fOpen = true;
-	}
-	if (selector != 2) {
-		return kIOReturnUnsupported;
-	}
-	{
 		struct ocs_out out = {};
 		size_t given = 0;
 		bool nowait = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
@@ -233,6 +232,9 @@ AppleH9CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 		args->scalarOutput[0] = given;
 		args->scalarOutputCount = 1;
 		return errno_to_ioreturn(e);
+	}
+	default:
+		return kIOReturnUnsupported;
 	}
 }
 

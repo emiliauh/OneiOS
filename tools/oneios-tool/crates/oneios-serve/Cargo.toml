@@ -16,6 +16,7 @@ oneios-common.workspace = true
 oneios-image.workspace = true
 oneios-prelink.workspace = true
 oneios-ioslog.workspace = true
+oneios-log.workspace = true
 oneios-phone.workspace = true
 oneios-package.workspace = true
 # `tweaks`: the root tweaks and the userland hook

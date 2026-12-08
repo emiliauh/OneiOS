@@ -3108,38 +3108,117 @@ Compare that line, refmod flushes, resident/compressed memory, and frame interva
 workload with the option on and off. The backport requires a phone boot and memory-pressure validation.
 [Fork patch and measurements](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)
 
-## 0127-container-map-and-dataprotect.patch (System container mapping, MNT_CPROTECT visibility & __mac_syscall ENOTSUP diag, 2026-12-06)
+## 0127-data-vfs-protection-ops.patch (2026-12-07, clean-room Data volume VFS content-protection ops)
+
+**Why.** On the hosted guest, the writable APFS Data volume has no per-file hardware content-protection keys
+(`MNT_CPROTECT` clear; `0022-keystore.patch` keeps protection classes in an extended attribute via
+`owner-dataprotect=1`). Backup, cloud, and system daemons issue raw-encrypted opens (`FENCRYPTED` /
+`CN_RAW_ENCRYPTED`), `APFSIOC_VOLUME_CLASSKB_OP` (`_IOW('J', 90, ...)` / `0x80284a5a`), and
+`F_ASSERT_BG_ACCESS` / `F_RELEASE_BG_ACCESS` against files on Data, which unencrypted APFS rejects.
+
+**What (clean-room `#if XNU_HOSTED` implementation from XNU's APSL VFS sources).**
+- `oneios_data_volume_unencrypted(vnode_t vp)` in `bsd/vfs/kpi_vfs.c` (declared in `bsd/sys/vnode_internal.h`):
+  returns true only when `owner-dataprotect` is active (default 1), the vnode's mount is writable APFS, and
+  `MNT_CPROTECT` is clear (volumes with APFS per-file encryption or read-only volumes are untouched).
+- Strips `CN_RAW_ENCRYPTED` in `VNOP_LOOKUP` (`bsd/vfs/kpi_vfs.c`, restoring after lookup so cross-mount symlinks
+  retain caller flags) and skips `NS_GETRAWENCRYPTED` in `lookup_handle_rsrc_fork` (`bsd/vfs/vfs_lookup.c`).
+- Clears `FENCRYPTED` (and `CN_RAW_ENCRYPTED`) in `vn_open_auth` (`bsd/vfs/vfs_vnops.c`) across
+  `vn_open_auth_do_create`, `VNOP_COMPOUND_OPEN`, and `VNOP_OPEN` so `*fmodep` does not carry `FENCRYPTED` into
+  subsequent `vn_read` (`IO_ENCRYPTED`) calls.
+- Answers `APFSIOC_VOLUME_CLASSKB_OP` (`0x80284a5a`, verified by `_Static_assert`) in `fsctl_internal`
+  (`bsd/vfs/vfs_syscalls.c`) on the unencrypted Data volume: op `5` (`WAIT_UNLOCKED`) -> `0`, op `4`
+  (`WAIT_LOCKED`) or other ops -> `ENOTSUP`.
+- Answers `F_ASSERT_BG_ACCESS` and `F_RELEASE_BG_ACCESS` with `0` in `sys_fcntl_nocancel`
+  (`bsd/kern/kern_descrip.c`) on the unencrypted Data volume only after XNU's existing platform-binary,
+  `DTYPE_VNODE`, regular-file, read-authorization, and `copyin` checks pass.
+
+**Tested:** `git apply --check` clean on top of `0001..0126`, all five modified `bsd/` translation units
+cross-compiled cleanly with arm64e kernel `clang-23`, and `kernel/tests/host.sh` passes. **Host-tested only, not
+phone-booted.**
+
+## 0128-display-relbuf-info.patch & AppleKeyStore iOS 27 selectors (2026-12-07)
+
+**Display `relbuf_info` (opt-in `oneios-display-relbuf=1`, default `0`).** Ported from
+`brunostjohn/ios-on-switch-lmao` (`SwitchRelbufInfo.h`, `NativeLegacyDisplay.cpp`, `BSD-2-Clause-Patent`, commits
+`e4b1b52919` and `a7bb323b42`) to support 24B156's `IOMobileFramebufferRelbufInfo` (`SupportRelbufInfoCb`,
+notification type `7`, `EnableNotifications` selector `72`, lock-free 5-word
+`{swapId, time1_lo, time1_hi, time2_lo, time2_hi}` delivered via `sendAsyncResult64WithOptions(..., kIOUserNotifyOptionCanDrop)`
+right after `completeCurrentSwap()`). Because OneiOS runs on arm64e with PAC, client notification-port, enable, and
+close/free hooks are wired through guarded `#if XNU_HOSTED` checks in `iokit/Kernel/IOUserClient.cpp`
+(`0128-display-relbuf-info.patch`, checking `hosted_display_relbuf == 1` before any dereference) rather than
+cloning unsigned user-client vtables. S24 Ultra defaults stay unchanged (`oneios-display-relbuf=0`) until an A/B
+phone boot compares `frame:`, `touch:`, and `thermal:` lines. Proof line when enabled:
+`oneios-display: relbuf_info enabled (oneios-display-relbuf=1, SupportRelbufInfoCb=1)`.
+
+**AppleKeyStore (`keystore/OneiOSKeyStoreSelectors.inc`, `OneiOSKeyStore.cpp`, `build_oneios_keystore.rs`).** Ported
+from `brunostjohn/ios-on-switch-lmao` (`AKSSelectors.h`, `NativeKeyStoreEvents.cpp`, `BSD-2-Clause-Patent`, commit
+`9f681c3358`): adds iOS 27 selectors `8` (`aks_lock_device`), `23` (`aks_get_bag_uuid`, stable per-device RFC 9562
+v8 16-byte UUID derived from `/arm-io/data-store` with `kRoot` fallback), `31` (`aks_get_configuration` ->
+`0xe00002f0`), `32` (`aks_lock_device_now`), `40` (`aks_generation` -> `[0]`), `100` (`aks_assert_promote`),
+`102`/`103` (`aks_notify_state_set`/`_is_set` latch), `107` (`aks_se_support_in_rm_is_set` -> `[0]`), `115`
+(`aks_prewarm`), and `139` (`aks_memento_get_state` -> `0xe00002f0`), plus the async wake-port send-right leak fix
+(`releaseAsyncReference64(args->asyncReference)` when `rc == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL`).
+
+**Tested:** `kernel/tests/host.sh` (including `keystore/tests/selectors.cpp` and `display/tests/test_relbuf_info.cpp`),
+`cargo test -p oneios-kernel`, `.github/scripts/check-invariants.sh`, `git apply --check`, and arm64e kernel
+`clang-23` compile checks across all modified sources. **Host-tested only, not phone-booted.**
+
+## 0129-container-map-and-dataprotect.patch (System container mapping, MNT_CPROTECT visibility & __mac_syscall ENOTSUP diag, 2026-12-07)
+
+Ported from `emiliauh/OneiOS@10fc36d8d9` (originally `0127` there, renumbered and rebased cleanly on top of
+`0127-data-vfs-protection-ops.patch` and `0128-display-relbuf-info.patch`, and extended with DT fallback, `mobile/tmp` access, and `cfprefsd` op-4 filtering).
 
 **Why.** On booted 24B156 sessions, `containermanagerd_system[105]` fails `__mac_syscall("Sandbox", ...)` (`bsd 381 errno 45`, `ENOTSUP`) and 26 daemons (including `com.apple.adid`, `com.apple.akd`, `fairplayd.H2`, `appstored`, `apsd`, `mobileactivationd`, `locationd`) hit `Sandbox: no system container path found for ID`. Tracing XNU VFS against `0004` and `0022` shows `/private/var` (user-mounted APFS Data without `-R`) lacks `MNTK_SYSTEM | MNTK_SYSTEMDATA` (`MNT_EXT_ROOT_DATA_VOL`), does not expose `MNT_CPROTECT` in userland `statfs`/`ATTR_VOL_MOUNTFLAGS` despite `0022` xattr protection-class emulation, and lacks `/private/var/tmp` on upgraded Data stores (causing `akd` SQLite temp-dir probes to hit `EPERM` on `/var/mobile/tmp/` and `ENOENT` on `/var/tmp`). Default `0034` summaries also omit the `__mac_syscall` policy string and op number on `ENOTSUP`.
 
-**What 0127 changes (opt-in `oneios-container-fix=1`, alias `oneios-cf=1`, or DT `/chosen/xnuhost` `container-fix = <1>`, default `0` preserves S24 Ultra behavior; `oneios-container-fix=0` overrides DT):**
+**What 0129 changes (opt-in `oneios-container-fix=1`, alias `oneios-cf=1`, or DT `/chosen/xnuhost` `container-fix = <1>`, default `0` preserves S24 Ultra behavior; `oneios-container-fix=0` overrides DT):**
 - Marks the verified rw APFS `/private/var` mount with `vfs_setmntsystem` + `vfs_setmntsystemdata` (`MNTK_SYSTEM | MNTK_SYSTEMDATA`, exposing `MNT_EXT_ROOT_DATA_VOL` `0x1` in `f_flags_ext` and `ATTR_VOL_MOUNTEXTFLAGS`).
-- Exposes `MNT_CPROTECT` via `oneios_cp_emul_visflags()` on all userland flag readbacks (`vfs_get_statfs64`, `munge_statfs` 64/32, `VFS_CTL_STATFS64` 64/32, `ATTR_VOL_MOUNTFLAGS`) when `oneios_container_fix_enabled()` and `owner-dataprotect != 0` hold, while leaving `mp->mnt_flag` itself clear so `apfs.kext` never attempts SEP key wrapping.
-- Runs `oneios_container_dirs()` before `launchd` to idempotently ensure `/private/var/tmp` (`0:0 01777`), `/private/var/mobile`, `/private/var/mobile/tmp`, `/private/var/containers/{Bundle,Data,Data/System,Shared,Shared/SystemGroup,Temp}`, and `/private/var/keybags` exist without altering existing container ownership or contents.
-- Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, capped at 32 lines per boot, filtering benign `cfprefsd` `__mac_syscall("Sandbox", 4)` calls before consuming the cap, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
+- Exposes `MNT_CPROTECT` via `oneios_cp_emul_visflags()` on all userland flag readbacks (`vfs_get_statfs64`, `munge_statfs` 64/32, `VFS_CTL_STATFS64` 64/32, `ATTR_VOL_MOUNTFLAGS`) when `oneios_container_fix_enabled()` and `owner-dataprotect != 0` hold, while leaving `mp->mnt_flag` itself clear so `apfs.kext` never attempts SEP key wrapping and `0127`'s `oneios_data_volume_unencrypted()` continues to work identically.
+- Runs `oneios_container_dirs()` before `launchd` to idempotently ensure `/private/var/tmp` (`0:0 01777`), `/private/var/mobile`, `/private/var/mobile/tmp` (`501:501 01777`), `/private/var/containers/{Bundle,Data,Data/System,Shared,Shared/SystemGroup,Temp}`, and `/private/var/keybags` exist without altering existing container ownership or contents, and records `oneios_container_data_mp`, `oneios_var_tmp_fileid`, and `oneios_mobile_tmp_fileid` so `mac_vnode_check_access` (`security/mac_vfs.c`) permits those two `tmp` directories while POSIX `vnode_authorize` still enforces `01777`.
+- Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, gated on `error == ENOTSUP` before evaluating caller args, capped at 32 lines per boot, filtering benign `cfprefsd` `__mac_syscall("Sandbox", 4)` calls before consuming the cap, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
 
-**Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c`, 8 cases, + invariants), `.github/scripts/check-invariants.sh`, and zero-fuzz `git apply` against XNU `12377.121.6` + `0001..0126`. **Not booted.**
+**Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c`, 8 cases, + invariants), `.github/scripts/check-invariants.sh`. **Booted** on SM-S938U Boot 10 (pre-merge slot `0127`).
 
-## 0128-hosted-dyld-inject-multi.patch (Multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cell UI/SMS/voice, S25U UI, and GNSS overlays, 2026-12-08)
+## 0130-boot-line-4096.patch (a 4096-byte boot-args line, 2026-12-08)
 
-**Why.** `0124-sapd-dyld-inject.patch` injects a single dylib for `sapd`, whereas S25 Ultra brings five independent optional overlays in `/System/Library/Extensions/` (mounted via 0031 addons): `liboneios-cellui.dylib` (`SpringBoard`, `Preferences`), `liboneios-s25u-ui.dylib` (`SpringBoard`, `Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`), `liboneios-cellsms.dylib` (`imagent`, `MobileSMS`), `liboneios-cellvoice.dylib` (`callservicesd`, `MobilePhone`), and `liboneios-gnss.dylib` (`locationd`). With `boot-args` on S25U already near the `BOOT_ARGS_SIZE = 1024` byte cap (983 B in Boot 1), enabling overlays cannot afford new long boot-arg strings.
+**Why.** Apple's arm64 `boot_args` carries a 1024-byte command line. The S25 Ultra's host row already used about 1000
+bytes, so its job list had no room for `com.apple.biomed` (86-99% of one CPU for a whole session in emiliauh's SM-S938
+logs) and `com.apple.modelcatalogd`. The owner asked for at least four times the room.
 
-**What 0128 changes:**
+**What it changes.** Under `XNU_HOSTED`, `BOOT_LINE_LENGTH` in `pexpert/pexpert/arm64/boot.h` is 4096. `struct
+boot_args` grows to 0x1080 bytes, with `bootFlags` at 0x1070 and `memSizeActual` at 0x1078. genassym's
+`BA_BOOT_FLAGS`/`BA_MEM_SIZE` (`start.s`), `PE_boot_args()`, `kern.bootargs` (a 4 KiB buffer on the sysctl's stack),
+stackshot's copy and IONVRAM's size check all take the new size from the header. `static_if_init` and
+`PE_parse_boot_argn` read the line up to its NUL. `pexpert/arm/pe_bootargs.c` exports `const uint32_t
+oneios_boot_line_length = BOOT_LINE_LENGTH`, which nothing in the kernel reads. xnuhost (`runtime/xnuhost/src/session/board.rs`)
+looks the symbol up in the collection and asks the loader for the 4096-byte layout (`BootRequest::long_boot_args`).
+Without the symbol (an older kernel) it keeps the 1024-byte layout and `config::fit_old_kernel` drops labels from the
+end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter.md 1). 0125's `more[512]` and 0093's
+`labels[1024]` still bound that list: the S25 Ultra's list is 185 bytes, and the default list plus it is about 0.8 KiB.
+
+**Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
+the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
+`config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
+
+## 0131-hosted-dyld-inject-multi.patch (Multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cell UI/SMS/voice, S25U UI, and GNSS overlays, 2026-12-08)
+
+**Why.** `0124-sapd-dyld-inject.patch` injects a single dylib for `sapd`, whereas S25 Ultra brings five independent optional overlays in `/System/Library/Extensions/` (mounted via 0031 addons): `liboneios-cellui.dylib` (`SpringBoard`, `Preferences`), `liboneios-s25u-ui.dylib` (`SpringBoard`, `Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`), `liboneios-cellsms.dylib` (`imagent`, `MobileSMS`), `liboneios-cellvoice.dylib` (`callservicesd`, `MobilePhone`), and `liboneios-gnss.dylib` (`locationd`). With `boot-args` on S25U previously near the `BOOT_ARGS_SIZE = 1024` byte cap (983 B in Boot 1), enabling overlays needed compact DT/marker switches.
+
+**What 0131 changes:**
 - Keeps `0124-sapd-dyld-inject.patch` intact and hooks into `exec_add_env_procs()` (or beside `0124` in `kern_exec.c`) so an exec checks kill-switch gates (`oneios-cell != 0 && oneios-cell-ui != 0` for `cellui`; `oneios-s25u-ui != 0` for `s25u-ui`; `oneios-cell != 0 && oneios-cell-sms != 0` for `cellsms`; `oneios-cell != 0 && oneios-cell-voice != 0` for `cellvoice`; `oneios-gnss != 0` for `gnss`) **before** calling `oneios_exec_leaf(imgp)` or dereferencing `imgp` fields.
 - Resolves enablement via boot-arg `=1`, zero-bootarg DT property under `/chosen/xnuhost` (`cell-ui`, `s25u-ui`, `cell-sms`, `cell-voice`, `gnss`, via `oneios_dt_xnuhost_flag`), or `/private/var/oneios/enabled/{cellui,s25u-ui,cellsms,cellvoice,gnss}` marker, plus a non-negative `vnode_lookup` guard verifying the dylib actually exists in `/System/Library/Extensions/` before touching `CS_GET_TASK_ALLOW`, clearing `CS_RESTRICT`, or setting `DYLD_INSERT_LIBRARIES`.
-- Concatenates multiple active dylibs cleanly with `:` into a single `DYLD_INSERT_LIBRARIES=` entry (renaming any earlier `DYLD_INSERT_LIBRARIES=` string in `imgp` env to `ONEIOS_PRIOR_DYLD_INS=`), and injects `ONEIOS_S25U_UI=1` when `liboneios-s25u-ui.dylib` activates. Inert when absent.
+- Colon-concatenates multiple active dylibs cleanly with `:` into a single `DYLD_INSERT_LIBRARIES=` entry (renaming any earlier `DYLD_INSERT_LIBRARIES=` string in `imgp` env to `ONEIOS_PRIOR_DYLD_INS=`), and injects `ONEIOS_S25U_UI=1` when `liboneios-s25u-ui.dylib` activates. Inert when absent.
 
-**Tested:** `kernel/tests/host.sh` (`tests/test_dyld_inject.c`, 8 cases) and `.github/scripts/check-invariants.sh`. **Not booted.**
+**Tested:** `kernel/tests/host.sh` (`tests/test_dyld_inject.c`, 13 cases) and `.github/scripts/check-invariants.sh`. **Booted** on SM-S938U Boot 10 (pre-merge slot `0128`).
 
-## 0129-cryptex-bindfs-dedup.patch (Deduplicate preboot/OS cryptex bindfs mounts by path and source in oneios_cryptex_views, 2026-12-08)
+## 0132-cryptex-bindfs-dedup.patch (Deduplicate preboot/OS cryptex bindfs mounts by path and source in oneios_cryptex_views, 2026-12-08)
 
 **Why.** On Boot 1 (`xnuhost.log`), `native_cryptex_os_view` (0047) and `oneios_cryptex_views` (0004) mounted `bindfs` instances over `/private/preboot`, `/private/preboot/Cryptexes/OS/System`, and `/private/preboot/Cryptexes/OS/usr`; on Boot 7 (`xnuhost-final.log`), checking only `f_mntonname == "/private/preboot"` and `"bindfs"` skipped mounting `/private/var/oneios/preboot` when `native_cryptex_os_view` had already mounted `/private/var/ngpu/preboot` at `/private/preboot`, breaking `AppCryptex` (`stage 3, status 2`) and Supplemental `JetsamProperties` overlays.
 
-**What 0129 changes:** `oneios_is_bindfs_mount(const char *path, const char *from, vfs_context_t ctx)` in `bsd/kern/oneios_hosted_root.c` checks `f_mntonname == path`, `f_mntfromname == from`, and `f_fstypename == "bindfs"` on the lookup vnode's mount before each `oneios_cryptex_views` mount (`/private/var/oneios/preboot` -> `/private/preboot`, `/System` -> `/private/preboot/Cryptexes/OS/System`, `/usr` -> `/private/preboot/Cryptexes/OS/usr`), skipping only true duplicates.
+**What 0132 changes:** `oneios_is_bindfs_mount(const char *path, const char *from, vfs_context_t ctx)` in `bsd/kern/oneios_hosted_root.c` checks `f_mntonname == path`, `f_mntfromname == from`, and `f_fstypename == "bindfs"` on the lookup vnode's mount before each `oneios_cryptex_views` mount (`/private/var/oneios/preboot` -> `/private/preboot`, `/System` -> `/private/preboot/Cryptexes/OS/System`, `/usr` -> `/private/preboot/Cryptexes/OS/usr`), skipping only true duplicates.
 
-**Tested:** `kernel/tests/host.sh` + synthetic `git apply --check` on post-0047/0127 `oneios_hosted_root.c`. **Not booted.**
+**Tested:** `kernel/tests/host.sh` + synthetic `git apply --check` on post-0047/0129 `oneios_hosted_root.c`. **Not booted.**
 
-## 0130-host-storage-statfs.patch + `OneiOSHostedDisk.cpp` discard/host-stats & `0004` container auto-grow / role repair (2026-12-08)
+## 0133-host-storage-statfs.patch + `OneiOSHostedDisk.cpp` discard/host-stats & `0004` container auto-grow / role repair (2026-12-08)
 
 **Why.** On Galaxy S25 Ultra and larger Android hosts, `data.img` defaults to a small fixed cap or sparse image, APFS deletes do not punch holes in sparse `data.img` (`VIRTIO_BLK_F_DISCARD` / `Unmap` not advertised), and iOS `statfs`/`fstatfs`/`getfsstat`/`VFS_CTL_STATFS64` report APFS container free space without checking real Android `/data` free space. An earlier attempt to set `APFS_VOL_ROLE_DATA` (`0x40`, `-R D`) on the unencrypted `-e` Data volume caused `apfs.kext` on Boot 4 (`out/session-logs/2026-12-08-s25u-boot4-panic/xnuhost.log`) to panic at `apfs_vfsops.c:2399` (`"unencrypted data volume is not allowed"`).
 
@@ -3149,27 +3228,27 @@ workload with the option on and off. The backport requires a phone boot and memo
   - Advertises `kIOPropertyMediumTypeSolidStateKey` under `kIOPropertyDeviceCharacteristicsKey` and `kIOStorageFeatureUnmap` under `kIOStorageFeaturesKey` when writable `VIRTIO_BLK_F_DISCARD` (`1 << 13`) is negotiated; implements `doUnmap` (`#if TARGET_OS_OSX` `doDiscard`) issuing `VIRTIO_BLK_T_DISCARD` (`11`), backed in `runtime/xnuhost/src/{blk.rs, virtio_blk.rs}` by 4 KiB-interior sparse hole punching (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux/Android) without shrinking virtual size (**proven on Boot 4 before mount:** `isssd is (1)` and `spaceman_trim_free_blocks: 7226931 blocks trimmed in 1869 extents (23 us/trim, 42491 trims/s)`).
   - Negotiates read-only host stats feature `featureHostStats` (`1 << 24`) and implements rate-limited (`<= 1/s`) `oneios_host_storage_stats()` via `opHostStats` (`0x8001`), returning live Android host `statvfs` total/available bytes, read-only image bytes, and the 8 GiB reserve headroom (`HOST_DATA_HEADROOM`).
   - `oneios_hosted_data_prepare_existing()` opens `AppleAPFSContainer` (`AppleAPFSUserClient`): non-fatally runs selector `6` (`GetSpaceInfo`) + selector `2` (`Resize`, `new_size = 0`) if `data.img` was grown > 16 MiB beyond the container (`phone grow-data` / `data-store-size=host`), and if an unencrypted (`Encrypted`/`FileVault` not true) Data volume still carries `RoleValue == 0x40` (`apfsVolRoleData`) from a prior format/boot, resets it to `0` (`APFS_VOL_ROLE_NONE`) via selector `9` (`SetRole`).
-- `0130-host-storage-statfs.patch` (opt-in via `oneios-host-storage-statfs=1` or DT `/chosen/xnuhost/host-storage-statfs == 1`; **default `0` preserves Galaxy S24 Ultra behavior**; gate checked before dereferencing any pointer):
+- `0133-host-storage-statfs.patch` (opt-in via `oneios-host-storage-statfs=1` or DT `/chosen/xnuhost/host-storage-statfs == 1`; **default `0` preserves Galaxy S24 Ultra behavior**; gate checked before dereferencing any pointer):
   - Tracks `/private/var` `data_mount` from `native_owner_data_prepare` (`kern_exec.c`), and clamps `f_bfree` and `f_bavail` on the `/private/var` Data mount in `vfs_get_statfs64`, `munge_statfs` (64/32), and `sysctl_vfs_ctlbyfsid` (64/32) (`bsd/vfs/{kpi_vfs.c, vfs_subr.c, vfs_syscalls.c}`, `bsd/sys/mount_internal.h`) to `min(apfs_avail, safe_blocks)` (`(host_avail - reserve_bytes) / f_bsize`) while leaving `f_blocks` untouched (preserving `f_bavail <= f_bfree <= f_blocks` so `used = Capacity - Available` is never negative when `host_avail` exceeds `data.img`, as seen in Boot 5 before the fix, while clamping grown `data.img` containers down to live Android available headroom).
 
 **Tested:** Note `0115` DT `cpufreq-classes=0x3c8` (`oneios-cpufreq: classes on the P cluster and boosted 0x3c8 (was 0x188; /chosen/xnuhost cpufreq-classes)`) and `VIRTIO_BLK_F_DISCARD` ran on Boot 4 (`v0.1.61-s25u.5`) before the unencrypted role `0x40` panic; Boot 5 confirmed `oneios-host-statfs` fired on `/private/var` (logging `apfs_avail=27484 MiB ... projected_total=131107 MiB`, revealing the negative `iPhone Storage` delta from inflating `f_blocks` above the 32 GiB container). The no-inflate clamp fix is host-tested in `kernel/tests/host.sh` and awaiting the next phone boot.
 
-## 0131-hosted-cell-ipc-sandbox.patch (Opt-in Sandbox allowlist for Stage 4 cellular & GNSS IPC, 2026-12-08)
+## 0134-hosted-cell-ipc-sandbox.patch (Opt-in Sandbox allowlist for Stage 4 cellular & GNSS IPC, 2026-12-08)
 
 **Why.** In Boot 5 (`out/session-logs/2026-12-08-s25u-boot5/ioslog.txt`), `imagent(71)`, `MobileSMS(823)`, `callservicesd(129)`, and `MobilePhone(875)` loaded `liboneios-cellsms.dylib` / `liboneios-cellvoice.dylib`, but Darwin's Sandbox policy denied `open()` on `/dev/oneios-cell-sms` / `/dev/oneios-cell-voice` (`file-read-data`, `errno = 1` EPERM) and `sysctlbyname("kern.oneios_cell_state")` (`sysctl-read`, `errno = 1`). Opt-in GNSS injection similarly injects `liboneios-gnss.dylib` into `locationd`, which opens `/dev/oneios-gnss` under Sandbox.
 
-**What 0131 changes (opt-in via `oneios-cell-sms=1` / DT `/chosen/xnuhost/cell-sms=1`, `oneios-cell-voice=1` / DT `/chosen/xnuhost/cell-voice=1`, killed by `oneios-cell=0` or per-lane `=0`; and `oneios-gnss=1` / DT `/chosen/xnuhost/gnss=1`, killed by `oneios-gnss=0`; default `0` keeps S24 Ultra and default boots completely unchanged):**
+**What 0134 changes (opt-in via `oneios-cell-sms=1` / DT `/chosen/xnuhost/cell-sms=1`, `oneios-cell-voice=1` / DT `/chosen/xnuhost/cell-voice=1`, killed by `oneios-cell=0` or per-lane `=0`; and `oneios-gnss=1` / DT `/chosen/xnuhost/gnss=1`, killed by `oneios-gnss=0`; default `0` keeps S24 Ultra and default boots completely unchanged):**
 - Adds `oneios_cell_ipc_sandbox_mask()` in `security/mac_vfs.c`, caching the active lane mask (`bit 0` SMS, `bit 1` voice, `bit 2` GNSS) once via atomics and checking the enablement mask **before** dereferencing `vp`, `ctx`, `vnode_getname()`, `proc_best_name()`, or `namestring`.
 - In `mac_vnode_check_open` (`security/mac_vfs.c`): when active, permits `VCHR` character-device opens of `oneios-cell-sms` / `/dev/oneios-cell-sms` only for `imagent` and `MobileSMS` (`bit 0`), `oneios-cell-voice` / `/dev/oneios-cell-voice` only for `callservicesd` and `MobilePhone` (`bit 1`), and `oneios-gnss` / `/dev/oneios-gnss` only for `locationd` (`bit 2`), always balancing `vnode_getname()` with `vnode_putname()`.
 - In `mac_system_check_sysctlbyname` (`security/mac_system.c`): when active, permits read-only (`newctl == 0 && newlen == 0`) queries of `kern.oneios_cell_state` only for the four cellular processes matching an enabled cellular lane (zero coordinate sysctls).
 
-**Tested:** `kernel/tests/host.sh` (`ok 38`, compiling extracted helpers under `-Wall -Wextra -Werror` and testing off-gate, per-lane/per-process isolation, `VCHR` enforcement, `vnode_putname` balance, read-only sysctl enforcement, and DT/kill-switch precedence), `.github/scripts/check-invariants.sh`, and synthetic `git apply --check` against post-`0073` `security/mac_vfs.c` and `security/mac_system.c`. **Booted:** `0127`, `0128`, and `0131` all ran live in SM-S938U Boot 10 (`v0.1.61-s25u.10`, `0fb0e529`, `1154.5 s`, `0` panics, `0` task deaths) alongside `FairPlayIOKit` + `ONEIOS BIO`.
+**Tested:** `kernel/tests/host.sh` (`ok 38`, compiling extracted helpers under `-Wall -Wextra -Werror` and testing off-gate, per-lane/per-process isolation, `VCHR` enforcement, `vnode_putname` balance, read-only sysctl enforcement, and DT/kill-switch precedence), `.github/scripts/check-invariants.sh`, and synthetic `git apply --check` against post-`0073` `security/mac_vfs.c` and `security/mac_system.c`. **Booted:** pre-merge `0127`, `0128`, and `0131` (now `0129`, `0131`, and `0134`) all ran live in SM-S938U Boot 10 (`v0.1.61-s25u.10`, `0fb0e529`, `1154.5 s`, `0` panics, `0` task deaths) alongside `FairPlayIOKit` + `ONEIOS BIO`.
 
 ## Boot 11 kernel & driver updates (implemented / host-tested only, pending Boot 11 phone verification)
 
 - **`0121-oneios-service-boot-addon.patch`:** permits `oneios/bin/oneios-pdpd` (mode `0755`, signed `arm64e` Mach-O) inside the `bin` service-addon union alongside `oneios-init` and `oneios-oslog`.
-- **`0128-hosted-dyld-inject-multi.patch`:** adds `"InputUI"` to `oneios_s25u_ui_targets` so `liboneios-s25u-ui.dylib` clamps landscape keyboard dock icons.
-- **`0131-hosted-cell-ipc-sandbox.patch`:** adds `ONEIOS_CELL_IPC_PDP_BIT` (`oneios-pdp=1` / DT `pdp=1`) and extends read-only sysctl allowances for `kern.oneios_cell_state` (adding `oneios-pdpd`) and `kern.oneios_cell_pdp` (`SpringBoard`, `Preferences`, `FTMInternal`, `oneios-pdpd`).
+- **`0131-hosted-dyld-inject-multi.patch`:** adds `"InputUI"` to `oneios_s25u_ui_targets` so `liboneios-s25u-ui.dylib` clamps landscape keyboard dock icons.
+- **`0134-hosted-cell-ipc-sandbox.patch`:** adds `ONEIOS_CELL_IPC_PDP_BIT` (`oneios-pdp=1` / DT `pdp=1`) and extends read-only sysctl allowances for `kern.oneios_cell_state` (adding `oneios-pdpd`) and `kern.oneios_cell_pdp` (`SpringBoard`, `Preferences`, `FTMInternal`, `oneios-pdpd`).
 - **`display/OneiOSDisplay.cpp`:** opt-in `oneios-display-rotation=1` publishes `IOMFBSupportsRotation = true`.
 - **`drivers/net/oneios_pdp.{c,h}` + `oneios_eth_virtio.{c,h}` + `net/OneiOSEthernet.cpp`:** opt-in Phase 1 `pdp_ip0` (`IFT_CELLULAR`, `IFNET_FAMILY_CELLULAR`, `IFEF_EXPENSIVE`, raw-IP VirtIO mode) gated on `oneios-pdp=1` (leaving `en1` and S24 Ultra untouched when `0`).
 - **`drivers/baseband/OneiOSBaseband.cpp` + `drivers/cell/OneiOSCell.c`:** opt-in Phase 2 virtual `AppleBaseband` (`mav25`), `AppleBasebandPCIMAVControl` (`shouldBoot=0`), and MHI channels (`qmux1`, `qmux2`, `at`) over `OB_CELL_QMUX_{TX,RX}` (`17`/`18`), strictly gated on `oneios-baseband=1` **and** `/baseband` DT node presence (`drivers/tests/host.sh` enforces gate order).

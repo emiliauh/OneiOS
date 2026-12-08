@@ -101,28 +101,15 @@ pub fn main(so: &Path, check: bool) -> i32 {
     println!("corefp:   imports ({}):", dyn_.imports.len());
     for s in &dyn_.imports {
         let why = bindable(&s.name);
-        let tag = if let Some(why) = why {
-            format!("bound ({why})")
-        } else {
-            "NO BINDING".to_string()
-        };
+        let tag = if let Some(why) = why { format!("bound ({why})") } else { "NO BINDING".to_string() };
         if why.is_none() {
             refusals.push(s.name.clone());
         }
-        println!(
-            "corefp:     {}{}  {}",
-            s.name,
-            s.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default(),
-            tag
-        );
+        println!("corefp:     {}{}  {}", s.name, s.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default(), tag);
     }
     println!("corefp:   exports ({}):", dyn_.exports.len());
     for s in &dyn_.exports {
-        println!(
-            "corefp:     {}{}",
-            s.name,
-            s.version.as_ref().map(|v| format!("@{}", v)).unwrap_or_default()
-        );
+        println!("corefp:     {}{}", s.name, s.version.as_ref().map(|v| format!("@{}", v)).unwrap_or_default());
     }
     let adi = adi_exports(&dyn_);
     if !adi.is_empty() {
@@ -142,11 +129,7 @@ pub fn main(so: &Path, check: bool) -> i32 {
             );
             0
         } else {
-            println!(
-                "corefp:   check: {} import(s) with no binding: {}",
-                refusals.len(),
-                refusals.join(", ")
-            );
+            println!("corefp:   check: {} import(s) with no binding: {}", refusals.len(), refusals.join(", "));
             1
         }
     } else {
@@ -163,13 +146,7 @@ mod tests {
     use crate::elf::{ElfDyn, Relocs, Sym, EM_AARCH64};
 
     fn export(name: &str) -> Sym {
-        Sym {
-            name: name.to_string(),
-            version: None,
-            defined: true,
-            kind: "func".to_string(),
-            size: 0,
-        }
+        Sym { name: name.to_string(), version: None, defined: true, kind: "func".to_string(), size: 0 }
     }
 
     fn empty_dyn(exports: Vec<Sym>) -> ElfDyn {

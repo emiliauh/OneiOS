@@ -280,9 +280,19 @@ pub struct Machine {
     /// ModelNumber from it (paired with `region-info` when split), and Settings > General > About shows it as
     /// "Model Number". None: no property, as before. (xnuhost's identity-model=.)
     pub model_number: Option<String>,
-    /// The root's region-info (e.g. `LL/A`): MobileGestalt answers RegionInfo from it. None: omitted.
+    /// Production-fused device-tree identity (`identity-production-fuses=1`, default false):
+    /// sets `/chosen` `certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`,
+    /// `effective-security-mode-ap`, and `effective-security-mode-sep` to `1`, and populates root `region-info`
+    /// (`LL/A` unless `region_info` is set) and `regulatory-model-number` (public model code unless
+    /// `regulatory_model_number` is set). Opt-in only: requires `liboneios-activation.dylib` staged in
+    /// `/System/Library/Extensions/` so `mobileactivationd` still hactivates; keeping default `false` (dev-fused)
+    /// lets `mobileactivationd` hactivate natively and skips `Setup.app` cleanly on release runtimes (issue #109).
+    pub production_fuses: bool,
+    /// The root's `region-info` (`<1-2 uppercase letters>/A`, e.g. `LL/A`, NUL-padded to 32 bytes). Default None
+    /// (emits `LL/A` only when `production_fuses` is true).
     pub region_info: Option<String>,
-    /// The root's regulatory-model-number (e.g. `A3942`): MobileGestalt answers RegulatoryModelNumber from it.
+    /// The root's `regulatory-model-number` (`A` followed by 4 digits, e.g. `A3257`, NUL-padded to 32 bytes).
+    /// Default None (emits the model's public regulatory code only when `production_fuses` is true).
     pub regulatory_model_number: Option<String>,
     /// /product unique-model with the cameras (xnuhost's camera-model=): None gives an identity tree's own, else
     /// [`CAMERA_MODEL`]. A name that AVFCapture's AVGestalt knows ("V54AP") makes VirtualAudio build a webcam subport
@@ -391,6 +401,7 @@ impl Default for Machine {
             anisette_url: None,
             anisette_client_info: None,
             model_number: None,
+            production_fuses: false,
             region_info: None,
             regulatory_model_number: None,
             text_fixups: None,
@@ -621,10 +632,10 @@ pub fn model_number_property(model: &str) -> Option<[u8; 32]> {
     Some(p)
 }
 
-/// The root's region-info for `region` (`<1-2 uppercase ASCII letters>/A`, e.g. `LL/A`), NUL-padded to 32 bytes.
-pub fn region_info_property(region: &str) -> Option<[u8; 32]> {
-    let s = region.as_bytes();
-    if !(3..=4).contains(&s.len()) || !region.ends_with("/A") || !s[..s.len() - 2].iter().all(u8::is_ascii_uppercase) {
+/// NUL-pads an ASCII string of 1..=31 bytes to 32 bytes (Apple's `syscfg` root DT property layout).
+pub fn padded32(text: &str) -> Option<[u8; 32]> {
+    let s = text.as_bytes();
+    if s.is_empty() || s.len() >= 32 || !s.iter().all(|b| b.is_ascii() && *b != 0) {
         return None;
     }
     let mut p = [0u8; 32];
@@ -632,15 +643,31 @@ pub fn region_info_property(region: &str) -> Option<[u8; 32]> {
     Some(p)
 }
 
-/// The root's regulatory-model-number for `reg` (`A` followed by 4 ASCII digits, e.g. `A3942`), NUL-padded to 32 bytes.
+/// The root's `region-info` (`<1-2 uppercase ASCII letters>/A`, e.g. `LL/A`), NUL-padded to 32 bytes.
+pub fn region_info_property(region: &str) -> Option<[u8; 32]> {
+    let s = region.as_bytes();
+    if !(3..=4).contains(&s.len()) || !region.ends_with("/A") || !s[..s.len() - 2].iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    padded32(region)
+}
+
+/// The root's `regulatory-model-number` (`A` followed by 4 ASCII digits, e.g. `A3942`), NUL-padded to 32 bytes.
 pub fn regulatory_model_property(reg: &str) -> Option<[u8; 32]> {
     let s = reg.as_bytes();
     if s.len() != 5 || s[0] != b'A' || !s[1..].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let mut p = [0u8; 32];
-    p[..s.len()].copy_from_slice(s);
-    Some(p)
+    padded32(reg)
+}
+
+/// Public Apple regulatory model identifier for a guest `model` string (no personal serial or IMEI).
+pub fn default_regulatory_model(model: &str) -> &'static str {
+    match model {
+        "iPhone18,2" => "A3257",
+        "iPhone10,6" => "A1865",
+        _ => "A3257",
+    }
 }
 
 /// /baseband device-imei for `imei`, 15 digits, NUL-padded to 32 bytes (None for any other text; the Luhn digit is
@@ -855,10 +882,27 @@ impl Machine {
         if let Some(p) = self.model_number.as_deref().and_then(model_number_property) {
             root.put("model-number", p);
         }
-        if let Some(p) = self.region_info.as_deref().and_then(region_info_property) {
+        // Opt-in production-fused root identity metadata (identity-production-fuses=1; ported from
+        // brunostjohn/ios-on-switch-lmao 9f681c3358): region-info (LL/A) and public regulatory-model-number.
+        let effective_model = id
+            .and_then(|i| i.get("model"))
+            .and_then(|p| std::str::from_utf8(xh_core::text::until_nul(&p.value)).ok())
+            .or(self.model.as_deref())
+            .unwrap_or("oneios-xnuhost");
+        if let Some(p) = self
+            .region_info
+            .as_deref()
+            .and_then(region_info_property)
+            .or_else(|| self.production_fuses.then(|| padded32("LL/A").unwrap()))
+        {
             root.put("region-info", p);
         }
-        if let Some(p) = self.regulatory_model_number.as_deref().and_then(regulatory_model_property) {
+        if let Some(p) = self
+            .regulatory_model_number
+            .as_deref()
+            .and_then(regulatory_model_property)
+            .or_else(|| self.production_fuses.then(|| padded32(default_regulatory_model(effective_model)).unwrap()))
+        {
             root.put("regulatory-model-number", p);
         }
         root.put_u32("#address-cells", 2);
@@ -946,9 +990,16 @@ impl Machine {
             chosen.put_u32("board-id", id);
         }
         chosen.put_str("osenvironment", "main");
-        chosen.put_u32("certificate-production-status", 0);
-        chosen.put_u32("effective-production-status-ap", 0);
+        // Default (production_fuses == false): dev-fused (0) so mobileactivationd hactivates natively without shims.
+        // Opt-in (identity-production-fuses=1): report production-fused globally (all 5 keys = 1); requires
+        // liboneios-activation.dylib staged alongside oneios-appleid-compat=1 so mobileactivationd stays activated.
+        let prod = u32::from(self.production_fuses);
+        chosen.put_u32("certificate-production-status", prod);
+        chosen.put_u32("effective-production-status-ap", prod);
         chosen.put_u32("certificate-security-mode", 1);
+        if self.production_fuses {
+            chosen.put_u32("effective-security-mode-ap", 1);
+        }
         chosen.put_u32("effective-security-mode-sep", 1);
         let any_ramdisk = self.ramdisk || self.packed_ramdisk;
         if any_ramdisk {
@@ -1690,5 +1741,110 @@ mod memory_class_tests {
         let mut bad_ci = machine(MemoryClass::Off, 6144);
         bad_ci.anisette_client_info = Some("bad\nval".into());
         assert!(bad_ci.tree().is_err());
+    }
+}
+
+#[cfg(test)]
+mod production_fuses_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn base_machine() -> Machine {
+        let mut m = Machine::default();
+        m.board(2, &[DeviceKind::Block, DeviceKind::Input]);
+        m.timebase_hz = 19_200_000;
+        m.dram_base = 0x8_0000_4000;
+        m.dram_size = 4096 * MIB;
+        m.model = Some("iPhone18,2".into());
+        m.host_vector = 0x20_0010_0000;
+        m.user_va_limit = 0x7e_0000_0000;
+        m.host_page_size = 4096;
+        m
+    }
+
+    fn u32_prop(node: &Node, name: &str) -> Option<u32> {
+        let p = node.get(name)?;
+        let bytes: [u8; 4] = p.value.as_slice().try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    #[test]
+    fn default_dev_fuses_keeps_no_extra_root_properties() {
+        let m = base_machine();
+        assert!(!m.production_fuses);
+        let t = m.tree().unwrap();
+        let chosen = t.child("chosen").unwrap();
+        assert_eq!(u32_prop(chosen, "certificate-production-status"), Some(0));
+        assert_eq!(u32_prop(chosen, "effective-production-status-ap"), Some(0));
+        assert_eq!(u32_prop(chosen, "certificate-security-mode"), Some(1));
+        assert_eq!(u32_prop(chosen, "effective-security-mode-ap"), None);
+        assert_eq!(u32_prop(chosen, "effective-security-mode-sep"), Some(1));
+        assert!(t.get("region-info").is_none());
+        assert!(t.get("regulatory-model-number").is_none());
+        assert!(t.get("serial-number").is_none());
+        assert!(t.get("mlb-serial-number").is_none());
+    }
+
+    #[test]
+    fn opt_in_production_fuses_sets_all_five_chosen_keys_and_root_metadata() {
+        let off = base_machine();
+        let off_tree = off.tree().unwrap();
+        let mut m = base_machine();
+        assert!(!m.production_fuses);
+        m.production_fuses = true;
+        let t = m.tree().unwrap();
+        let chosen = t.child("chosen").unwrap();
+        for key in [
+            "certificate-production-status",
+            "effective-production-status-ap",
+            "certificate-security-mode",
+            "effective-security-mode-ap",
+            "effective-security-mode-sep",
+        ] {
+            assert_eq!(u32_prop(chosen, key), Some(1), "chosen/{key}");
+        }
+        assert_eq!(t.get("region-info").unwrap().value, padded32("LL/A").unwrap());
+        assert_eq!(t.get("regulatory-model-number").unwrap().value, padded32("A3257").unwrap());
+        // Never fabricates personal serial or IMEI.
+        assert!(t.get("serial-number").is_none());
+        assert!(t.get("mlb-serial-number").is_none());
+        assert!(t.child("baseband").is_none());
+        // Flipping production_fuses changes identity_hash so hosted 0084 refreshes MobileGestalt cache once.
+        assert_ne!(identity_hash(&t), identity_hash(&off_tree));
+
+        // iPhone10,6 maps to its own public regulatory model number; explicit overrides also work.
+        m.model = Some("iPhone10,6".into());
+        let t16 = m.tree().unwrap();
+        assert_eq!(t16.get("regulatory-model-number").unwrap().value, padded32("A1865").unwrap());
+
+        m.region_info = Some("HN/A".into());
+        m.regulatory_model_number = Some("A3296".into());
+        let custom = m.tree().unwrap();
+        assert_eq!(custom.get("region-info").unwrap().value, padded32("HN/A").unwrap());
+        assert_eq!(custom.get("regulatory-model-number").unwrap().value, padded32("A3296").unwrap());
+    }
+
+    #[test]
+    fn validates_region_and_regulatory_overrides() {
+        assert_eq!(padded32("LL/A").unwrap().len(), 32);
+        assert!(padded32("").is_none());
+        assert!(padded32(&"A".repeat(32)).is_none());
+        assert!(region_info_property("LL/A").is_some());
+        assert!(region_info_property("HN/A").is_some());
+        assert!(region_info_property("LL").is_none());
+        assert!(region_info_property("/A").is_none());
+        assert!(region_info_property("ll/a").is_none());
+        assert!(regulatory_model_property("A3257").is_some());
+        assert!(regulatory_model_property("B3257").is_none());
+        assert!(regulatory_model_property("A12").is_none());
+
+        let mut bad_region = base_machine();
+        bad_region.region_info = Some("bad".into());
+        assert!(bad_region.tree().is_err());
+
+        let mut bad_reg = base_machine();
+        bad_reg.regulatory_model_number = Some("Z9999".into());
+        assert!(bad_reg.tree().is_err());
     }
 }

@@ -275,8 +275,12 @@ mod tests {
         assert!(out.contains("DROIDVM_MOTION_VECTOR_DEMAND("));
         assert!(out.contains("0x85, 0x02, 0x05, 0x20, 0x0a, 0x0e, 0x03")); // Report ID 2, ReportInterval 0x030e
         assert!(out.contains("PE_parse_boot_argn(\"oneios-motion-demand\", &oneios_motion_demand"));
-        assert!(out.contains("IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override"));
-        assert!(out.contains("IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override"));
+        assert!(out.contains(
+            "IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override"
+        ));
+        assert!(out.contains(
+            "IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override"
+        ));
         assert!(out.contains("if (self->demandMode && self->reportIntervalUs == 0) return;"));
         assert!(out.contains("if (oneios_motion_demand != 0 && oneios_motion_demand_active[kind] == 0) continue;"));
         assert!(out.contains("        source->setTimeoutMS(1000);\n"));

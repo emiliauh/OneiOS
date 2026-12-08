@@ -21,7 +21,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  
 +#if XNU_HOSTED
 +/*
-+ * OneiOS hosted (0131): Opt-in Sandbox allowlist for Stage 4 cellular, GNSS, and biometric IPC
++ * OneiOS hosted (0134): Opt-in Sandbox allowlist for Stage 4 cellular, GNSS, and biometric IPC
 + * (/dev/oneios-cell-sms, /dev/oneios-cell-voice, /dev/oneios-gnss, /dev/oneios-bio, and scoped
 + * kern.oneios_{cell,bio}_* sysctls). Default 0 preserves S24 Ultra and default boots completely unchanged.
 + */
@@ -261,7 +261,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  void
  mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp, off_t offset,
      struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl, u_int *csflags,
-@@ -1766,6 +2005,12 @@
+@@ -1815,6 +2054,12 @@
  	if ((acc_mode & FWRITE) == 0 && droidvm_owner_debug_vnode_read()) {
  		return 0;
  	}

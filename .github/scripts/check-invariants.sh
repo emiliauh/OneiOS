@@ -86,25 +86,11 @@ grep -qF 'conf("ram-ondemand", BOOL, "0", None)' runtime/switches/src/lib.rs \
 grep -qF '*.py|*.pyc)' .github/scripts/check-tracked-files.sh \
   || fail ".github/scripts/check-tracked-files.sh must refuse tracked Python files"
 
-# M-2: When app/ is checked out, its bundled prelink kb assets must match kernel/prelink/ (prevents shipping stale on-phone pairings, issue #134).
-if [ -d app/app-android/app/src/full/assets/kb ]; then
-  for kb_pair in \
-    "kernel/prelink/pairs-24A446.json:app/app-android/app/src/full/assets/kb/pairs.json:24A446" \
-    "kernel/prelink/reviewed-24A446-v54.json:app/app-android/app/src/full/assets/kb/reviewed.json:24A446" \
-    "kernel/prelink/stubs-24A446.json:app/app-android/app/src/full/assets/kb/stubs.json:24A446" \
-    "kernel/prelink/lead/reviewed-lead-24A446-v54.json:app/app-android/app/src/full/assets/kb/lead.json:24A446" \
-    "kernel/prelink/user/reviewed-user-24A446-v54.json:app/app-android/app/src/full/assets/kb/user.json:24A446" \
-    "kernel/prelink/pairs-24B156.json:app/app-android/app/src/full/assets/kb-24B156/pairs.json:24B156" \
-    "kernel/prelink/reviewed-24B156-v54.json:app/app-android/app/src/full/assets/kb-24B156/reviewed.json:24B156" \
-    "kernel/prelink/stubs-24B156.json:app/app-android/app/src/full/assets/kb-24B156/stubs.json:24B156" \
-    "kernel/prelink/lead/reviewed-lead-24B156-v54.json:app/app-android/app/src/full/assets/kb-24B156/lead.json:24B156" \
-    "kernel/prelink/user/reviewed-user-24B156-v54.json:app/app-android/app/src/full/assets/kb-24B156/user.json:24B156"
-  do
-    IFS=: read -r src dst build <<< "$kb_pair"
-    if [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; then
-      fail "$dst differs from $src (run: oneios-tool app kb $build)"
-    fi
-  done
+# M-2: Prelink pairing tables are packed into the OneiOS runtime package (lib/kb/<build>/) rather than bundled in the OneOS APK.
+grep -qF 'oneios_phone::kb::stage_to(' tools/oneios-tool/crates/oneios-tool/src/build_package.rs \
+  || fail "tools/oneios-tool/crates/oneios-tool/src/build_package.rs must stage lib/kb/<build>/ into the runtime package"
+if [ -d app/app-android/app/src/full/assets/kb ] || ls -d app/app-android/app/src/full/assets/kb-* >/dev/null 2>&1; then
+  fail "app/app-android/app/src/full/assets/kb* must not be bundled in the OneOS APK (prelink kb lives in runtime lib/kb/)"
 fi
 
 if [ "$bad" = 0 ]; then

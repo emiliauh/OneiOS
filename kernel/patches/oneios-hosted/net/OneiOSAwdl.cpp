@@ -78,6 +78,7 @@ IOLock *gLock;     // protects core, facade, event ring, peer state and host bri
 IOLock *gSend;     // serialises awdl0 ifOutput (taken before gLock)
 int gCapable = -1; // -1 waiting for host OW_AWDL_CAPS, 0 off, 1 on
 int gAwdlActive;   // atomic 0/1 mirror of gHostRunning for lock-free Bluetooth coex queries
+uint32_t gInfraFreqAtomic; // atomic mirror of gInfraFreq (MHz) for lock-free Bluetooth coex queries
 uint32_t gProbeEnabled; // boot-arg oneios-awdl-probe=1 enables awdl_core TCP/data probe lines
 bool gBootDisabled;
 bool gStackReady;
@@ -1333,8 +1334,14 @@ extern "C" int oneios_awdl_active(void)
     return __atomic_load_n(&gAwdlActive, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
 }
 
+extern "C" uint32_t oneios_awdl_infra_freq(void)
+{
+    return __atomic_load_n(&gInfraFreqAtomic, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void oneios_awdl_set_infra(uint16_t freq_mhz)
 {
+    __atomic_store_n(&gInfraFreqAtomic, static_cast<uint32_t>(freq_mhz), __ATOMIC_RELEASE);
     if (!gLock)
         return;
     IOLockLock(gLock);

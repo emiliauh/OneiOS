@@ -950,6 +950,7 @@ impl Session {
         }
         machine.regulatory_model_number = config.identity_regulatory_model.clone();
         machine.udid_version = config.identity_udid_version;
+        machine.production_fuses = config.identity_production_fuses;
         logi!("{identity}");
         let is_iphone18_2 = machine.model.as_deref() == Some("iPhone18,2");
         machine.board_id = config.board_id.resolve(is_iphone18_2.then_some(0x0e));
@@ -1146,6 +1147,37 @@ impl Session {
 
         let m = mem::state();
         let video = [self.boot_fb_pa, 1, fb_width as u64 * 4, fb_width as u64, fb_height as u64, 32];
+        // Kernel patch 0130 (2026-12-08): a 4096-byte command line when the collection exports its length; an older
+        // kernel keeps the 1024-byte boot_args, and the line is made to fit it (config::fit_old_kernel).
+        let long_boot_args = !config.legacy_boot_args
+            && xnuloader::macho::symbol(&image, kernel.kernel_header, xnuloader::boot::BOOT_LINE_LENGTH_SYMBOL)
+                .is_some();
+        if long_boot_args {
+            logi!(
+                "boot-args: {} bytes; the kernel takes {} (hosted 0130)",
+                config.boot_args.len(),
+                xnuloader::boot::BOOT_LINE_LENGTH_HOSTED - 1
+            );
+        } else if !config.legacy_boot_args {
+            match config::fit_old_kernel(&mut config.boot_args, config::BOOT_ARGS_SIZE_OLD_KERNEL) {
+                Ok(dropped) if dropped.is_empty() => {}
+                Ok(dropped) => logi!(
+                    "boot-args: this kernel takes {} bytes (no hosted 0130; Update the kernel for 4095): these jobs \
+                     stay on: {}",
+                    config::BOOT_ARGS_SIZE_OLD_KERNEL - 1,
+                    dropped.join(",")
+                ),
+                Err(_) => {
+                    loge!(
+                        "boot-args: {} bytes, this kernel takes {} (no hosted 0130): Update the kernel, or shorten \
+                         boot-args",
+                        config.boot_args.len(),
+                        config::BOOT_ARGS_SIZE_OLD_KERNEL - 1
+                    );
+                    return Err(BootFailed);
+                }
+            }
+        }
         let request = BootRequest {
             image: &image,
             kernel: &kernel,
@@ -1156,6 +1188,7 @@ impl Session {
             boot_flags: 0,
             mem_size_actual: view,
             legacy_boot_args: config.legacy_boot_args,
+            long_boot_args,
             ramdisk: ramdisk.as_deref(),
             trustcache: trust.as_deref(),
             gpu_addon: addon.as_ref().map(|a| a.blob.as_slice()),

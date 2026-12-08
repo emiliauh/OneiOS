@@ -471,6 +471,9 @@ if command -v "${CXX:-c++}" > /dev/null; then
   "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/migration.cpp \
     -o "$t/migration" || fail "keystore migration: build"
   "$t/migration" || fail "keystore migration: stash reply, SEP metadata or argument check"
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/selectors.cpp \
+    -o "$t/selectors" || fail "keystore selectors: build"
+  "$t/selectors" || fail "keystore selectors: iOS 27 selectors, notify latch, bag UUID or async release"
   "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/tee.cpp \
     -o "$t/tee" || fail "keystore TEE: build"
   "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
@@ -481,6 +484,7 @@ if command -v "${CXX:-c++}" > /dev/null; then
   "$t/passcode" || fail "keystore passcode: gate, PBKDF2, lock/unlock, backoff or Class A/B gating"
   rm -rf "$t"
   ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
+  ok "keystore selectors: 8/23/31/32/40/100/102/103/107/115/139, bag UUID v8, notify latch and async release"
   ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
   ok "keystore passcode: oneios-aks-passcode=0 stays stock; =1 gates Class A/B, PBKDF2, and backoff"
 else
@@ -538,7 +542,77 @@ awk '
   /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (!guarded || NR - guarded > 3) { bad = 1 } }
   END { exit bad }
 ' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
-ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, and scopes get-task-allow"
+grep -qF 'TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 1)' "$p0124" ||
+  fail "0124 must enable oneios-appleid-compat by default (with =0 opt-out)"
+grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib' "$p0124" ||
+  fail "0124 must colon-join Mescal and AppleID compat dylibs when both are active"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  awk '/^\+static const char \* const oneios_sapd_inject_daemons\[\]/ { on = 1 }
+       /^\+static TUNABLE/ { on = 0 }
+       on && /^\+/ { print substr($0, 2) }' "$p0124" > "$t/inject_defs.h"
+  awk '/oneios_sapd_inject_classify_begin/ { on = 1; next }
+       /oneios_sapd_inject_classify_end/ { on = 0 }
+       on && /^\+/ { print substr($0, 2) }' "$p0124" > "$t/inject_classify.h"
+  [ -s "$t/inject_defs.h" ] && [ -s "$t/inject_classify.h" ] ||
+    fail "0124: failed to extract classify helpers from patch"
+  cat > "$t/test_0124.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+#include "inject_defs.h"
+#include "inject_classify.h"
+
+int main(void) {
+    /* Default (sapd=1, compat=0): unchanged S24 Ultra behavior. */
+    assert(oneios_sapd_inject_classify("akd", 1, 0) == 0);
+    assert(oneios_sapd_inject_classify("mobileactivationd", 1, 0) == 0);
+    assert(oneios_sapd_inject_classify("locationd", 1, 0) == 0);
+    assert(oneios_sapd_inject_classify("appstored", 1, 0) == ONEIOS_INJECT_MESCAL);
+    assert(oneios_sapd_inject_classify("accountsd", 1, 0) == ONEIOS_INJECT_MESCAL);
+    assert(oneios_sapd_inject_classify("fairplayd.H2", 1, 0) == ONEIOS_INJECT_FAIRPLAY);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_MESCAL), ONEIOS_SAPD_INJECT_ENV) == 0);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_FAIRPLAY), ONEIOS_FAIRPLAY_INJECT_ENV) == 0);
+
+    /* Opt-in (sapd=1, compat=1): colon-joined Mescal + AppleID on shared daemons, scoped shims elsewhere. */
+    assert(oneios_sapd_inject_classify("akd", 1, 1) == ONEIOS_INJECT_APPLEID);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_APPLEID), ONEIOS_APPLEID_INJECT_ENV) == 0);
+    const char *shared[] = {"accountsd", "appstored", "itunesstored", "amsaccountsd", "AppStore"};
+    for (size_t i = 0; i < sizeof(shared) / sizeof(shared[0]); ++i) {
+        int m = oneios_sapd_inject_classify(shared[i], 1, 1);
+        assert(m == (ONEIOS_INJECT_MESCAL | ONEIOS_INJECT_APPLEID));
+        assert(strcmp(oneios_sapd_inject_env(m), ONEIOS_MESCAL_APPLEID_INJECT_ENV) == 0);
+    }
+    assert(oneios_sapd_inject_classify("mobileactivationd", 1, 1) == ONEIOS_INJECT_ACTIVATION);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_ACTIVATION), ONEIOS_ACTIVATION_INJECT_ENV) == 0);
+    assert(oneios_sapd_inject_classify("locationd", 1, 1) == ONEIOS_INJECT_LOCATION);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_LOCATION), ONEIOS_LOCATION_INJECT_ENV) == 0);
+    assert(oneios_sapd_inject_classify("Weather", 1, 1) == ONEIOS_INJECT_MESCAL);
+    assert(oneios_sapd_inject_classify("SpringBoard", 1, 1) == 0);
+
+    /* Compat-only (sapd=0, compat=1): AppleID/Activation/Location still active without Mescal. */
+    assert(oneios_sapd_inject_classify("appstored", 0, 1) == ONEIOS_INJECT_APPLEID);
+    assert(oneios_sapd_inject_classify("Weather", 0, 1) == 0);
+    assert(oneios_sapd_inject_classify("fairplayd.H2", 0, 1) == 0);
+
+    /* Both disabled (sapd=0, compat=0): inert. */
+    assert(oneios_sapd_inject_classify("appstored", 0, 0) == 0);
+    assert(oneios_sapd_inject_classify("mobileactivationd", 0, 0) == 0);
+    assert(oneios_sapd_inject_classify(NULL, 1, 1) == 0);
+    assert(oneios_sapd_inject_env(0) == NULL);
+    return 0;
+}
+EOF
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0124.c" -o "$t/test_0124" ||
+    fail "0124: classify test build"
+  "$t/test_0124" || fail "0124: classify and env selection"
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_logic.c -o "$t/test_compat_logic" ||
+    fail "compat logic: build"
+  "$t/test_compat_logic" || fail "compat logic: tests"
+  rm -rf "$t"
+fi
+ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, scopes get-task-allow, and supports opt-in Apple ID/activation/location compat shims"
 
 # 0121 + OB_CH_OSLOG: the service boot addon accepts both oneios/bin/oneios-init and oneios/bin/oneios-oslog
 # (mode 0755, non-empty) and tracks the installed bin leaf for the mount probe; drivers/bridge defines OB_CH_OSLOG=8
@@ -677,11 +751,51 @@ grep -qF 'hosted_reusable_keep == 1 && (options & PMAP_OPTIONS_SET_REUSABLE)' "$
   fail "0126: keeps reusable accounting and dirty state, or leaves 0116 in charge"
 ok "0126: reusable mapping retention preserves dirty accounting and leaves stock advice as the default"
 
-p0127=kernel/patches/oneios-hosted/0127-container-map-and-dataprotect.patch
-grep -qFx '0127-container-map-and-dataprotect.patch' kernel/patches/oneios-hosted/series || fail "0127: missing from series"
-grep -qF 'uint32_t value = 0;' "$p0127" &&
-  grep -qF 'PE_parse_boot_argn("oneios-container-fix"' "$p0127" ||
-  fail "0127: oneios-container-fix must default to 0"
+p0127=kernel/patches/oneios-hosted/0127-data-vfs-protection-ops.patch
+grep -qFx '0127-data-vfs-protection-ops.patch' kernel/patches/oneios-hosted/series || fail "0127: missing from series"
+grep -qF 'oneios_data_volume_unencrypted(vnode_t vp)' "$p0127" &&
+  grep -qF 'vfs_flags(mp) & MNT_CPROTECT' "$p0127" &&
+  grep -qF 'APFSIOC_VOLUME_CLASSKB_OP == 0x80284a5aUL' "$p0127" &&
+  grep -qF 'ONEIOS_APFS_CLASSKB_OP_WAIT_UNLOCKED' "$p0127" &&
+  grep -qF 'F_ASSERT_BG_ACCESS' "$p0127" &&
+  grep -qF 'F_RELEASE_BG_ACCESS' "$p0127" &&
+  grep -qF 'CN_RAW_ENCRYPTED' "$p0127" &&
+  grep -qF 'FENCRYPTED' "$p0127" ||
+  fail "0127: Data volume VFS protection patch is missing required contract checks"
+ok "0127: clean-room Data volume VFS content-protection ops (FENCRYPTED, CN_RAW_ENCRYPTED, CLASSKB_OP, BG_ACCESS)"
+
+p0128=kernel/patches/oneios-hosted/0128-display-relbuf-info.patch
+grep -qFx '0128-display-relbuf-info.patch' kernel/patches/oneios-hosted/series || fail "0128: missing from series"
+grep -qF '+static TUNABLE(uint32_t, hosted_display_relbuf, "oneios-display-relbuf", 0);' "$p0128" ||
+  fail "0128: oneios-display-relbuf must default to 0 until A/B phone-booted"
+grep -qF 'if (hosted_display_relbuf == 1 && notification_type == 7' "$p0128" &&
+  grep -qF 'if (hosted_display_relbuf == 1 && selector == 72' "$p0128" &&
+  grep -qF 'if (hosted_display_relbuf == 1 && &oneios_display_relbuf_detach)' "$p0128" ||
+  fail "0128: every IOUserClient relbuf hook must check hosted_display_relbuf == 1 before dereferencing"
+grep -qF '{"oneios-display-relbuf", 0}' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp &&
+  grep -qF 'SupportRelbufInfoCb' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp &&
+  grep -qF 'sendAsyncResult64WithOptions' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp &&
+  grep -qF 'kIOUserNotifyOptionCanDrop' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp ||
+  fail "0128: OneiOSDisplay.cpp must keep oneios-display-relbuf=0 default and use droppable async delivery"
+if command -v "${CXX:-c++}" > /dev/null; then
+  t=$(mktemp -d)
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/display/tests/test_relbuf_info.cpp \
+    -o "$t/test_relbuf_info" || fail "0128 relbuf_info: build"
+  "$t/test_relbuf_info" || fail "0128 relbuf_info: payload/filter/lifecycle/capacity"
+  rm -rf "$t"
+  ok "0128: opt-in 24B156 Display relbuf_info (default off, gated hooks, lock-free table and payload tests)"
+else
+  echo "skipped: 0128 relbuf_info unit test (no C++ compiler)"
+fi
+
+p0129=kernel/patches/oneios-hosted/0129-container-map-and-dataprotect.patch
+grep -qFx '0129-container-map-and-dataprotect.patch' kernel/patches/oneios-hosted/series || fail "0129: missing from series"
+grep -qF 'uint32_t value = 0;' "$p0129" &&
+  grep -qF 'PE_parse_boot_argn("oneios-container-fix"' "$p0129" &&
+  grep -qF 'PE_parse_boot_argn("oneios-cf"' "$p0129" &&
+  grep -qF 'oneios_dt_xnuhost_flag("container-fix")' "$p0129" &&
+  grep -qF 'oneios_container_allow_tmpdir_access(' "$p0129" ||
+  fail "0129: oneios-container-fix must default to 0 and include DT/cf/tmpdir checks"
 if command -v "${CC:-cc}" > /dev/null; then
   t=$(mktemp -d)
   awk '
@@ -691,131 +805,131 @@ if command -v "${CC:-cc}" > /dev/null; then
     in_mac && /^\+#define ONEIOS_MAC_ENOTSUP_LOG_CAP/ { copy = 1 }
     in_mac && copy && /^\+#endif/ { copy = 0; in_mac = 0; next }
     copy && /^\+/ { print substr($0, 2) }
-  ' "$p0127" > "$t/extract.c"
-  grep -qF 'oneios_cp_emul_visflags(' "$t/extract.c" || fail "0127: oneios_cp_emul_visflags not found"
-  grep -qF 'oneios_log_mac_syscall_enotsup(' "$t/extract.c" || fail "0127: oneios_log_mac_syscall_enotsup not found"
+  ' "$p0129" > "$t/extract.c"
+  grep -qF 'oneios_cp_emul_visflags(' "$t/extract.c" || fail "0129: oneios_cp_emul_visflags not found"
+  grep -qF 'oneios_log_mac_syscall_enotsup(' "$t/extract.c" || fail "0129: oneios_log_mac_syscall_enotsup not found"
   werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
-  c0127=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_container_fix.c -o "$t/test_0127")
-  "${CC:-cc}" -fsanitize=address,undefined "${c0127[@]}" 2> /dev/null || "${CC:-cc}" "${c0127[@]}" || fail "0127: build"
-  "$t/test_0127" || fail "0127: container map and CPROTECT visflags"
+  c0129=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_container_fix.c -o "$t/test_0129")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0129[@]}" 2> /dev/null || "${CC:-cc}" "${c0129[@]}" || fail "0129: build"
+  "$t/test_0129" || fail "0129: container map and CPROTECT visflags"
   rm -rf "$t"
-  ok "0127: opt-in container mapping + MNT_CPROTECT visflags and capped __mac_syscall ENOTSUP diagnostics"
+  ok "0129: opt-in container mapping + MNT_CPROTECT visflags and capped __mac_syscall ENOTSUP diagnostics"
 else
-  echo "skipped: 0127 test (no ${CC:-cc})"
+  echo "skipped: 0129 test (no ${CC:-cc})"
 fi
 
-p0128=kernel/patches/oneios-hosted/0128-hosted-dyld-inject-multi.patch
-grep -qFx '0128-hosted-dyld-inject-multi.patch' kernel/patches/oneios-hosted/series || fail "0128: missing from series"
-grep -qF 'DYLD_INSERT_LIBRARIES=' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-cellui.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-s25u-ui.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-cellsms.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-cellvoice.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-gnss.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-fairplay.dylib' "$p0128" &&
-  grep -qF '/System/Library/Extensions/liboneios-bio.dylib' "$p0128" &&
-  grep -qF 'com.apple.biometrickitd.pearl' "$p0128" &&
-  grep -qF '"FTMInternal"' "$p0128" ||
-  fail "0128: missing cellui/s25u-ui/cellsms/cellvoice/gnss/fairplay/bio Extension paths or targets"
+p0131=kernel/patches/oneios-hosted/0131-hosted-dyld-inject-multi.patch
+grep -qFx '0131-hosted-dyld-inject-multi.patch' kernel/patches/oneios-hosted/series || fail "0131: missing from series"
+grep -qF 'DYLD_INSERT_LIBRARIES=' "$p0131" &&
+  grep -qF '/System/Library/Extensions/liboneios-cellui.dylib' "$p0131" &&
+  grep -qF '/System/Library/Extensions/liboneios-s25u-ui.dylib' "$p0131" &&
+  grep -qF '/System/Library/Extensions/liboneios-cellsms.dylib' "$p0131" &&
+  grep -qF '/System/Library/Extensions/liboneios-cellvoice.dylib' "$p0131" &&
+  grep -qF '/System/Library/Extensions/liboneios-gnss.dylib' "$p0131" &&
+  grep -qF '/System/Library/Extensions/liboneios-fairplay.dylib' "$p0131" &&
+  grep -qF '/System/Library/Extensions/liboneios-bio.dylib' "$p0131" &&
+  grep -qF 'com.apple.biometrickitd.pearl' "$p0131" &&
+  grep -qF '"FTMInternal"' "$p0131" ||
+  fail "0131: missing cellui/s25u-ui/cellsms/cellvoice/gnss/fairplay/bio Extension paths or targets"
 # Guard rule: kill switches must be evaluated before imgp->ip_strings / oneios_exec_leaf(imgp).
 awk '
   /^\+oneios_extra_inject_mask\(struct image_params \*imgp\)$/ { infn = 1 }
   infn && /^\+.*if \(allowed_mask == 0\)/ { gate = NR }
-  infn && /imgp->ip_strings/ && !gate { print "0128: imgp field read before boot-arg gate"; bad = 1 }
-  infn && /oneios_exec_leaf\(imgp\)/ && !gate { print "0128: leaf read before boot-arg gate"; bad = 1 }
+  infn && /imgp->ip_strings/ && !gate { print "0131: imgp field read before boot-arg gate"; bad = 1 }
+  infn && /oneios_exec_leaf\(imgp\)/ && !gate { print "0131: leaf read before boot-arg gate"; bad = 1 }
   infn && /^\+\}/ { infn = 0 }
-  END { if (!gate) { print "0128: missing gate in oneios_extra_inject_mask"; bad = 1 } exit bad }
-' "$p0128" || fail "0128: inject guard order violated"
+  END { if (!gate) { print "0131: missing gate in oneios_extra_inject_mask"; bad = 1 } exit bad }
+' "$p0131" || fail "0131: inject guard order violated"
 awk '
   /^\+.*if \(oneios_extra_inject_mask\(imgp\)\) \{$/ { guarded = NR }
   /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (guarded && NR - guarded > 3) bad = 1 }
   END { if (!guarded) bad = 1; exit bad }
-' "$p0128" || fail "0128: CS_GET_TASK_ALLOW must sit inside gated oneios_extra_inject_mask() check"
+' "$p0131" || fail "0131: CS_GET_TASK_ALLOW must sit inside gated oneios_extra_inject_mask() check"
 if command -v "${CC:-cc}" > /dev/null; then
   t=$(mktemp -d)
   awk '
     /^\+enum \{$/ { copy = 1 }
     copy && /^ #endif/ { copy = 0; exit }
     copy && /^\+/ { print substr($0, 2) }
-  ' "$p0128" > "$t/extract.c"
-  grep -qF 'oneios_extra_inject_mask(' "$t/extract.c" || fail "0128: oneios_extra_inject_mask missing from extract"
-  grep -qF 'oneios_dyld_inject_env_apply(' "$t/extract.c" || fail "0128: oneios_dyld_inject_env_apply missing from extract"
+  ' "$p0131" > "$t/extract.c"
+  grep -qF 'oneios_extra_inject_mask(' "$t/extract.c" || fail "0131: oneios_extra_inject_mask missing from extract"
+  grep -qF 'oneios_dyld_inject_env_apply(' "$t/extract.c" || fail "0131: oneios_dyld_inject_env_apply missing from extract"
   werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
-  c0128=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_dyld_inject.c -o "$t/test_0128")
-  "${CC:-cc}" -fsanitize=address,undefined "${c0128[@]}" 2> /dev/null || "${CC:-cc}" "${c0128[@]}" || fail "0128: build"
-  "$t/test_0128" || fail "0128: multi-dylib DYLD injection test failed"
+  c0131=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_dyld_inject.c -o "$t/test_0131")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0131[@]}" 2> /dev/null || "${CC:-cc}" "${c0131[@]}" || fail "0131: build"
+  "$t/test_0131" || fail "0131: multi-dylib DYLD injection test failed"
   rm -rf "$t"
-  ok "0128: multi-dylib DYLD injection (DT/marker gate, missing-dylib guard, colon-concat)"
+  ok "0131: multi-dylib DYLD injection (DT/marker gate, missing-dylib guard, colon-concat)"
 else
-  echo "skipped: 0128 test (no ${CC:-cc})"
+  echo "skipped: 0131 test (no ${CC:-cc})"
 fi
 
-p0129=kernel/patches/oneios-hosted/0129-cryptex-bindfs-dedup.patch
-grep -qFx '0129-cryptex-bindfs-dedup.patch' kernel/patches/oneios-hosted/series || fail "0129: missing from series"
-grep -qF 'oneios_is_bindfs_mount("/private/preboot", "/private/var/oneios/preboot", ctx)' "$p0129" &&
-  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/System", "/System", ctx)' "$p0129" &&
-  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", "/usr", ctx)' "$p0129" ||
-  fail "0129: preboot bindfs deduplication checks missing"
-ok "0129: oneios_cryptex_views avoids duplicate preboot/OS bindfs mounts"
+p0132=kernel/patches/oneios-hosted/0132-cryptex-bindfs-dedup.patch
+grep -qFx '0132-cryptex-bindfs-dedup.patch' kernel/patches/oneios-hosted/series || fail "0132: missing from series"
+grep -qF 'oneios_is_bindfs_mount("/private/preboot", "/private/var/oneios/preboot", ctx)' "$p0132" &&
+  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/System", "/System", ctx)' "$p0132" &&
+  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", "/usr", ctx)' "$p0132" ||
+  fail "0132: preboot bindfs deduplication checks missing"
+ok "0132: oneios_cryptex_views avoids duplicate preboot/OS bindfs mounts"
 
-p0131=kernel/patches/oneios-hosted/0131-hosted-cell-ipc-sandbox.patch
-grep -qFx '0131-hosted-cell-ipc-sandbox.patch' kernel/patches/oneios-hosted/series || fail "0131: missing from series"
-grep -qF 'oneios-cell-sms' "$p0131" &&
-  grep -qF 'oneios-cell-voice' "$p0131" &&
-  grep -qF 'oneios-cell-ui' "$p0131" &&
-  grep -qF 'oneios-gnss' "$p0131" &&
-  grep -qF 'oneios-bio' "$p0131" &&
-  grep -qF 'kern.oneios_cell_state' "$p0131" &&
-  grep -qF 'kern.oneios_cell_manager' "$p0131" &&
-  grep -qF 'kern.oneios_cell_rf_state' "$p0131" &&
-  grep -qF 'kern.oneios_cell_data_enabled' "$p0131" &&
-  grep -qF 'kern.oneios_cell_data_slot' "$p0131" &&
-  grep -qF 'kern.oneios_cell_roaming' "$p0131" &&
-  grep -qF 'kern.oneios_cell_apn' "$p0131" &&
-  grep -qF 'kern.oneios_bio_mode' "$p0131" &&
-  grep -qF 'kern.oneios_bio_state' "$p0131" &&
-  grep -qF 'vnode_putname(name);' "$p0131" ||
-  fail "0131: missing device/sysctl names or vnode_putname cleanup"
+p0134=kernel/patches/oneios-hosted/0134-hosted-cell-ipc-sandbox.patch
+grep -qFx '0134-hosted-cell-ipc-sandbox.patch' kernel/patches/oneios-hosted/series || fail "0134: missing from series"
+grep -qF 'oneios-cell-sms' "$p0134" &&
+  grep -qF 'oneios-cell-voice' "$p0134" &&
+  grep -qF 'oneios-cell-ui' "$p0134" &&
+  grep -qF 'oneios-gnss' "$p0134" &&
+  grep -qF 'oneios-bio' "$p0134" &&
+  grep -qF 'kern.oneios_cell_state' "$p0134" &&
+  grep -qF 'kern.oneios_cell_manager' "$p0134" &&
+  grep -qF 'kern.oneios_cell_rf_state' "$p0134" &&
+  grep -qF 'kern.oneios_cell_data_enabled' "$p0134" &&
+  grep -qF 'kern.oneios_cell_data_slot' "$p0134" &&
+  grep -qF 'kern.oneios_cell_roaming' "$p0134" &&
+  grep -qF 'kern.oneios_cell_apn' "$p0134" &&
+  grep -qF 'kern.oneios_bio_mode' "$p0134" &&
+  grep -qF 'kern.oneios_bio_state' "$p0134" &&
+  grep -qF 'vnode_putname(name);' "$p0134" ||
+  fail "0134: missing device/sysctl names or vnode_putname cleanup"
 for proc_name in '"imagent"' '"MobileSMS"' '"callservicesd"' '"MobilePhone"' '"locationd"' '"biometrickitd"' '"SpringBoard"' '"Preferences"' '"FTMInternal"' '"coreauthd"'; do
-  grep -qF "$proc_name" "$p0131" || fail "0131: missing allowlisted process $proc_name"
+  grep -qF "$proc_name" "$p0134" || fail "0134: missing allowlisted process $proc_name"
 done
 awk '
   /^\+oneios_cell_ipc_allow_vnode_open\(/ { in_open = 1; gate = 0 }
   in_open && /^\+.*oneios_cell_ipc_sandbox_mask\(\)/ { gate = NR }
   in_open && /(vnode_vtype|vfs_context_proc|proc_best_name|vnode_getname|strcmp)\(/ && !gate {
-    print "0131: vnode/proc/strcmp accessed before mask gate in allow_vnode_open"; bad = 1
+    print "0134: vnode/proc/strcmp accessed before mask gate in allow_vnode_open"; bad = 1
   }
   in_open && /^\+\}/ { in_open = 0 }
   /^\+oneios_cell_ipc_allow_sysctl_read\(/ { in_sys = 1; sgate = 0 }
   in_sys && /^\+.*oneios_cell_ipc_sandbox_mask\(\)/ { sgate = NR }
   in_sys && /(strcmp|current_proc|proc_best_name)\(/ && !sgate {
-    print "0131: strcmp/proc accessed before mask gate in allow_sysctl_read"; bad = 1
+    print "0134: strcmp/proc accessed before mask gate in allow_sysctl_read"; bad = 1
   }
   in_sys && /^\+\}/ { in_sys = 0 }
   /^\+mac_vnode_check_open\(/ || /^ mac_vnode_check_open\(/ { in_macv = 1; mvgate = 0 }
   in_macv && /^\+.*oneios_cell_ipc_sandbox_mask\(\) != 0/ { mvgate = NR }
   in_macv && /^\+.*oneios_cell_ipc_allow_vnode_open\(/ && !mvgate {
-    print "0131: allow_vnode_open called without mask gate in mac_vnode_check_open"; bad = 1
+    print "0134: allow_vnode_open called without mask gate in mac_vnode_check_open"; bad = 1
   }
   in_macv && /^ \}/ { in_macv = 0 }
   /^\+mac_system_check_sysctlbyname\(/ || /^ mac_system_check_sysctlbyname\(/ { in_macs = 1; msgate = 0 }
   in_macs && /^\+.*oneios_cell_ipc_sandbox_mask\(\) != 0/ { msgate = NR }
   in_macs && /^\+.*oneios_cell_ipc_allow_sysctl_read\(/ && !msgate {
-    print "0131: allow_sysctl_read called without mask gate in mac_system_check_sysctlbyname"; bad = 1
+    print "0134: allow_sysctl_read called without mask gate in mac_system_check_sysctlbyname"; bad = 1
   }
   in_macs && /^ \}/ { in_macs = 0 }
-  END { if (!gate || !sgate) { print "0131: missing gate"; bad = 1 } exit bad }
-' "$p0131" || fail "0131: gate ordering violated"
+  END { if (!gate || !sgate) { print "0134: missing gate"; bad = 1 } exit bad }
+' "$p0134" || fail "0134: gate ordering violated"
 if command -v "${CC:-cc}" > /dev/null; then
   t=$(mktemp -d)
   awk '
     /^\+#if XNU_HOSTED$/ { copy = 1; next }
     copy && /^\+#endif \/\* XNU_HOSTED \*\/$/ { exit }
     copy && /^\+/ { print substr($0, 2) }
-  ' "$p0131" > "$t/extract.c"
-  grep -qF 'oneios_cell_ipc_allow_vnode_open(' "$t/extract.c" || fail "0131: extract missing allow_vnode_open"
-  grep -qF 'oneios_cell_ipc_allow_sysctl_read(' "$t/extract.c" || fail "0131: extract missing allow_sysctl_read"
-  cat > "$t/test_0131.c" << 'EOF'
+  ' "$p0134" > "$t/extract.c"
+  grep -qF 'oneios_cell_ipc_allow_vnode_open(' "$t/extract.c" || fail "0134: extract missing allow_vnode_open"
+  grep -qF 'oneios_cell_ipc_allow_sysctl_read(' "$t/extract.c" || fail "0134: extract missing allow_sysctl_read"
+  cat > "$t/test_0134.c" << 'EOF'
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdbool.h>
@@ -1052,25 +1166,25 @@ int main(void) {
 }
 EOF
   werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
-  c0131=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0131.c" -o "$t/test_0131")
-  "${CC:-cc}" -fsanitize=address,undefined "${c0131[@]}" 2> /dev/null || "${CC:-cc}" "${c0131[@]}" || fail "0131: build"
-  "$t/test_0131" || fail "0131: cell IPC sandbox allowlist test failed"
+  c0134=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0134.c" -o "$t/test_0134")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0134[@]}" 2> /dev/null || "${CC:-cc}" "${c0134[@]}" || fail "0134: build"
+  "$t/test_0134" || fail "0134: cell IPC sandbox allowlist test failed"
   rm -rf "$t"
 fi
-ok "0131: opt-in cell IPC sandbox allowlist"
+ok "0134: opt-in cell IPC sandbox allowlist"
 
-p0130=kernel/patches/oneios-hosted/0130-host-storage-statfs.patch
-grep -qFx '0130-host-storage-statfs.patch' kernel/patches/oneios-hosted/series || fail "0130: missing from series"
-! grep -qE '^\+[[:space:]]*\*blocks[[:space:]]*=' "$p0130" || fail "0130: must never inflate or assign *blocks"
+p0133=kernel/patches/oneios-hosted/0133-host-storage-statfs.patch
+grep -qFx '0133-host-storage-statfs.patch' kernel/patches/oneios-hosted/series || fail "0133: missing from series"
+! grep -qE '^\+[[:space:]]*\*blocks[[:space:]]*=' "$p0133" || fail "0133: must never inflate or assign *blocks"
 if command -v "${CC:-cc}" > /dev/null; then
   t=$(mktemp -d)
   awk '
     /^\+static mount_t oneios_data_mount/ { copy = 1 }
     copy && /^ #endif \/\* XNU_HOSTED \*\// { exit }
     copy && /^\+/ { print substr($0, 2) }
-  ' "$p0130" > "$t/extract.c"
-  grep -qF 'oneios_host_statfs_clamp(' "$t/extract.c" || fail "0130: missing clamp function"
-  cat > "$t/test_0130.c" << 'EOF'
+  ' "$p0133" > "$t/extract.c"
+  grep -qF 'oneios_host_statfs_clamp(' "$t/extract.c" || fail "0133: missing clamp function"
+  cat > "$t/test_0133.c" << 'EOF'
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdarg.h>
@@ -1199,10 +1313,10 @@ int main(void) {
 }
 EOF
   werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
-  c0130=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0130.c" -o "$t/test_0130")
-  "${CC:-cc}" -fsanitize=address,undefined "${c0130[@]}" 2> /dev/null || "${CC:-cc}" "${c0130[@]}" || fail "0130: build"
-  "$t/test_0130" || fail "0130: statfs clamp test failed"
+  c0133=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0133.c" -o "$t/test_0133")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0133[@]}" 2> /dev/null || "${CC:-cc}" "${c0133[@]}" || fail "0133: build"
+  "$t/test_0133" || fail "0133: statfs clamp test failed"
   rm -rf "$t"
 fi
-ok "0130: host storage statfs clamps bfree/bavail without inflating f_blocks"
+ok "0133: host storage statfs clamps bfree/bavail without inflating f_blocks"
 echo "all $pass tests passed"

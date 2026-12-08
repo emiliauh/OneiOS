@@ -1420,6 +1420,7 @@ dependencies = [
  "oneios-ksym",
  "oneios-sym",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]
@@ -1495,6 +1496,7 @@ dependencies = [
  "oneios-image",
  "oneios-imagebuild",
  "oneios-ioslog",
+ "oneios-log",
  "oneios-package",
  "oneios-phone",
  "oneios-prelink",

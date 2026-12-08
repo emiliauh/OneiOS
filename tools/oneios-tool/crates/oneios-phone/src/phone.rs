@@ -18,10 +18,7 @@ const ROOT_SH: &str = "/data/local/tmp/oneios/bin/oneios_root.sh";
 /// The phone's clock, in seconds.
 pub fn phone_epoch(adb: &Adb) -> Result<u64> {
     let r = adb.shell("date +%s")?;
-    r.out
-        .trim()
-        .parse()
-        .map_err(|_| anyhow!("the phone's `date +%s` gave \"{}\"", r.out.trim()))
+    r.out.trim().parse().map_err(|_| anyhow!("the phone's `date +%s` gave \"{}\"", r.out.trim()))
 }
 
 /// `versionCode=N` and `versionName=X` of the installed app (`dumpsys package`), if it is installed.
@@ -29,20 +26,14 @@ pub fn installed_app(adb: &Adb, id: &str) -> Result<Option<(u64, String)>> {
     plain(id, "the application id")?;
     let r = adb.shell(&format!("dumpsys package {id}"))?;
     let field = |key: &str| -> Option<String> {
-        r.out.lines().find_map(|line| {
-            line.split_whitespace()
-                .find_map(|word| word.strip_prefix(key).map(str::to_string))
-        })
+        r.out
+            .lines()
+            .find_map(|line| line.split_whitespace().find_map(|word| word.strip_prefix(key).map(str::to_string)))
     };
-    Ok(
-        match (
-            field("versionCode=").and_then(|v| v.parse().ok()),
-            field("versionName="),
-        ) {
-            (Some(code), name) => Some((code, name.unwrap_or_default())),
-            _ => None,
-        },
-    )
+    Ok(match (field("versionCode=").and_then(|v| v.parse().ok()), field("versionName=")) {
+        (Some(code), name) => Some((code, name.unwrap_or_default())),
+        _ => None,
+    })
 }
 
 // ---------------------------------------------------------------- status
@@ -75,11 +66,7 @@ pub fn status(adb: &Adb) -> Result<()> {
     ))?;
     let info = parse_layout_probe(&probe.out);
     if info.treble_standalone {
-        let slot = if info.slot.is_empty() {
-            "unknown"
-        } else {
-            &info.slot
-        };
+        let slot = if info.slot.is_empty() { "unknown" } else { &info.slot };
         println!("mode: treble-standalone (slot {slot})");
     } else if !info.slot.is_empty() && !info.has_root_sh {
         println!("mode: treble (slot {})", info.slot);
@@ -131,12 +118,7 @@ fn parse_stat_pair(s: &str) -> Option<(u64, u64)> {
 }
 
 fn parse_layout_probe(out: &str) -> LayoutProbe {
-    let field = |tag: &str| {
-        out.lines()
-            .find_map(|l| l.strip_prefix(tag))
-            .map(str::trim)
-            .unwrap_or("")
-    };
+    let field = |tag: &str| out.lines().find_map(|l| l.strip_prefix(tag)).map(str::trim).unwrap_or("");
     let standalone = field("@@STANDALONE ");
     LayoutProbe {
         treble_standalone: standalone == "1" || standalone.eq_ignore_ascii_case("true"),
@@ -152,23 +134,12 @@ fn parse_layout_probe(out: &str) -> LayoutProbe {
 /// `boot screen: ...` from `@@P <progress>` and `@@N <next>`: `progress` is `<step> <steps> <fraction>`, `next` the
 /// next step's name (empty at the last step, after a panic, or when xnuhost ended).
 pub fn bootui_line(out: &str) -> String {
-    let field = |tag: &str| {
-        out.lines()
-            .find_map(|l| l.strip_prefix(tag))
-            .map(str::trim)
-            .unwrap_or("")
-    };
+    let field = |tag: &str| out.lines().find_map(|l| l.strip_prefix(tag)).map(str::trim).unwrap_or("");
     let (progress, next) = (field("@@P "), field("@@N "));
     let w: Vec<&str> = progress.split_whitespace().collect();
     let parsed = match w.as_slice() {
-        [step, steps, frac] => match (
-            step.parse::<u32>(),
-            steps.parse::<u32>(),
-            frac.parse::<f64>(),
-        ) {
-            (Ok(s), Ok(n), Ok(f)) if s >= 1 && s <= n && (0.0..=1.0).contains(&f) => {
-                Some((s, n, f))
-            }
+        [step, steps, frac] => match (step.parse::<u32>(), steps.parse::<u32>(), frac.parse::<f64>()) {
+            (Ok(s), Ok(n), Ok(f)) if s >= 1 && s <= n && (0.0..=1.0).contains(&f) => Some((s, n, f)),
             _ => None,
         },
         _ => None,
@@ -179,7 +150,9 @@ pub fn bootui_line(out: &str) -> String {
             f * 100.0,
             if next.is_empty() { String::new() } else { format!(", next: {next}") }
         ),
-        None if progress.is_empty() => "boot screen: no progress file (no session start, or the return removed it)".to_string(),
+        None if progress.is_empty() => {
+            "boot screen: no progress file (no session start, or the return removed it)".to_string()
+        }
         None => format!("boot screen: control/bootui/progress is not `<step> <steps> <fraction>`: \"{progress}\""),
     }
 }
@@ -208,9 +181,7 @@ mod bootui_tests {
     fn no_file_and_a_bad_file() {
         assert!(bootui_line("@@P \n@@N \n").contains("no progress file"));
         assert!(bootui_line("").contains("no progress file"));
-        assert!(
-            bootui_line("@@P 13 12 0.5\n@@N x\n").contains("is not `<step> <steps> <fraction>`")
-        );
+        assert!(bootui_line("@@P 13 12 0.5\n@@N x\n").contains("is not `<step> <steps> <fraction>`"));
         assert!(bootui_line("@@P 3 12\n@@N x\n").contains("is not"));
     }
 
@@ -272,10 +243,7 @@ fn parse_mode_kv(entry: &str) -> Option<DisplayMode> {
     // Split on commas outside `[...]` so alternativeRefreshRates=[...] does not confuse field parsing.
     let mut bracket_depth = 0usize;
     let mut start = 0usize;
-    for (idx, ch) in entry
-        .char_indices()
-        .chain(std::iter::once((entry.len(), ',')))
-    {
+    for (idx, ch) in entry.char_indices().chain(std::iter::once((entry.len(), ','))) {
         match ch {
             '[' => bracket_depth += 1,
             ']' => bracket_depth = bracket_depth.saturating_sub(1),
@@ -311,13 +279,7 @@ fn parse_mode_kv(entry: &str) -> Option<DisplayMode> {
     if width == 0 || height == 0 {
         return None;
     }
-    Some(DisplayMode {
-        id: id?,
-        width,
-        height,
-        fps: fps?,
-        fps_str: fps_str?,
-    })
+    Some(DisplayMode { id: id?, width, height, fps: fps?, fps_str: fps_str? })
 }
 
 fn parse_supported_modes_array(block: &str) -> Vec<DisplayMode> {
@@ -364,26 +326,15 @@ fn pick_internal_display_block<'a>(out: &'a str, header: &str, marker: &str) -> 
         blocks.push(&from[..end]);
         search = &from[end..];
     }
-    blocks
-        .iter()
-        .copied()
-        .find(|b| b.contains(marker))
-        .or_else(|| blocks.first().copied())
+    blocks.iter().copied().find(|b| b.contains(marker)).or_else(|| blocks.first().copied())
 }
 
 fn parse_dumpsys_display(out: &str) -> Option<DisplayModePlan> {
-    let (active_id, modes) = if let Some(dev) =
-        pick_internal_display_block(out, "DisplayDeviceInfo{", "type INTERNAL")
+    let (active_id, modes) = if let Some(dev) = pick_internal_display_block(out, "DisplayDeviceInfo{", "type INTERNAL")
     {
-        (
-            parse_u32_after_marker(dev, "modeId "),
-            parse_supported_modes_array(dev),
-        )
+        (parse_u32_after_marker(dev, "modeId "), parse_supported_modes_array(dev))
     } else if let Some(info) = pick_internal_display_block(out, "DisplayInfo{", "displayId 0,") {
-        (
-            parse_u32_after_marker(info, "mode "),
-            parse_supported_modes_array(info),
-        )
+        (parse_u32_after_marker(info, "mode "), parse_supported_modes_array(info))
     } else {
         let mut rec_modes = Vec::new();
         let mut active = None;
@@ -401,23 +352,14 @@ fn parse_dumpsys_display(out: &str) -> Option<DisplayModePlan> {
                 }
             }
         }
-        (
-            active.or_else(|| parse_u32_after_marker(out, "modeId ")),
-            rec_modes,
-        )
+        (active.or_else(|| parse_u32_after_marker(out, "modeId ")), rec_modes)
     };
     let active_id = active_id?;
     let active = modes.iter().find(|m| m.id == active_id)?.clone();
     let mut native = modes.first()?.clone();
     for mode in &modes {
-        let cur_key = (
-            u64::from(native.width) * u64::from(native.height),
-            (native.fps * 1000.0).round() as u64,
-        );
-        let cand_key = (
-            u64::from(mode.width) * u64::from(mode.height),
-            (mode.fps * 1000.0).round() as u64,
-        );
+        let cur_key = (u64::from(native.width) * u64::from(native.height), (native.fps * 1000.0).round() as u64);
+        let cand_key = (u64::from(mode.width) * u64::from(mode.height), (mode.fps * 1000.0).round() as u64);
         if cand_key > cur_key {
             native = mode.clone();
         }
@@ -431,10 +373,7 @@ fn mode_needs_native_switch(plan: &DisplayModePlan) -> bool {
 }
 
 fn set_user_preferred_mode_cmd(mode: &DisplayMode) -> String {
-    format!(
-        "cmd display set-user-preferred-display-mode {} {} {} 0 false",
-        mode.width, mode.height, mode.fps_str
-    )
+    format!("cmd display set-user-preferred-display-mode {} {} {} 0 false", mode.width, mode.height, mode.fps_str)
 }
 
 fn cmd_display_succeeded(ran_ok: bool, out: &str, err: &str) -> bool {
@@ -491,17 +430,10 @@ fn pre_switch_native_display_mode(adb: &Adb) -> Result<bool> {
     )?;
     for _ in 0..5 {
         if let Ok(now) = adb.shell("dumpsys display") {
-            if now.ok()
-                && parse_dumpsys_display(&now.out)
-                    .is_some_and(|cur| !mode_needs_native_switch(&cur))
-            {
+            if now.ok() && parse_dumpsys_display(&now.out).is_some_and(|cur| !mode_needs_native_switch(&cur)) {
                 println!(
                     "display: pre-switched {}x{} -> native {}x{} @ {} Hz (non-persistent)",
-                    plan.active.width,
-                    plan.active.height,
-                    plan.native.width,
-                    plan.native.height,
-                    plan.native.fps_str
+                    plan.active.width, plan.active.height, plan.native.width, plan.native.height, plan.native.fps_str
                 );
                 return Ok(true);
             }
@@ -517,9 +449,7 @@ fn pre_switch_native_display_mode(adb: &Adb) -> Result<bool> {
 
 /// Clear any temporary non-persistent user-preferred display mode set before switching once One UI is back.
 fn restore_display_mode(adb: &Adb) -> Result<bool> {
-    let r = adb.root(&format!(
-        "if [ -f {DISPLAY_MODE_RESTORE} ]; then echo yes; else echo no; fi\n"
-    ))?;
+    let r = adb.root(&format!("if [ -f {DISPLAY_MODE_RESTORE} ]; then echo yes; else echo no; fi\n"))?;
     if r.out.trim() != "yes" {
         return Ok(false);
     }
@@ -548,10 +478,8 @@ const IMS_PCSCF_CACHE: &str = "/data/local/tmp/oneios/config/ims_pcscf.cache";
 
 fn parse_ifname_token(after_if: &str) -> Option<String> {
     let trimmed = after_if.trim_start();
-    let token: String = trimmed
-        .chars()
-        .take_while(|c| !c.is_whitespace() && !matches!(c, '}' | ']' | ',' | ';'))
-        .collect();
+    let token: String =
+        trimmed.chars().take_while(|c| !c.is_whitespace() && !matches!(c, '}' | ']' | ',' | ';')).collect();
     if token.is_empty() || token == "null" {
         None
     } else {
@@ -560,10 +488,7 @@ fn parse_ifname_token(after_if: &str) -> Option<String> {
 }
 
 fn is_rmnet_data_ifname(ifname: &str) -> bool {
-    ifname.starts_with("rmnet_data")
-        && ifname
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    ifname.starts_with("rmnet_data") && ifname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn parse_pcscf_ip_str(raw: &str) -> Option<String> {
@@ -606,10 +531,7 @@ fn parse_pcscf_bracket_list(after_pc: &str) -> Option<(Vec<String>, usize)> {
     }
     let end = end_idx?;
     let body = &inner[..end];
-    let ips = body
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter_map(parse_pcscf_ip_str)
-        .collect();
+    let ips = body.split(|c: char| c == ',' || c.is_whitespace()).filter_map(parse_pcscf_ip_str).collect();
     Some((ips, ws + 1 + end + 1))
 }
 
@@ -711,19 +633,14 @@ fn clear_prestop_ims_pcscf(adb: &Adb) {
 }
 
 fn fallback_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Before `oneios_root.sh switch` stops `system_server`, capture active `rmnet_data*` IMS P-CSCF addresses from
 /// `dumpsys -t 2 connectivity` into `STAGE/config/ims_pcscf.cache` (mode 0600, outside `image/`/`manifest.json`).
 /// Non-fatal if no IMS PDN / P-CSCF is active; never logs raw carrier IP addresses.
 fn capture_prestop_ims_pcscf(adb: &Adb) {
-    let r = match adb
-        .root("printf '@@EPOCH %s\\n' \"$(date +%s)\"; dumpsys -t 2 connectivity 2>/dev/null\n")
-    {
+    let r = match adb.root("printf '@@EPOCH %s\\n' \"$(date +%s)\"; dumpsys -t 2 connectivity 2>/dev/null\n") {
         Ok(r) => r,
         Err(_) => {
             clear_prestop_ims_pcscf(adb);
@@ -733,10 +650,7 @@ fn capture_prestop_ims_pcscf(adb: &Adb) {
     };
     if !r.ok() {
         clear_prestop_ims_pcscf(adb);
-        eprintln!(
-            "cell: pre-stop P-CSCF capture skipped (dumpsys connectivity status {})",
-            r.status
-        );
+        eprintln!("cell: pre-stop P-CSCF capture skipped (dumpsys connectivity status {})", r.status);
         return;
     }
     let epoch = r
@@ -791,19 +705,18 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
             return Err(e);
         }
     };
-    let r =
-        match adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1"))) {
-            Ok(r) => r,
-            Err(e) => {
-                cleanup_failed_switch(adb, switched_display_mode);
-                return Err(e);
-            }
-        };
+    let r = match adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1"))) {
+        Ok(r) => r,
+        Err(e) => {
+            cleanup_failed_switch(adb, switched_display_mode);
+            return Err(e);
+        }
+    };
     let said = format!("{}{}", r.out, r.err);
     print!("{}", r.out);
-    if let Some(why) = said.lines().find(|l| {
-        l.starts_with("@@REFUSED") || l.starts_with("@@ERROR") || l.starts_with("@@USAGE")
-    }) {
+    if let Some(why) =
+        said.lines().find(|l| l.starts_with("@@REFUSED") || l.starts_with("@@ERROR") || l.starts_with("@@USAGE"))
+    {
         cleanup_failed_switch(adb, switched_display_mode);
         bail!("the switch did not start: {why}");
     }
@@ -818,21 +731,14 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
                     return Err(e);
                 }
             };
-            let epoch = log
-                .out
-                .split_whitespace()
-                .skip_while(|w| *w != "epoch")
-                .nth(1)
-                .and_then(|e| e.parse::<u64>().ok());
+            let epoch =
+                log.out.split_whitespace().skip_while(|w| *w != "epoch").nth(1).and_then(|e| e.parse::<u64>().ok());
             if epoch.is_some_and(|e| e >= before) {
                 break;
             }
             if Instant::now() > deadline {
                 cleanup_failed_switch(adb, switched_display_mode);
-                bail!(
-                    "the switch gave no answer and switch.log has no new start line: {}",
-                    last_lines(&said, 3)
-                );
+                bail!("the switch gave no answer and switch.log has no new start line: {}", last_lines(&said, 3));
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -856,33 +762,19 @@ pub fn return_to_one_ui(adb: &Adb, note: &str, timeout: u64) -> Result<Returned>
     if !adb.session_open()? {
         return Ok(Returned::Nothing);
     }
-    let note: String = note
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || " .:_-".contains(*c))
-        .collect();
+    let note: String = note.chars().filter(|c| c.is_ascii_alphanumeric() || " .:_-".contains(*c)).collect();
     // the log's length first: only what the return writes after it counts
-    let size = adb.root_ok(
-        &format!("stat -c %s {STAGE}/return.log 2>/dev/null || echo 0\n"),
-        "reading return.log's size",
-    )?;
-    let size: u64 = size
-        .trim()
-        .parse()
-        .map_err(|_| anyhow!("return.log's size is \"{}\"", size.trim()))?;
-    adb.root_ok(
-        &format!("echo '{note}' > {STAGE}/session/return.request\n"),
-        "writing session/return.request",
-    )?;
+    let size =
+        adb.root_ok(&format!("stat -c %s {STAGE}/return.log 2>/dev/null || echo 0\n"), "reading return.log's size")?;
+    let size: u64 = size.trim().parse().map_err(|_| anyhow!("return.log's size is \"{}\"", size.trim()))?;
+    adb.root_ok(&format!("echo '{note}' > {STAGE}/session/return.request\n"), "writing session/return.request")?;
     eprintln!("return asked; waiting for One UI (about 45 s, at most {timeout} s)");
     let start = Instant::now();
     let mut dropped = 0;
     loop {
         std::thread::sleep(Duration::from_secs(2));
         let waited = start.elapsed().as_secs();
-        match adb.root(&format!(
-            "tail -c +{} {STAGE}/return.log | grep 'One UI restored' | tail -n 1\n",
-            size + 1
-        )) {
+        match adb.root(&format!("tail -c +{} {STAGE}/return.log | grep 'One UI restored' | tail -n 1\n", size + 1)) {
             Ok(r) if r.ok() && !r.out.trim().is_empty() => {
                 let _ = restore_display_mode(adb);
                 clear_prestop_ims_pcscf(adb);
@@ -894,9 +786,7 @@ pub fn return_to_one_ui(adb: &Adb, note: &str, timeout: u64) -> Result<Returned>
         }
         if waited >= timeout {
             let tail = adb
-                .root(&format!(
-                    "tail -n 5 {STAGE}/return.log; cat {STAGE}/return.outcome\n"
-                ))
+                .root(&format!("tail -n 5 {STAGE}/return.log; cat {STAGE}/return.outcome\n"))
                 .map(|r| r.out)
                 .unwrap_or_default();
             bail!(
@@ -922,14 +812,7 @@ pub fn do_return(adb: &Adb, note: &str, timeout: u64) -> Result<()> {
         Returned::Restored(seconds, line) => println!("{line} ({seconds} s)"),
     }
     let outcome = adb.root(&format!("cat {STAGE}/return.outcome\n"))?;
-    println!(
-        "return.outcome: {}",
-        if outcome.out.trim().is_empty() {
-            "none"
-        } else {
-            outcome.out.trim()
-        }
-    );
+    println!("return.outcome: {}", if outcome.out.trim().is_empty() { "none" } else { outcome.out.trim() });
     Ok(())
 }
 
@@ -951,34 +834,18 @@ fn json_word(v: &serde_json::Value, key: &str) -> Result<String> {
 
 /// The script root runs for `stage runtime` (`asis`: each file's own size and SHA-256 instead of runtime.json's).
 pub fn runtime_script(dir: &str, asis: bool) -> Result<String> {
-    let raw = fs::read(format!("{dir}/runtime.json"))
-        .with_context(|| format!("{dir} has no runtime.json"))?;
-    let j: serde_json::Value =
-        serde_json::from_slice(&raw).with_context(|| format!("{dir}/runtime.json"))?;
-    let mut files = vec![(
-        "runtime.json".to_string(),
-        raw.len().to_string(),
-        sha256_of(&raw),
-        "0644".to_string(),
-    )];
-    for f in j
-        .get("files")
-        .and_then(|f| f.as_array())
-        .ok_or_else(|| anyhow!("runtime.json has no \"files\" list"))?
-    {
+    let raw = fs::read(format!("{dir}/runtime.json")).with_context(|| format!("{dir} has no runtime.json"))?;
+    let j: serde_json::Value = serde_json::from_slice(&raw).with_context(|| format!("{dir}/runtime.json"))?;
+    let mut files = vec![("runtime.json".to_string(), raw.len().to_string(), sha256_of(&raw), "0644".to_string())];
+    for f in j.get("files").and_then(|f| f.as_array()).ok_or_else(|| anyhow!("runtime.json has no \"files\" list"))? {
         let path = json_word(f, "path")?;
         let (size, sha) = if asis {
-            let bytes =
-                fs::read(format!("{dir}/{path}")).with_context(|| format!("{dir}/{path}"))?;
+            let bytes = fs::read(format!("{dir}/{path}")).with_context(|| format!("{dir}/{path}"))?;
             (bytes.len().to_string(), sha256_of(&bytes))
         } else {
             (json_word(f, "size")?, json_word(f, "sha256")?)
         };
-        let mode = if f.get("mode").is_some() {
-            json_word(f, "mode")?
-        } else {
-            "0644".to_string()
-        };
+        let mode = if f.get("mode").is_some() { json_word(f, "mode")? } else { "0644".to_string() };
         files.push((path, size, sha, mode));
     }
     let formats: Vec<String> = j
@@ -986,11 +853,7 @@ pub fn runtime_script(dir: &str, asis: bool) -> Result<String> {
         .and_then(|f| f.as_array())
         .ok_or_else(|| anyhow!("runtime.json has no \"image_formats\" list"))?
         .iter()
-        .map(|x| {
-            x.as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| x.to_string())
-        })
+        .map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string()))
         .collect();
     let formats = formats.join(",");
     plain(&formats, "runtime.json's image_formats")?;
@@ -1003,11 +866,9 @@ pub fn runtime_script(dir: &str, asis: bool) -> Result<String> {
     // The kernel's three facts (runtime.json's `kernel`: build id, SHA-256, xnu), or `none` for a runtime without
     // one: the fork's `finish runtime` takes them since 53abb04 (ten fields) and records them in runtime.conf.
     let (krb, ksha, kxnu) = match j.get("kernel") {
-        Some(k @ serde_json::Value::Object(_)) => (
-            json_word(k, "build_id")?,
-            json_word(k, "sha256")?,
-            json_word(k, "xnu")?,
-        ),
+        Some(k @ serde_json::Value::Object(_)) => {
+            (json_word(k, "build_id")?, json_word(k, "sha256")?, json_word(k, "xnu")?)
+        }
         _ => ("none".to_string(), "none".to_string(), "none".to_string()),
     };
     let mut script = format!("set -e; R=\"sh {STAGE}/bin/oneios_root.sh\"\n$R begin runtime\n");
@@ -1029,22 +890,11 @@ pub fn runtime_script(dir: &str, asis: bool) -> Result<String> {
 /// folder, never of the phone.
 fn local_files(dir: &str) -> Result<Vec<String>> {
     fn walk(top: &str, rel: &str, out: &mut Vec<String>) -> Result<()> {
-        let here = if rel.is_empty() {
-            top.to_string()
-        } else {
-            format!("{top}/{rel}")
-        };
+        let here = if rel.is_empty() { top.to_string() } else { format!("{top}/{rel}") };
         for entry in fs::read_dir(&here).with_context(|| here.clone())? {
             let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|n| anyhow!("{here}: the name {n:?} is not UTF-8"))?;
-            let path = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
+            let name = entry.file_name().into_string().map_err(|n| anyhow!("{here}: the name {n:?} is not UTF-8"))?;
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 walk(top, &path, out)?;
@@ -1072,10 +922,8 @@ pub fn image_script(dir: &str) -> Result<String> {
     let import = match image_import_script(dir) {
         Ok(s) => s,
         Err(e) => {
-            let why: String = format!("{e:#}")
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || " ._:/,-".contains(*c))
-                .collect();
+            let why: String =
+                format!("{e:#}").chars().filter(|c| c.is_ascii_alphanumeric() || " ._:/,-".contains(*c)).collect();
             format!("echo 'no image is staged, and this folder is not a whole image set to import: {why}'\nexit 1\n")
         }
     };
@@ -1092,10 +940,8 @@ pub fn image_import_script(dir: &str) -> Result<String> {
     if !fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
         bail!("no folder {dir}");
     }
-    let raw = fs::read(format!("{dir}/manifest.json"))
-        .with_context(|| format!("{dir} has no manifest.json"))?;
-    let m: serde_json::Value =
-        serde_json::from_slice(&raw).with_context(|| format!("{dir}/manifest.json"))?;
+    let raw = fs::read(format!("{dir}/manifest.json")).with_context(|| format!("{dir} has no manifest.json"))?;
+    let m: serde_json::Value = serde_json::from_slice(&raw).with_context(|| format!("{dir}/manifest.json"))?;
     let word = |key: &str| -> Result<String> {
         let w = match m.get(key) {
             Some(serde_json::Value::String(s)) => s.clone(),
@@ -1110,15 +956,8 @@ pub fn image_import_script(dir: &str) -> Result<String> {
         bail!("manifest.json's format {format:?} is not a number (oneios_root.sh finish image)");
     }
     let mut listed = BTreeMap::new();
-    for f in m
-        .get("files")
-        .and_then(|f| f.as_array())
-        .ok_or_else(|| anyhow!("manifest.json has no \"files\" list"))?
-    {
-        if let (Some(p), Some(s)) = (
-            f.get("path").and_then(|p| p.as_str()),
-            f.get("sha256").and_then(|s| s.as_str()),
-        ) {
+    for f in m.get("files").and_then(|f| f.as_array()).ok_or_else(|| anyhow!("manifest.json has no \"files\" list"))? {
+        if let (Some(p), Some(s)) = (f.get("path").and_then(|p| p.as_str()), f.get("sha256").and_then(|s| s.as_str())) {
             listed.insert(p.to_string(), s.to_ascii_lowercase());
         }
     }
@@ -1135,10 +974,7 @@ pub fn image_import_script(dir: &str) -> Result<String> {
         };
         script += &format!("$R receive image {p} {size} {sha} 0644 < {TMP}/{p}; rm -f {TMP}/{p}\n");
     }
-    script += &format!(
-        "$R finish image {} {format} {version} {build}\n",
-        files.len()
-    );
+    script += &format!("$R finish image {} {format} {version} {build}\n", files.len());
     script += &format!("cat {STAGE}/image.conf; rm -rf {TMP}\n");
     Ok(script)
 }
@@ -1168,8 +1004,7 @@ fn image_replace_script(dir: &str) -> Result<String> {
             }
             continue;
         }
-        script +=
-            &format!("f=image/{p}; [ -f \"$f\" ] || {{ echo \"not staged: $f\"; exit 1; }}\n");
+        script += &format!("f=image/{p}; [ -f \"$f\" ] || {{ echo \"not staged: $f\"; exit 1; }}\n");
         script += &format!("cp {TMP}/{p} \"$f.part\" && chown root:root \"$f.part\" && chmod 0644 \"$f.part\" && mv -f \"$f.part\" \"$f\"\n");
         script += "s=$(sha256sum \"$f\" | cut -d' ' -f1); i=$(stat -c '%d:%i:%s:%Y' \"$f\")\n";
         script += &format!("awk -v p='{p}' -v s=\"$s\" '$2 == p {{ print s \"  \" p; next }} {{ print }}' image.sha256 > image.sha256.new && mv -f image.sha256.new image.sha256\n");
@@ -1201,10 +1036,7 @@ pub fn stage(adb: &Adb, kind: &str, dir: &str) -> Result<()> {
     print!("{}", r.out);
     eprint!("{}", r.err);
     if !r.ok() {
-        bail!(
-            "staging stopped on the phone with status {} (the files pushed are still in {TMP})",
-            r.status
-        );
+        bail!("staging stopped on the phone with status {} (the files pushed are still in {TMP})", r.status);
     }
     if kind == "image" {
         // said now, not at the switch: the files staged may need a manifest of their own
@@ -1230,28 +1062,16 @@ pub fn sums_text(adb: &Adb) -> Result<String> {
 pub fn parse_image_sums(text: &str) -> BTreeMap<String, String> {
     text.lines()
         .filter_map(|line| line.split_once("  "))
-        .map(|(sha, path)| {
-            (
-                path.trim().trim_start_matches("./").to_string(),
-                sha.trim().to_string(),
-            )
-        })
+        .map(|(sha, path)| (path.trim().trim_start_matches("./").to_string(), sha.trim().to_string()))
         .collect()
 }
 
 /// The staged set's own record: its manifest.json and image.sha256 (the sums `stage image` and the app write when
 /// they stage a file). Read only, and cheap: nothing is hashed on the phone.
 pub fn phone_image_record(adb: &Adb) -> Result<(json::Value, BTreeMap<String, String>)> {
-    let text = adb.root_ok(
-        &format!("cat {STAGE}/image/manifest.json\n"),
-        "reading image/manifest.json",
-    )?;
-    let manifest =
-        json::parse(&text).map_err(|e| anyhow!("the phone's image/manifest.json: {e}"))?;
-    let sums = adb.root_ok(
-        &format!("cat {STAGE}/image.sha256\n"),
-        "reading image.sha256",
-    )?;
+    let text = adb.root_ok(&format!("cat {STAGE}/image/manifest.json\n"), "reading image/manifest.json")?;
+    let manifest = json::parse(&text).map_err(|e| anyhow!("the phone's image/manifest.json: {e}"))?;
+    let sums = adb.root_ok(&format!("cat {STAGE}/image.sha256\n"), "reading image.sha256")?;
     Ok((manifest, parse_image_sums(&sums)))
 }
 
@@ -1272,9 +1092,7 @@ pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
     let [kernel, chunks] = files;
     let files = [kernel?, chunks?];
     let dir = Path::new(dir);
-    fs::DirBuilder::new()
-        .create(dir)
-        .with_context(|| format!("creating new rollback directory {}", dir.display()))?;
+    fs::DirBuilder::new().create(dir).with_context(|| format!("creating new rollback directory {}", dir.display()))?;
     for (name, hash, size) in files {
         if let Err(error) = copy_staged_file(adb, dir, name, *size, hash) {
             for name in ["kernel.kc", "kernel.kc.hashes"] {
@@ -1289,28 +1107,15 @@ pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
 }
 
 /// Copy a fixed image path and check its size and hash before using it for rollback.
-fn copy_staged_file(
-    adb: &Adb,
-    dir: &std::path::Path,
-    name: &str,
-    size: u64,
-    hash: &str,
-) -> Result<()> {
+fn copy_staged_file(adb: &Adb, dir: &std::path::Path, name: &str, size: u64, hash: &str) -> Result<()> {
     use std::io::Read;
 
     let path = dir.join(name);
     let mut output = fs::File::create_new(&path)?;
     let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/image/{name}")))?;
-    let copied = std::io::copy(
-        &mut child
-            .stdout
-            .take()
-            .expect("piped stdout")
-            .take(size.saturating_add(1)),
-        &mut output,
-    );
-    if !child.wait()?.success() || copied? != size || hash_file(&path.to_string_lossy())?.1 != hash
-    {
+    let copied =
+        std::io::copy(&mut child.stdout.take().expect("piped stdout").take(size.saturating_add(1)), &mut output);
+    if !child.wait()?.success() || copied? != size || hash_file(&path.to_string_lossy())?.1 != hash {
         bail!("the copied {name} does not match the staged size and SHA-256");
     }
     Ok(())
@@ -1325,19 +1130,13 @@ pub fn manifest_entries(manifest: &json::Value) -> Result<Vec<(String, String, u
     files
         .iter()
         .map(|f| {
-            let path = f
-                .get("path")
-                .and_then(|p| p.as_str())
-                .ok_or_else(|| anyhow!("a manifest.json entry has no path"))?;
+            let path =
+                f.get("path").and_then(|p| p.as_str()).ok_or_else(|| anyhow!("a manifest.json entry has no path"))?;
             let sha = f
                 .get("sha256")
                 .and_then(|s| s.as_str())
                 .ok_or_else(|| anyhow!("manifest.json's {path} has no sha256"))?;
-            Ok((
-                path.to_string(),
-                sha.to_string(),
-                f.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
-            ))
+            Ok((path.to_string(), sha.to_string(), f.get("size").and_then(|s| s.as_u64()).unwrap_or(0)))
         })
         .collect()
 }
@@ -1356,16 +1155,10 @@ pub fn is_session_config(rel: &str) -> bool {
 /// base set directly under `overlay/userland/` (owner-trust.json, boot-contract.json, ...) are not "new": they
 /// must already be staged, as the test below asserts.
 pub fn is_overlay_maybe_new(rel: &str) -> bool {
-    let Some((area, _)) = rel
-        .strip_prefix("overlay/userland/")
-        .and_then(|rest| rest.split_once('/'))
-    else {
+    let Some((area, _)) = rel.strip_prefix("overlay/userland/").and_then(|rest| rest.split_once('/')) else {
         return false;
     };
-    matches!(
-        area,
-        "corefp" | "sapd" | "bin" | "addons" | "services.d" | "enabled"
-    )
+    matches!(area, "corefp" | "sapd" | "bin" | "addons" | "services.d" | "enabled")
 }
 
 /// The separate user/session config file in the phone's stage, outside `image/` and `manifest.json`
@@ -1390,9 +1183,9 @@ pub fn manifest_problems(
             continue;
         }
         match sums.get(&path) {
-            None => problems.push(format!(
-                "{path}: manifest.json lists it, image.sha256 has no staged file of that name"
-            )),
+            None => {
+                problems.push(format!("{path}: manifest.json lists it, image.sha256 has no staged file of that name"))
+            }
             Some(staged) if *staged != sha => problems.push(format!(
                 "{path}: manifest.json lists {}, the staged file is {}",
                 &sha[..16.min(sha.len())],
@@ -1418,20 +1211,14 @@ fn checked_image_manifest(adb: &Adb) -> Result<json::Value> {
 
 /// The check before a switch: the staged manifest.json lists the staged files. Err with every difference.
 pub fn image_check(adb: &Adb) -> Result<usize> {
-    Ok(manifest_entries(&checked_image_manifest(adb)?)?
-        .into_iter()
-        .filter(|(p, _, _)| !is_session_config(p))
-        .count())
+    Ok(manifest_entries(&checked_image_manifest(adb)?)?.into_iter().filter(|(p, _, _)| !is_session_config(p)).count())
 }
 
 /// Updates `manifest`'s `"files"` list with `(path, size, sha256)` entries from `updates`.
 /// If `overlay/userland/xnuhost.conf` is in `updates` and missing from `manifest.json` (e.g. an image built with
 /// v0.1.54), it is inserted in sorted path order so OneOS app `<= 0.5.104` (`oneios_root.sh` `manifest_refile`) can
 /// edit switches again (issue #109). Image-root `xnuhost.conf` is never added.
-pub fn apply_manifest_updates(
-    manifest: &mut json::Value,
-    updates: &[(&str, u64, &str)],
-) -> Vec<String> {
+pub fn apply_manifest_updates(manifest: &mut json::Value, updates: &[(&str, u64, &str)]) -> Vec<String> {
     let mut changed = Vec::new();
     if let Some(json::Value::List(files)) = manifest.get_mut("files") {
         for f in files.iter_mut() {
@@ -1447,18 +1234,13 @@ pub fn apply_manifest_updates(
             if f.get("sha256").and_then(|s| s.as_str()) != Some(*sha)
                 || f.get("size").and_then(|s| s.as_u64()) != Some(*size)
             {
-                changed.push(format!(
-                    "{path} {} ({size} bytes)",
-                    &sha[..16.min(sha.len())]
-                ));
+                changed.push(format!("{path} {} ({size} bytes)", &sha[..16.min(sha.len())]));
             }
             f.set("sha256", json::Value::str(*sha));
             f.set("size", json::Value::Int(*size as i128));
         }
-        let existing: std::collections::BTreeSet<String> = files
-            .iter()
-            .filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_string))
-            .collect();
+        let existing: std::collections::BTreeSet<String> =
+            files.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect();
         for (path, size, sha) in updates {
             if existing.contains(*path)
                 || *path == "xnuhost.conf"
@@ -1472,15 +1254,10 @@ pub fn apply_manifest_updates(
             entry.set("sha256", json::Value::str(*sha));
             entry.set("role", "overlay");
             files.push(entry);
-            changed.push(format!(
-                "{path} {} ({size} bytes)",
-                &sha[..16.min(sha.len())]
-            ));
+            changed.push(format!("{path} {} ({size} bytes)", &sha[..16.min(sha.len())]));
         }
         files.sort_by(|a, b| {
-            a.get("path")
-                .and_then(json::Value::as_str)
-                .cmp(&b.get("path").and_then(json::Value::as_str))
+            a.get("path").and_then(json::Value::as_str).cmp(&b.get("path").and_then(json::Value::as_str))
         });
     }
     changed
@@ -1490,30 +1267,22 @@ pub fn apply_manifest_updates(
 /// SHA-256 and size. Every other entry must already list the staged file. DIR's own manifest.json is ignored.
 pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
     let (mut manifest, sums) = phone_image_record(adb)?;
-    let local: Vec<String> = local_files(dir)?
-        .into_iter()
-        .filter(|p| p != "manifest.json")
-        .collect();
+    let local: Vec<String> = local_files(dir)?.into_iter().filter(|p| p != "manifest.json").collect();
     if local.is_empty() {
-        bail!(
-            "{dir} has no file of the image set (kernel.kc, kernel.kc.hashes, ... at their paths)"
-        );
+        bail!("{dir} has no file of the image set (kernel.kc, kernel.kc.hashes, ... at their paths)");
     }
-    let listed: Vec<String> = manifest_entries(&manifest)?
-        .into_iter()
-        .map(|e| e.0)
-        .collect();
+    let listed: Vec<String> = manifest_entries(&manifest)?.into_iter().map(|e| e.0).collect();
     if let Some(p) = local.iter().find(|p| {
-        !listed.contains(p)
-            && !SIDECARS.contains(&p.as_str())
-            && !is_session_config(p)
-            && !is_overlay_maybe_new(p)
+        !listed.contains(p) && !SIDECARS.contains(&p.as_str()) && !is_session_config(p) && !is_overlay_maybe_new(p)
     }) {
         bail!("{p} is not a file of the phone's image set (its manifest.json does not list it)");
     }
     let problems = manifest_problems(&manifest, &sums, &local)?;
     if !problems.is_empty() {
-        bail!("the phone's image set is not consistent apart from DIR's files; a new manifest would not fix it:\n  {}", problems.join("\n  "));
+        bail!(
+            "the phone's image set is not consistent apart from DIR's files; a new manifest would not fix it:\n  {}",
+            problems.join("\n  ")
+        );
     }
     let mut loaded: Vec<(String, u64, String)> = Vec::new();
     for path in &local {
@@ -1523,10 +1292,7 @@ pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
         let (bytes, sha) = hash_file(&format!("{dir}/{path}"))?;
         loaded.push((path.clone(), bytes, sha));
     }
-    let refs: Vec<(&str, u64, &str)> = loaded
-        .iter()
-        .map(|(p, sz, sha)| (p.as_str(), *sz, sha.as_str()))
-        .collect();
+    let refs: Vec<(&str, u64, &str)> = loaded.iter().map(|(p, sz, sha)| (p.as_str(), *sz, sha.as_str())).collect();
     let changed = apply_manifest_updates(&mut manifest, &refs);
     // The OS the staged files belong to: DIR's own manifest names it, and it is trusted only when every one of
     // DIR's files it lists has on disk the SHA-256 it records, and one of them is an OS image. Then each staged
@@ -1550,19 +1316,14 @@ fn adopt_entries(manifest: &mut json::Value, own: &json::Value, staged: &[(&str,
     let Some(json::Value::List(entries)) = manifest.get_mut("files") else {
         return;
     };
-    let listed: Vec<json::Value> = own
-        .get("files")
-        .and_then(json::Value::as_list)
-        .map(|l| l.to_vec())
-        .unwrap_or_default();
+    let listed: Vec<json::Value> =
+        own.get("files").and_then(json::Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
     for entry in entries.iter_mut() {
         let Some(path) = entry.get("path").and_then(json::Value::as_str) else {
             continue;
         };
         if staged.iter().any(|(p, _, _)| *p == path) {
-            if let Some(replacement) = listed
-                .iter()
-                .find(|e| e.get("path").and_then(json::Value::as_str) == Some(path))
+            if let Some(replacement) = listed.iter().find(|e| e.get("path").and_then(json::Value::as_str) == Some(path))
             {
                 *entry = replacement.clone();
             }
@@ -1586,20 +1347,13 @@ fn os_of_dir(dir: &str, staged: &[(&str, u64, &str)]) -> Option<json::Value> {
     let files = own.get("files")?.as_list()?;
     let mut matched_image = false;
     for (path, _, sha) in staged {
-        let Some(entry) = files
-            .iter()
-            .find(|f| f.get("path").and_then(json::Value::as_str) == Some(*path))
-        else {
+        let Some(entry) = files.iter().find(|f| f.get("path").and_then(json::Value::as_str) == Some(*path)) else {
             continue;
         };
         if entry.get("sha256").and_then(json::Value::as_str) != Some(*sha) {
             return None;
         }
-        if entry
-            .get("role")
-            .and_then(json::Value::as_str)
-            .is_some_and(|r| matches!(r, "os" | "systemos" | "app"))
-        {
+        if entry.get("role").and_then(json::Value::as_str).is_some_and(|r| matches!(r, "os" | "systemos" | "app")) {
             matched_image = true;
         }
     }
@@ -1628,13 +1382,9 @@ pub fn manifest_cmd(adb: &Adb, dir: &str, out: Option<&str>, stage_too: bool) ->
         print!("{text}");
     }
     if stage_too {
-        let part =
-            std::env::temp_dir().join(format!("oneios-manifest-stage-{}", std::process::id()));
+        let part = std::env::temp_dir().join(format!("oneios-manifest-stage-{}", std::process::id()));
         let _ = fs::remove_dir_all(&part);
-        for p in local_files(dir)?
-            .into_iter()
-            .filter(|p| p != "manifest.json")
-        {
+        for p in local_files(dir)?.into_iter().filter(|p| p != "manifest.json") {
             let dst = part.join(&p);
             fs::create_dir_all(dst.parent().expect("a file's folder"))?;
             if fs::hard_link(format!("{dir}/{p}"), &dst).is_err() {
@@ -1682,20 +1432,15 @@ pub fn addon_backup(adb: &Adb, dir: &str) -> Result<()> {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|size| (8..=(64 << 20)).contains(size))
         .ok_or_else(|| anyhow!("the staged addon is empty or exceeds the sidecar size limit"))?;
-    let hash = fields
-        .next()
-        .ok_or_else(|| anyhow!("the staged addon SHA-256 is missing"))?;
-    if entries
-        .iter()
-        .any(|(path, expected, len)| path == ADDON && (expected != hash || *len != size))
+    let hash = fields.next().ok_or_else(|| anyhow!("the staged addon SHA-256 is missing"))?;
+    if entries.iter().any(|(path, expected, len)| path == ADDON && (expected != hash || *len != size))
         || sums.get(ADDON).is_some_and(|expected| expected != hash)
     {
         bail!("the staged addon does not match its recorded size and SHA-256");
     }
 
     let dir = Path::new(dir);
-    fs::create_dir(dir)
-        .with_context(|| format!("creating new rollback directory {}", dir.display()))?;
+    fs::create_dir(dir).with_context(|| format!("creating new rollback directory {}", dir.display()))?;
     let result = (|| -> Result<()> {
         fs::create_dir_all(dir.join("overlay/userland"))?;
         copy_staged_file(adb, dir, ADDON, size, hash)?;
@@ -1713,16 +1458,8 @@ pub fn addon_backup(adb: &Adb, dir: &str) -> Result<()> {
 /// The CDHashes of a `CDHASH NAME` list (`ios addon`'s OUTPUT.cdhashes; `image tweaks cdhash` lines too).
 pub fn cdhash_list(text: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    {
-        let word = line
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let word = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
         if word.len() != 40 || !word.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("{line:?}: not a CDHash line (40 hex digits, then the name)");
         }
@@ -1751,10 +1488,7 @@ pub fn owner_trust_with(text: &str, add: &[String]) -> Result<(String, usize)> {
     all.sort();
     all.dedup();
     let new = all.len() - before.min(all.len());
-    trust.set(
-        "cdhashes",
-        json::Value::List(all.into_iter().map(json::Value::str).collect()),
-    );
+    trust.set("cdhashes", json::Value::List(all.into_iter().map(json::Value::str).collect()));
     Ok((json::dumps(&trust, Some(2), false) + "\n", new))
 }
 
@@ -1769,37 +1503,29 @@ pub fn addon_cmd(adb: &Adb, file: &str, cdhashes: Option<&str>) -> Result<()> {
         bail!("{file}: not a boot addon (NGPUADD2): make one with oneios-tool ios addon");
     }
     if blob.len() > 64 << 20 {
-        bail!(
-            "{file}: {} bytes, over xnuhost's 64 MiB limit for the sidecar",
-            blob.len()
-        );
+        bail!("{file}: {} bytes, over xnuhost's 64 MiB limit for the sidecar", blob.len());
     }
-    let list = cdhashes
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{file}.cdhashes"));
+    let list = cdhashes.map(str::to_string).unwrap_or_else(|| format!("{file}.cdhashes"));
     let add = cdhash_list(
-        &fs::read_to_string(&list)
-            .with_context(|| format!("{list} (the addon's CDHashes: ios addon writes it)"))?,
+        &fs::read_to_string(&list).with_context(|| format!("{list} (the addon's CDHashes: ios addon writes it)"))?,
     )?;
     let trust_path = "overlay/userland/owner-trust.json";
     let (manifest, _) = phone_image_record(adb)?;
-    if !manifest_entries(&manifest)?
-        .iter()
-        .any(|e| e.0 == trust_path)
-    {
+    if !manifest_entries(&manifest)?.iter().any(|e| e.0 == trust_path) {
         bail!("the phone's image set lists no {trust_path}: the addon's code would not be trusted");
     }
-    let text = adb.root_ok(
-        &format!("cat {STAGE}/image/{trust_path}\n"),
-        "reading the staged owner-trust.json",
-    )?;
+    let text = adb.root_ok(&format!("cat {STAGE}/image/{trust_path}\n"), "reading the staged owner-trust.json")?;
     let (trust, new) = owner_trust_with(&text, &add)?;
     let part = std::env::temp_dir().join(format!("oneios-addon-stage-{}", std::process::id()));
     let _ = fs::remove_dir_all(&part);
     fs::create_dir_all(part.join("overlay/userland"))?;
     fs::write(part.join("kernel.kc.gpuaddon"), &blob)?;
     fs::write(part.join(trust_path), &trust)?;
-    println!("addon: {file} ({} bytes) as image/kernel.kc.gpuaddon; owner-trust.json: {} CDHashes of the addon, {new} new", blob.len(), add.len());
+    println!(
+        "addon: {file} ({} bytes) as image/kernel.kc.gpuaddon; owner-trust.json: {} CDHashes of the addon, {new} new",
+        blob.len(),
+        add.len()
+    );
     let r = manifest_cmd(adb, &part.display().to_string(), None, true);
     let _ = fs::remove_dir_all(&part);
     r
@@ -1812,11 +1538,13 @@ pub fn addon_remove(adb: &Adb) -> Result<()> {
     adb.refuse_in_session()?;
     let mut script = format!("set -e; cd {STAGE}\n");
     for p in SIDECARS {
-        script += &format!("if [ -f image/{p} ]; then rm -f image/{p}; echo \"removed image/{p}\"; else echo \"no image/{p}\"; fi\n");
-        script += &format!("awk -v p='{p}' '$2 != p' image.sha256 > image.sha256.new && mv -f image.sha256.new image.sha256\n");
         script += &format!(
-            "awk -v p='{p}' '$2 != p' image.ids > image.ids.new && mv -f image.ids.new image.ids\n"
+            "if [ -f image/{p} ]; then rm -f image/{p}; echo \"removed image/{p}\"; else echo \"no image/{p}\"; fi\n"
         );
+        script += &format!(
+            "awk -v p='{p}' '$2 != p' image.sha256 > image.sha256.new && mv -f image.sha256.new image.sha256\n"
+        );
+        script += &format!("awk -v p='{p}' '$2 != p' image.ids > image.ids.new && mv -f image.ids.new image.ids\n");
     }
     script += "chmod 0600 image.sha256 image.ids; sync\n";
     print!("{}", adb.root_ok(&script, "removing the boot addon")?);
@@ -1845,29 +1573,14 @@ pub fn user_conf_install_script() -> String {
 /// `force` is true (or if the text exceeds `USER_CONF_MAX`).
 pub fn validate_user_conf(text: &str, force: bool) -> Result<Vec<String>> {
     if text.len() > USER_CONF_MAX {
-        bail!(
-            "xnuhost.conf is {} bytes (limit: {USER_CONF_MAX} bytes)",
-            text.len()
-        );
+        bail!("xnuhost.conf is {} bytes (limit: {USER_CONF_MAX} bytes)", text.len());
     }
     let cat = oneios_conf::catalog::Catalog::builtin();
     let parsed = oneios_conf::conf::parse(&cat, text);
-    let warnings: Vec<String> = parsed
-        .warnings
-        .iter()
-        .map(|w| format!("line {}: {}", w.line, w.message))
-        .collect();
+    let warnings: Vec<String> = parsed.warnings.iter().map(|w| format!("line {}: {}", w.line, w.message)).collect();
     if !parsed.errors.is_empty() && !force {
-        let errs: Vec<String> = parsed
-            .errors
-            .iter()
-            .map(|e| format!("  line {}: {}", e.line, e.message))
-            .collect();
-        bail!(
-            "xnuhost.conf has {} error(s) (pass --force to push anyway):\n{}",
-            parsed.errors.len(),
-            errs.join("\n")
-        );
+        let errs: Vec<String> = parsed.errors.iter().map(|e| format!("  line {}: {}", e.line, e.message)).collect();
+        bail!("xnuhost.conf has {} error(s) (pass --force to push anyway):\n{}", parsed.errors.len(), errs.join("\n"));
     }
     Ok(warnings)
 }
@@ -1891,10 +1604,7 @@ fn push_user_conf_text(adb: &Adb, text: &str) -> Result<()> {
     print!("{}", r.out);
     eprint!("{}", r.err);
     if !r.ok() {
-        bail!(
-            "staging {USER_CONF} stopped on the phone with status {}",
-            r.status
-        );
+        bail!("staging {USER_CONF} stopped on the phone with status {}", r.status);
     }
     Ok(())
 }
@@ -1905,9 +1615,7 @@ pub fn read_user_conf(adb: &Adb) -> Result<Option<String>> {
 }
 
 fn read_user_conf_text(adb: &Adb) -> Result<Option<String>> {
-    let r = adb.root(&format!(
-        "if [ -f {STAGE}/{USER_CONF} ]; then cat {STAGE}/{USER_CONF}; else exit 42; fi\n"
-    ))?;
+    let r = adb.root(&format!("if [ -f {STAGE}/{USER_CONF} ]; then cat {STAGE}/{USER_CONF}; else exit 42; fi\n"))?;
     if r.ok() {
         Ok(Some(r.out))
     } else if r.status == 42 {
@@ -1934,17 +1642,9 @@ pub fn conf_show(adb: &Adb) -> Result<()> {
     let legacy = adb.root(&format!(
         "for f in image/xnuhost.conf image/overlay/userland/xnuhost.conf; do [ -f {STAGE}/$f ] && echo \"$f\"; done\n"
     ))?;
-    let present: Vec<&str> = legacy
-        .out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
+    let present: Vec<&str> = legacy.out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if !present.is_empty() {
-        eprintln!(
-            "image defaults present (lower precedence than {USER_CONF}): {}",
-            present.join(", ")
-        );
+        eprintln!("image defaults present (lower precedence than {USER_CONF}): {}", present.join(", "));
     }
     Ok(())
 }
@@ -2013,11 +1713,8 @@ pub fn system_apps(adb: &Adb, command: crate::SystemAppsCommand) -> Result<()> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("the staged OS has an invalid SHA-256");
     }
-    let (mode, action) = if matches!(command, PrepareUpgrade) {
-        ("1", "Upgrade preparation")
-    } else {
-        ("2", "Registration rebuild")
-    };
+    let (mode, action) =
+        if matches!(command, PrepareUpgrade) { ("1", "Upgrade preparation") } else { ("2", "Registration rebuild") };
     conf_edit(adb, &[(STAGE.to_owned(), Some(mode.to_owned()))])?;
     println!("{action} queued for OS {}. Requires hosted patch 0123. Switch to iOS to apply, then clear the request in One UI.", &hash[..12]);
     Ok(())
@@ -2031,20 +1728,9 @@ fn progress_line(start: Instant, last: &mut Instant, size: u64, data: u64, total
     }
     *last = Instant::now();
     let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
-    let of = total
-        .map(|t| format!(" of {:.1}", gib(t)))
-        .unwrap_or_default();
-    let end = if std::io::stderr().is_terminal() {
-        "\r"
-    } else {
-        "\n"
-    };
-    eprint!(
-        "{:.1}{of} GiB read, {:.2} GiB of data, {} s{end}",
-        gib(size),
-        gib(data),
-        start.elapsed().as_secs()
-    );
+    let of = total.map(|t| format!(" of {:.1}", gib(t))).unwrap_or_default();
+    let end = if std::io::stderr().is_terminal() { "\r" } else { "\n" };
+    eprint!("{:.1}{of} GiB read, {:.2} GiB of data, {} s{end}", gib(size), gib(data), start.elapsed().as_secs());
 }
 
 /// `phone sparse-write OUT`: stdin to OUT, zero runs as holes.
@@ -2058,12 +1744,7 @@ pub fn sparse_write(out: &str, gunzip: bool, expect: Option<u64>) -> Result<()> 
     } else {
         sparse::copy(stdin, &file, show)?
     };
-    println!(
-        "{out}: {} bytes, {} of them written ({} s)",
-        w.size,
-        w.data,
-        start.elapsed().as_secs()
-    );
+    println!("{out}: {} bytes, {} of them written ({} s)", w.size, w.data, start.elapsed().as_secs());
     if let Some(expect) = expect.filter(|e| *e != w.size) {
         bail!("{out}: {} bytes came, {expect} were expected", w.size);
     }
@@ -2072,20 +1753,15 @@ pub fn sparse_write(out: &str, gunzip: bool, expect: Option<u64>) -> Result<()> 
 
 #[cfg(test)]
 mod addon_tests {
-    use super::{
-        cdhash_list, image_import_script, image_replace_script, image_script, owner_trust_with,
-    };
+    use super::{cdhash_list, image_import_script, image_replace_script, image_script, owner_trust_with};
 
     #[test]
     fn cdhash_lines_and_the_trust_file() {
         let a = "3927e183aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let b = "0000000000000000000000000000000000000001";
         assert_eq!(
-            cdhash_list(&format!(
-                "{a} camera/MediaCapture/H9ISP.mediacapture\n\n# x\n{} y\n",
-                b.to_uppercase()
-            ))
-            .unwrap(),
+            cdhash_list(&format!("{a} camera/MediaCapture/H9ISP.mediacapture\n\n# x\n{} y\n", b.to_uppercase()))
+                .unwrap(),
             [a, b]
         );
         assert!(cdhash_list("nothex camera\n").is_err());
@@ -2095,7 +1771,10 @@ mod addon_tests {
         )
         .unwrap();
         assert_eq!(new, 1);
-        assert_eq!(text, format!("{{\n  \"cdhashes\": [\n    \"{b}\",\n    \"{a}\"\n  ],\n  \"files\": [],\n  \"schema\": 1\n}}\n"));
+        assert_eq!(
+            text,
+            format!("{{\n  \"cdhashes\": [\n    \"{b}\",\n    \"{a}\"\n  ],\n  \"files\": [],\n  \"schema\": 1\n}}\n")
+        );
         assert_eq!(owner_trust_with(&text, &[a.into()]).unwrap().1, 0);
         assert!(owner_trust_with("{\"files\": []}", &[]).is_err());
     }
@@ -2108,12 +1787,12 @@ mod addon_tests {
         std::fs::write(dir.join("overlay/userland/owner-trust.json"), b"{}").unwrap();
         let s = image_replace_script(&dir.display().to_string()).unwrap();
         // the sidecar: no "not staged" refusal, its lines added when missing; every other file as before
-        assert!(!s.contains(
-            "not staged: $f\"; exit 1; }\ncp /data/local/tmp/oneios-stage-tmp/kernel.kc.gpuaddon"
-        ));
+        assert!(!s.contains("not staged: $f\"; exit 1; }\ncp /data/local/tmp/oneios-stage-tmp/kernel.kc.gpuaddon"));
         assert!(s.contains("f=image/kernel.kc.gpuaddon\n"));
         assert!(s.contains("END { if (!d) print s \"  \" p }"));
-        assert!(s.contains("f=image/overlay/userland/owner-trust.json; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
+        assert!(s.contains(
+            "f=image/overlay/userland/owner-trust.json; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2131,11 +1810,7 @@ mod addon_tests {
         ] {
             assert!(is_overlay_maybe_new(path), "{path}");
         }
-        for path in [
-            "overlay/userland/owner-trust.json",
-            "overlay/userland/extra.txt",
-            "overlay/other/file",
-        ] {
+        for path in ["overlay/userland/owner-trust.json", "overlay/userland/extra.txt", "overlay/other/file"] {
             assert!(!is_overlay_maybe_new(path), "{path}");
         }
     }
@@ -2156,14 +1831,14 @@ mod addon_tests {
         let d = dir.display().to_string();
         let s = image_import_script(&d).unwrap();
         let tmp = "/data/local/tmp/oneios-stage-tmp";
+        assert!(s.starts_with("set -e; R=\"sh /data/local/tmp/oneios/bin/oneios_root.sh\"\n$R begin image\n"), "{s}");
+        // manifest.json's SHA-256 for the files it lists, the file's own for the manifest and the rest
         assert!(
-            s.starts_with(
-                "set -e; R=\"sh /data/local/tmp/oneios/bin/oneios_root.sh\"\n$R begin image\n"
-            ),
+            s.contains(&format!(
+                "$R receive image kernel.kc 2 {listed} 0644 < {tmp}/kernel.kc; rm -f {tmp}/kernel.kc\n"
+            )),
             "{s}"
         );
-        // manifest.json's SHA-256 for the files it lists, the file's own for the manifest and the rest
-        assert!(s.contains(&format!("$R receive image kernel.kc 2 {listed} 0644 < {tmp}/kernel.kc; rm -f {tmp}/kernel.kc\n")), "{s}");
         let own = |b: &[u8]| oneios_common::hex(&Sha256::digest(b));
         assert!(
             s.contains(&format!(
@@ -2173,32 +1848,17 @@ mod addon_tests {
             )),
             "{s}"
         );
-        assert!(
-            s.contains(&format!(
-                "$R receive image overlay/userland/extra.txt 5 {} 0644 <",
-                own(b"hello")
-            )),
-            "{s}"
-        );
+        assert!(s.contains(&format!("$R receive image overlay/userland/extra.txt 5 {} 0644 <", own(b"hello"))), "{s}");
         assert!(s.contains("$R finish image 3 3 27.0.1 24A446\n"), "{s}");
-        assert!(
-            s.ends_with(&format!(
-                "cat /data/local/tmp/oneios/image.conf; rm -rf {tmp}\n"
-            )),
-            "{s}"
-        );
+        assert!(s.ends_with(&format!("cat /data/local/tmp/oneios/image.conf; rm -rf {tmp}\n")), "{s}");
         // the whole script: the replace path when a set is staged, the import when none is; the replace unchanged
         let whole = image_script(&d).unwrap();
         let replace = image_replace_script(&d).unwrap();
-        assert!(whole.starts_with(
-            "cd /data/local/tmp/oneios || exit 1\nif [ -d image ] && [ -f image.conf ]; then\n(\n"
-        ));
         assert!(
-            whole.contains(&format!("(\n{replace})\nelse\n(\n{s})\nfi\n")),
-            "{whole}"
+            whole.starts_with("cd /data/local/tmp/oneios || exit 1\nif [ -d image ] && [ -f image.conf ]; then\n(\n")
         );
-        assert!(replace
-            .contains("f=image/kernel.kc; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
+        assert!(whole.contains(&format!("(\n{replace})\nelse\n(\n{s})\nfi\n")), "{whole}");
+        assert!(replace.contains("f=image/kernel.kc; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
         // refusals: no manifest, a format that is not a number, a name with a space
         std::fs::write(
             dir.join("manifest.json"),
@@ -2221,9 +1881,7 @@ mod addon_tests {
 
     #[test]
     fn manifest_problems_ignores_session_config_on_legacy_manifests() {
-        use super::{
-            is_session_config, manifest_problems, user_conf_install_script, validate_user_conf,
-        };
+        use super::{is_session_config, manifest_problems, user_conf_install_script, validate_user_conf};
         use oneios_common::json;
         use std::collections::BTreeMap;
 
@@ -2282,10 +1940,7 @@ mod addon_tests {
         let conf_sha = "e".repeat(64);
         let changed = super::apply_manifest_updates(
             &mut missing_conf,
-            &[
-                ("overlay/userland/xnuhost.conf", 12, &conf_sha),
-                ("xnuhost.conf", 4, &conf_sha),
-            ],
+            &[("overlay/userland/xnuhost.conf", 12, &conf_sha), ("xnuhost.conf", 4, &conf_sha)],
         );
         assert_eq!(changed.len(), 1);
         let paths: Vec<&str> = missing_conf
@@ -2296,47 +1951,22 @@ mod addon_tests {
             .iter()
             .map(|f| f.get("path").unwrap().as_str().unwrap())
             .collect();
-        assert_eq!(
-            paths,
-            [
-                "kernel.kc",
-                "overlay/userland/xnuhost.conf",
-                "trust/static.trustcache"
-            ]
-        );
+        assert_eq!(paths, ["kernel.kc", "overlay/userland/xnuhost.conf", "trust/static.trustcache"]);
         let conf_entry = &missing_conf.get("files").unwrap().as_list().unwrap()[1];
-        assert_eq!(
-            conf_entry.get("role").and_then(json::Value::as_str),
-            Some("overlay")
-        );
-        assert_eq!(
-            conf_entry.get("size").and_then(json::Value::as_u64),
-            Some(12)
-        );
-        assert_eq!(
-            conf_entry.get("sha256").and_then(json::Value::as_str),
-            Some(conf_sha.as_str())
-        );
+        assert_eq!(conf_entry.get("role").and_then(json::Value::as_str), Some("overlay"));
+        assert_eq!(conf_entry.get("size").and_then(json::Value::as_u64), Some(12));
+        assert_eq!(conf_entry.get("sha256").and_then(json::Value::as_str), Some(conf_sha.as_str()));
 
         let mut helpers = json::parse("{\"files\":[]}").unwrap();
         let changed = super::apply_manifest_updates(
             &mut helpers,
-            &[
-                ("overlay/userland/bin/oneios-seed", 69_728, &conf_sha),
-                ("overlay/userland/extra.txt", 1, &conf_sha),
-            ],
+            &[("overlay/userland/bin/oneios-seed", 69_728, &conf_sha), ("overlay/userland/extra.txt", 1, &conf_sha)],
         );
         assert_eq!(changed.len(), 1);
         let files = helpers.get("files").unwrap().as_list().unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(
-            files[0].get("path").and_then(json::Value::as_str),
-            Some("overlay/userland/bin/oneios-seed")
-        );
-        assert_eq!(
-            files[0].get("role").and_then(json::Value::as_str),
-            Some("overlay")
-        );
+        assert_eq!(files[0].get("path").and_then(json::Value::as_str), Some("overlay/userland/bin/oneios-seed"));
+        assert_eq!(files[0].get("role").and_then(json::Value::as_str), Some("overlay"));
     }
 
     /// The S24 Ultra's staging of iOS 27.2.1 (2026-12-04): the phone's manifest took the set's OS only from images
@@ -2348,16 +1978,8 @@ mod addon_tests {
         let dir = std::env::temp_dir().join(format!("oneios-os-of-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (image, seed, hashes) = (
-            b"an os image".to_vec(),
-            b"a seed".to_vec(),
-            b"the hash list".to_vec(),
-        );
-        for (name, data) in [
-            ("os.img", &image),
-            ("data.seed", &seed),
-            ("os.img.hashes", &hashes),
-        ] {
+        let (image, seed, hashes) = (b"an os image".to_vec(), b"a seed".to_vec(), b"the hash list".to_vec());
+        for (name, data) in [("os.img", &image), ("data.seed", &seed), ("os.img.hashes", &hashes)] {
             std::fs::write(dir.join(name), data).unwrap();
         }
         let entry = |path: &str, role: &str, data: &[u8]| {
@@ -2384,9 +2006,7 @@ mod addon_tests {
                 .collect()
         }
         fn refs(v: &[(String, u64, String)]) -> Vec<(&str, u64, &str)> {
-            v.iter()
-                .map(|(p, s, h)| (p.as_str(), *s, h.as_str()))
-                .collect()
+            v.iter().map(|(p, s, h)| (p.as_str(), *s, h.as_str())).collect()
         }
         let (d, at) = (dir.as_path(), dir.to_str().unwrap());
         let os = |names: &[&str]| os_of_dir(at, &refs(&staged(d, names)));
@@ -2397,14 +2017,8 @@ mod addon_tests {
 
         // the image as the set records it: the set's OS fields
         let named = os(&["os.img", "os.img.hashes", "data.seed"]).expect("the set's manifest");
-        assert_eq!(
-            named.get("version").and_then(json::Value::as_str),
-            Some("27.2.1")
-        );
-        assert_eq!(
-            named.get("build").and_then(json::Value::as_str),
-            Some("24B156")
-        );
+        assert_eq!(named.get("version").and_then(json::Value::as_str), Some("27.2.1"));
+        assert_eq!(named.get("build").and_then(json::Value::as_str), Some("24B156"));
 
         // only the seed and the hash list (no OS image): the phone's own OS fields stay
         assert!(os(&["data.seed", "os.img.hashes"]).is_none());
@@ -2436,39 +2050,20 @@ mod addon_tests {
             "b".repeat(64)
         ))
         .unwrap();
-        let own = json::parse(&format!(
-            r#"{{"files": [{}]}}"#,
-            entry("os.img", "NEW-UUID")
-        ))
-        .unwrap();
+        let own = json::parse(&format!(r#"{{"files": [{}]}}"#, entry("os.img", "NEW-UUID"))).unwrap();
 
         adopt_entries(&mut phone, &own, &[("os.img", 10, &"a".repeat(64))]);
 
         let files = phone.get("files").unwrap().as_list().unwrap();
-        let volumes = files[0]
-            .get("apfs")
-            .and_then(|v| v.get("volumes"))
-            .and_then(Value::as_list)
-            .unwrap();
-        assert_eq!(
-            volumes[0].get("uuid").and_then(Value::as_str),
-            Some("NEW-UUID")
-        );
-        assert_eq!(
-            files[1].get("path").and_then(Value::as_str),
-            Some("data.seed")
-        );
-        assert_eq!(
-            files[1].get("sha256").and_then(Value::as_str),
-            Some("b".repeat(64).as_str())
-        );
+        let volumes = files[0].get("apfs").and_then(|v| v.get("volumes")).and_then(Value::as_list).unwrap();
+        assert_eq!(volumes[0].get("uuid").and_then(Value::as_str), Some("NEW-UUID"));
+        assert_eq!(files[1].get("path").and_then(Value::as_str), Some("data.seed"));
+        assert_eq!(files[1].get("sha256").and_then(Value::as_str), Some("b".repeat(64).as_str()));
         // a file the set does not list is left as it is
         adopt_entries(&mut phone, &own, &[("data.seed", 2, "bbbb")]);
         assert_eq!(phone.get("files").unwrap().as_list().unwrap().len(), 2);
         assert_eq!(
-            phone.get("files").unwrap().as_list().unwrap()[1]
-                .get("sha256")
-                .and_then(Value::as_str),
+            phone.get("files").unwrap().as_list().unwrap()[1].get("sha256").and_then(Value::as_str),
             Some("b".repeat(64).as_str())
         );
     }
@@ -2479,8 +2074,7 @@ mod addon_tests {
 DISPLAY MANAGER (dumpsys display)
   DisplayDeviceInfo{"Built-in Screen": uniqueId="local:4630947191136750483", 1080 x 2340, modeId 8, renderFrameRate 120.00001, defaultModeId 8, userPreferredModeId 8, supportedModes [{id=1, parentModeId=-1, sfModeId=0, flags=, width=1440, height=3120, fps=120.00001, vsync=120.00001, alternativeRefreshRates=[24.000002, 60.000004], supportedHdrTypes=[2, 3, 4]}, {id=2, parentModeId=-1, sfModeId=1, flags=, width=1440, height=3120, fps=60.000004, vsync=60.000004, alternativeRefreshRates=[120.00001], supportedHdrTypes=[2, 3, 4]}, {id=8, parentModeId=-1, sfModeId=7, flags=, width=1080, height=2340, fps=120.00001, vsync=120.00001, alternativeRefreshRates=[60.000004], supportedHdrTypes=[2, 3, 4]}], colorMode 7, type INTERNAL, state ON}
 "#;
-        let plan =
-            super::parse_dumpsys_display(sample).expect("parsed Android 17 DisplayDeviceInfo");
+        let plan = super::parse_dumpsys_display(sample).expect("parsed Android 17 DisplayDeviceInfo");
         assert_eq!(plan.active.id, 8);
         assert_eq!((plan.active.width, plan.active.height), (1080, 2340));
         assert_eq!(plan.native.id, 1);
@@ -2509,8 +2103,7 @@ DISPLAY MANAGER (dumpsys display)
     DisplayModeRecord{mMode={id=4, width=1440, height=3120, fps=120.0}}
     DisplayModeRecord{mMode={id=5, width=1080, height=2340, fps=120.0}}
 "#;
-        let rec_plan =
-            super::parse_dumpsys_display(records_only).expect("DisplayModeRecord fallback");
+        let rec_plan = super::parse_dumpsys_display(records_only).expect("DisplayModeRecord fallback");
         assert!(super::mode_needs_native_switch(&rec_plan));
         assert_eq!(rec_plan.native.id, 4);
 
@@ -2523,21 +2116,9 @@ DISPLAY MANAGER (dumpsys display)
 
         assert_eq!(super::parse_dumpsys_display(""), None);
         assert!(!super::cmd_display_succeeded(false, "", ""));
-        assert!(!super::cmd_display_succeeded(
-            true,
-            "Unknown command: set-user-preferred-display-mode",
-            ""
-        ));
-        assert!(!super::cmd_display_succeeded(
-            true,
-            "",
-            "java.lang.SecurityException: denied"
-        ));
-        assert!(!super::cmd_display_succeeded(
-            true,
-            "",
-            "Can't find service: display"
-        ));
+        assert!(!super::cmd_display_succeeded(true, "Unknown command: set-user-preferred-display-mode", ""));
+        assert!(!super::cmd_display_succeeded(true, "", "java.lang.SecurityException: denied"));
+        assert!(!super::cmd_display_succeeded(true, "", "Can't find service: display"));
         assert!(super::cmd_display_succeeded(true, "", ""));
     }
 }
@@ -2615,13 +2196,7 @@ Subscriber IMSI=001010123456789 ICCID=8901012345678901234F MSISDN=+15550100
         let addr_count: usize = entries.iter().map(|(_, ips)| ips.len()).sum();
         let summary = format_prestop_pcscf_log(addr_count);
         assert_eq!(summary, "cell: pre-stop captured 5 P-CSCF addr(s)");
-        for ip in [
-            "fe80::1",
-            "2001:db8:1f8:3015::b",
-            "2001:db8:1f8:3215::c",
-            "2001:db8:1f8:2a02::c",
-            "10.99.99.1",
-        ] {
+        for ip in ["fe80::1", "2001:db8:1f8:3015::b", "2001:db8:1f8:3215::c", "2001:db8:1f8:2a02::c", "10.99.99.1"] {
             assert!(!summary.contains(ip), "{ip} leaked into summary");
         }
     }
@@ -2638,10 +2213,7 @@ NetworkAgentInfo{network{104} lp{null}}
         let entries = parse_connectivity_rmnet_pcscf(empty);
         assert!(entries.is_empty(), "{entries:?}");
         assert_eq!(format_ims_pcscf_cache(1_796_000_000, &entries), None);
-        assert_eq!(
-            format_prestop_pcscf_log(0),
-            "cell: pre-stop captured 0 P-CSCF addr(s)"
-        );
+        assert_eq!(format_prestop_pcscf_log(0), "cell: pre-stop captured 0 P-CSCF addr(s)");
     }
 
     #[test]

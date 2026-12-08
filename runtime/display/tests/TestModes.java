@@ -8,6 +8,87 @@ public final class TestModes {
         if (!ok) { failures++; System.out.println("FAIL " + what); }
     }
 
+    // Stand-ins for DesiredDisplayModeSpecs and the SurfaceControl / DisplayControl of two Android releases.
+    public static final class FakeSpecs {
+        public Object displayToken;
+    }
+
+    static final class Android16 {
+        static int calls;
+
+        static boolean setDesiredDisplayModeSpecs(Object token, FakeSpecs specs) {
+            calls++;
+            return true;
+        }
+    }
+
+    static final class Android17 {
+        static FakeSpecs[] got;
+
+        static boolean setDesiredDisplayModeSpecs(Object token, FakeSpecs[] specs) {
+            got = specs;
+            return true;
+        }
+    }
+
+    public static final class FakeRect {
+        public final int left, top, right, bottom, width, height;
+
+        public FakeRect(int left, int top, int right, int bottom) {
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+            this.width = right - left;
+            this.height = bottom - top;
+        }
+
+        @Override
+        public String toString() {
+            return left + "," + top + "," + right + "," + bottom;
+        }
+    }
+
+    public static class Android16Transaction {
+        final java.util.List<String> calls = new java.util.ArrayList<>();
+        public void setDisplayProjection(Object token, int rotation, FakeRect source, FakeRect destination) {
+            calls.add("projection:" + source.width + "x" + source.height);
+        }
+        public void apply() {
+            calls.add("apply");
+        }
+    }
+
+    public static final class Samsung17Transaction extends Android16Transaction {
+        public void startChangeResolution(Object token, boolean start) {
+            calls.add("change:" + start);
+        }
+        public void setDisplaySize(Object token, int width, int height) {
+            calls.add("size:" + width + "x" + height);
+        }
+    }
+
+    private static void checkResolutionTransactions() throws Exception {
+        Object token = new Object();
+        Samsung17Transaction samsung = new Samsung17Transaction();
+        Class<?> tx = Samsung17Transaction.class;
+        check(OneiOSDisplay.signalResolutionChange(tx, Object.class, samsung, token, true), "Samsung resolution signal");
+        OneiOSDisplay.applyProjection(tx, Object.class, FakeRect.class, samsung, token, 1440, 3120, true);
+        check(OneiOSDisplay.signalResolutionChange(tx, Object.class, samsung, token, false), "Samsung resolution clear");
+        OneiOSDisplay.applyProjection(tx, Object.class, FakeRect.class, samsung, token, 1080, 2340, true);
+        check(samsung.calls.equals(java.util.List.of("change:true", "apply", "size:1440x3120", "projection:1440x3120", "apply",
+            "change:false", "apply", "size:1080x2340", "projection:1080x2340", "apply")),
+            "Samsung native-size staging and fallback restore both size and projection");
+        Android16Transaction older = new Android16Transaction();
+        check(!OneiOSDisplay.signalResolutionChange(Android16Transaction.class, Object.class, older, token, true),
+            "no Samsung method: preserve the existing display path");
+        OneiOSDisplay.applyProjection(Android16Transaction.class, Object.class, FakeRect.class, older, token, 1080, 2340, true);
+        check(older.calls.equals(java.util.List.of("projection:1080x2340", "apply")), "projection still works without a size setter");
+        samsung.calls.clear();
+        OneiOSDisplay.applyProjection(tx, Object.class, FakeRect.class, samsung, token, 1080, 2340, false);
+        check(samsung.calls.equals(java.util.List.of("projection:1080x2340", "apply")), "normal projection does not change display size");
+    }
+
     public static void main(String[] args) {
         // the S24 Ultra's kind of list: three sizes, several rates each; One UI at FHD+ (id 5)
         int[] ids = {1, 2, 3, 4, 5, 6, 7}, w = {1440, 1440, 1440, 1080, 1080, 720, 1080}, h = {3120, 3120, 3120, 2340, 2340, 1560, 2340},
@@ -50,6 +131,27 @@ public final class TestModes {
         testS25UltraPick();
         testApplyModeSpecs();
         testNativeMode();
+        // setDesiredDisplayModeSpecs' fallbacks (Android 17 / One UI 9: an array of specs with displayToken set)
+        try {
+            Object token = new Object();
+            FakeSpecs specs = new FakeSpecs();
+            String[] via = new String[1];
+            Object set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{Android17.class}, Object.class, token, specs, via);
+            check("Android17.setDesiredDisplayModeSpecs(2 args, array)".equals(via[0]) && Boolean.TRUE.equals(set)
+                  && Android17.got != null && Android17.got.length == 1 && Android17.got[0] == specs && specs.displayToken == token,
+                  "Android 17: the array overload, displayToken set");
+            FakeSpecs older = new FakeSpecs();
+            via[0] = null;
+            set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{null, Android16.class, Android17.class}, Object.class, token, older, via);
+            check("Android16.setDesiredDisplayModeSpecs(2 args)".equals(via[0]) && Boolean.TRUE.equals(set) && Android16.calls == 1
+                  && older.displayToken == null, "a (token, specs) overload first, displayToken untouched");
+            via[0] = null;
+            set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{String.class}, Object.class, token, new FakeSpecs(), via);
+            check(via[0] == null && set == null, "no overload: nothing called");
+            checkResolutionTransactions();
+        } catch (Exception e) {
+            check(false, "display transaction test threw " + e);
+        }
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }
@@ -252,22 +354,6 @@ public final class TestModes {
         public void apply() {
             applied++;
             events.add("transaction.apply");
-        }
-    }
-
-    public static final class FakeRect {
-        public final int left, top, right, bottom;
-
-        public FakeRect(int left, int top, int right, int bottom) {
-            this.left = left;
-            this.top = top;
-            this.right = right;
-            this.bottom = bottom;
-        }
-
-        @Override
-        public String toString() {
-            return left + "," + top + "," + right + "," + bottom;
         }
     }
 

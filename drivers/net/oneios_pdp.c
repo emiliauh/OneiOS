@@ -14,6 +14,7 @@
 #include <sys/sockio.h>
 #include <net/if.h>
 #include <net/if_types.h>
+#include <net/init.h>
 #include <net/kpi_interface.h>
 #include <net/bpf.h>
 #include <kern/locks.h>
@@ -297,7 +298,8 @@ pdp_virtio_attach(const uint8_t mac[6] __unused, bool link_up)
 	}
 
 	ifnet_set_flags(ifp, IFF_POINTOPOINT | IFF_MULTICAST | IFF_NOARP, 0xffff);
-	ifnet_set_eflags(ifp, IFEF_EXPENSIVE | IFEF_NOAUTOIPV6LL | IFEF_NOACKPRI, 0xffffffffu);
+	ifnet_set_eflags(ifp, IFEF_EXPENSIVE | IFEF_NOAUTOIPV6LL | IFEF_NOACKPRI,
+	    IFEF_EXPENSIVE | IFEF_NOAUTOIPV6LL | IFEF_NOACKPRI);
 	if (oneios_cell_copy_pdp_config(&cfg) && cfg.mtu >= 576u && cfg.mtu <= 1500u) {
 		mtu = cfg.mtu;
 	}
@@ -331,11 +333,20 @@ oneios_pdp_active(void)
 	return pdp.ready;
 }
 
+static void
+oneios_pdp_net_init(void)
+{
+	oneios_pdp_register_config_cb(oneios_pdp_on_config);
+	oneios_eth_virtio_set_raw_ip(true);
+	oneios_eth_virtio_start(pdp_virtio_attach, pdp_rx_packet, pdp_virtio_link);
+}
+
 void
 oneios_pdp_start(void)
 {
 	static bool tried;
 	uint32_t enabled = 0;
+	errno_t err;
 
 	if (tried) {
 		return;
@@ -345,7 +356,10 @@ oneios_pdp_start(void)
 	if (enabled == 0) {
 		return;
 	}
-	oneios_pdp_register_config_cb(oneios_pdp_on_config);
-	oneios_eth_virtio_set_raw_ip(true);
-	oneios_eth_virtio_start(pdp_virtio_attach, pdp_rx_packet, pdp_virtio_link);
+	err = net_init_add(oneios_pdp_net_init);
+	if (err == EALREADY) {
+		oneios_pdp_net_init();
+	} else if (err != 0) {
+		printf("ONEIOS PDP: net_init_add failed (%d)\n", err);
+	}
 }

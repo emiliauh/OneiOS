@@ -21,6 +21,8 @@ printf '#include "oneios_baseband.h"\nint main(void) { return 0; }\n' |
   ${CC:-cc} -std=c11 -Wall -Wextra -Werror -Ibaseband -x c - -o /dev/null
 grep -qE '^bsd[[:space:]]+net/oneios_pdp\.c$' sources.txt || { echo "drivers: missing bsd net/oneios_pdp.c in sources.txt" >&2; exit 1; }
 grep -qE '^iokit[[:space:]]+baseband/OneiOSBaseband\.cpp$' sources.txt || { echo "drivers: missing iokit baseband/OneiOSBaseband.cpp in sources.txt" >&2; exit 1; }
+grep -q 'net_init_add(oneios_pdp_net_init)' net/oneios_pdp.c || { echo "drivers: oneios_pdp.c must defer attach via net_init_add" >&2; exit 1; }
+! grep -qE 'ifnet_set_eflags\([^;]*0xffffffff' net/oneios_pdp.c || { echo "drivers: oneios_pdp.c must not mask away existing eflags with 0xffffffff" >&2; exit 1; }
 awk '/oneios_baseband_start\(void\)/ { in_fn = 1 } in_fn && /PE_parse_boot_argn\("oneios-baseband"/ { has_arg = 1 } in_fn && /SecureDTLookupEntry.*\/baseband/ { has_dt = 1 } in_fn && /registerService/ { if (!has_arg || !has_dt) exit 1; exit 0 } END { if (!has_arg || !has_dt) exit 1 }' baseband/OneiOSBaseband.cpp ||
   { echo "drivers: OneiOSBaseband.cpp must gate on oneios-baseband and /baseband before registerService()" >&2; exit 1; }
 echo "drivers: pdp + baseband headers, sources.txt, and opt-in gate ok"

@@ -143,12 +143,138 @@ test_display_raw_and_poll_retry(void)
 	assert(cellui_should_poll_publish(8u, 7u, true, true, 20u));
 }
 
+static void
+test_cc_settings_and_ui_formatters(void)
+{
+	struct ob_cell_state st;
+	bool capable = false;
+	bool enabled = false;
+	bool airplane = false;
+	char buf[64];
+
+	assert(OB_CELL_FLAG_DATA_ENABLED == (1u << 8));
+	assert(OB_CELL_FLAG_DATA_ENABLED != OB_CELL_FLAG_XLAT464);
+	assert(OB_CELL_IOC_SET_DATA == 0x80044301u);
+
+	/* Null / empty state defaults cleanly. */
+	assert(!cellui_is_data_enabled(NULL));
+	cellui_cc_settings(NULL, &capable, &enabled, &airplane);
+	assert(!capable && !enabled && airplane);
+	assert(strcmp(cellui_data_link_display(NULL), "Disconnected") == 0);
+	assert(strcmp(cellui_roaming_display(NULL), "Off") == 0);
+	cellui_signal_display(NULL, buf, sizeof(buf));
+	assert(strcmp(buf, "0/4 bars") == 0);
+	cellui_sim_display(NULL, buf, sizeof(buf));
+	assert(strcmp(buf, "Absent") == 0);
+
+	/* Active SIM + radio on + data enabled + 464XLAT. */
+	ob_cell_state_init(&st);
+	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_RADIO_ON |
+	           OB_CELL_FLAG_DATA_CONNECTED | OB_CELL_FLAG_XLAT464 | OB_CELL_FLAG_DATA_ENABLED;
+	st.active_slot = 1;
+	st.slot_count = 1;
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	st.rat = OB_CELL_RAT_5G_NR;
+	st.bars = 4;
+	st.signal_dbm = -82;
+
+	assert(cellui_is_data_enabled(&st));
+	cellui_cc_settings(&st, &capable, &enabled, &airplane);
+	assert(capable && enabled && !airplane);
+	assert(strcmp(cellui_data_link_display(&st), "Connected (464XLAT)") == 0);
+	assert(strcmp(cellui_roaming_display(&st), "Off") == 0);
+	cellui_signal_display(&st, buf, sizeof(buf));
+	assert(strcmp(buf, "4/4 (-82 dBm)") == 0);
+	cellui_sim_display(&st, buf, sizeof(buf));
+	assert(strcmp(buf, "Slot 1 (pSIM, Ready)") == 0);
+
+	/* Data toggled OFF: enabled flips false even before DATA_CONNECTED drops. */
+	st.flags &= ~OB_CELL_FLAG_DATA_ENABLED;
+	assert(!cellui_is_data_enabled(&st));
+	cellui_cc_settings(&st, &capable, &enabled, &airplane);
+	assert(capable && !enabled && !airplane);
+
+	/* Data connected without 464XLAT, eSIM roaming, Airplane mode off->on. */
+	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_ESIM |
+	           OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_DATA_CONNECTED | OB_CELL_FLAG_ROAMING;
+	st.active_slot = 2;
+	st.reg_state = OB_CELL_REG_ROAMING;
+	st.signal_dbm = OB_CELL_SIGNAL_UNKNOWN;
+	assert(strcmp(cellui_data_link_display(&st), "Connected") == 0);
+	assert(strcmp(cellui_roaming_display(&st), "On") == 0);
+	cellui_signal_display(&st, buf, sizeof(buf));
+	assert(strcmp(buf, "4/4 bars") == 0);
+	cellui_sim_display(&st, buf, sizeof(buf));
+	assert(strcmp(buf, "Slot 2 (eSIM, Ready)") == 0);
+
+	st.flags &= ~(OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_DATA_CONNECTED);
+	assert(strcmp(cellui_data_link_display(&st), "Disconnected") == 0);
+	cellui_cc_settings(&st, &capable, &enabled, &airplane);
+	assert(capable && !enabled && airplane);
+
+	/* No SIM (init default keeps DATA_ENABLED on, zero flags clears it): capable=false, Absent display. */
+	ob_cell_state_init(&st);
+	cellui_cc_settings(&st, &capable, &enabled, &airplane);
+	assert(!capable && enabled && airplane);
+	st.flags = 0u;
+	cellui_cc_settings(&st, &capable, &enabled, &airplane);
+	assert(!capable && !enabled && airplane);
+	cellui_sim_display(&st, buf, sizeof(buf));
+	assert(strcmp(buf, "Absent") == 0);
+}
+
+static void
+test_mobilegestalt_override_policy(void)
+{
+	struct ob_cell_state st;
+	bool val = false;
+	const char *allowed_keys[] = {
+		"cellular-data",
+		"HasBaseband",
+		"CellularTelephonyCapability",
+		"telephony",
+		"contains-cellular-radio",
+	};
+	const char *untouched_keys[] = {
+		"personal-hotspot",
+		"wifi",
+		"bluetooth",
+		"DeviceSupportsApplePencil",
+		"",
+		NULL,
+	};
+
+	ob_cell_state_init(&st);
+
+	/* No SIM: NEVER override even in Preferences. */
+	for (size_t i = 0; i < sizeof(allowed_keys) / sizeof(allowed_keys[0]); i++) {
+		assert(!cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, &st, allowed_keys[i], &val));
+	}
+
+	/* With SIM present: ONLY override in Preferences and ONLY the cellular keys. */
+	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_RADIO_ON;
+	for (size_t i = 0; i < sizeof(allowed_keys) / sizeof(allowed_keys[0]); i++) {
+		val = false;
+		assert(cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, &st, allowed_keys[i], &val));
+		assert(val == true);
+		assert(!cellui_mg_bool_override(CELLUI_PROCESS_SPRINGBOARD, &st, allowed_keys[i], &val));
+		assert(!cellui_mg_bool_override(CELLUI_PROCESS_IGNORE, &st, allowed_keys[i], &val));
+	}
+	for (size_t i = 0; i < sizeof(untouched_keys) / sizeof(untouched_keys[0]); i++) {
+		assert(!cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, &st, untouched_keys[i], &val));
+	}
+	assert(!cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, NULL, "cellular-data", &val));
+}
+
 int
 main(void)
 {
 	test_process_and_bootarg_gates();
 	test_statusbar_and_firmware_mapping();
 	test_display_raw_and_poll_retry();
-	printf("userland/cellui: process/bootarg gates, status bar & firmware mapping ok\n");
+	test_cc_settings_and_ui_formatters();
+	test_mobilegestalt_override_policy();
+	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, status bar & firmware ok\n");
 	return 0;
 }

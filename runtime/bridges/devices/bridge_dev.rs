@@ -140,10 +140,13 @@ pub struct CellStatus {
 }
 
 type CellListener = Arc<dyn Fn(&ObCellState) + Send + Sync>;
+type CellDataToggleFn = Arc<dyn Fn(bool) + Send + Sync>;
 
 struct CellStatusInner {
     state: Option<ObCellState>,
     listener: Option<CellListener>,
+    on_set_data: Option<CellDataToggleFn>,
+    data_enabled: Option<bool>,
 }
 
 const OB_CELL_VALID_FLAGS: u32 = OB_CELL_FLAG_SIM_PRESENT
@@ -153,7 +156,8 @@ const OB_CELL_VALID_FLAGS: u32 = OB_CELL_FLAG_SIM_PRESENT
     | OB_CELL_FLAG_DATA_CONNECTED
     | OB_CELL_FLAG_RADIO_ON
     | OB_CELL_FLAG_DUAL_SIM
-    | OB_CELL_FLAG_XLAT464;
+    | OB_CELL_FLAG_XLAT464
+    | OB_CELL_FLAG_DATA_ENABLED;
 
 /// Sanitizes an [`ObCellState`] in place, matching `ob_cell_sanitize_state` in `drivers/cell/oneios_cell_proto.h`.
 pub fn sanitize_cell_state(st: &mut ObCellState) {
@@ -271,7 +275,7 @@ impl CellStatus {
             st.seq = 1;
             st
         });
-        Self { inner: Mutex::new(CellStatusInner { state, listener: None }) }
+        Self { inner: Mutex::new(CellStatusInner { state, listener: None, on_set_data: None, data_enabled: None }) }
     }
 
     /// True once cellular telemetry has been populated (`OB_CH_CELL` is advertised in `HELLO`).
@@ -284,12 +288,54 @@ impl CellStatus {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).state
     }
 
+    /// Returns the latest explicit cellular data enable state if set, otherwise `None`.
+    pub fn data_enabled(&self) -> Option<bool> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).data_enabled
+    }
+
+    /// Mirrors `OB_CELL_FLAG_DATA_ENABLED` onto stored state (notifying guest listener if changed).
+    pub fn set_data_enabled(&self, enabled: bool) -> bool {
+        let notify = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.data_enabled = Some(enabled);
+            if let Some(mut cur) = inner.state {
+                let before = cur.flags;
+                if enabled {
+                    cur.flags |= OB_CELL_FLAG_DATA_ENABLED;
+                } else {
+                    cur.flags &= !OB_CELL_FLAG_DATA_ENABLED;
+                }
+                if cur.flags != before {
+                    cur.seq = cur.seq.wrapping_add(1);
+                    inner.state = Some(cur);
+                    inner.listener.clone().map(|cb| (cb, cur))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((cb, st)) = notify {
+            cb(&st);
+            return true;
+        }
+        false
+    }
+
     /// Updates the stored state after sanitizing. Returns `true` and notifies the registered guest listener only
-    /// when a sanitized field actually changed.
+    /// when a sanitized field actually changed. Preserves any explicit user `data_enabled` toggle bit.
     pub fn update(&self, mut next: ObCellState) -> bool {
         sanitize_cell_state(&mut next);
         let notify = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(enabled) = inner.data_enabled {
+                if enabled {
+                    next.flags |= OB_CELL_FLAG_DATA_ENABLED;
+                } else {
+                    next.flags &= !OB_CELL_FLAG_DATA_ENABLED;
+                }
+            }
             if inner.state.as_ref().is_some_and(|cur| cell_states_equal(cur, &next)) {
                 return false;
             }
@@ -306,6 +352,20 @@ impl CellStatus {
     /// Registers or clears the push listener invoked when [`CellStatus::update`] sees a state change.
     pub fn listen(&self, listener: Option<CellListener>) {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).listener = listener;
+    }
+
+    /// Registers or clears the callback invoked when the guest sends `OB_CELL_SET_DATA`.
+    pub fn on_set_data(&self, cb: Option<CellDataToggleFn>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).on_set_data = cb;
+    }
+
+    /// Applies an incoming guest `OB_CELL_SET_DATA` request and dispatches the host toggle callback outside locks.
+    pub fn handle_guest_set_data(&self, enabled: bool) {
+        let _ = self.set_data_enabled(enabled);
+        let cb = self.inner.lock().unwrap_or_else(PoisonError::into_inner).on_set_data.clone();
+        if let Some(f) = cb {
+            f(enabled);
+        }
     }
 }
 
@@ -658,6 +718,14 @@ impl BridgeDevice {
                     }
                 }
             }
+            OB_CH_CELL if h.kind == OB_CELL_SET_DATA && payload.len() >= ObCellSetData::SIZE => {
+                let req = ObCellSetData::read_from(&payload[..ObCellSetData::SIZE]);
+                if req.version == OB_CELL_PROTO_VERSION || req.version == OB_CELL_PROTO_VERSION_V1 {
+                    if let Some(cell) = &self.config.cell {
+                        cell.handle_guest_set_data(req.enabled != 0);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -767,5 +835,54 @@ impl BridgeDevice {
     /// Messages lost: too long, the backlog full.
     pub fn dropped(&self) -> u64 {
         self.dropped.get()
+    }
+}
+
+#[cfg(test)]
+mod cell_toggle_tests {
+    use super::*;
+
+    #[test]
+    fn guest_set_data_mirrors_flag_preserves_across_updates_and_invokes_callback() {
+        let cell = CellStatus::new(Some(ObCellState {
+            version: OB_CELL_PROTO_VERSION,
+            flags: OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_DATA_ENABLED,
+            active_slot: 1,
+            slot_count: 1,
+            sim_state: OB_CELL_SIM_READY,
+            reg_state: OB_CELL_REG_HOME,
+            rat: OB_CELL_RAT_5G_NR,
+            bars: 4,
+            signal_dbm: -85,
+            seq: 0,
+            operator_name: [0; 32],
+            baseband_version: [0; 32],
+        }));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        cell.on_set_data(Some(Arc::new(move |enabled| {
+            seen_cb.lock().unwrap_or_else(PoisonError::into_inner).push(enabled);
+        })));
+
+        assert_eq!(cell.data_enabled(), None);
+        cell.handle_guest_set_data(false);
+        assert_eq!(cell.data_enabled(), Some(false));
+        assert_eq!(cell.get().unwrap().flags & OB_CELL_FLAG_DATA_ENABLED, 0);
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
+
+        // Subsequent host telemetry update setting bit 8 stays overridden to false until re-enabled.
+        cell.update(ObCellState {
+            version: OB_CELL_PROTO_VERSION,
+            flags: OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_DATA_ENABLED,
+            bars: 3,
+            ..Default::default()
+        });
+        assert_eq!(cell.get().unwrap().flags & OB_CELL_FLAG_DATA_ENABLED, 0);
+
+        cell.handle_guest_set_data(true);
+        assert_eq!(cell.data_enabled(), Some(true));
+        assert_eq!(cell.get().unwrap().flags & OB_CELL_FLAG_DATA_ENABLED, OB_CELL_FLAG_DATA_ENABLED);
+        assert_eq!(*seen.lock().unwrap(), vec![false, true]);
     }
 }

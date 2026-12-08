@@ -449,9 +449,12 @@ set` (no image restage, refused during a session). xnuhost logs one line each bo
   (`/chosen board-id`, `auto` -> `0x0e`), `island-notch-location=off|auto|1..10000` (`/product island-notch-location`,
   `auto` -> `144`), `oled-display=0|1` (`/product oled-display`), `soc-generation=off|auto|TEXT` (`/arm-io soc-generation`,
   `auto` -> `"H18"`), `front-cam-offset=off|auto|A,B,C,D,E` (`/product front-cam-offset-from-center`, `u32[5]`),
-  `side-button-location=off|auto|A,B,C,D,E` (`/product side-button-location`, `u32[5]`), and zero-bootarg dylib flags
-  `s25u-ui=0|1` / `cell-ui=0|1` written under `/chosen/xnuhost` (keeping `boot-args` free and `oneios-identity` hash
-  untouched). All default to `off`/`0` so S24 Ultra keeps its existing tree; root `compatible[0]` stays `"oneios,xnuhost"`
+  `side-button-location=off|auto|A,B,C,D,E` (`/product side-button-location`, `u32[5]`), and zero-bootarg `/chosen/xnuhost`
+  flags `s25u-ui=0|1`, `cell-ui=0|1`, and `host-storage-statfs=0|1` (keeping `boot-args` free and `oneios-identity` hash
+  untouched). When `island-notch-location` is set (`island_notch_location.is_some()`), `Machine` keeps
+  `artwork-device-subtype = 2868` and `large-format-phone = 1` even if SurfaceFlinger falls back to `1080x2340`,
+  preventing `[SystemApertureHosting] unknown artwork subtype 2340`. All default to `off`/`0` so S24 Ultra keeps its
+  existing tree; root `compatible[0]` stays `"oneios,xnuhost"`
   and `/product unique-model` stays `"OneiOSAP"` so `0078`/`0086`/`0088` audio and camera tunings continue binding cleanly.
 - **Host Wi-Fi MAC & Ethernet DT node:** `wifi-mac=synthetic|host` (default `synthetic`) allows forwarding the bridged
   host `wlan0` MAC into `/chosen mac-address-wifi0` (`Machine::wifi_mac`) when `wifi=auto`, and `DeviceKind::Ethernet`
@@ -871,15 +874,21 @@ aligns `UIWindow.safeAreaInsets`, `UIScreen._displayCornerRadius` (`19 pt` QHD+ 
 without touching S24 Ultra (`S24U` defaults and non-matching screen geometries remain inert; gated on `/chosen/xnuhost`
 `s25u-ui=1`, `ONEIOS_S25U_UI=1`, `DYLD_INSERT_LIBRARIES`, or `oneios-s25u-ui=1`, with `oneios-s25u-ui=0` kill switch):
 
-- **Portrait lock & landscape hide:** `OneiOSS25URootViewController` returns `UIInterfaceOrientationMaskPortrait` and
-  `shouldAutorotate = NO` so the overlay window never rotates 90 degrees; `installOrUpdate` checks
-  `scene.effectiveGeometry.interfaceOrientation`, `scene.interfaceOrientation`, and `bounds.size.width > bounds.size.height`
-  and immediately hides the pill, clock, and overlay window in landscape.
-- **No Dynamic Island duplication & no Lock Screen clock (`s25u_ui_overlay_visibility`):** Scans `scene.windows` for
-  `SystemAperture`, `StatusBarWindow`, and `CoverSheet`/`LockScreen` windows. When Apple's native `SBSystemAperture` pill
-  is visible (`window_has_visible_aperture_pill`), the fallback pill is suppressed (`show_pill = show_island && !native_aperture`);
+- **Multi-scene scan, portrait lock & punch-hole alignment (`s25u_ui_jindo_portrait_dy`):**
+  `activeMainWindowScene` skips `SystemAperture`/`systemAperture` scenes and prefers the scene owning
+  `SBStatusBarWindow`, while `installOrUpdate` scans windows across all `connectedScenes` (`SBStatusBarWindow`,
+  `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`). `OneiOSS25URootViewController`
+  returns `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`; `installOrUpdate` hides the overlay window
+  whenever landscape is active, and in portrait shifts every `SBSystemApertureWindow` upward via
+  `CGAffineTransformMakeTranslation(0.0, -jindo_dy)` (`5.5 pt` at QHD+ `width >= 420 pt`, `6.0 pt` at FHD+ `< 420 pt`,
+  overridable via `oneios-s25u-ui-jindo-dy=<0..12>`) plus a `-[SBSystemApertureWindow setTransform:]` hook so
+  SpringBoard resets cannot push the pill back below the physical punch hole (restored to identity in landscape).
+- **No Dynamic Island duplication & no left-ear clock collision (`s25u_ui_overlay_visibility`,
+  `s25u_ui_fallback_clock_rect`):** When Apple's native `SBSystemAperture` pill is visible
+  (`window_has_visible_aperture_pill`), the fallback pill is suppressed (`show_pill = show_island && !native_aperture`);
   when Cover Sheet / Lock Screen is visible (`CoverSheet`/`LockScreen` window visible with `alpha >= 0.05`), the
-  status bar is hidden, or `SystemStatusUI` already renders a left-ear clock, the fallback clock is suppressed
+  status bar is hidden, an expanded aperture pill is visible, `SystemStatusUI` renders a left-ear clock, or fewer
+  than `46 pt` remain beside left-ear items (`CARRIER`), the fallback clock stays hidden
   (`show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible`). When both are `false`,
   `self.window.hidden = YES` draws zero pixels while keeping `safeAreaInsets` and `_displayCornerRadius` hooks active.
 - **Rimless fallback pill & U+202F time formatting (`s25u_ui_strip_ampm`):** Fallback `pillView` uses `borderWidth = 0.0`

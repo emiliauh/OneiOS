@@ -255,6 +255,44 @@ public final class TestModes {
         }
     }
 
+    public static final class FakeRect {
+        public final int left, top, right, bottom;
+
+        public FakeRect(int left, int top, int right, int bottom) {
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+        }
+
+        @Override
+        public String toString() {
+            return left + "," + top + "," + right + "," + bottom;
+        }
+    }
+
+    public static final class NativeTxWithProj {
+        static final java.util.List<String> events = new java.util.ArrayList<>();
+        int applied;
+        FakeRect lastLayerStackRect;
+        FakeRect lastDisplayRect;
+
+        public static String getDefaultApplyToken() {
+            return "apply-17";
+        }
+
+        public void setDisplayProjection(String token, int orientation, FakeRect layerStackRect, FakeRect displayRect) {
+            lastLayerStackRect = layerStackRect;
+            lastDisplayRect = displayRect;
+            events.add("setDisplayProjection:" + token + ":" + orientation + ":" + layerStackRect + ":" + displayRect);
+        }
+
+        public void apply() {
+            applied++;
+            events.add("transaction.apply");
+        }
+    }
+
     public static final class NativeArraySc {
         static final NativeArraySpecs current = new NativeArraySpecs();
         static String lastApplyToken;
@@ -318,5 +356,39 @@ public final class TestModes {
                 && NativeLegacySc.current.defaultMode == 2 && NativeLegacySc.current.allowGroupSwitching
                 && legacyTx.applied == 1,
                 "nativeMode Android 11-16 legacy path preserved");
+
+        // Pre-staged native 1440x3120 projection alongside Android 17 setDesiredDisplayModeSpecs before tx.apply().
+        NativeTxWithProj.events.clear();
+        NativeTxWithProj projTx = new NativeTxWithProj();
+        ok = OneiOSDisplay.nativeMode(NativeArraySc.class, NativeTxWithProj.class, String.class, FakeRect.class,
+                projTx, "disp-17", 0, 120, 1440, 3120);
+        check(ok && projTx.applied == 1
+                && projTx.lastLayerStackRect != null
+                && "0,0,1440,3120".equals(projTx.lastLayerStackRect.toString())
+                && "0,0,1440,3120".equals(projTx.lastDisplayRect.toString())
+                && NativeTxWithProj.events.size() == 2
+                && "setDisplayProjection:disp-17:0:0,0,1440,3120:0,0,1440,3120".equals(NativeTxWithProj.events.get(0))
+                && "transaction.apply".equals(NativeTxWithProj.events.get(1)),
+                "nativeMode pre-stages 1440x3120 setDisplayProjection before tx.apply()");
+
+        // When !was=false (already native, projW=0/projH=0), setDisplayProjection is not pre-staged in nativeMode.
+        NativeTxWithProj.events.clear();
+        NativeTxWithProj noProjTx = new NativeTxWithProj();
+        ok = OneiOSDisplay.nativeMode(NativeArraySc.class, NativeTxWithProj.class, String.class, FakeRect.class,
+                noProjTx, "disp-17", 0, 120, 0, 0);
+        check(ok && noProjTx.applied == 1 && NativeTxWithProj.events.size() == 1
+                && "transaction.apply".equals(NativeTxWithProj.events.get(0)),
+                "nativeMode skips pre-staged projection when already native");
+
+        // Rollback helper cleanly resets projection back to active mode 1080x2340 if SF refused resolution switch.
+        NativeTxWithProj.events.clear();
+        boolean rolledBack = OneiOSDisplay.applyProjection(NativeTxWithProj.class, String.class, FakeRect.class,
+                projTx, "disp-17", 1080, 2340);
+        check(rolledBack && projTx.applied == 2
+                && "0,0,1080,2340".equals(projTx.lastDisplayRect.toString())
+                && NativeTxWithProj.events.size() == 2
+                && "setDisplayProjection:disp-17:0:0,0,1080,2340:0,0,1080,2340".equals(NativeTxWithProj.events.get(0))
+                && "transaction.apply".equals(NativeTxWithProj.events.get(1)),
+                "applyProjection rolls back display projection to 1080x2340 cleanly");
     }
 }

@@ -261,6 +261,7 @@ pub const OB_CELL_SIGNAL_UNKNOWN: i16 = -32768;
 
 pub const OB_CELL_QUERY: u16 = 1;
 pub const OB_CELL_STATE: u16 = 2;
+pub const OB_CELL_SET_DATA: u16 = 3;
 
 pub const OB_CELL_FLAG_SIM_PRESENT: u32 = 1 << 0;
 pub const OB_CELL_FLAG_SIM_READY: u32 = 1 << 1;
@@ -270,6 +271,8 @@ pub const OB_CELL_FLAG_DATA_CONNECTED: u32 = 1 << 4;
 pub const OB_CELL_FLAG_RADIO_ON: u32 = 1 << 5;
 pub const OB_CELL_FLAG_DUAL_SIM: u32 = 1 << 6;
 pub const OB_CELL_FLAG_XLAT464: u32 = 1 << 7;
+pub const OB_CELL_FLAG_DATA_ENABLED: u32 = 1 << 8;
+pub const OB_CELL_IOC_SET_DATA: u32 = 0x8000_0000 | (4 << 16) | ((b'C' as u32) << 8) | 1;
 
 pub const OB_CELL_SIM_ABSENT: u8 = 0;
 pub const OB_CELL_SIM_NOT_READY: u8 = 1;
@@ -326,6 +329,15 @@ wire_struct! {
         pub seq: u32,
         pub operator_name: [u8; 32],
         pub baseband_version: [u8; 32],
+    }
+}
+
+wire_struct! {
+    /// Guest cellular data toggle request (`OB_CELL_SET_DATA`, 8 bytes) shared with `drivers/cell/OneiOSCell.c`.
+    pub struct ObCellSetData {
+        pub version: u32,
+        pub enabled: u8,
+        pub reserved: [u8; 3],
     }
 }
 

@@ -11,16 +11,33 @@ mkdir -p "$OUT"
 . "$REPO/scripts/lib/oneios-tool.sh"
 oneios_tool "$REPO" >/dev/null
 
+IOS_DIR="$REPO/scripts/ios"
+. "$IOS_DIR/env.sh"
+
+MG_TBD="$IOS_TBD/usr/lib/libMobileGestalt.tbd"
+if [ ! -f "$MG_TBD" ]; then
+    MG_TBD="$IOS_SDK/usr/lib/libMobileGestalt.tbd"
+fi
+HAVE_MG_TYPED=0
+if [ -f "$MG_TBD" ] && grep -q "_MobileGestalt_get_cellularDataCapability" "$MG_TBD"; then
+    HAVE_MG_TYPED=1
+fi
+
 "$REPO/scripts/ios/ios-clang" \
     -dynamiclib \
     -fobjc-arc \
     -O2 \
     -Wall -Wextra -Werror \
     -Wl,-no_warn_inits \
+    -Wl,-not_for_dyld_shared_cache \
+    -DONEIOS_HAVE_MG_TYPED_GETTERS="$HAVE_MG_TYPED" \
     -I"$HERE" \
     -install_name /System/Library/Extensions/liboneios-cellui.dylib \
     "$HERE/OneiOSCellUI.m" \
     -framework Foundation \
+    -framework CoreFoundation \
+    -framework CoreTelephony \
+    -lMobileGestalt \
     -o "$DYLIB"
 
 if [ -z "${IOS_CODESIGN_ALLOCATE:-}" ] && [ "$(uname -s)" = Darwin ]; then

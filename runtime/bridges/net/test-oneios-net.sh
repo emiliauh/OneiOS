@@ -74,7 +74,8 @@ refuse() { # DESCRIPTION PATTERN: no line matches
 
 : > "$log"
 run up > "$tmp/up"
-grep -qF "oneios-net: gateway: 10.77.0.1" "$tmp/up" || { echo "FAIL: up: no gateway line"; cat "$tmp/up"; exit 1; }
+grep -qF "oneios-net: gateway: none" "$tmp/up" || { echo "FAIL: rmnet0 must emit gateway: none"; cat "$tmp/up"; exit 1; }
+if grep -qF "oneios-net: gateway: 10.77.0.1" "$tmp/up"; then echo "FAIL: rmnet0 emitted carrier gateway"; cat "$tmp/up"; exit 1; fi
 check "the tap's address" "ip addr replace 192.168.77.1/24 dev oneios0"
 check "the tap is up" "ip link set oneios0 up"
 check "the uplink's table" "lookup 1005"
@@ -104,6 +105,8 @@ grep -qF "the default network changed: 1005 -> wlan0 (table 1044)" "$tmp/out" ||
 check "follow: the old rule goes by its selector" "ip rule del from all iif oneios0 priority 16010"
 check "follow: the new uplink's table" "ip rule add from all iif oneios0 lookup 1044 priority 16010"
 check "follow: the NAT on the new uplink" "iptables -w -t nat -A oneios_fwd -s 192.168.77.0/24 -o wlan0 -j MASQUERADE"
+run up > "$tmp/up_wifi"
+grep -qF "oneios-net: gateway: 10.77.0.1" "$tmp/up_wifi" || { echo "FAIL: wlan0 must emit gateway: 10.77.0.1"; cat "$tmp/up_wifi"; exit 1; }
 : > "$log"
 run follow > "$tmp/out"
 refuse "follow, after the change: nothing more" "ip rule add"

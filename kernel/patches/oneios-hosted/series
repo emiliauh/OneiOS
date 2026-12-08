@@ -11,6 +11,8 @@
 # the launch policy; with storage/ (the block driver archive) and the owner-root options of the hosted defconfig.
 # Made on top of the four above it in a tree with 0001, 0003, 0002 and 0005; builds after 0006. 0004-README.md.
 # 2026-11-24: newfs_apfs runs again without -x when it exits 64 (usage): iOS 16.5 (20F66, the A56, issue 73) has no -x.
+# 2026-12-08: fresh Data formats pass -R D (APFS Data role 0x40, falling back on exit 64); existing stores call
+# oneios_hosted_data_prepare_existing pre-mount for sparse container auto-grow and opt-in role 0 -> 0x40 repair.
 0004-root-mount-launchd.patch
 # fable-prelink: two places that add the collection slide to a prelinked kext address (zero on UniXNU boards, not here):
 # the early start of original corecrypto, and the overflow check of AMFI's early security initializer.
@@ -635,9 +637,10 @@
 # E -> P edges move a thread only when E is loaded. On the Xiaomi Mi A3 the E vCPUs are the four Cortex-A53 (capacity
 # 572 of 1024): the session of 2026-11-30 ran lsd's first-boot LaunchServices seeding (default class, 842 of about 1274
 # apps and plug-ins in 2.3 h, so it never saved and began again at the next boot) on the A53s while the A73s were 34-77%
-# idle. oneios-cpufreq-classes=MASK (bit N: perfcontrol class N; xnuhost adds 0x3c8 for host-device=xiaomi-mi-a3 only)
-# replaces the mask in oneios_board_late_start before droidvm_cpufreq_attach; realtime stays in it. Without the boot
-# argument nothing changes (the S24 Ultra's boot arguments do not carry it). `oneios-cpufreq:` line. README.md,
+# idle. oneios-cpufreq-classes=MASK (bit N: perfcontrol class N; xnuhost adds 0x3c8 for host-device=xiaomi-mi-a3, or
+# passes `/chosen/xnuhost` `cpufreq-classes=968` on S25 Ultra without consuming `boot-args` space)
+# replaces the mask in oneios_board_late_start before droidvm_cpufreq_attach; realtime stays in it. Without either
+# setting nothing changes (the S24 Ultra carries neither). `oneios-cpufreq:` line. README.md,
 # "0115". Not booted.
 0115-cpufreq-classes.patch
 # 0116 (2026-12-02): skip advisory MADV_FREE_REUSABLE / MADV_FREE refmod unmaps while system RAM (>= 1024 MiB
@@ -734,3 +737,7 @@
 0128-hosted-dyld-inject-multi.patch
 # 0129: Skip duplicate bindfs mounts in oneios_cryptex_views when native_cryptex_os_view already mounted /private/preboot.
 0129-cryptex-bindfs-dedup.patch
+# 0130: Opt-in host-available statfs clamping on /private/var (oneios-host-storage-statfs=1 or DT
+# /chosen/xnuhost host-storage-statfs=1; default 0 preserves S24 Ultra behavior), backing OneiOSHostedDisk
+# VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Not booted.
+0130-host-storage-statfs.patch

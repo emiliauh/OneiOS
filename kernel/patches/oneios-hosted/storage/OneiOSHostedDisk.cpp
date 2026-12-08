@@ -20,10 +20,16 @@
 //     "oneios,volume-uuid" (the APFS volume to mount from an image).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorage.h>
+#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <pexpert/pexpert.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
@@ -46,6 +52,8 @@ int oneios_hosted_volume_uuid(const char *role, char uuid[37]);
 int oneios_hosted_disk_device(const char *role, dev_t *device, char *name, size_t size, uint64_t *bytes, char sha256[65]);
 int oneios_hosted_data_volume(dev_t *device, char *path, size_t size);
 int oneios_hosted_disk_zero(const char *role, uint64_t bytes);
+int oneios_host_storage_stats(uint64_t *host_total, uint64_t *host_avail, uint64_t *ro_bytes, uint64_t *reserve_bytes);
+void oneios_hosted_data_prepare_existing(int fix_role);
 
 volatile uint32_t oneios_hosted_disks = 0;
 volatile uint32_t oneios_hosted_disk_failures = 0;
@@ -58,18 +66,27 @@ namespace {
 constexpr unsigned queueSize = 8;
 constexpr unsigned transferSize = 1U << 20;
 constexpr unsigned maxDisks = 16;
-enum : uint32_t { opRead = 0, opWrite = 1, opFlush = 4 };
-// featureLateFlush: OneiOS's own (the top device bit, unused by virtio-blk): the host serves a flush on a thread of its
-// own and completes it later, and this driver waits for it asleep. Without it xnuhost ran fdatasync(2) of the Data store
-// inside the notify call, so the vCPU was the host's until the phone's file system had written everything out.
-enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9, featureLateFlush = 1U << 23 };
+enum : uint32_t { opRead = 0, opWrite = 1, opFlush = 4, opDiscard = 11, opHostStats = 0x8001 };
+// featureLateFlush: OneiOS's own (bit 23, unused by virtio-blk): the host serves a flush on a thread of its own and
+// completes it later, and this driver waits for it asleep. featureHostStats (bit 24): read-only live host fs stats.
+enum : uint32_t {
+  featureReadOnly = 1U << 5,
+  featureFlush = 1U << 9,
+  featureDiscard = 1U << 13,
+  featureLateFlush = 1U << 23,
+  featureHostStats = 1U << 24,
+};
 constexpr unsigned lateFlushWaitMs = 60000;    // a flush that takes longer resets the disk (fails the request)
 struct Descriptor { uint64_t address; uint32_t length; uint16_t flags; uint16_t next; };
 struct Request { uint32_t operation; uint32_t reserved; uint64_t sector; };
+struct DiscardEntry { uint64_t sector; uint32_t numSectors; uint32_t flags; };
+struct HostStorageStats { uint64_t hostTotal; uint64_t hostAvail; uint64_t roBytes; uint64_t reserveBytes; };
 struct Used { uint32_t id; uint32_t length; };
 static_assert(sizeof(Descriptor) == 16 && sizeof(Request) == 16 && sizeof(Used) == 8, "VirtIO wire layout");
+static_assert(sizeof(DiscardEntry) == 16 && sizeof(HostStorageStats) == 32, "VirtIO discard/stats layout");
 inline void dmaBarrier() { __asm__ volatile("dmb osh" ::: "memory"); }
 const char apfsVolumeContent[] = "41504653-0000-11AA-AA11-00306543ECAC";
+constexpr uint16_t apfsVolRoleData = 0x0040;
 }
 
 class OneiOSHostedDisk : public IOBlockStorageDevice {
@@ -77,15 +94,19 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
   IOBufferMemoryDescriptor *queueMemory = nullptr;
   IOBufferMemoryDescriptor *transferMemory = nullptr;
   IOLock *gate = nullptr;
+  IOLock *statsLock = nullptr;
   uint64_t registers = 0;            // the window's physical address
   uint64_t queuePhysical = 0;
   uint64_t transferPhysical = 0;
   uint64_t capacity = 0;             // sectors
+  uint32_t maxDiscardSectors = 0;
   uint16_t availableIndex = 0;
   uint16_t usedIndex = 0;
   bool online = false;
   bool writable = false;
   bool flushes = false;
+  bool discards = false;
+  bool hasHostStats = false;
   bool lateFlush = false;            // featureLateFlush accepted
   bool verified = false;
   uint8_t verifiedDigest[32] = {};
@@ -93,6 +114,9 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
   char volumeUUID[37] = {};
   char seedSHA256[65] = {};
   uint64_t contentBytes = 0;
+  HostStorageStats cachedStats = {};
+  uint64_t hostStatsAt = 0;
+  bool hostStatsValid = false;
   uint32_t read32(unsigned offset) const { return oneios_hosted_mmio_read32(registers + offset); }
   void write32(unsigned offset, uint32_t value) { oneios_hosted_mmio_write32(registers + offset, value); }
   void writeAddress(unsigned offset, uint64_t value) {
@@ -121,6 +145,7 @@ public:
   const char *diskSeedSHA256() const { return seedSHA256; }
   uint64_t diskBytes() const { return contentBytes ? contentBytes : capacity * 512; }
   IOReturn zero(uint64_t bytes);
+  bool queryHostStats(uint64_t *hostTotal, uint64_t *hostAvail, uint64_t *roBytes, uint64_t *reserveBytes);
   void report(uint32_t every);
 
   IOService *probe(IOService *, SInt32 *) override;
@@ -144,6 +169,11 @@ public:
   IOReturn reportWriteProtection(bool *value) override { *value = !writable; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache() override;
   IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+#if TARGET_OS_OSX
+  IOReturn doDiscard(UInt64 block, UInt64 nblks) override;
+#endif
+  IOReturn doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount,
+                   IOStorageUnmapOptions options = 0) override;
   IOReturn getWriteCacheState(bool *value) override { *value = writable && flushes; return kIOReturnSuccess; }
   IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
   IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
@@ -185,9 +215,12 @@ bool OneiOSHostedDisk::configureQueue()
   if (!(highFeatures & 1)) return false;                    // VIRTIO_F_VERSION_1
   writable = !(lowFeatures & featureReadOnly);
   flushes = (lowFeatures & featureFlush) != 0;
+  discards = writable && (lowFeatures & featureDiscard) != 0;
+  hasHostStats = (lowFeatures & featureHostStats) != 0;
   lateFlush = flushes && (lowFeatures & featureLateFlush) != 0;
   write32(0x24, 0);
-  write32(0x20, lowFeatures & (featureReadOnly | featureFlush | featureLateFlush));
+  write32(0x20, lowFeatures & (featureReadOnly | featureFlush | (writable ? featureDiscard : 0U) |
+                                 featureLateFlush | featureHostStats));
   write32(0x24, 1);
   write32(0x20, 1);
   write32(0x70, 11);
@@ -224,6 +257,8 @@ bool OneiOSHostedDisk::configureQueue()
     }
   }
   if (!stable || !capacity || capacity > UINT64_MAX / 512) return false;
+  maxDiscardSectors = discards ? read32(0x124) : 0;
+  if (discards && !maxDiscardSectors) maxDiscardSectors = 1U << 20;
   write32(0x70, 15);
   online = (read32(0x70) & 15) == 15;
   return online;
@@ -233,20 +268,27 @@ bool OneiOSHostedDisk::configureQueue()
 IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_t bytes)
 {
   if (!online) return kIOReturnNotReady;
-  if (operation != opFlush && (!bytes || bytes > transferSize || (bytes & 511) || sector >= capacity ||
-      bytes / 512 > capacity - sector)) return kIOReturnBadArgument;
+  const bool deviceWrites = (operation == opRead || operation == opHostStats);
+  if (operation == opRead || operation == opWrite) {
+    if (!bytes || bytes > transferSize || (bytes & 511) || sector >= capacity ||
+        bytes / 512 > capacity - sector) return kIOReturnBadArgument;
+  } else if (operation == opDiscard) {
+    if (!bytes || bytes > transferSize || (bytes % sizeof(DiscardEntry)) != 0) return kIOReturnBadArgument;
+  } else if (operation == opHostStats) {
+    if (bytes != sizeof(HostStorageStats)) return kIOReturnBadArgument;
+  }
   auto *queue = static_cast<unsigned char *>(queueMemory->getBytesNoCopy());
   auto *descriptors = reinterpret_cast<Descriptor *>(queue);
   auto *request = reinterpret_cast<Request *>(queue + 512);
   volatile uint8_t *status = queue + 528;
-  *request = {operation, 0, operation == opFlush ? 0 : sector};
+  *request = {operation, 0, (operation == opRead || operation == opWrite) ? sector : 0};
   *status = 0xff;
   if (operation == opFlush) {
     descriptors[0] = {queuePhysical + 512, sizeof(Request), 1, 1};
     descriptors[1] = {queuePhysical + 528, 1, 2, 0};
   } else {
     descriptors[0] = {queuePhysical + 512, sizeof(Request), 1, 1};
-    descriptors[1] = {transferPhysical, bytes, static_cast<uint16_t>(operation == opRead ? 3 : 1), 2};
+    descriptors[1] = {transferPhysical, bytes, static_cast<uint16_t>(deviceWrites ? 3 : 1), 2};
     descriptors[2] = {queuePhysical + 528, 1, 2, 0};
   }
   auto *available = reinterpret_cast<volatile uint16_t *>(queue + 128);
@@ -279,7 +321,7 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
   dmaBarrier();
   auto *element = reinterpret_cast<volatile Used *>(queue + 260) + usedIndex % queueSize;
   bool valid = used[1] == static_cast<uint16_t>(usedIndex + 1) && element->id == 0 && *status == 0 &&
-               (operation != opRead || element->length >= bytes + 1);
+               (!deviceWrites || element->length >= bytes + 1);
   ++usedIndex;
   uint32_t interrupts = read32(0x60) & 3;
   if (interrupts) write32(0x64, interrupts);
@@ -404,8 +446,24 @@ bool OneiOSHostedDisk::start(IOService *provider)
   registers = window->getPhysicalAddress();
   if (read32(0x00) != 0x74726976 || read32(0x04) != 2 || read32(0x08) != 2) { registers = 0; return false; }
   gate = IOLockAlloc();
-  if (!gate || !configureQueue()) return false;
+  statsLock = IOLockAlloc();
+  if (!gate || !statsLock || !configureQueue()) return false;
   identity(provider);
+  if (OSDictionary *chars = OSDictionary::withCapacity(1)) {
+    if (OSString *medium = OSString::withCString(kIOPropertyMediumTypeSolidStateKey)) {
+      chars->setObject(kIOPropertyMediumTypeKey, medium);
+      medium->release();
+    }
+    setProperty(kIOPropertyDeviceCharacteristicsKey, chars);
+    chars->release();
+  }
+  if (writable && discards) {
+    if (OSDictionary *features = OSDictionary::withCapacity(1)) {
+      features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue);
+      setProperty(kIOStorageFeaturesKey, features);
+      features->release();
+    }
+  }
   IOLockLock(gate);
   IOReturn first = transfer(opRead, 0, 512);
   IOLockUnlock(gate);
@@ -462,6 +520,116 @@ IOReturn OneiOSHostedDisk::doSynchronizeCache()
   return result;
 }
 
+IOReturn OneiOSHostedDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount,
+                                   IOStorageUnmapOptions options)
+{
+  if (!online) return kIOReturnNotReady;
+  if (!writable || !discards) return kIOReturnUnsupported;
+  if (!extentsCount) return kIOReturnSuccess;
+  if (!extents) return kIOReturnBadArgument;
+  (void)options;
+
+  const uint32_t maxPerTransfer = transferSize / static_cast<uint32_t>(sizeof(DiscardEntry));
+  const uint64_t chunkLimit = maxDiscardSectors ? maxDiscardSectors : (1ULL << 20);
+  IOReturn result = kIOReturnSuccess;
+  lockGate();
+  auto *out = static_cast<DiscardEntry *>(transferMemory->getBytesNoCopy());
+  uint32_t batched = 0;
+
+  for (UInt32 i = 0; i < extentsCount && !result; ++i) {
+    uint64_t start = extents[i].blockStart;
+    uint64_t count = extents[i].blockCount;
+    if (!count) continue;
+    if (start >= capacity || count > capacity - start) {
+      result = kIOReturnBadArgument;
+      break;
+    }
+    while (count > 0 && !result) {
+      uint32_t step = static_cast<uint32_t>(count > chunkLimit ? chunkLimit : count);
+      out[batched++] = {start, step, 0};
+      start += step;
+      count -= step;
+      if (batched == maxPerTransfer) {
+        result = transfer(opDiscard, 0, batched * static_cast<uint32_t>(sizeof(DiscardEntry)));
+        batched = 0;
+      }
+    }
+  }
+  if (!result && batched > 0) {
+    result = transfer(opDiscard, 0, batched * static_cast<uint32_t>(sizeof(DiscardEntry)));
+  }
+  IOLockUnlock(gate);
+  return result;
+}
+
+#if TARGET_OS_OSX
+IOReturn OneiOSHostedDisk::doDiscard(UInt64 block, UInt64 nblks)
+{
+  IOBlockStorageDeviceExtent extent = {block, nblks};
+  return doUnmap(&extent, 1, kIOStorageUnmapOptionNone);
+}
+#endif
+
+bool OneiOSHostedDisk::queryHostStats(uint64_t *hostTotal, uint64_t *hostAvail, uint64_t *roBytes,
+                                      uint64_t *reserveBytes)
+{
+  if (!online || !hasHostStats || !gate || !statsLock) return false;
+  uint64_t oneSecond = 0;
+  nanoseconds_to_absolutetime(1000000000ULL, &oneSecond);
+  const uint64_t now = mach_absolute_time();
+
+  IOLockLock(statsLock);
+  const bool haveCached = hostStatsValid;
+  const HostStorageStats cachedCopy = cachedStats;
+  const bool freshEnough = haveCached && (now - hostStatsAt) < oneSecond;
+  IOLockUnlock(statsLock);
+
+  auto emit = [&](const HostStorageStats &s) {
+    if (hostTotal) *hostTotal = s.hostTotal;
+    if (hostAvail) *hostAvail = s.hostAvail;
+    if (roBytes) *roBytes = s.roBytes;
+    if (reserveBytes) *reserveBytes = s.reserveBytes;
+  };
+  if (freshEnough) {
+    emit(cachedCopy);
+    return true;
+  }
+
+  if (haveCached) {
+    if (!IOLockTryLock(gate)) {
+      emit(cachedCopy);
+      return true;
+    }
+  } else {
+    lockGate();
+  }
+
+  HostStorageStats latest = {};
+  bool refreshed = false;
+  IOReturn rc = transfer(opHostStats, 0, static_cast<uint32_t>(sizeof(HostStorageStats)));
+  if (rc == kIOReturnSuccess) {
+    memcpy(&latest, transferMemory->getBytesNoCopy(), sizeof(latest));
+    refreshed = true;
+  }
+  IOLockUnlock(gate);
+
+  if (refreshed) {
+    const uint64_t stamp = mach_absolute_time();
+    IOLockLock(statsLock);
+    cachedStats = latest;
+    hostStatsAt = stamp;
+    hostStatsValid = true;
+    IOLockUnlock(statsLock);
+    emit(latest);
+    return true;
+  }
+  if (haveCached) {
+    emit(cachedCopy);
+    return true;
+  }
+  return false;
+}
+
 // Zeros at the start of a writable disk, below the storage stack: a Data store that is started over loses
 // its container (its superblock and the first checkpoints) and is a blank disk at the next start.
 IOReturn OneiOSHostedDisk::zero(uint64_t bytes)
@@ -495,6 +663,7 @@ void OneiOSHostedDisk::free()
   if (queueMemory) { queueMemory->release(); queueMemory = nullptr; }
   if (transferMemory) { transferMemory->release(); transferMemory = nullptr; }
   if (gate) { IOLockFree(gate); gate = nullptr; }
+  if (statsLock) { IOLockFree(statsLock); statsLock = nullptr; }
   IOBlockStorageDevice::free();
 }
 
@@ -678,4 +847,159 @@ extern "C" int oneios_hosted_disk_zero(const char *role, uint64_t bytes)
 {
   OneiOSHostedDisk *disk = OneiOSHostedDisk::withRole(role);
   return disk && disk->zero(bytes) == kIOReturnSuccess;
+}
+
+extern "C" int oneios_host_storage_stats(uint64_t *host_total, uint64_t *host_avail, uint64_t *ro_bytes,
+                                         uint64_t *reserve_bytes)
+{
+  OneiOSHostedDisk *disk = OneiOSHostedDisk::withRole("data");
+  return disk && disk->queryHostStats(host_total, host_avail, ro_bytes, reserve_bytes) ? 1 : 0;
+}
+
+static bool dtXnuhostFlag(const char *prop)
+{
+  IORegistryEntry *entry = IORegistryEntry::fromPath("/chosen/xnuhost", gIODTPlane);
+  if (!entry) return false;
+  OSData *data = OSDynamicCast(OSData, entry->getProperty(prop));
+  uint32_t flag = 0;
+  if (data && data->getLength() == sizeof(flag)) memcpy(&flag, data->getBytesNoCopy(), sizeof(flag));
+  entry->release();
+  return flag == 1;
+}
+
+static bool optInFlag(const char *bootArg, const char *aliasArg, const char *dtProp)
+{
+  uint32_t val = 0;
+  if (PE_parse_boot_argn(bootArg, &val, sizeof(val))) return val == 1;
+  if (aliasArg && PE_parse_boot_argn(aliasArg, &val, sizeof(val))) return val == 1;
+  return dtXnuhostFlag(dtProp);
+}
+
+static bool parseAPFSSliceIndex(IOService *media, uint32_t *fsIndex)
+{
+  OSString *bsd = media ? OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey)) : nullptr;
+  if (!bsd || !fsIndex) return false;
+  const char *name = bsd->getCStringNoCopy();
+  const char *s = name ? strrchr(name, 's') : nullptr;
+  if (!s || s[1] < '1' || s[1] > '9') return false;
+  uint64_t slice = 0;
+  for (const char *p = s + 1; *p; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    slice = slice * 10 + static_cast<uint64_t>(*p - '0');
+    if (slice > UINT32_MAX) return false;
+  }
+  *fsIndex = static_cast<uint32_t>(slice - 1);
+  return true;
+}
+
+// Pre-mount maintenance on an existing APFS Data container/volume (non-fatal):
+//  1. If the underlying data disk was grown (phone grow-data / data-store-size=host), expand the APFS container
+//     to fit via AppleAPFSUserClient selector 2 (Resize, new_size = 0).
+//  2. When opted in (fix_role != 0) and the existing volume has RoleValue == 0 (NONE), set APFS_VOL_ROLE_DATA
+//     (0x40) via AppleAPFSUserClient selector 9 (SetRole).
+extern "C" void oneios_hosted_data_prepare_existing(int fix_role)
+{
+  OneiOSHostedDisk *disk = OneiOSHostedDisk::withRole("data");
+  if (!disk) return;
+  OSIterator *iterator = allMedia();
+  if (!iterator) return;
+
+  IOService *bestMedia = nullptr;
+  char bestName[32] = {};
+  while (OSObject *object = iterator->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, object);
+    OSString *content = media ? OSDynamicCast(OSString, media->getProperty("Content")) : nullptr;
+    dev_t candidate = NODEV;
+    char name[32];
+    if (!content || strcmp(content->getCStringNoCopy(), apfsVolumeContent) || OneiOSHostedDisk::ofMedia(media) != disk ||
+        !mediaDevice(media, &candidate, name, sizeof(name))) {
+      continue;
+    }
+    if (bestName[0] &&
+        (strlen(name) > strlen(bestName) || (strlen(name) == strlen(bestName) && strcmp(name, bestName) >= 0))) {
+      continue;
+    }
+    strlcpy(bestName, name, sizeof(bestName));
+    if (bestMedia) bestMedia->release();
+    bestMedia = media;
+    bestMedia->retain();
+  }
+  iterator->release();
+  if (!bestMedia) return;
+
+  IOService *container = nullptr;
+  for (IOService *step = bestMedia->getProvider(); step && !container; step = step->getProvider()) {
+    if (step->metaCast("AppleAPFSContainer")) {
+      container = step;
+      container->retain();
+      break;
+    }
+  }
+  if (!container) {
+    bestMedia->release();
+    return;
+  }
+
+  IOUserClient *client = nullptr;
+  const IOReturn opened = container->newUserClient(kernel_task, nullptr, 0, nullptr, &client);
+  if (opened == kIOReturnSuccess && client) {
+    constexpr size_t spaceInfoSize = 0x4c8;
+    void *spaceInfo = IOMallocZero(spaceInfoSize);
+    if (spaceInfo) {
+      IOExternalMethodArguments args = {};
+      args.version = kIOExternalMethodArgumentsCurrentVersion;
+      args.structureOutput = spaceInfo;
+      args.structureOutputSize = spaceInfoSize;
+      if (client->externalMethod(6, &args, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+        uint64_t blockSize = 0;
+        uint64_t totalBlocks = 0;
+        memcpy(&blockSize, static_cast<const unsigned char *>(spaceInfo) + 8, sizeof(blockSize));
+        memcpy(&totalBlocks, static_cast<const unsigned char *>(spaceInfo) + 32, sizeof(totalBlocks));
+        if (blockSize >= 4096 && totalBlocks > 0 && totalBlocks <= UINT64_MAX / blockSize) {
+          const uint64_t containerBytes = blockSize * totalBlocks;
+          const uint64_t diskBytes = disk->diskBytes();
+          if (diskBytes > containerBytes + (16ULL << 20)) {
+            uint64_t newSize = 0;
+            uint64_t resizeOut[2] = {};
+            IOExternalMethodArguments resizeArgs = {};
+            resizeArgs.version = kIOExternalMethodArgumentsCurrentVersion;
+            resizeArgs.structureInput = &newSize;
+            resizeArgs.structureInputSize = sizeof(newSize);
+            resizeArgs.structureOutput = resizeOut;
+            resizeArgs.structureOutputSize = sizeof(resizeOut);
+            const IOReturn rrc = client->externalMethod(2, &resizeArgs, nullptr, nullptr, nullptr);
+            printf("OneiOS Data: APFS container resize (%llu MiB -> %llu MiB): 0x%x\n",
+                   containerBytes >> 20, diskBytes >> 20, rrc);
+          }
+        }
+      }
+      IOFree(spaceInfo, spaceInfoSize);
+    }
+
+    OSNumber *roleNum = OSDynamicCast(OSNumber, bestMedia->getProperty("RoleValue"));
+    const uint32_t roleVal = roleNum ? roleNum->unsigned32BitValue() : 0;
+    const bool shouldFixRole = fix_role != 0 ||
+                               optInFlag("oneios-container-fix", "oneios-cf", "container-fix") ||
+                               optInFlag("oneios-host-storage-statfs", nullptr, "host-storage-statfs");
+    uint32_t fsIndex = 0;
+    if (shouldFixRole && roleVal == 0 && parseAPFSSliceIndex(bestMedia, &fsIndex)) {
+      struct { uint32_t fsIndex; uint16_t mask; uint16_t role; } roleIn = {fsIndex, 0xffffU, apfsVolRoleData};
+      uint16_t roleOut = 0;
+      IOExternalMethodArguments roleArgs = {};
+      roleArgs.version = kIOExternalMethodArgumentsCurrentVersion;
+      roleArgs.structureInput = &roleIn;
+      roleArgs.structureInputSize = sizeof(roleIn);
+      roleArgs.structureOutput = &roleOut;
+      roleArgs.structureOutputSize = sizeof(roleOut);
+      const IOReturn rrc = client->externalMethod(9, &roleArgs, nullptr, nullptr, nullptr);
+      printf("OneiOS Data: set APFS volume role 0x%x on %s (fsIndex %u): 0x%x (out=0x%x)\n",
+             apfsVolRoleData, bestName, fsIndex, rrc, roleOut);
+    }
+
+    client->clientClose();
+    client->release();
+  }
+
+  container->release();
+  bestMedia->release();
 }

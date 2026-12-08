@@ -7,10 +7,12 @@
 //!   writable:  <data>/data.img, created sparse on the first start. A seed that is itself a disk image (not a tar) is
 //!              copied in, holes kept; a tar seed is the userland's to unpack.
 
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -52,7 +54,9 @@ pub struct Blk {
     file: File,
     bytes: u64,
     writable: bool,
+    path: String,
     verify: OnceLock<Verify>,
+    host_stats: OnceLock<HostStatsConfig>,
     label: String,
     reads: AtomicU64,
     writes: AtomicU64,
@@ -61,9 +65,79 @@ pub struct Blk {
     flushes: AtomicU64,
     flush_ns: AtomicU64,
     flush_max_ns: AtomicU64,
+    discards: AtomicU64,
+    discard_bytes: AtomicU64,
     slow: AtomicU64,
     /// the counters at the last report
     shown: Mutex<[u64; 6]>,
+}
+
+struct HostStatsConfig {
+    dir: CString,
+    ro_bytes: u64,
+    reserve_bytes: u64,
+}
+
+fn parent_cstr(path: &str) -> Option<CString> {
+    let dir = match Path::new(path).parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    CString::new(dir.to_str()?).ok()
+}
+
+fn statvfs_cstr(c_dir: &CString) -> Option<(u64, u64)> {
+    // SAFETY: `libc::statvfs` is plain old data; all fields are overwritten by `statvfs`.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_dir` is a valid NUL-terminated path and `st` is writable.
+    if unsafe { libc::statvfs(c_dir.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    let total = (st.f_blocks as u64).saturating_mul(block);
+    let avail = (st.f_bavail as u64).saturating_mul(block);
+    Some((total, avail))
+}
+
+/// Host filesystem `(total_bytes, avail_bytes)` for the directory containing `path`.
+pub fn fs_stats(path: &str) -> Option<(u64, u64)> {
+    let c_dir = parent_cstr(path)?;
+    statvfs_cstr(&c_dir)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn punch_hole(file: &File, offset: u64, len: u64) -> Result<(), IoFailed> {
+    // SAFETY: valid open writable descriptor with 4 KiB-aligned byte range inside file length.
+    let rc = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset as libc::off_t,
+            len as libc::off_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(IoFailed)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn punch_hole(file: &File, offset: u64, len: u64) -> Result<(), IoFailed> {
+    // SAFETY: valid open writable descriptor and initialized `fpunchhole_t` for `F_PUNCHHOLE`.
+    let mut cmd = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: offset as libc::off_t,
+        fp_length: len as libc::off_t,
+    };
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &mut cmd) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(IoFailed)
+    }
 }
 
 /// The open disks, for the reports.
@@ -163,7 +237,9 @@ impl Blk {
             file,
             bytes,
             writable: config.writable,
+            path: config.path.clone(),
             verify: OnceLock::new(),
+            host_stats: OnceLock::new(),
             label,
             reads: AtomicU64::new(0),
             writes: AtomicU64::new(0),
@@ -172,6 +248,8 @@ impl Blk {
             flushes: AtomicU64::new(0),
             flush_ns: AtomicU64::new(0),
             flush_max_ns: AtomicU64::new(0),
+            discards: AtomicU64::new(0),
+            discard_bytes: AtomicU64::new(0),
             slow: AtomicU64::new(0),
             shown: Mutex::new([0; 6]),
         });
@@ -181,6 +259,25 @@ impl Blk {
             all.push(Arc::downgrade(&b));
         }
         Ok(b)
+    }
+
+    /// Attaches live host-filesystem capacity reporting for `T_HOST_STATS` queries (Data store only).
+    pub fn enable_host_stats(&self, ro_bytes: u64, reserve_bytes: u64) {
+        if let Some(dir) = parent_cstr(&self.path) {
+            let _ = self.host_stats.set(HostStatsConfig { dir, ro_bytes, reserve_bytes });
+        }
+    }
+
+    /// Whether this disk answers `T_HOST_STATS` queries.
+    pub fn has_host_stats(&self) -> bool {
+        self.host_stats.get().is_some()
+    }
+
+    /// Live `(host_total_bytes, host_avail_bytes, ro_images_bytes, reserve_bytes)` for the Data store's host fs.
+    pub fn host_stats_snapshot(&self) -> Option<[u64; 4]> {
+        let cfg = self.host_stats.get()?;
+        let (total, avail) = statvfs_cstr(&cfg.dir)?;
+        Some([total, avail, cfg.ro_bytes, cfg.reserve_bytes])
     }
 
     /// The disk's size, a multiple of 512 bytes.
@@ -305,6 +402,37 @@ impl Blk {
     /// xh_blk_flushes: flushes served (the tests).
     pub fn flushes(&self) -> u64 {
         self.flushes.load(Relaxed)
+    }
+
+    /// Punches a sparse hole over the interior 4 KiB-aligned portion of `[offset, offset + length)` on a writable
+    /// disk without shrinking the virtual length (`self.bytes`). Partial boundary pages stay untouched.
+    pub fn discard(&self, offset: u64, length: u64) -> Result<(), IoFailed> {
+        if !self.writable || !self.in_range(offset, length) {
+            return Err(IoFailed);
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        let aligned_start = (offset + 4095) & !4095;
+        let aligned_end = (offset + length) & !4095;
+        if aligned_end <= aligned_start {
+            return Ok(());
+        }
+        let punch_len = aligned_end - aligned_start;
+        punch_hole(&self.file, aligned_start, punch_len)?;
+        self.discards.fetch_add(1, Relaxed);
+        self.discard_bytes.fetch_add(punch_len, Relaxed);
+        Ok(())
+    }
+
+    /// Sparse hole-punch requests served.
+    pub fn discards(&self) -> u64 {
+        self.discards.load(Relaxed)
+    }
+
+    /// Bytes reclaimed via sparse hole-punch discard requests.
+    pub fn discard_bytes(&self) -> u64 {
+        self.discard_bytes.load(Relaxed)
     }
 
     /// One line when the disk had requests since the last report (and at the stop, since the start):
@@ -473,6 +601,58 @@ mod tests {
         };
         let b3 = Blk::open_with_data_size(&seed_cfg, Some(8 * 4096)).unwrap();
         assert_eq!(b3.bytes(), 32 * 4096);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_punches_holes_and_preserves_size() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-blk-discard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("data-discard.img");
+        let cfg =
+            DiskConfig { path: path.to_str().unwrap().into(), writable: true, data_store: true, ..Default::default() };
+        let b = Blk::open_with_data_size(&cfg, Some(32 * 4096)).unwrap();
+        assert_eq!(b.bytes(), 32 * 4096);
+
+        let pattern = vec![0xa5u8; 6 * 4096];
+        b.write(4096, &pattern).unwrap();
+
+        // Unaligned discard spanning [4096 + 512, 4096 + 512 + 8192): punches interior [8192, 12288) only.
+        b.discard(4096 + 512, 8192).unwrap();
+        assert_eq!(b.bytes(), 32 * 4096);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 32 * 4096);
+        let mut page = [0u8; 4096];
+        b.read(4096, &mut page).unwrap();
+        assert!(page.iter().all(|&x| x == 0xa5));
+        b.read(8192, &mut page).unwrap();
+        assert!(page.iter().all(|&x| x == 0));
+        b.read(12288, &mut page).unwrap();
+        assert!(page.iter().all(|&x| x == 0xa5));
+
+        // Sub-page discard is a safe no-op.
+        b.discard(4096 + 128, 1024).unwrap();
+        b.read(4096, &mut page).unwrap();
+        assert!(page.iter().all(|&x| x == 0xa5));
+        assert_eq!(b.discards(), 1);
+
+        // Aligned multi-page discard zeroes pages 4..6 while keeping file size constant.
+        b.discard(4 * 4096, 2 * 4096).unwrap();
+        let mut two = vec![0xffu8; 2 * 4096];
+        b.read(4 * 4096, &mut two).unwrap();
+        assert!(two.iter().all(|&x| x == 0));
+        assert_eq!(b.bytes(), 32 * 4096);
+        assert_eq!(b.discards(), 2);
+
+        // Out-of-range and read-only discards fail cleanly.
+        assert!(b.discard(32 * 4096, 4096).is_err());
+        drop(b);
+
+        let ro_cfg = DiskConfig { path: path.to_str().unwrap().into(), writable: false, ..Default::default() };
+        let ro = Blk::open(&ro_cfg).unwrap();
+        assert!(ro.discard(0, 4096).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

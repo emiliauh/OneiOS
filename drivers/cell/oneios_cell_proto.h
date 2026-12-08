@@ -8,6 +8,7 @@
  * Wire messages on OB_CH_CELL:
  *   guest -> host  OB_CELL_QUERY (1): empty payload; host answers with OB_CELL_STATE and sends updates on change.
  *   host -> guest  OB_CELL_STATE (2): struct ob_cell_state (84 bytes v2, or 52 bytes v1, little-endian).
+ *   guest -> host  OB_CELL_SET_DATA (3): struct ob_cell_set_data (8 bytes; user cellular data toggle).
  *
  * Privacy invariant: NEVER carries ICCID, IMSI, EID, IMEI, phone numbers, cell tower IDs, or exact locations.
  */
@@ -30,8 +31,9 @@
 #define OB_CELL_SIGNAL_UNKNOWN    ((int16_t)-32768)
 
 enum {
-	OB_CELL_QUERY = 1,                  /* guest -> host: no payload; host replies OB_CELL_STATE */
-	OB_CELL_STATE = 2,                  /* host -> guest: struct ob_cell_state */
+	OB_CELL_QUERY    = 1,               /* guest -> host: no payload; host replies OB_CELL_STATE */
+	OB_CELL_STATE    = 2,               /* host -> guest: struct ob_cell_state */
+	OB_CELL_SET_DATA = 3,               /* guest -> host: struct ob_cell_set_data */
 };
 
 enum {
@@ -43,7 +45,12 @@ enum {
 	OB_CELL_FLAG_RADIO_ON       = 1u << 5,
 	OB_CELL_FLAG_DUAL_SIM       = 1u << 6,
 	OB_CELL_FLAG_XLAT464        = 1u << 7,
+	OB_CELL_FLAG_DATA_ENABLED   = 1u << 8,
 };
+
+/* Portable _IOW('C', 1, uint32_t) encoding for /dev/oneios-cell (accepted on read-only fd). */
+#define OB_CELL_IOC_SET_DATA \
+	(0x80000000u | ((uint32_t)sizeof(uint32_t) << 16) | ((uint32_t)'C' << 8) | 1u)
 
 enum {
 	OB_CELL_SIM_ABSENT     = 0,
@@ -103,9 +110,16 @@ struct ob_cell_state {
 	char     baseband_version[OB_CELL_BASEBAND_MAX]; /* sanitized modem firmware token, NUL-terminated ASCII */
 };
 
+struct ob_cell_set_data {
+	uint32_t version;                   /* OB_CELL_PROTO_VERSION (2) */
+	uint8_t  enabled;                   /* 1 = cellular data enabled, 0 = disabled */
+	uint8_t  reserved[3];               /* MBZ */
+};
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ob_cell_state_v1) == OB_CELL_STATE_V1_SIZE, "ob_cell_state_v1 wire layout");
 _Static_assert(sizeof(struct ob_cell_state) == 84, "ob_cell_state wire layout");
+_Static_assert(sizeof(struct ob_cell_set_data) == 8, "ob_cell_set_data wire layout");
 _Static_assert(offsetof(struct ob_cell_state, operator_name) == 20, "ob_cell_state operator_name offset");
 _Static_assert(offsetof(struct ob_cell_state, baseband_version) == 52, "ob_cell_state baseband_version offset");
 #endif
@@ -121,6 +135,7 @@ ob_cell_state_init(struct ob_cell_state *st)
 		raw[i] = 0;
 	}
 	st->version = OB_CELL_PROTO_VERSION;
+	st->flags = OB_CELL_FLAG_DATA_ENABLED;
 	st->signal_dbm = OB_CELL_SIGNAL_UNKNOWN;
 }
 

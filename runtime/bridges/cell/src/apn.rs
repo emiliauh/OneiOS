@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! Carrier-agnostic APN discovery from Android's `com.android.providers.telephony` `shared_prefs` XML files.
+//! Carrier-agnostic APN discovery from Android's `com.android.providers.telephony` `shared_prefs` XML files and
+//! `ril.attach.apn{slot}` fallback.
 //!
-//! Reads `/data/user_de/0/com.android.providers.telephony/shared_prefs/preferred-full-apn.xml` and
-//! `preferred-apn.xml` directly (both remain on disk while `zygote` / `com.android.phone` is stopped during an iOS
-//! session), using a zero-dependency pure-Rust XML scanner.
+//! Probes `/data/user_de/0/com.android.providers.telephony/shared_prefs/` first, then
+//! `/data_mirror/data_de/null/0/com.android.providers.telephony/shared_prefs/` (mounted outside `/data`, so visible
+//! inside `xnuhost`'s `/data` bind-mount namespace), and finally `getprop ril.attach.apn{slot}`, using a
+//! zero-dependency pure-Rust XML scanner.
 //!
-//! Privacy invariant: `user`, `password`, and MCC/MNC numerics are never logged or included in source descriptions;
-//! `DataProfileInfo`'s `Debug` implementation redacts credentials to lengths.
+//! Privacy invariant: `user`, `password`, IMSI prefixes, and MCC/MNC numerics are never logged or included in source
+//! descriptions; `DataProfileInfo`'s `Debug` implementation redacts credentials to lengths.
 
 use crate::iradio::{ApnAuthType, DataProfileInfo, PdpProtocolType, INFRASTRUCTURE_CELLULAR};
 use onecell_parse::props::parse_getprop;
@@ -15,6 +17,9 @@ use std::path::Path;
 
 /// Standard Android DE storage directory for telephony APN preferences (accessible to root while zygote is stopped).
 pub const TELEPHONY_SHARED_PREFS_DIR: &str = "/data/user_de/0/com.android.providers.telephony/shared_prefs";
+/// Mirror DE storage directory outside `/data` (remains visible inside `xnuhost`'s `/data` bind-mount).
+pub const TELEPHONY_SHARED_PREFS_MIRROR_DIR: &str =
+    "/data_mirror/data_de/null/0/com.android.providers.telephony/shared_prefs";
 pub const PREFERRED_APN_XML: &str = "preferred-apn.xml";
 pub const PREFERRED_FULL_APN_XML: &str = "preferred-full-apn.xml";
 
@@ -58,6 +63,48 @@ pub fn sim_numeric_from_getprop(getprop: &str, slot_idx: Option<usize>) -> Optio
         None => slots.into_iter().find(|s| !s.is_empty()).unwrap_or(""),
     };
     (!picked.is_empty() && picked.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| picked.to_owned())
+}
+
+/// Extracts `ril.attach.apn{slot}` (`ril.attach.apn0` / `ril.attach.apn1`) transiently from `getprop` output.
+pub fn attach_apn_from_getprop(getprop: &str, slot_idx: Option<usize>) -> Option<(String, usize)> {
+    let map = parse_getprop(getprop);
+    let slots: &[usize] = match slot_idx {
+        Some(idx) => {
+            return map
+                .get(&format!("ril.attach.apn{idx}"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| (s.to_owned(), idx))
+        }
+        None => &[0, 1],
+    };
+    for &idx in slots {
+        if let Some(apn) = map.get(&format!("ril.attach.apn{idx}")).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some((apn.to_owned(), idx));
+        }
+    }
+    None
+}
+
+fn read_attach_apn_from_system(slot_idx: Option<usize>) -> Option<(String, usize)> {
+    let candidates: &[usize] = match slot_idx {
+        Some(0) => &[0],
+        Some(1) => &[1],
+        Some(_) => return None,
+        None => &[0, 1],
+    };
+    for &idx in candidates {
+        let key = format!("ril.attach.apn{idx}");
+        if let Ok(out) = std::process::Command::new("getprop").arg(&key).output() {
+            if out.status.success() {
+                let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !val.is_empty() {
+                    return Some((val, idx));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -364,10 +411,18 @@ impl RawApnRecord {
         }
     }
 
+    fn has_type(&self, want: &str) -> bool {
+        self.apn_type.as_deref().is_some_and(|csv| csv.split(',').any(|t| t.trim().eq_ignore_ascii_case(want)))
+    }
+
     fn has_default_type(&self) -> bool {
         self.apn_type.as_deref().is_some_and(|csv| {
             csv.split(',').any(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "default" | "*"))
         })
+    }
+
+    fn has_ims_type(&self) -> bool {
+        self.has_type("ims")
     }
 
     fn to_data_profile(&self) -> Option<DataProfileInfo> {
@@ -510,12 +565,34 @@ fn parse_full_apn_records(xml: &str) -> Vec<RawApnRecord> {
     by_sub.into_values().collect()
 }
 
+fn numeric_match_tier(sim_imsi_prefix: Option<&str>, rec_numeric: Option<&str>) -> Option<u8> {
+    match (sim_imsi_prefix, rec_numeric) {
+        (Some(want), Some(have)) if want == have => Some(3u8),
+        (Some(want), Some(have)) if have.len() >= 5 && want.starts_with(have) => Some(2u8),
+        (Some(_), Some(_)) => None, // never cross-apply a different carrier's APN
+        (Some(_), None) => Some(1u8),
+        (None, _) => Some(1u8),
+    }
+}
+
+fn registered_plmn_tie(registered_plmn: Option<&str>, rec_numeric: Option<&str>) -> u8 {
+    match (registered_plmn, rec_numeric) {
+        (Some(reg), Some(have)) if !have.is_empty() && reg.starts_with(have) => 1u8,
+        _ => 0u8,
+    }
+}
+
 /// Resolves the active internet [`DataProfileInfo`] and a zero-PII source description from in-memory XML texts.
-pub fn resolve_data_profile_from_xml(
+///
+/// Carrier matching uses `sim_imsi_prefix` (`imsi_prefix.starts_with(rec_numeric)` / exact SIM home numeric match)
+/// rather than rejecting when `registered_plmn` differs (e.g., AT&T SIM `310280` registered on `310410`).
+/// `registered_plmn` is only consulted as a soft tie-breaker among otherwise compatible candidates.
+pub fn resolve_data_profile_from_xml_with_plmn(
     preferred_apn_xml: Option<&str>,
     preferred_full_apn_xml: Option<&str>,
     apn_override: Option<&str>,
-    sim_numeric: Option<&str>,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
 ) -> (DataProfileInfo, String) {
     if let Some(override_apn) = apn_override.map(str::trim).filter(|s| !s.is_empty()) {
         return (DataProfileInfo::internet(override_apn), "override (cell-apn)".to_owned());
@@ -527,19 +604,18 @@ pub fn resolve_data_profile_from_xml(
 
     let pref_ids = preferred_apn_xml.map(parse_preferred_apn_ids).unwrap_or_default();
     let records = parse_full_apn_records(full_xml);
-    let sim_num = sim_numeric.map(str::trim).filter(|s| !s.is_empty());
+    let sim_num = sim_imsi_prefix.map(str::trim).filter(|s| !s.is_empty());
+    let reg_num = registered_plmn.map(str::trim).filter(|s| !s.is_empty());
 
-    let mut candidates: Vec<(u8, u8, i64, DataProfileInfo, Option<i64>)> = Vec::new();
+    let mut candidates: Vec<(u8, u8, u8, i64, DataProfileInfo, Option<i64>)> = Vec::new();
     for rec in records {
         if !rec.is_enabled() || !rec.has_default_type() {
             continue;
         }
-        let numeric_tier = match (sim_num, rec.effective_numeric().as_deref()) {
-            (Some(want), Some(have)) if want == have => 2u8,
-            (Some(_), Some(_)) => continue, // never cross-apply a different carrier's APN
-            (Some(_), None) => 1u8,
-            (None, _) => 1u8,
+        let Some(numeric_tier) = numeric_match_tier(sim_num, rec.effective_numeric().as_deref()) else {
+            continue;
         };
+        let reg_tie = registered_plmn_tie(reg_num, rec.effective_numeric().as_deref());
         let Some(profile) = rec.to_data_profile() else {
             continue;
         };
@@ -549,13 +625,13 @@ pub fn resolve_data_profile_from_xml(
             None => 0u8,
         };
         let sub_sort = rec.sub_id.unwrap_or(-1);
-        candidates.push((pref_tier, numeric_tier, sub_sort, profile, rec.sub_id));
+        candidates.push((pref_tier, numeric_tier, reg_tie, sub_sort, profile, rec.sub_id));
     }
 
-    // Highest preferred tier, exact numeric match, highest numeric subId first.
-    candidates.sort_by_key(|a| std::cmp::Reverse((a.0, a.1, a.2)));
+    // Highest preferred tier, SIM home numeric match, optional registered PLMN tie-breaker, highest subId first.
+    candidates.sort_by_key(|a| std::cmp::Reverse((a.0, a.1, a.2, a.3)));
 
-    if let Some((pref_tier, _, _, profile, sub_id)) = candidates.into_iter().next() {
+    if let Some((pref_tier, _, _, _, profile, sub_id)) = candidates.into_iter().next() {
         let source = match (sub_id, pref_tier == 2) {
             (Some(id), true) => format!("preferred-full-apn.xml (subId {id}, preferred-apn.xml match)"),
             (Some(id), false) => format!("preferred-full-apn.xml (subId {id})"),
@@ -568,24 +644,200 @@ pub fn resolve_data_profile_from_xml(
     (DataProfileInfo::internet(""), "fallback (no matching XML APN)".to_owned())
 }
 
-/// Resolves the active internet [`DataProfileInfo`] from a specific `shared_prefs` directory (test-injectable).
-pub fn resolve_data_profile_from_dir(
-    dir: &Path,
+/// Resolves the active internet [`DataProfileInfo`] and a zero-PII source description from in-memory XML texts.
+pub fn resolve_data_profile_from_xml(
+    preferred_apn_xml: Option<&str>,
+    preferred_full_apn_xml: Option<&str>,
     apn_override: Option<&str>,
     sim_numeric: Option<&str>,
+) -> (DataProfileInfo, String) {
+    resolve_data_profile_from_xml_with_plmn(preferred_apn_xml, preferred_full_apn_xml, apn_override, sim_numeric, None)
+}
+
+/// Resolves the active internet [`DataProfileInfo`] from a specific `shared_prefs` directory (test-injectable).
+pub fn resolve_data_profile_from_dir_with_plmn(
+    dir: &Path,
+    apn_override: Option<&str>,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
 ) -> (DataProfileInfo, String) {
     if let Some(override_apn) = apn_override.map(str::trim).filter(|s| !s.is_empty()) {
         return (DataProfileInfo::internet(override_apn), "override (cell-apn)".to_owned());
     }
     let pref_xml = std::fs::read_to_string(dir.join(PREFERRED_APN_XML)).ok();
     let full_xml = std::fs::read_to_string(dir.join(PREFERRED_FULL_APN_XML)).ok();
-    resolve_data_profile_from_xml(pref_xml.as_deref(), full_xml.as_deref(), apn_override, sim_numeric)
+    resolve_data_profile_from_xml_with_plmn(
+        pref_xml.as_deref(),
+        full_xml.as_deref(),
+        apn_override,
+        sim_imsi_prefix,
+        registered_plmn,
+    )
+}
+
+/// Resolves the active internet [`DataProfileInfo`] from a specific `shared_prefs` directory (test-injectable).
+pub fn resolve_data_profile_from_dir(
+    dir: &Path,
+    apn_override: Option<&str>,
+    sim_numeric: Option<&str>,
+) -> (DataProfileInfo, String) {
+    resolve_data_profile_from_dir_with_plmn(dir, apn_override, sim_numeric, None)
+}
+
+fn resolve_from_ordered_dirs(
+    dirs: &[&Path],
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+) -> Result<(DataProfileInfo, String), bool> {
+    let mut saw_xml = false;
+    for &dir in dirs {
+        let full_xml = match std::fs::read_to_string(dir.join(PREFERRED_FULL_APN_XML)) {
+            Ok(xml) => xml,
+            Err(_) => continue,
+        };
+        saw_xml = true;
+        let pref_xml = std::fs::read_to_string(dir.join(PREFERRED_APN_XML)).ok();
+        let (profile, source) = resolve_data_profile_from_xml_with_plmn(
+            pref_xml.as_deref(),
+            Some(&full_xml),
+            None,
+            sim_imsi_prefix,
+            registered_plmn,
+        );
+        if !profile.apn.is_empty() {
+            let source = if dir == Path::new(TELEPHONY_SHARED_PREFS_MIRROR_DIR) {
+                format!("{source} via /data_mirror")
+            } else {
+                source
+            };
+            return Ok((profile, source));
+        }
+    }
+    Err(saw_xml)
+}
+
+/// Resolves the active internet [`DataProfileInfo`] across ordered `shared_prefs` directories, optional
+/// `ril.attach.apn{slot}` fallback, and explicit override (pure/test-injectable).
+pub fn resolve_data_profile_from_sources(
+    dirs: &[&Path],
+    apn_override: Option<&str>,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+    attach_apn: Option<(&str, usize)>,
+) -> (DataProfileInfo, String) {
+    if let Some(override_apn) = apn_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return (DataProfileInfo::internet(override_apn), "override (cell-apn)".to_owned());
+    }
+    let saw_xml = match resolve_from_ordered_dirs(dirs, sim_imsi_prefix, registered_plmn) {
+        Ok(hit) => return hit,
+        Err(saw) => saw,
+    };
+    if let Some((raw, slot)) = attach_apn {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return (DataProfileInfo::internet(trimmed), format!("getprop (ril.attach.apn{slot})"));
+        }
+    }
+    let reason = if saw_xml { "fallback (no matching XML APN)" } else { "fallback (shared_prefs missing)" };
+    (DataProfileInfo::internet(""), reason.to_owned())
+}
+
+/// Resolves the active internet [`DataProfileInfo`] with full mount-namespace fallback:
+/// 1. Explicit override (`cell-apn` / `ONEIOS_CELL_APN`)
+/// 2. `/data/user_de/0/com.android.providers.telephony/shared_prefs`
+/// 3. `/data_mirror/data_de/null/0/com.android.providers.telephony/shared_prefs`
+/// 4. `getprop ril.attach.apn{slot}` (`ril.attach.apn0` / `ril.attach.apn1`)
+/// 5. Empty fallback
+pub fn resolve_data_profile_with_context(
+    apn_override: Option<&str>,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+    slot_idx: Option<usize>,
+) -> (DataProfileInfo, String) {
+    if let Some(override_apn) = apn_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return (DataProfileInfo::internet(override_apn), "override (cell-apn)".to_owned());
+    }
+    let dirs = [Path::new(TELEPHONY_SHARED_PREFS_DIR), Path::new(TELEPHONY_SHARED_PREFS_MIRROR_DIR)];
+    let saw_xml = match resolve_from_ordered_dirs(&dirs, sim_imsi_prefix, registered_plmn) {
+        Ok(hit) => return hit,
+        Err(saw) => saw,
+    };
+    if let Some((attach, slot)) = read_attach_apn_from_system(slot_idx) {
+        return (DataProfileInfo::internet(&attach), format!("getprop (ril.attach.apn{slot})"));
+    }
+    let reason = if saw_xml { "fallback (no matching XML APN)" } else { "fallback (shared_prefs missing)" };
+    (DataProfileInfo::internet(""), reason.to_owned())
 }
 
 /// Resolves the active internet [`DataProfileInfo`] and source description from Android's telephony `shared_prefs`
-/// (`/data/user_de/0/com.android.providers.telephony/shared_prefs/`).
+/// (`/data/user_de/...` then `/data_mirror/data_de/...`) and `getprop ril.attach.apn{slot}`.
 pub fn resolve_data_profile(apn_override: Option<&str>, sim_numeric: Option<&str>) -> (DataProfileInfo, String) {
-    resolve_data_profile_from_dir(Path::new(TELEPHONY_SHARED_PREFS_DIR), apn_override, sim_numeric)
+    resolve_data_profile_with_context(apn_override, sim_numeric, None, None)
+}
+
+/// Resolves the active carrier IMS [`DataProfileInfo`] (`type` contains `"ims"`) from `preferred-full-apn.xml` text.
+pub fn resolve_ims_profile_from_xml(
+    preferred_full_apn_xml: Option<&str>,
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+) -> Option<(DataProfileInfo, String)> {
+    let full_xml = preferred_full_apn_xml?;
+    let records = parse_full_apn_records(full_xml);
+    let sim_num = sim_imsi_prefix.map(str::trim).filter(|s| !s.is_empty());
+    let reg_num = registered_plmn.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut candidates: Vec<(u8, u8, i64, DataProfileInfo, Option<i64>)> = Vec::new();
+    for rec in records {
+        if !rec.is_enabled() || !rec.has_ims_type() {
+            continue;
+        }
+        let Some(numeric_tier) = numeric_match_tier(sim_num, rec.effective_numeric().as_deref()) else {
+            continue;
+        };
+        let reg_tie = registered_plmn_tie(reg_num, rec.effective_numeric().as_deref());
+        let Some(profile) = rec.to_data_profile() else {
+            continue;
+        };
+        let sub_sort = rec.sub_id.unwrap_or(-1);
+        candidates.push((numeric_tier, reg_tie, sub_sort, profile, rec.sub_id));
+    }
+
+    candidates.sort_by_key(|a| std::cmp::Reverse((a.0, a.1, a.2)));
+    let (_, _, _, profile, sub_id) = candidates.into_iter().next()?;
+    let source = match sub_id {
+        Some(id) => format!("preferred-full-apn.xml (ims, subId {id})"),
+        None => "preferred-full-apn.xml (ims, default)".to_owned(),
+    };
+    Some((profile, source))
+}
+
+/// Resolves the carrier IMS [`DataProfileInfo`] (`type` contains `"ims"`) from a `shared_prefs` directory.
+pub fn resolve_ims_profile_from_dir(dir: &Path, sim_imsi_prefix: Option<&str>) -> Option<(DataProfileInfo, String)> {
+    let full_xml = std::fs::read_to_string(dir.join(PREFERRED_FULL_APN_XML)).ok()?;
+    resolve_ims_profile_from_xml(Some(&full_xml), sim_imsi_prefix, None)
+}
+
+/// Resolves the carrier IMS [`DataProfileInfo`] from `/data/user_de/...` or `/data_mirror/data_de/...`.
+pub fn resolve_ims_profile(
+    sim_imsi_prefix: Option<&str>,
+    registered_plmn: Option<&str>,
+) -> Option<(DataProfileInfo, String)> {
+    for path in [TELEPHONY_SHARED_PREFS_DIR, TELEPHONY_SHARED_PREFS_MIRROR_DIR] {
+        let dir = Path::new(path);
+        if let Ok(full_xml) = std::fs::read_to_string(dir.join(PREFERRED_FULL_APN_XML)) {
+            if let Some((profile, source)) =
+                resolve_ims_profile_from_xml(Some(&full_xml), sim_imsi_prefix, registered_plmn)
+            {
+                let source = if path == TELEPHONY_SHARED_PREFS_MIRROR_DIR {
+                    format!("{source} via /data_mirror")
+                } else {
+                    source
+                };
+                return Some((profile, source));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -802,5 +1054,129 @@ mod tests {
         assert_eq!(sim_numeric_from_getprop(gp, Some(0)), None);
         assert_eq!(sim_numeric_from_getprop(gp, Some(1)).as_deref(), Some("310280"));
         assert_eq!(sim_numeric_from_getprop(gp, None).as_deref(), Some("310280"));
+    }
+
+    #[test]
+    fn resolves_att_310280_imsi_prefix_even_when_registered_plmn_is_310410() {
+        let (prof, src) = resolve_data_profile_from_xml_with_plmn(
+            Some(ATT_PREF_XML),
+            Some(ATT_FULL_XML),
+            None,
+            Some("310280"),
+            Some("310410"),
+        );
+        assert_eq!(prof.apn, "nrphone");
+        assert!(src.contains("subId 20"), "{src}");
+        let dbg = format!("{prof:?} {src}");
+        assert!(!dbg.contains("310280") && !dbg.contains("310410"), "{dbg}");
+
+        // 5-digit XML numeric matches 6-digit IMSI prefix (`imsi_prefix.starts_with(rec_numeric)`).
+        let five_digit_xml = r#"<map>
+            <long name="apn_id7" value="700" />
+            <string name="apn7">pp.vodafone.co.uk</string>
+            <string name="type7">default</string>
+            <string name="numeric7">23415</string>
+            <string name="carrier_enabled7">1</string>
+        </map>"#;
+        let (vf, vf_src) =
+            resolve_data_profile_from_xml_with_plmn(None, Some(five_digit_xml), None, Some("234159"), Some("23410"));
+        assert_eq!(vf.apn, "pp.vodafone.co.uk");
+        assert!(vf_src.contains("subId 7"), "{vf_src}");
+
+        // Registered PLMN acts only as a soft tie-breaker among equally SIM-matching entries.
+        let tie_xml = r#"<map>
+            <string name="apn1">mvno.a</string>
+            <string name="type1">default</string>
+            <string name="numeric1">31028</string>
+            <string name="carrier_enabled1">1</string>
+            <string name="apn2">att.match</string>
+            <string name="type2">default</string>
+            <string name="numeric2">310280</string>
+            <string name="carrier_enabled2">1</string>
+        </map>"#;
+        let (picked, _) =
+            resolve_data_profile_from_xml_with_plmn(None, Some(tie_xml), None, Some("310280"), Some("310410"));
+        assert_eq!(picked.apn, "att.match");
+    }
+
+    #[test]
+    fn resolves_across_ordered_dirs_and_ril_attach_apn_fallback() {
+        let base = std::env::temp_dir().join(format!("onecell-apn-multi-{}", std::process::id()));
+        let missing_primary = base.join("primary_missing");
+        let empty_primary = base.join("primary_empty");
+        let mirror_dir = base.join("mirror");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&empty_primary).unwrap();
+        std::fs::create_dir_all(&mirror_dir).unwrap();
+        std::fs::write(mirror_dir.join(PREFERRED_APN_XML), ATT_PREF_XML).unwrap();
+        std::fs::write(mirror_dir.join(PREFERRED_FULL_APN_XML), ATT_FULL_XML).unwrap();
+
+        // Missing/empty primary falls through to mirror directory.
+        let dirs = [missing_primary.as_path(), empty_primary.as_path(), mirror_dir.as_path()];
+        let (prof, src) = resolve_data_profile_from_sources(&dirs, None, Some("310280"), Some("310410"), None);
+        assert_eq!(prof.apn, "nrphone");
+        assert!(src.contains("subId 20"), "{src}");
+
+        // When all dirs lack XML, falls back to trimmed ril.attach.apn{slot}.
+        let no_dirs = [missing_primary.as_path(), empty_primary.as_path()];
+        let (attach, attach_src) = resolve_data_profile_from_sources(
+            &no_dirs,
+            None,
+            Some("310280"),
+            Some("310410"),
+            Some(("  nrphone \n", 0)),
+        );
+        assert_eq!(attach, DataProfileInfo::internet("nrphone"));
+        assert_eq!(attach_src, "getprop (ril.attach.apn0)");
+
+        // Whitespace-only ril.attach.apn falls through to empty fallback.
+        let (empty, empty_src) =
+            resolve_data_profile_from_sources(&no_dirs, None, Some("310280"), None, Some(("   ", 1)));
+        assert_eq!(empty, DataProfileInfo::internet(""));
+        assert!(empty_src.contains("missing"), "{empty_src}");
+
+        // attach_apn_from_getprop parses per-slot ril.attach.apn{0,1}.
+        let gp = "[ril.attach.apn0]: []\n[ril.attach.apn1]: [  fast.t-mobile.com ]\n";
+        assert_eq!(attach_apn_from_getprop(gp, Some(0)), None);
+        assert_eq!(attach_apn_from_getprop(gp, Some(1)), Some(("fast.t-mobile.com".to_owned(), 1)));
+        assert_eq!(attach_apn_from_getprop(gp, None), Some(("fast.t-mobile.com".to_owned(), 1)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_ims_profile_from_directory() {
+        let dir = std::env::temp_dir().join(format!("onecell-ims-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let att_plus_ims = format!(
+            "{}\n{}",
+            ATT_FULL_XML.trim_end_matches("</map>\n"),
+            r#"    <long name="apn_id21" value="9400" />
+    <string name="apn21">ims</string>
+    <string name="protocol21">IPV4V6</string>
+    <string name="roaming_protocol21">IPV4V6</string>
+    <string name="type21">ims</string>
+    <string name="numeric21">310280</string>
+    <string name="carrier_enabled21">1</string>
+</map>
+"#
+        );
+        std::fs::write(dir.join(PREFERRED_FULL_APN_XML), &att_plus_ims).unwrap();
+        let (ims, src) = resolve_ims_profile_from_dir(&dir, Some("310280")).expect("ims profile");
+        assert_eq!(ims.apn, "ims");
+        assert_eq!(ims.supported_apn_types_bitmap, 64);
+        assert!(src.contains("ims") && src.contains("subId 21"), "{src}");
+        assert!(!src.contains("310280"), "{src}");
+
+        // Multi-carrier fixture returns Verizon VZWIMS (ims,emergency) and never AT&T.
+        std::fs::write(dir.join(PREFERRED_FULL_APN_XML), MULTI_CARRIER_FULL_XML).unwrap();
+        let (vzw_ims, _) = resolve_ims_profile_from_dir(&dir, Some("311480")).expect("vzw ims");
+        assert_eq!(vzw_ims.apn, "VZWIMS");
+        assert_eq!(vzw_ims.supported_apn_types_bitmap, 64 | 512);
+        assert!(resolve_ims_profile_from_dir(&dir, Some("310260")).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

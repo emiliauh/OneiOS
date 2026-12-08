@@ -29,33 +29,45 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
    `getDataRegistrationState`, `getSignalStrength`, `getDataCallList`, `setPreferredDataModem`, `setDataAllowed`,
    `setDataProfile`, `setInitialAttachApn`, `setupDataCall`, `deactivateDataCall`,
    `IRadioMessaging`, `AccessNetwork::from_radio_tech`, and `SetupDataCallResult` IPv4/gateway/DNS/MTU extraction.
-   Before `setupDataCall`, `onecell::apn` resolves the active carrier's APN profile cleanly (zero PII) from
-   `cell-apn` / `ONEIOS_CELL_APN` or Android's `/data/user_de/0/com.android.providers.telephony/shared_prefs/`
-   (`preferred-apn.xml` + `preferred-full-apn.xml`), and `RadioClient::prepare_data_call` runs `setPreferredDataModem`,
-   `setDataAllowed(true)`, and `setDataProfile` with v3 `DataProfileInfo.infrastructureBitmap` (`INFRASTRUCTURE_CELLULAR`
-   default `1` or XML `infrastructure_bitmask`).
-   When `wifi=cell` starts (or when `rild` kept a data call whose Linux IPv4 link disappeared during `wifi=auto`
-   without Wi-Fi, or when `ArbitratorCtx` promotes `en1` on registration), `bridges.rs` prepares and activates the PDP
-   data call cleanly, configures its Linux interface/table only if absent, refreshes `OB_CH_CELL` telemetry
-   (including preserving `OB_CELL_FLAG_RADIO_ON` when `radio_state` is `Unavailable` but SIM/data registration is
-   active), and tears owned data calls down cleanly before `RadioClient::close()` on exit.
+   Before `setupDataCall`, `onecell::apn` probes explicit override -> `/data/user_de/0/com.android.providers.telephony/shared_prefs/`
+   -> `/data_mirror/data_de/null/0/com.android.providers.telephony/shared_prefs/` (visible inside `xnuhost`'s `/data`
+   bind-mount namespace) -> `getprop ril.attach.apn{slot}` -> empty fallback, matching on SIM home numeric
+   (`imsi_prefix.starts_with(rec_numeric)` so e.g. AT&T SIM `310280` registered on PLMN `310410` matches `nrphone`, using
+   registered PLMN only as a soft tie-breaker and never logging MCC/MNC), plus `resolve_ims_profile_from_dir()` for IMS
+   records. `RadioClient` also implements `IRadioSim.getImsiForApp(serial, aid)` (redacting `AppStatus.aid` in `Debug`
+   and volatile-zeroizing the raw IMSI immediately after extracting `<=6` prefix digits) to populate Samsung `rild`'s
+   internal `GetImsi()` cache, registers `IRadioConfigResponse`/`IRadioConfigIndication` when calling
+   `setPreferredDataModem` (waiting bounded for its response instead of racing `setDataAllowed`), and `bridges.rs`
+   resolves APN *after* `RadioClient::open()` + `refresh_all()` + `get_imsi_prefix_for_slot()` (restoring volatile
+   `gsm.sim.operator.numeric` on that slot only if empty, never touching `persist.*`).
+   When `wifi=cell` starts (or when `rild` kept an `Active` or `Dormant` data call whose Linux route disappeared, or when
+   `ArbitratorCtx` promotes `en1` on registration), `bridges.rs` brings up both IPv4 and IPv6-only active/dormant links
+   without re-calling `setupDataCall` every 15s (filtering out pre-existing IMS calls, writing `0` to
+   `/proc/sys/net/ipv4/conf/<ifname>/rp_filter`, falling back to `default dev <ifname>` when `via <gw> onlink` fails,
+   matching `uidrange 0-0` identically in `ip rule del`/`add` for both `11000` and `uid 0` DNS `11050` rules, keeping
+   Stage 3 `en1` arbitration free of 60s `net_follow` interference, and logging clearly when an IPv6-only call lacks `v4-*`
+   464XLAT), then tears owned data calls down cleanly before `RadioClient::close()`.
 3. **Stage 3 (Host `en1` arbitration + DT plumbing implemented & unit-tested; guest `OneiOSEthernet` driver pending):**
    - `runtime/bridges/devices/virtio_net.rs`: adds `create_with_link` advertising `VIRTIO_NET_F_STATUS` (bit 16) with
      `NetHandle::set_link_up(bool)` raising `ISR_CONFIG` on carrier transitions without altering `en0`'s `NET_F_MAC`-only
      features or `take_ring_waits()` tracker.
    - `runtime/xnuhost/src/session/bridges.rs`: under `Wifi::Auto`, wires `DeviceKind::Ethernet` (`/arm-io/ethernet`,
      `en1`, `oneios0` tap + NAT) beside real `wlan0` (`en0`) when `cell-iradio=1`, driven by `CellUplinkArbitrator`
-     (`arbitrate_en1` + `wlan::set_link_watch` + `RadioClient` + `setupDataCall` recovery + `CellLinkGuard`) so `en1`
-     holds carrier down while `en0` is Wi-Fi-associated and comes up automatically when Wi-Fi disconnects. Guest
+     (`arbitrate_en1` + `wlan::set_link_watch` + `RadioClient` + `setupDataCall` recovery + `CellLinkGuard` +
+     `UserDataEnabled` toggle handling) so `en1` holds carrier down while `en0` is Wi-Fi-associated (or user toggled
+     cellular data off) and comes up automatically when Wi-Fi disconnects and cellular data is allowed. Guest
      `OneiOSEthernet` driver on `/arm-io/ethernet` is pending (`@os-stability`).
-4. **Stage 4 (Guest + host `OB_CH_CELL` + `userland/cellui/`, built & host-tested — not yet iOS-booted):**
+4. **Stage 4 (Guest + host `OB_CH_CELL` + bidirectional toggle + `userland/cellui/`, built & host-tested — not yet iOS-booted):**
    - `drivers/cell/` (`oneios_cell_proto.h`, `OneiOSCell.c`, `tests/host.sh`): `OB_CH_CELL` (`9`) v2 protocol
-     (`84`-byte `struct ob_cell_state`, adding sanitized zero-PII `baseband_version[32]` from `IRadioModem` /
-     `gsm.version.baseband`, backward-compatible with v1 `52`-byte decode), boot-arg gate `oneios-cell=0`, and
-     read-only `sysctl kern.oneios_cell_state` / `/dev/oneios-cell` (`0444`).
+     (`84`-byte `struct ob_cell_state`, adding sanitized zero-PII `baseband_version[32]` and `OB_CELL_FLAG_DATA_ENABLED =
+     1u << 8` enabled by default, backward-compatible with v1 `52`-byte decode, plus `OB_CELL_SET_DATA = 3` /
+     `struct ob_cell_set_data` 8 bytes and portable `OB_CELL_IOC_SET_DATA`), boot-arg gate `oneios-cell=0`, read-only
+     `sysctl kern.oneios_cell_state`, writable `sysctl kern.oneios_cell_data_enabled`, and `/dev/oneios-cell` (`0444`,
+     supporting `OB_CELL_IOC_SET_DATA` on read-only fds).
    - `runtime/bridges/proto/bridge.rs`, `bridge_dev.rs` (`CellStatus`), and `xnuhost` (`bridges.rs`): always start
      `OB_CH_CELL` + `RadioClient` when `cell-iradio=1` (`galaxy-s25-ultra` default) even while `wifi=auto` owns `en0`,
-     pushing sanitized `ObCellState` v2 (strictly zero PII; `>=10`-digit tokens scrubbed from `baseband_version`).
+     pushing sanitized `ObCellState` v2 (strictly zero PII; `>=10`-digit tokens scrubbed from `baseband_version`) and
+     forwarding guest `OB_CELL_SET_DATA` toggles to `CellUplinkArbitrator` (`en1` down + `deactivateDataCall` / re-allow).
    - `userland/cellui/` (`OneiOSCellUI.m`, `cellui_map.h`, `build.sh`, `tests/host.sh`): compiled & ad-hoc signed
      `arm64e` Mach-O `/System/Library/Extensions/liboneios-cellui.dylib` (`com.oneios.cellui`) for `SpringBoard`
      (`STStatusBarOverridesStatusDomainPublisher` + `STTelephony*`) and `Preferences` (About `Carrier`/`Modem Firmware`
@@ -281,13 +293,13 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `onecell-parse::isub` | `dumpsys isub` | modem count, active subscriptions (slot, eSIM or not), stored and eSIM counts, data sub ids, `Euicc enabled` |
 | `onecell-parse::uplink` | `ip -4 route get 1.1.1.1` & `ip -6 route get` | default network interface, table, `cache mtu`, 464XLAT detection (`192.0.0.0/24` / `v4-rmnet*`), IPv4 / IPv6 / dual-stack (`IpFamily`) classification; rejects IPv6-only cellular with no IPv4 route |
 | `onecell-parse::Snapshot` | all four (or `parse_session` / `parse_session_with_v6` with `getprop` + route alone) | `summary()` (one `cell:` line with 464XLAT/MTU/dual-stack tags), `detail_lines()`, `cell_uplink()` verdict |
-| `onecell::apn` | Pure-Rust carrier-agnostic APN loader | Reads `/data/user_de/0/com.android.providers.telephony/shared_prefs/` (`preferred-apn.xml` + `preferred-full-apn.xml`), filters by SIM numeric (`gsm.sim.operator.numeric`) & `carrier_enabled == 1` & `type` containing `default` (or `cell-apn` / `ONEIOS_CELL_APN`), maps `apn_types_bitmap`, redacts credentials |
-| `onecell::iradio` | Frozen AOSP v2 & v3 AIDL codecs for `IRadio{Modem,Sim,Network,Data,Messaging,Config}` | Verified S24U v2 & S25U v3 hashes (`classify_service_version`), `DataProfileInfo` v3 `infrastructureBitmap` (default `INFRASTRUCTURE_CELLULAR = 1`), `setDataAllowed`, `setDataProfile`, `setInitialAttachApn`, `setPreferredDataModem`, `CardStatus` (`has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity`), `SignalStrength`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` (`sendSms`, `acknowledgeLastIncomingGsmSms`, `newSms` GSM 03.40 header summary) |
-| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client registers each domain handle before `setResponseFunctions` so early `*_ACK_EXP` indications acknowledge cleanly, `prepare_data_call` (`setPreferredDataModem` + `setDataAllowed` + `setDataProfile`), `Condvar` reply waiting (no polling), and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
-| `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` / `v4-rmnet_data*` -> `<base>` table `1037`), configures `oneios0` MTU (`1436` / `1280` on 464XLAT/CLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, emits `uplink:` / `mtu:` / `gateway:` (`gateway: none` on `192.0.0.*`), clears `rp_filter` on `oneios0` |
-| `onebridges::net` | Host tap backend, DHCP & `DnsRelay` | Advertises DHCP Option 26 (`Interface MTU`) when `< 1500`, scales UDP DNS truncation cap to tap MTU (`1408` bytes at MTU `1436`), binds `DnsRelay` via `SO_BINDTODEVICE` (`ip rule 11000` `oif`) with unbound fallback, prefers carrier IPv4 DNS from `SetupDataCallResult` |
-| `cellctl` | `cellctl probe \| snapshot \| apn \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `apn` displays the resolved zero-PII APN profile; `status` refuses while `com.android.phone` is running unless `--force` |
-| `drivers/cell/` | Stage 4 guest cellular status protocol & BSD driver | `oneios_cell_proto.h` (`OB_CH_CELL = 9`, 84-byte v2 `struct ob_cell_state` with `baseband_version` + 52-byte v1 decode, zero PII) + `OneiOSCell.c` (`oneios-cell=0` gate, `sysctl kern.oneios_cell_state`, `/dev/oneios-cell`) |
+| `onecell::apn` | Pure-Rust carrier-agnostic APN & IMS loader | Probes `cell-apn` / `ONEIOS_CELL_APN` -> `/data/user_de/0/com.android.providers.telephony/shared_prefs/` -> `/data_mirror/data_de/null/0/com.android.providers.telephony/shared_prefs/` -> `getprop ril.attach.apn{slot}` -> empty fallback; matches `imsi_prefix.starts_with(rec_numeric)` (soft tie-breaker on registered PLMN, never rejects roaming/MVNO home numeric like AT&T `310280` on `310410`), adds `resolve_ims_profile_from_dir()`, redacts credentials, never logs MCC/MNC |
+| `onecell::iradio` | Frozen AOSP v2 & v3 AIDL codecs for `IRadio{Modem,Sim,Network,Data,Messaging,Config}` | Verified S24U v2 & S25U v3 hashes (`classify_service_version`), `DataProfileInfo` v3 `infrastructureBitmap` (default `INFRASTRUCTURE_CELLULAR = 1`), `getImsiForApp` + immediate raw-IMSI volatile zeroize after extracting `<=6` digits (`AppStatus.aid` redacted in `Debug`), `IRadioConfig{Response,Indication}`, `setDataAllowed`, `setDataProfile`, `setInitialAttachApn`, `setPreferredDataModem`, `CardStatus` (`has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity`), `SignalStrength`, `SetupDataCallResult` (IPv4 + IPv6 + Dormant/Active), `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` |
+| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client registers domain handles + `IRadioConfigResponse` (`setResponseFunctions`) before calling `setPreferredDataModem` (bounded wait), populates `rild` `GetImsi()` via `getImsiForApp`, runs `prepare_data_call`, waits on `Condvar`, and cleans up owned CIDs + detaches (`setResponseFunctions(null, null)`) on close |
+| `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` / `v4-rmnet_data*` -> `<base>` table `1037`), configures `oneios0` MTU (`1436` / `1280` on 464XLAT/CLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, emits `uplink:` / `mtu:` / `gateway:` (`gateway: none` on `192.0.0.*` and `rmnet*`/`ccmni*`/`v4-*`), clears `rp_filter` on `oneios0` |
+| `onebridges::net` | Host tap backend, DHCP & `DnsRelay` | Advertises DHCP Option 26 (`Interface MTU`) when `< 1500`, scales UDP DNS truncation cap to tap MTU (`1408` bytes at MTU `1436`), retries/keeps `SO_BINDTODEVICE` on `DnsRelay` (paired with `ip rule` `uidrange 0-0` `11000`/`11050` in `bridges.rs`) with transient unbound fallback that resets gen for rebind, prefers carrier IPv4 DNS from `SetupDataCallResult` |
+| `cellctl` | `cellctl probe \| snapshot \| apn \| imsi-check \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `apn` checks `/data` + `/data_mirror` + `ril.attach.apn{slot}` + IMS profile; `imsi-check` verifies `/data_mirror/...` + `getImsiForApp` prefix lookup (digit count + APN source only, zero PII; refuses while `com.android.phone` runs unless `--force`); `status` same guard |
+| `drivers/cell/` | Stage 4 guest cellular status protocol & BSD driver | `oneios_cell_proto.h` (`OB_CH_CELL = 9`, 84-byte v2 `struct ob_cell_state` with `OB_CELL_FLAG_DATA_ENABLED = 1u << 8` & `baseband_version`, 52-byte v1 decode, `OB_CELL_SET_DATA = 3` / `struct ob_cell_set_data` 8 bytes, `OB_CELL_IOC_SET_DATA`, zero PII) + `OneiOSCell.c` (`oneios-cell=0` gate, `sysctl kern.oneios_cell_state`, writable `sysctl kern.oneios_cell_data_enabled`, `/dev/oneios-cell` 0444 with ioctl) |
 | `userland/cellui/` | Stage 4 guest cellular UI dylib | `liboneios-cellui.dylib` (`com.oneios.cellui`, `arm64e`): `SpringBoard` status bar (retryable `STStatusBarOverridesStatusDomainPublisher` with `SystemStatus.framework` `dlopen`, `displayRawValue = NO`, `customOverrides` fallback, `UIApplication` lifecycle observers, `+3/+8/+15s` bounded retries, `STTelephonyStatusDomainDataProvider` & `STTelephonyStateProvider` `_updateDataForSlot:` hooks, `os_log` diagnostics) and `Preferences` (`Carrier`/`Modem Firmware`/`Cellular`) |
 | `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` gracefully during an open session), privacy-safe summary + eSIM readiness + `cellctl` probe wrapper |
 

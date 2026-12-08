@@ -2728,15 +2728,17 @@ A73s, capacity 1024), which were 34-77% idle. DroidVMCpufreq gives every thread 
 realtime, UI and above-UI classes (`droidvm_cpufreq_classes`, 0x188) the P cluster; 0085's E -> P edges move a
 thread only when E is loaded, and one lsd thread never loads four E vCPUs.
 
-**The change** (`osfmk/arm64/oneios_host.c`, `XNU_HOSTED`): `oneios-cpufreq-classes=MASK` (bit N: perfcontrol class
-N) replaces DroidVMCpufreq's mask in `oneios_board_late_start`, before `droidvm_cpufreq_attach` and the first thread
-group; realtime (bit 3) always stays in it, bits 0-2 are dropped. The mask decides both the preferred cluster and the
-frequency boost of a class. Without the boot argument nothing is read or written (the S24 Ultra's boot arguments do
-not carry it); the variable is DroidVMCpufreq's (a weak reference: a kernel without the board archive logs that
-nothing changed). xnuhost adds `oneios-cpufreq-classes=0x3c8` (realtime, non-UI (default), UI, above-UI and
-user-initiated) for `host-device=xiaomi-mi-a3` only, after the boot-args-add (an explicit value wins). XNU's P -> E
-spill takes what the P cluster cannot run. On the Mi A3 the host's governor already held both clusters at the top
-(`thermal: 30 s clocks: ... at the top 100%`), so the boost costs no more frequency there.
+**The change** (`osfmk/arm64/oneios_host.c`, `XNU_HOSTED`): `oneios-cpufreq-classes=MASK` (or DT property
+`/chosen/xnuhost` `cpufreq-classes`, bit N: perfcontrol class N) replaces DroidVMCpufreq's mask in
+`oneios_board_late_start`, before `droidvm_cpufreq_attach` and the first thread group; realtime (bit 3) always stays in
+it, bits 0-2 are dropped. The mask decides both the preferred cluster and the frequency boost of a class. Boot-arg
+takes precedence; when absent, `/chosen/xnuhost` `cpufreq-classes` is checked (used by `galaxy-s25-ultra` `968` =
+`0x3c8` so `boot-args` stays under 1024 bytes). Without either setting nothing is read or written (the S24 Ultra carries
+neither); the variable is DroidVMCpufreq's (a weak reference: a kernel without the board archive logs that nothing
+changed). xnuhost adds `oneios-cpufreq-classes=0x3c8` (realtime, non-UI (default), UI, above-UI and user-initiated) for
+`host-device=xiaomi-mi-a3` and `cpufreq-classes=968` via DT for `galaxy-s25-ultra`, after overrides (an explicit value
+wins). XNU's P -> E spill takes what the P cluster cannot run. On the Mi A3 the host's governor already held both
+clusters at the top (`thermal: 30 s clocks: ... at the top 100%`), so the boost costs no more frequency there.
 
 Log: `oneios-cpufreq: classes on the P cluster and boosted 0x3c8 (was 0x188; oneios-cpufreq-classes)`, then
 DroidVMCpufreq's own `thread groups prefer cluster 0 (E), classes 0x3c8 cluster 1 (P)`. What proves it on the phone:
@@ -3135,3 +3137,18 @@ workload with the option on and off. The backport requires a phone boot and memo
 **What 0129 changes:** Adds `oneios_is_bindfs_mount(const char *path)` in `bsd/kern/oneios_hosted_root.c` checking `vfsp->vfs_vfc->vfc_name == "bindfs"` on the lookup vnode's mount before each `oneios_cryptex_views` mount; when `native_cryptex_os_view` already mounted `bindfs` there, `oneios_cryptex_views` logs and skips the duplicate mount (preserving separate paths/errors intact).
 
 **Tested:** `kernel/tests/host.sh` + synthetic `git apply --check` on post-0047/0127 `oneios_hosted_root.c`. **Not booted.**
+
+## 0130-host-storage-statfs.patch + `OneiOSHostedDisk.cpp` discard/host-stats & `0004` Data role/auto-grow (2026-12-08)
+
+**Why.** On Galaxy S25 Ultra and larger Android hosts, `data.img` defaults to a small fixed cap or sparse image while `newfs_apfs` without `-R D` leaves the APFS Data volume role at `NONE` (`0`, triggering `GetAPFSVolumeRole` errors in `deleted`), APFS deletes do not punch holes in sparse `data.img` (`VIRTIO_BLK_F_DISCARD` / `Unmap` not advertised), and iOS `statfs`/`fstatfs`/`getfsstat`/`VFS_CTL_STATFS64` report APFS container free space without checking real Android `/data` free space.
+
+**What changes:**
+- `0004-root-mount-launchd.patch`: `newfs_apfs` passes `-e -x -R D` (setting `APFS_VOL_ROLE_DATA` `0x40` on fresh stores, retaining exit-64 plain fallback `-e -v` for iOS 16.5 compatibility) and calls `oneios_hosted_data_prepare_existing()` pre-mount.
+- `storage/OneiOSHostedDisk.cpp`:
+  - Advertises `kIOPropertyMediumTypeSolidStateKey` under `kIOPropertyDeviceCharacteristicsKey` and `kIOStorageFeatureUnmap` under `kIOStorageFeaturesKey` when writable `VIRTIO_BLK_F_DISCARD` (`1 << 13`) is negotiated; implements `doUnmap` (`#if TARGET_OS_OSX` `doDiscard`) issuing `VIRTIO_BLK_T_DISCARD` (`11`), backed in `runtime/xnuhost/src/{blk.rs, virtio_blk.rs}` by 4 KiB-interior sparse hole punching (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux/Android) without shrinking virtual size.
+  - Negotiates read-only host stats feature `featureHostStats` (`1 << 24`) and implements rate-limited (`<= 1/s`) `oneios_host_storage_stats()` via `opHostStats` (`0x8001`), returning live Android host `statvfs` total/available bytes, read-only image bytes, and the 8 GiB reserve headroom (`HOST_DATA_HEADROOM`).
+  - `oneios_hosted_data_prepare_existing()` opens `AppleAPFSContainer` (`AppleAPFSUserClient`): non-fatally runs selector `6` (`GetSpaceInfo`) + selector `2` (`Resize`, `new_size = 0`) if `data.img` was grown > 16 MiB beyond the container (`phone grow-data` / `data-store-size=host`), and when opted in (`container-fix=1`, `host-storage-statfs=1`, or plain format fallback) repairs `RoleValue == 0` -> `0x40` (`APFS_VOL_ROLE_DATA`) via selector `9` (`SetRole`).
+- `0130-host-storage-statfs.patch` (opt-in via `oneios-host-storage-statfs=1` or DT `/chosen/xnuhost/host-storage-statfs == 1`; **default `0` preserves Galaxy S24 Ultra behavior**; gate checked before dereferencing any pointer):
+  - Tracks `/private/var` `data_mount` from `native_owner_data_prepare` (`kern_exec.c`), and clamps `f_bfree` and `f_bavail` to `min(apfs_free_blocks, (host_avail - reserve_bytes) / f_bsize)` on the `/private/var` Data mount in `vfs_get_statfs64`, `munge_statfs` (64/32), and `sysctl_vfs_ctlbyfsid` (64/32) (`bsd/vfs/{kpi_vfs.c, vfs_subr.c, vfs_syscalls.c}`, `bsd/sys/mount_internal.h`).
+
+**Tested:** `awk` hunk-count check + synthetic `git apply --verbose` (`0004`..`0129` on `oneios_hosted_root.c` and `0130` on post-`0127` VFS files), standalone `cc -std=c11 -Wall -Wextra -Werror` test of `0130` clamping math, `kernel/tests/host.sh` (37 passed), `.github/scripts/check-invariants.sh`, and host Rust checks (`oneios-switches` + `oneios-phone`, `rustfmt --check`; `xnuhost` Android/Linux target & full XNU kernel build await the Linux build host). **Not compiled against XNU headers or booted on a phone.**

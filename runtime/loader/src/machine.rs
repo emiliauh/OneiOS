@@ -258,12 +258,14 @@ pub struct Machine {
     pub side_button_location: Option<[u32; 5]>,
     /// /arm-io soc-generation (C string, e.g. `"H18"` -> `"H18\0"` 4 B): None omits it.
     pub soc_generation: Option<String>,
-    /// Zero-bootarg dylib/container enable flags written under `/chosen/xnuhost` (`s25u-ui = 1`, `cell-ui = 1`,
-    /// `container-fix = 1`) for hosted `0124`/`0127` without consuming `boot-args` space. Default false keeps S24U's
-    /// tree unchanged.
+    /// Zero-bootarg dylib/container/storage/cpufreq settings written under `/chosen/xnuhost` (`s25u-ui = 1`, `cell-ui = 1`,
+    /// `container-fix = 1`, `host-storage-statfs = 1`, `cpufreq-classes = MASK`) for hosted `0115`/`0124`/`0127`/`0130`
+    /// without consuming `boot-args` space. Default false/0 keeps S24U's tree unchanged.
     pub s25u_ui: bool,
     pub cell_ui: bool,
     pub container_fix: bool,
+    pub host_storage_statfs: bool,
+    pub cpufreq_classes: u32,
     /// The root's model-number (the part number, e.g. `MXYZ3HN/A`): MobileGestalt answers ModelNumber and the region
     /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
     /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
@@ -362,6 +364,8 @@ impl Default for Machine {
             s25u_ui: false,
             cell_ui: false,
             container_fix: false,
+            host_storage_statfs: false,
+            cpufreq_classes: 0,
             model_number: None,
             text_fixups: None,
             host_vector: 0,
@@ -935,6 +939,12 @@ impl Machine {
             if self.container_fix {
                 host.put_u32("container-fix", 1);
             }
+            if self.host_storage_statfs {
+                host.put_u32("host-storage-statfs", 1);
+            }
+            if self.cpufreq_classes != 0 {
+                host.put_u32("cpufreq-classes", self.cpufreq_classes);
+            }
         }
         Ok(())
     }
@@ -1035,12 +1045,13 @@ impl Machine {
             // the display's (sRGB unless display_gamut says so: the helper tags the frames sRGB), and the GPU
             // fallbacks lose APPLE2 and MTL2,2 as with an identity unless astc (set_featuresets).
             product.put_str("artwork-device-idiom", "phone");
-            // The subtype names the artwork and the layout metrics: the panel's own (2340 for a 1080x2340 panel, the
-            // iPhone 12/13 mini's grid) unless the host says otherwise; 2868 (the iPhone18,2's Pro Max) for every
-            // other panel, as before.
+            // The subtype names the artwork and the layout metrics: the panel's own (2340 for a 1080x2340 panel
+            // without Dynamic Island, the iPhone 12/13 mini's grid) unless the host says otherwise; 2868 (the
+            // iPhone18,2's Pro Max) when island_notch_location is set or for every other panel.
             let subtype = if self.artwork_subtype != 0 {
                 self.artwork_subtype
-            } else if (self.display_width, self.display_height) == (1080, 2340) {
+            } else if (self.display_width, self.display_height) == (1080, 2340) && self.island_notch_location.is_none()
+            {
                 2340
             } else {
                 2868
@@ -1090,7 +1101,9 @@ impl Machine {
             product.put_u32("thin-bezel", 1);
             product.put_u32("supports-burnin-mitigation", 1);
             let is_large = self.artwork_subtype != 2340
-                && (self.artwork_subtype != 0 || (self.display_width, self.display_height) != (1080, 2340));
+                && (self.artwork_subtype != 0
+                    || !((self.display_width, self.display_height) == (1080, 2340)
+                        && self.island_notch_location.is_none()));
             if is_large {
                 product.put_u32("large-format-phone", 1);
             }
@@ -1445,5 +1458,44 @@ mod memory_class_tests {
         assert_eq!(class_in(&m.tree().unwrap()), Some(vec![6])); // at most the identity's own 6 GB class, its 1 byte
         m.identity = Some(identity(0, 4)); // not a class it can be bounded by: the iPhone's 12, 4 bytes
         assert_eq!(m.memory_class_value(m.identity.as_ref().and_then(|i| i.child("product"))), Some((9, 4)));
+    }
+
+    fn u32_prop(node: &Node, name: &str) -> Option<u32> {
+        let v = &node.get(name)?.value;
+        (v.len() == 4).then(|| u32::from_le_bytes(v[..4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn island_guards_subtype_2340_and_host_storage_statfs_wires() {
+        let base = machine(MemoryClass::Off, 6144);
+        assert!(!base.host_storage_statfs);
+        assert_eq!(base.cpufreq_classes, 0);
+        let base_tree = base.tree().unwrap();
+        let base_xh = base_tree.child("chosen").unwrap().child("xnuhost").unwrap();
+        assert!(base_xh.get("host-storage-statfs").is_none());
+        assert!(base_xh.get("cpufreq-classes").is_none());
+
+        // Non-island 1080x2340 still yields subtype 2340 and omits large-format-phone.
+        let mut mini = machine(MemoryClass::Off, 6144);
+        (mini.display_width, mini.display_height) = (1080, 2340);
+        mini.oled_display = true;
+        let mini_tree = mini.tree().unwrap();
+        let mini_prod = mini_tree.child("product").unwrap();
+        assert_eq!(u32_prop(mini_prod, "artwork-device-subtype"), Some(2340));
+        assert_eq!(u32_prop(mini_prod, "large-format-phone"), None);
+
+        // Dynamic Island enabled on 1080x2340 fallback keeps Pro Max subtype 2868 and large-format-phone=1.
+        let mut island_fhd = mini;
+        island_fhd.island_notch_location = Some(144);
+        island_fhd.host_storage_statfs = true;
+        island_fhd.cpufreq_classes = 968;
+        let tree = island_fhd.tree().unwrap();
+        let prod = tree.child("product").unwrap();
+        assert_eq!(u32_prop(prod, "artwork-device-subtype"), Some(2868));
+        assert_eq!(u32_prop(prod, "large-format-phone"), Some(1));
+        assert_eq!(u32_prop(prod, "island-notch-location"), Some(144));
+        let xh = tree.child("chosen").unwrap().child("xnuhost").unwrap();
+        assert_eq!(u32_prop(xh, "host-storage-statfs"), Some(1));
+        assert_eq!(u32_prop(xh, "cpufreq-classes"), Some(0x3c8));
     }
 }

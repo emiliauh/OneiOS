@@ -9,7 +9,12 @@
 //!                                      --dumpsys beside One UI) and prints privacy-safe `cell:` summary.
 //!   cellctl apn [--slot 1|2] [--apn NAME]
 //!                                      resolves and prints the carrier APN profile (zero PII) from
-//!                                      Android telephony `shared_prefs` XMLs / `ONEIOS_CELL_APN`.
+//!                                      Android telephony `shared_prefs` XMLs (`/data` + `/data_mirror`),
+//!                                      `ril.attach.apn{slot}`, or `ONEIOS_CELL_APN`.
+//!   cellctl imsi-check [--slot 1|2] [--timeout-ms N] [--force] [--apn NAME]
+//!                                      session-only verification of `/data_mirror/...` XML visibility,
+//!                                      `IRadioSim.getImsiForApp` prefix lookup (prints digit count only,
+//!                                      never digits), and resolved APN/IMS sources.
 //!   cellctl status [--slot 1|2] [--timeout-ms N] [--force]
 //!                                      session-only live AIDL query (refuses while com.android.phone
 //!                                      is running unless --force): binds callbacks, reads baseband,
@@ -18,9 +23,11 @@
 //!
 //! Each command ends with `ok` or `failed`. Never prints ICCID, IMSI, EID, phone numbers, or cell IDs.
 
+use onecell::apn::{PREFERRED_FULL_APN_XML, TELEPHONY_SHARED_PREFS_DIR, TELEPHONY_SHARED_PREFS_MIRROR_DIR};
 use onecell::client::{probe_config, probe_slot, RadioClient};
 use onecell::iradio::RadioSlot;
 use onecell::Snapshot;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
@@ -177,8 +184,12 @@ fn cmd_apn(args: &[String]) -> bool {
 
     let getprop = run_cmd("getprop", &[]);
     let slot = slot_arg.or_else(|| Snapshot::parse_session(&getprop, "").data_slot());
+    let primary_xml = Path::new(TELEPHONY_SHARED_PREFS_DIR).join(PREFERRED_FULL_APN_XML).is_file();
+    let mirror_xml = Path::new(TELEPHONY_SHARED_PREFS_MIRROR_DIR).join(PREFERRED_FULL_APN_XML).is_file();
+    println!("cellctl: shared_prefs primary={primary_xml} mirror={mirror_xml}");
     let sim_numeric = onecell::apn::sim_numeric_from_getprop(&getprop, slot);
-    let (profile, source) = onecell::apn::resolve_data_profile(apn_override.as_deref(), sim_numeric.as_deref());
+    let (profile, source) =
+        onecell::apn::resolve_data_profile_with_context(apn_override.as_deref(), sim_numeric.as_deref(), None, slot);
     let apn_display = if profile.apn.is_empty() { "<empty>" } else { profile.apn.as_str() };
     println!(
         "cellctl: resolved data profile apn={apn_display} proto={} roaming={} types=0x{:x} mtu_v4={} mtu_v6={} infra={} (source: {source})",
@@ -189,12 +200,117 @@ fn cmd_apn(args: &[String]) -> bool {
         profile.mtu_v6,
         profile.infrastructure_bitmap
     );
+    if let Some((ims, ims_src)) = onecell::apn::resolve_ims_profile(sim_numeric.as_deref(), None) {
+        println!(
+            "cellctl: resolved ims profile apn={} proto={} types=0x{:x} (source: {ims_src})",
+            ims.apn,
+            ims.protocol.name(),
+            ims.supported_apn_types_bitmap
+        );
+    }
     true
+}
+
+fn cmd_imsi_check(args: &[String]) -> bool {
+    let force = args.iter().any(|a| a == "--force");
+    let mut timeout_ms: u64 = 2500;
+    let mut slot_arg: Option<RadioSlot> = None;
+    let mut apn_override: Option<String> = std::env::var("ONEIOS_CELL_APN").ok().filter(|s| !s.is_empty());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--timeout-ms" {
+            if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                timeout_ms = v.clamp(200, 15_000);
+            }
+            i += 2;
+        } else if args[i] == "--slot" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("cellctl: --slot needs 1 or 2");
+                return false;
+            };
+            match val.parse::<u8>().ok().and_then(RadioSlot::from_number) {
+                Some(s) => slot_arg = Some(s),
+                None => {
+                    eprintln!("cellctl: invalid --slot {val} (want 1 or 2)");
+                    return false;
+                }
+            }
+            i += 2;
+        } else if args[i] == "--apn" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("cellctl: --apn needs NAME");
+                return false;
+            };
+            apn_override = Some(val.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    if !force && phone_process_running() {
+        eprintln!(
+            "cellctl: refused: com.android.phone is running (One UI active). \
+             Run inside a session or pass --force only if you accept re-registering rild callbacks."
+        );
+        return false;
+    }
+
+    let getprop = run_cmd("getprop", &[]);
+    let slot = slot_arg.unwrap_or_else(|| {
+        Snapshot::parse_session(&getprop, "").data_slot().map_or(RadioSlot::Slot1, |idx| {
+            if idx == 1 {
+                RadioSlot::Slot2
+            } else {
+                RadioSlot::Slot1
+            }
+        })
+    });
+    let primary_xml = Path::new(TELEPHONY_SHARED_PREFS_DIR).join(PREFERRED_FULL_APN_XML).is_file();
+    let mirror_xml = Path::new(TELEPHONY_SHARED_PREFS_MIRROR_DIR).join(PREFERRED_FULL_APN_XML).is_file();
+    println!("cellctl: imsi-check slot{}: shared_prefs primary={primary_xml} mirror={mirror_xml}", slot.number());
+
+    let client = match RadioClient::open(None, slot) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cellctl: slot{}: {e}", slot.number());
+            return false;
+        }
+    };
+    let timeout = Duration::from_millis(timeout_ms);
+    let card = client.get_icc_card_status(timeout).ok();
+    let aid_len = card.as_ref().and_then(|c| c.primary_app()).map_or(0, |a| a.aid.len());
+    let prefix = match client.get_imsi_prefix_for_slot(timeout) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cellctl: slot{}: getImsiForApp failed: {e}", slot.number());
+            None
+        }
+    };
+    client.close();
+
+    let digits = prefix.as_deref().map_or(0, str::len);
+    println!("cellctl: imsi-check slot{}: primary_aid_len={aid_len} imsi_prefix_digits={digits}", slot.number());
+
+    let effective_numeric =
+        prefix.or_else(|| onecell::apn::sim_numeric_from_getprop(&getprop, Some(slot.index() as usize)));
+    let (profile, source) = onecell::apn::resolve_data_profile_with_context(
+        apn_override.as_deref(),
+        effective_numeric.as_deref(),
+        None,
+        Some(slot.index() as usize),
+    );
+    let apn_display = if profile.apn.is_empty() { "<empty>" } else { profile.apn.as_str() };
+    println!("cellctl: imsi-check data apn={apn_display} (source: {source})");
+    if let Some((ims, ims_src)) = onecell::apn::resolve_ims_profile(effective_numeric.as_deref(), None) {
+        println!("cellctl: imsi-check ims apn={} (source: {ims_src})", ims.apn);
+    }
+    !profile.apn.is_empty() || digits > 0
 }
 
 fn usage() {
     eprintln!(
-        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | apn [--slot 1|2] [--apn NAME] | status [--slot 1|2] [--timeout-ms N] [--force]"
+        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | apn [--slot 1|2] [--apn NAME] | imsi-check [--slot 1|2] [--timeout-ms N] [--force] [--apn NAME] | status [--slot 1|2] [--timeout-ms N] [--force]"
     );
 }
 
@@ -204,6 +320,7 @@ fn main() -> ExitCode {
         Some("probe") => cmd_probe(&args[2..]),
         Some("snapshot") => cmd_snapshot(&args[2..]),
         Some("apn") => cmd_apn(&args[2..]),
+        Some("imsi-check") => cmd_imsi_check(&args[2..]),
         Some("status") => cmd_status(&args[2..]),
         _ => {
             usage();

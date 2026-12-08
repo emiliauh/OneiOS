@@ -2,18 +2,20 @@ diff --git a/osfmk/arm64/oneios_host.c b/osfmk/arm64/oneios_host.c
 index 5b6e49f..d60ecda 100644
 --- a/osfmk/arm64/oneios_host.c
 +++ b/osfmk/arm64/oneios_host.c
-@@ -5,6 +5,10 @@
+@@ -5,6 +5,12 @@
   */
  #include <stdint.h>
  #include <sys/cdefs.h>
 +#if XNU_HOSTED
 +#include <kern/misc_protos.h>
++#include <pexpert/device_tree.h>
 +#include <pexpert/pexpert.h>
++#include <string.h>
 +#endif /* XNU_HOSTED */
  
  /*
   * Droid-VM's source-storage-start.patch calls this after the IOKit bootstrap when a board's source-built
-@@ -67,6 +71,41 @@ __attribute__((weak)) void
+@@ -67,6 +73,54 @@ __attribute__((weak)) void
  oneios_keystore_start(void)
  {
  }
@@ -27,11 +29,11 @@ index 5b6e49f..d60ecda 100644
 + * whole first-boot LaunchServices seeding (lsd, a default-class thread: 1274 apps and plug-ins at about 6 s each, more
 + * than the 2.3 h session of 2026-11-30 lasted, so it never saved and began again at every boot) ran on the A53s
 + * (xnuhost's `perf: qos:` default work 15-27% on each E vCPU, the A73s' default work 0-1%) while the A73s were 34-77%
-+ * idle. oneios-cpufreq-classes=MASK (bit N: perfcontrol class N; xnuhost adds 0x3c8 = realtime, non-UI (default),
-+ * UI, above-UI and user-initiated for host-device=xiaomi-mi-a3 only) replaces the mask before the device attaches, so
-+ * those threads start on P and frequency boosts follow the same mask; XNU's P -> E spill takes what P cannot run.
-+ * Without the boot argument nothing changes (the S24 Ultra's boot arguments do not carry it). The mask is read before
-+ * DroidVMCpufreq's variable is touched, and the variable only when the board archive defines it (weak).
++ * idle. oneios-cpufreq-classes=MASK (or DT /chosen/xnuhost cpufreq-classes; bit N: perfcontrol class N; xnuhost adds
++ * 0x3c8 on xiaomi-mi-a3 via boot-arg and 968 = 0x3c8 via /chosen/xnuhost on galaxy-s25-ultra) replaces the mask before
++ * the device attaches, so those threads start on P and frequency boosts follow the same mask; XNU's P -> E spill
++ * takes what P cannot run. Without either setting nothing changes (the S24 Ultra carries neither). The mask is read
++ * before DroidVMCpufreq's variable is touched, and the variable only when the board archive defines it (weak).
 + */
 +extern volatile uint32_t droidvm_cpufreq_classes __attribute__((weak));
 +
@@ -39,23 +41,36 @@ index 5b6e49f..d60ecda 100644
 +oneios_cpufreq_classes(void)
 +{
 +	uint32_t mask = 0;
++	const char *source = "oneios-cpufreq-classes";
 +	if (!PE_parse_boot_argn("oneios-cpufreq-classes", &mask, sizeof(mask))) {
-+		return;
++		DTEntry entry;
++		const void *val = NULL;
++		unsigned int len = 0;
++		if (SecureDTLookupEntry(NULL, "/chosen/xnuhost", &entry) != kSuccess ||
++		    SecureDTGetProperty(entry, "cpufreq-classes", &val, &len) != kSuccess ||
++		    val == NULL || len != sizeof(mask)) {
++			return;
++		}
++		memcpy(&mask, val, sizeof(mask));
++		if (mask == 0) {
++			return;
++		}
++		source = "/chosen/xnuhost cpufreq-classes";
 +	}
 +	if (&droidvm_cpufreq_classes == NULL) {
-+		printf("oneios-cpufreq: oneios-cpufreq-classes=0x%x, but DroidVMCpufreq is not linked: nothing changed\n", mask);
++		printf("oneios-cpufreq: %s=0x%x, but DroidVMCpufreq is not linked: nothing changed\n", source, mask);
 +		return;
 +	}
 +	/* classes 1 (idle) and 2 (kernel) never ask; keep the realtime class (3) on P whatever the mask says */
 +	mask = (mask & 0x3f8u) | (1u << 3);
 +	const uint32_t was = droidvm_cpufreq_classes;
 +	droidvm_cpufreq_classes = mask;
-+	printf("oneios-cpufreq: classes on the P cluster and boosted 0x%x (was 0x%x; oneios-cpufreq-classes)\n", mask, was);
++	printf("oneios-cpufreq: classes on the P cluster and boosted 0x%x (was 0x%x; %s)\n", mask, was, source);
 +}
  #endif /* XNU_HOSTED */
  
  void oneios_board_late_start(void);
-@@ -74,6 +113,10 @@ void oneios_board_late_start(void);
+@@ -74,6 +128,10 @@ void oneios_board_late_start(void);
  void
  oneios_board_late_start(void)
  {

@@ -278,10 +278,10 @@ pub struct Settings {
     pub perf_mode: i32,
     /// ONEIOS_AUDIO_MMAP=exclusive|shared|off
     pub mmap_want: MmapWant,
-    /// ONEIOS_AUDIO_PROBE_PREFILL=1: the AU_PROBE speaker stream is filled with silence (non-blocking writes, its
-    /// whole buffer) before requestStart. Off by default (the S24 Ultra's probe is unchanged); the S26 Ultra's row of
-    /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
-    /// or gave a timestamp (YMGPwcca/OneiOS 7cf70ce7, 4dd7242c). A guest START's stream is never prefilled.
+    /// ONEIOS_AUDIO_PROBE_PREFILL=1: the speaker stream (probe and guest START/reopen) is filled with all-zero
+    /// silence (non-blocking writes, its whole buffer) before requestStart. Off by default (the S24 Ultra is
+    /// unchanged); on S25/S26 Ultra MMAP streams started underfilled can stall without moving FramesRead or giving a
+    /// timestamp (YMGPwcca/OneiOS 7cf70ce7, 4dd7242c).
     pub probe_prefill: bool,
 }
 
@@ -1982,7 +1982,7 @@ impl Helper {
 
     /// A stream on (the guest's START); 0 or an errno.
     fn start_dir(self: &Arc<Helper>, output: bool, rate: u32, channels: u32) -> i32 {
-        self.start_dir_with(output, rate, channels, false)
+        self.start_dir_with(output, rate, channels, output && self.settings.probe_prefill)
     }
 
     /// start_dir; `prefill`: the speaker's stream is filled with silence before its start (the probe's, probe_prefill).
@@ -2596,6 +2596,152 @@ mod prefill_tests {
         assert!(Settings::from_env().probe_prefill);
         std::env::set_var("ONEIOS_AUDIO_PROBE_PREFILL", "0");
         assert!(!Settings::from_env().probe_prefill);
+        std::env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    }
+
+    struct PrefillStream {
+        size: i32,
+        capacity: i32,
+        started: AtomicBool,
+        prefill_written: Mutex<i64>,
+        written: Mutex<i64>,
+        read: AtomicU64,
+    }
+
+    impl PrefillStream {
+        fn new(size: i32, capacity: i32) -> Self {
+            Self {
+                size,
+                capacity,
+                started: AtomicBool::new(false),
+                prefill_written: Mutex::new(0),
+                written: Mutex::new(0),
+                read: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl AStream for PrefillStream {
+        fn request_start(&self) -> i32 {
+            self.started.store(true, Ordering::Release);
+            0
+        }
+        fn request_stop(&self) -> i32 {
+            0
+        }
+        fn close(&self) {}
+        fn write(&self, pcm: &[i16], frames: i32, _timeout_ns: i64) -> i32 {
+            assert!(pcm.len() >= frames as usize * 2);
+            if !self.started.load(Ordering::Acquire) {
+                assert!(pcm[..frames as usize * 2].iter().all(|&v| v == 0), "startup prefill must write silence only");
+                *locked(&self.prefill_written) += i64::from(frames);
+            }
+            *locked(&self.written) += i64::from(frames);
+            self.read.fetch_add(frames as u64, Ordering::Relaxed);
+            frames
+        }
+        fn read(&self, _pcm: &mut [i16], _frames: i32, _timeout_ns: i64) -> i32 {
+            std::thread::sleep(Duration::from_millis(5));
+            0
+        }
+        fn set_buffer_size(&self, f: i32) -> i32 {
+            f
+        }
+        fn timestamp(&self) -> Option<(i64, i64)> {
+            None
+        }
+        fn frames_per_burst(&self) -> i32 {
+            192
+        }
+        fn buffer_size(&self) -> i32 {
+            self.size
+        }
+        fn buffer_capacity(&self) -> i32 {
+            self.capacity
+        }
+        fn sample_rate(&self) -> i32 {
+            RATE as i32
+        }
+        fn channel_count(&self) -> i32 {
+            2
+        }
+        fn device_id(&self) -> i32 {
+            0
+        }
+        fn session_id(&self) -> i32 {
+            0
+        }
+        fn xrun_count(&self) -> i32 {
+            0
+        }
+        fn sharing_mode(&self) -> i32 {
+            SHARING_EXCLUSIVE
+        }
+        fn performance_mode(&self) -> i32 {
+            PERF_LOW_LATENCY
+        }
+        fn frames_written(&self) -> i64 {
+            *locked(&self.written)
+        }
+        fn frames_read(&self) -> i64 {
+            self.read.load(Ordering::Relaxed) as i64
+        }
+        fn mmap_used(&self) -> i32 {
+            1
+        }
+    }
+
+    struct PrefillAAudio(Mutex<Vec<Arc<PrefillStream>>>);
+
+    impl AAudio for PrefillAAudio {
+        fn open(&self, _r: &StreamRequest) -> Result<Arc<dyn AStream>, i32> {
+            let s = Arc::new(PrefillStream::new(576, 3072));
+            locked(&self.0).push(Arc::clone(&s));
+            Ok(s)
+        }
+        fn result_text(&self, rc: i32) -> String {
+            format!("rc={rc}")
+        }
+        fn set_mmap_policy(&self, _policy: i32) -> Option<i32> {
+            Some(AAUDIO_OK)
+        }
+        fn volume_calls(&self) -> VolumeCalls {
+            VolumeCalls::default()
+        }
+        fn volume_index(&self) -> (i32, i32) {
+            (0, 0)
+        }
+        fn volume_max(&self) -> (i32, i32) {
+            (0, 0)
+        }
+        fn set_volume_index(&self, _index: i32) -> i32 {
+            0
+        }
+    }
+
+    #[test]
+    fn start_dir_prefills_silence_only_when_probe_prefill_enabled() {
+        let _g = crate::hw::testdir::env_lock();
+        let pair = || -> OwnedFd {
+            let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+            a.into()
+        };
+
+        // Default (probe_prefill=false): start_dir does not prefill before request_start.
+        std::env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+        let aa_off = Arc::new(PrefillAAudio(Mutex::new(Vec::new())));
+        let h_off = Helper::new(pair(), aa_off.clone());
+        assert_eq!(h_off.start_dir(true, RATE, 2), 0);
+        h_off.stop_dir(true);
+        assert_eq!(*locked(&locked(&aa_off.0)[0].prefill_written), 0);
+
+        // Opt-in (ONEIOS_AUDIO_PROBE_PREFILL=1): speaker start_dir prefills 576 silent frames before request_start.
+        std::env::set_var("ONEIOS_AUDIO_PROBE_PREFILL", "1");
+        let aa_on = Arc::new(PrefillAAudio(Mutex::new(Vec::new())));
+        let h_on = Helper::new(pair(), aa_on.clone());
+        assert_eq!(h_on.start_dir(true, RATE, 2), 0);
+        h_on.stop_dir(true);
+        assert_eq!(*locked(&locked(&aa_on.0)[0].prefill_written), 576);
         std::env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
     }
 }

@@ -31,10 +31,15 @@ const MESA_PATCHES: &[&str] = &[
     "turnip-dynamic-feedback-gmem",
     "turnip-a750-sysmem-clear-coherency",
     "turnip-a750-sysmem-prim-mode",
+    "turnip-darwin-device-va-refresh",
 ];
 /// Upstream `adreno-compiler-inputs.json` patches whose staged file OneiOS overrides without
-/// appending a second time in `MESA_PATCHES` (`chip >= 8` / `TU_MSAA_RESOLVED_GMEM=1` gate).
-const MESA_PATCH_OVERRIDES: &[&str] = &["turnip-msaa-resolved-prefers-gmem"];
+/// appending a second time in `MESA_PATCHES` (`chip >= 8` / `TU_MSAA_RESOLVED_GMEM=1` gate;
+/// `dev->va_size` logging in `turnip-darwin-va-exhausted-note`).
+const MESA_PATCH_OVERRIDES: &[&str] = &[
+    "turnip-msaa-resolved-prefers-gmem",
+    "turnip-darwin-va-exhausted-note",
+];
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     (
         "drivers/brightness/BacklightMode.inc",

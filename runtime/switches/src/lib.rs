@@ -998,7 +998,7 @@ pub const KEYS: &[Key] = &[
     Key { also: &["off", "auto"], ..int("island-notch-location", 1, 10_000) },
     flag("oled-display"),
     Key {
-        also: &["default", "manifest", "auto"],
+        also: &["default", "manifest", "auto", "host"],
         ..key("data-store-size", Kind::Size { min: 1 << 30, max: 4096 << 30 })
     },
     key("soc-generation", Kind::Text { max_len: 64 }),
@@ -1007,6 +1007,8 @@ pub const KEYS: &[Key] = &[
     flag("s25u-ui"),
     flag("cell-ui"),
     flag("container-fix"),
+    flag("host-storage-statfs"),
+    int("cpufreq-classes", 0, 1023),
     atoi("log-level"),
     Key { many: true, ..key("disk", Kind::Text { max_len: 0 }) },
     Key { many: true, ..key("disk-rw", Kind::Text { max_len: 0 }) },

@@ -473,11 +473,14 @@ pub struct Bridges {
     pub cell_status: Option<Arc<bridge_dev::CellStatus>>,
     /// Resolved carrier APN profile for IRadioData `setDataProfile` / `setupDataCall`
     cell_profile: Option<onecell::iradio::DataProfileInfo>,
-    /// IPv4 address/route/rule we configured on a `SetupDataCallResult` interface when Android netd hadn't yet
+    /// Transient `<=6`-digit SIM home numeric prefix from `getImsiForApp` / `getprop` (zero PII, never logged)
+    cell_imsi_prefix: Option<String>,
+    /// IPv4/IPv6 address/route/rule we configured on a `SetupDataCallResult` interface when Android netd hadn't yet
     cell_route_cleanup: Option<CellLinkGuard>,
     cell_arb_cleanup: Arc<Mutex<Option<CellLinkGuard>>>,
     cell_arbitrator_tx: Arc<Mutex<Option<Sender<CellArbMsg>>>>,
     cell_arbitrator: Option<CellUplinkArbitrator>,
+    cell_data_enabled: Arc<AtomicBool>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
@@ -487,6 +490,7 @@ pub struct Bridges {
 enum CellArbMsg {
     WifiJoined(bool),
     RadioChanged,
+    UserDataEnabled(bool),
     Stop,
 }
 
@@ -514,15 +518,20 @@ struct ArbitratorCtx {
     cell_status: Arc<bridge_dev::CellStatus>,
     base_cell: onebridges::proto::ObCellState,
     data_profile: onecell::iradio::DataProfileInfo,
+    #[allow(dead_code)]
+    imsi_prefix: Option<String>,
     cell_prefer: bool,
+    user_data_enabled: bool,
     net_up: Arc<AtomicBool>,
     route_cleanup: Arc<Mutex<Option<CellLinkGuard>>>,
     wifi_joined: bool,
     last_uplink: Option<String>,
+    last_v6_only_ifname: Option<String>,
     last_setup_attempt: Option<Instant>,
     last_skip_reason: Option<&'static str>,
     last_net_changes: u32,
     last_sim_changes: u32,
+    deactivated_for_user: bool,
 }
 
 impl ArbitratorCtx {
@@ -534,7 +543,7 @@ impl ArbitratorCtx {
     }
 
     fn step(&mut self) {
-        use onecell::iradio::{AccessNetwork, AppState, CardState, DataCallActive, DataRequestReason, RadioState};
+        use onecell::iradio::{AccessNetwork, AppState, CardState, DataRequestReason, RadioState};
 
         let mut ipv4 = host_ipv4();
         let mut uplink = mobile_uplink_from_ipv4(&ipv4);
@@ -559,101 +568,165 @@ impl ArbitratorCtx {
             radio_off = st.radio_state == RadioState::Off;
             let want_cell = self.cell_prefer || !self.wifi_joined;
 
-            if want_cell && uplink.is_none() {
-                // Recover Linux route/address if rild already holds an active IPv4 call without Linux routing,
-                // or trigger setupDataCall when SIM is ready and data registered (15 s retry cooldown, no spin).
-                let have_active_v4 = st.data_calls.iter().any(|d| {
-                    d.active == DataCallActive::Active && valid_net_ifname(&d.ifname) && d.ipv4_addr_cidr().is_some()
-                });
-                if have_active_v4 {
-                    self.last_skip_reason = None;
-                } else {
-                    let sim_ready = st.card.as_ref().is_some_and(|c| {
-                        c.card_state == CardState::Present
-                            && c.primary_app().is_some_and(|a| a.app_state == AppState::Ready)
-                    });
-                    let reg_rat = st.data_reg.as_ref().filter(|r| r.reg_state.is_registered()).map(|r| r.rat);
-                    let cooldown_ok = self.last_setup_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
-                    if radio_off {
-                        self.note_skip("radio off");
-                    } else if !sim_ready {
-                        self.note_skip("SIM not ready");
-                    } else if let Some(rat) = reg_rat {
-                        if cooldown_ok {
-                            self.last_skip_reason = None;
-                            self.last_setup_attempt = Some(Instant::now());
-                            let an = AccessNetwork::from_radio_tech(rat);
-                            let apn_display = if self.data_profile.apn.is_empty() {
-                                "<empty>"
-                            } else {
-                                self.data_profile.apn.as_str()
-                            };
-                            logi!("cell: en1 arbitrator attempting setupDataCall (apn={apn_display}, an={an:?})");
-                            let prep = client.prepare_data_call(&self.data_profile, Duration::from_millis(1500));
-                            if let Err(e) = prep.data_allowed {
-                                logi!("cell: en1 arbitrator setDataAllowed(true) returned: {e}");
-                            }
-                            if let Err(e) = prep.data_profile {
-                                logi!("cell: en1 arbitrator setDataProfile returned: {e}");
-                            }
-                            match client.setup_data_call(
-                                an,
-                                &self.data_profile,
-                                true,
-                                DataRequestReason::Normal,
-                                Duration::from_millis(5000),
+            if !self.user_data_enabled {
+                self.note_skip("user cellular data disabled");
+                if let Some(g) = self.route_cleanup.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    g.teardown();
+                }
+                if !self.deactivated_for_user {
+                    self.deactivated_for_user = true;
+                    let mut dropped_any = false;
+                    for dc in &st.data_calls {
+                        if dc.active.is_up()
+                            && valid_net_ifname(&dc.ifname)
+                            && (client.owns_cid(dc.cid) || dc.pcscf.is_empty())
+                        {
+                            match client.deactivate_data_call(
+                                dc.cid,
+                                DataRequestReason::Shutdown,
+                                Duration::from_millis(2000),
                             ) {
-                                Ok(dc) if dc.cause == 0 && dc.active == DataCallActive::Active => {
-                                    logi!("cell: en1 arbitrator setupDataCall active on {}", dc.ifname);
-                                    st = client.refresh_all(Duration::from_millis(1000));
-                                    self.last_net_changes = st.network_state_changes;
-                                    self.last_sim_changes = st.sim_status_changes;
-                                }
-                                Ok(dc) => logi!(
-                                    "cell: en1 arbitrator setupDataCall rejected (cause {}, apn={}, an={:?})",
-                                    dc.cause,
-                                    apn_display,
-                                    an
-                                ),
-                                Err(e) => {
+                                Ok(()) => {
                                     logi!(
-                                        "cell: en1 arbitrator setupDataCall failed (apn={apn_display}, an={an:?}): {e}"
+                                        "cell: en1 arbitrator deactivated cid={} ({}) per user toggle",
+                                        dc.cid,
+                                        dc.ifname
                                     );
+                                    dropped_any = true;
                                 }
+                                Err(e) => {
+                                    logi!("cell: en1 arbitrator deactivate cid={} failed: {e}", dc.cid);
+                                }
+                            }
+                        }
+                    }
+                    let _ = client.set_data_allowed(false, Duration::from_millis(800));
+                    if dropped_any {
+                        st = client.refresh_all(Duration::from_millis(800));
+                        self.last_net_changes = st.network_state_changes;
+                        self.last_sim_changes = st.sim_status_changes;
+                    }
+                }
+                uplink = None;
+            } else {
+                self.deactivated_for_user = false;
+                if want_cell && uplink.is_none() {
+                    // Recover Linux route/address if rild already holds an active/dormant internet call (IPv4 or IPv6-only),
+                    // or trigger setupDataCall when SIM is ready and data registered (15 s retry cooldown, no spin).
+                    let have_internet_call = select_internet_data_call(&client, &st.data_calls).is_some();
+                    if have_internet_call {
+                        self.last_skip_reason = None;
+                    } else {
+                        let sim_ready = st.card.as_ref().is_some_and(|c| {
+                            c.card_state == CardState::Present
+                                && c.primary_app().is_some_and(|a| a.app_state == AppState::Ready)
+                        });
+                        let reg_rat = st.data_reg.as_ref().filter(|r| r.reg_state.is_registered()).map(|r| r.rat);
+                        let cooldown_ok =
+                            self.last_setup_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+                        if radio_off {
+                            self.note_skip("radio off");
+                        } else if !sim_ready {
+                            self.note_skip("SIM not ready");
+                        } else if let Some(rat) = reg_rat {
+                            if cooldown_ok {
+                                self.last_skip_reason = None;
+                                self.last_setup_attempt = Some(Instant::now());
+                                let an = AccessNetwork::from_radio_tech(rat);
+                                let apn_display = if self.data_profile.apn.is_empty() {
+                                    "<empty>"
+                                } else {
+                                    self.data_profile.apn.as_str()
+                                };
+                                logi!("cell: en1 arbitrator attempting setupDataCall (apn={apn_display}, an={an:?})");
+                                let prep = client.prepare_data_call(&self.data_profile, Duration::from_millis(1500));
+                                if let Err(e) = prep.preferred_modem {
+                                    logi!("cell: en1 arbitrator setPreferredDataModem returned: {e}");
+                                }
+                                if let Err(e) = prep.data_allowed {
+                                    logi!("cell: en1 arbitrator setDataAllowed(true) returned: {e}");
+                                }
+                                if let Err(e) = prep.data_profile {
+                                    logi!("cell: en1 arbitrator setDataProfile returned: {e}");
+                                }
+                                match client.setup_data_call(
+                                    an,
+                                    &self.data_profile,
+                                    true,
+                                    DataRequestReason::Normal,
+                                    Duration::from_millis(5000),
+                                ) {
+                                    Ok(dc) if dc.cause == 0 && dc.active.is_up() => {
+                                        logi!(
+                                            "cell: en1 arbitrator setupDataCall {} on {}",
+                                            dc.active.word(),
+                                            dc.ifname
+                                        );
+                                        st = client.refresh_all(Duration::from_millis(1000));
+                                        self.last_net_changes = st.network_state_changes;
+                                        self.last_sim_changes = st.sim_status_changes;
+                                    }
+                                    Ok(dc) => logi!(
+                                        "cell: en1 arbitrator setupDataCall rejected (cause {}, apn={}, an={:?})",
+                                        dc.cause,
+                                        apn_display,
+                                        an
+                                    ),
+                                    Err(e) => {
+                                        logi!(
+                                            "cell: en1 arbitrator setupDataCall failed (apn={apn_display}, an={an:?}): {e}"
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.note_skip("retry cooldown");
                             }
                         } else {
-                            self.note_skip("retry cooldown");
+                            self.note_skip("data not registered");
                         }
-                    } else {
-                        self.note_skip("data not registered");
                     }
                 }
-            }
 
-            if let Some(dc) =
-                st.data_calls.iter().find(|d| d.active == DataCallActive::Active && valid_net_ifname(&d.ifname))
-            {
-                if want_cell && uplink.is_none() {
-                    let guard = ensure_data_call_link(dc, &ipv4);
-                    if let Some(g) = guard {
-                        let mut slot = self.route_cleanup.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(old) = slot.replace(g) {
-                            old.teardown();
+                if let Some(dc) = select_internet_data_call(&client, &st.data_calls) {
+                    if want_cell && uplink.is_none() {
+                        let ipv6 = host_ipv6();
+                        let guard = ensure_data_call_link_with_v6(dc, &ipv4, &ipv6);
+                        if let Some(g) = guard {
+                            let mut slot = self.route_cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(old) = slot.replace(g) {
+                                old.teardown();
+                            }
+                            ipv4 = host_ipv4();
                         }
-                        ipv4 = host_ipv4();
+                        let clat = format!("v4-{}", dc.ifname);
+                        if ipv4.iter().any(|(n, _)| n == &clat) {
+                            self.last_v6_only_ifname = None;
+                            uplink = Some(clat);
+                        } else if ipv4.iter().any(|(n, _)| n == &dc.ifname) {
+                            self.last_v6_only_ifname = None;
+                            uplink = Some(dc.ifname.clone());
+                        } else if dc.ipv4_addr_cidr().is_none() && dc.ipv6_addr_cidr().is_some() {
+                            if self.last_v6_only_ifname.as_deref() != Some(dc.ifname.as_str()) {
+                                logi!(
+                                    "cell: {} is IPv6-only without IPv4 or v4-{} 464XLAT (IPv4 NAT/relay waits for v4 CLAT; stopping setupDataCall retries)",
+                                    dc.ifname,
+                                    dc.ifname
+                                );
+                                self.last_v6_only_ifname = Some(dc.ifname.clone());
+                            }
+                        }
                     }
-                    let clat = format!("v4-{}", dc.ifname);
-                    if ipv4.iter().any(|(n, _)| n == &clat) {
-                        uplink = Some(clat);
-                    } else if ipv4.iter().any(|(n, _)| n == &dc.ifname) {
-                        uplink = Some(dc.ifname.clone());
-                    }
+                    active_dns = dc.ipv4_dns();
+                    active_mtu = dc.effective_mtu_v4().or_else(|| dc.effective_mtu_v6());
                 }
-                active_dns = dc.ipv4_dns();
-                active_mtu = dc.effective_mtu_v4();
             }
 
             let mut merged = cell_state_merge_radio(&self.base_cell, &st);
+            if self.user_data_enabled {
+                merged.flags |= onebridges::proto::OB_CELL_FLAG_DATA_ENABLED;
+            } else {
+                merged.flags &= !onebridges::proto::OB_CELL_FLAG_DATA_ENABLED;
+            }
             if let Some(up) = &uplink {
                 merged.flags |= onebridges::proto::OB_CELL_FLAG_DATA_CONNECTED;
                 if up.starts_with("v4-") {
@@ -663,7 +736,8 @@ impl ArbitratorCtx {
             self.cell_status.update(merged);
         }
 
-        let desired = arbitrate_en1(self.wifi_joined, self.cell_prefer, uplink.is_some(), radio_off);
+        let desired =
+            arbitrate_en1(self.wifi_joined, self.cell_prefer, uplink.is_some(), radio_off || !self.user_data_enabled);
         if desired.en1_up {
             if !active_dns.is_empty() {
                 onebridges::net::set_dns_servers(&active_dns);
@@ -674,9 +748,8 @@ impl ArbitratorCtx {
             let need_script = !self.net_up.load(Acquire) || self.last_uplink.as_deref() != uplink.as_deref();
             let nat_ok = if need_script {
                 if net_script_with_uplink(&self.runtime, "up", uplink.as_deref()) {
-                    if !self.net_up.swap(true, AcqRel) {
-                        let _ = net_follow(&self.runtime);
-                    }
+                    // Stage 3 CellUplinkArbitrator owns en1 + oneios0 directly: never spawn `net_follow`.
+                    self.net_up.store(true, Release);
                     self.last_uplink = uplink.clone();
                     true
                 } else {
@@ -688,11 +761,23 @@ impl ArbitratorCtx {
             if nat_ok && self.en1.set_link_up(true) {
                 logi!("cell: en1 carrier UP (uplink {})", uplink.as_deref().unwrap_or("?"));
             }
-        } else if self.en1.set_link_up(false) {
-            logi!(
-                "cell: en1 carrier DOWN ({})",
-                if self.wifi_joined && !self.cell_prefer { "en0 Wi-Fi associated" } else { "no cellular uplink" }
-            );
+        } else {
+            if self.en1.set_link_up(false) {
+                logi!(
+                    "cell: en1 carrier DOWN ({})",
+                    if !self.user_data_enabled {
+                        "user cellular data disabled"
+                    } else if self.wifi_joined && !self.cell_prefer {
+                        "en0 Wi-Fi associated"
+                    } else {
+                        "no cellular uplink"
+                    }
+                );
+            }
+            if !self.user_data_enabled && self.net_up.swap(false, AcqRel) {
+                net_script(&self.runtime, "down");
+                self.last_uplink = None;
+            }
         }
     }
 }
@@ -706,12 +791,27 @@ impl CellUplinkArbitrator {
                 ctx.step();
                 while let Ok(first) = rx.recv() {
                     let mut stop = matches!(first, CellArbMsg::Stop);
-                    if let CellArbMsg::WifiJoined(up) = first {
-                        ctx.wifi_joined = up;
+                    match first {
+                        CellArbMsg::WifiJoined(up) => ctx.wifi_joined = up,
+                        CellArbMsg::UserDataEnabled(en) => {
+                            ctx.user_data_enabled = en;
+                            if en {
+                                ctx.last_setup_attempt = None;
+                                ctx.last_skip_reason = None;
+                            }
+                        }
+                        CellArbMsg::RadioChanged | CellArbMsg::Stop => {}
                     }
                     while let Ok(next) = rx.try_recv() {
                         match next {
                             CellArbMsg::WifiJoined(up) => ctx.wifi_joined = up,
+                            CellArbMsg::UserDataEnabled(en) => {
+                                ctx.user_data_enabled = en;
+                                if en {
+                                    ctx.last_setup_attempt = None;
+                                    ctx.last_skip_reason = None;
+                                }
+                            }
                             CellArbMsg::RadioChanged => {}
                             CellArbMsg::Stop => stop = true,
                         }
@@ -736,34 +836,26 @@ impl CellUplinkArbitrator {
 
 struct CellLinkGuard {
     ifname: String,
-    cidr: String,
+    v4_cidr: Option<String>,
+    v6_cidr: Option<String>,
     table: u32,
 }
 
 impl CellLinkGuard {
     fn teardown(&self) {
         let tbl = self.table.to_string();
-        let _ = std::process::Command::new("ip")
-            .args([
-                "-4",
-                "rule",
-                "del",
-                "from",
-                "all",
-                "iif",
-                "lo",
-                "oif",
-                &self.ifname,
-                "lookup",
-                &tbl,
-                "priority",
-                "11000",
-            ])
-            .output();
-        let _ = std::process::Command::new("ip")
-            .args(["-4", "route", "del", "default", "dev", &self.ifname, "table", &tbl])
-            .output();
-        let _ = std::process::Command::new("ip").args(["-4", "addr", "del", &self.cidr, "dev", &self.ifname]).output();
+        if let Some(cidr) = &self.v4_cidr {
+            let _ = run_ip(&rule_oif_uid0_args("-4", "del", &self.ifname, &tbl));
+            let _ = run_ip(&rule_uid0_uplink_args("-4", "del", &tbl));
+            let _ = run_ip(&["-4", "route", "del", "default", "dev", &self.ifname, "table", &tbl]);
+            let _ = run_ip(&["-4", "addr", "del", cidr, "dev", &self.ifname]);
+        }
+        if let Some(cidr6) = &self.v6_cidr {
+            let _ = run_ip(&rule_oif_uid0_args("-6", "del", &self.ifname, &tbl));
+            let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl));
+            let _ = run_ip(&["-6", "route", "del", "default", "dev", &self.ifname, "table", &tbl]);
+            let _ = run_ip(&["-6", "addr", "del", cidr6, "dev", &self.ifname]);
+        }
     }
 }
 
@@ -995,6 +1087,7 @@ fn cell_state_from_snapshot(snap: &onecell::Snapshot) -> onebridges::proto::ObCe
     if radio_on {
         flags |= OB_CELL_FLAG_RADIO_ON;
     }
+    flags |= OB_CELL_FLAG_DATA_ENABLED;
     let rat =
         slot_idx.and_then(|i| snap.props.network_type.get(i)).map_or(OB_CELL_RAT_NONE, |raw| cell_rat_from_prop(raw));
     let reg_state = if snap.props.airplane {
@@ -1129,12 +1222,12 @@ fn cell_state_merge_radio(
         }
     }
     if !radio.data_calls.is_empty() {
-        if radio.data_calls.iter().any(|d| d.active == DataCallActive::Active) {
+        if radio.data_calls.iter().any(|d| d.active.is_up()) {
             st.flags |= OB_CELL_FLAG_DATA_CONNECTED;
             if radio
                 .data_calls
                 .iter()
-                .any(|d| d.active == DataCallActive::Active && d.ipv4_addr_cidr().is_none() && !d.addresses.is_empty())
+                .any(|d| d.active.is_up() && d.ipv4_addr_cidr().is_none() && !d.addresses.is_empty())
             {
                 st.flags |= OB_CELL_FLAG_XLAT464;
             }
@@ -1200,51 +1293,196 @@ fn run_ip(args: &[&str]) -> bool {
     std::process::Command::new("ip").args(args).output().is_ok_and(|o| o.status.success())
 }
 
+fn host_ipv6() -> Vec<(String, String)> {
+    let Ok(out) = std::process::Command::new("ip").args(["-6", "-o", "addr", "show", "scope", "global"]).output()
+    else {
+        return Vec::new();
+    };
+    out.stdout
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let text = std::str::from_utf8(line).ok()?;
+            let mut w = text.split_whitespace();
+            let name = w.nth(1)?.trim_end_matches(':');
+            (w.next()? == "inet6").then(|| (name.to_owned(), w.next().unwrap_or("").to_owned()))
+        })
+        .filter(|(n, _)| n != "lo")
+        .collect()
+}
+
+fn rule_oif_uid0_args<'a>(family: &'a str, verb: &'a str, ifname: &'a str, tbl: &'a str) -> [&'a str; 15] {
+    [
+        family, "rule", verb, "from", "all", "iif", "lo", "oif", ifname, "uidrange", "0-0", "lookup", tbl, "priority",
+        "11000",
+    ]
+}
+
+fn rule_uid0_uplink_args<'a>(family: &'a str, verb: &'a str, tbl: &'a str) -> [&'a str; 11] {
+    [family, "rule", verb, "from", "all", "uidrange", "0-0", "lookup", tbl, "priority", "11050"]
+}
+
+fn select_internet_data_call<'a>(
+    client: &onecell::client::RadioClient,
+    calls: &'a [onecell::iradio::SetupDataCallResult],
+) -> Option<&'a onecell::iradio::SetupDataCallResult> {
+    calls
+        .iter()
+        .filter(|d| d.active.is_up() && valid_net_ifname(&d.ifname) && d.has_any_ip())
+        .filter(|d| client.owns_cid(d.cid) || d.pcscf.is_empty() || d.ipv4_addr_cidr().is_some())
+        .max_by_key(|d| (client.owns_cid(d.cid), d.ipv4_addr_cidr().is_some(), d.pcscf.is_empty()))
+}
+
+fn configure_rp_filter_zero(ifname: &str) {
+    let rp_path = format!("/proc/sys/net/ipv4/conf/{ifname}/rp_filter");
+    if let Err(e) = std::fs::write(&rp_path, b"0\n") {
+        logi!("cell: note: failed writing 0 to {rp_path}: {e}");
+    }
+}
+
+fn ensure_data_call_link_with_v6(
+    dc: &onecell::iradio::SetupDataCallResult,
+    ipv4: &[(String, String)],
+    ipv6: &[(String, String)],
+) -> Option<CellLinkGuard> {
+    if !dc.active.is_up() || !valid_net_ifname(&dc.ifname) {
+        return None;
+    }
+    let table = cell_table_number(&dc.ifname)?;
+    let tbl_str = table.to_string();
+    let clat_name = format!("v4-{}", dc.ifname);
+    let mut v4_cidr: Option<String> = None;
+    let mut v6_cidr: Option<String> = None;
+
+    let mtu = dc.effective_mtu_v4().or_else(|| dc.effective_mtu_v6());
+    let have_v4_on_host = ipv4.iter().any(|(n, _)| n == &dc.ifname || n == &clat_name);
+    if !have_v4_on_host {
+        if let Some(cidr) = dc.ipv4_addr_cidr() {
+            if let Some(m) = mtu {
+                let mtu_str = m.to_string();
+                let _ = run_ip(&["link", "set", "dev", &dc.ifname, "mtu", &mtu_str, "up"]);
+            } else {
+                let _ = run_ip(&["link", "set", "dev", &dc.ifname, "up"]);
+            }
+            configure_rp_filter_zero(&dc.ifname);
+            if run_ip(&["-4", "addr", "replace", &cidr, "dev", &dc.ifname]) {
+                let route_ok = if let Some(gw) = dc.ipv4_gateway() {
+                    let gw_str = gw.to_string();
+                    run_ip(&[
+                        "-4", "route", "replace", "default", "via", &gw_str, "dev", &dc.ifname, "onlink", "table",
+                        &tbl_str,
+                    ]) || run_ip(&["-4", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
+                } else {
+                    run_ip(&["-4", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
+                };
+                if !route_ok {
+                    logi!("cell: warning: failed setting default IPv4 route on {} (table {tbl_str})", dc.ifname);
+                }
+                let _ = run_ip(&rule_oif_uid0_args("-4", "del", &dc.ifname, &tbl_str));
+                let _ = run_ip(&rule_oif_uid0_args("-4", "add", &dc.ifname, &tbl_str));
+                let _ = run_ip(&rule_uid0_uplink_args("-4", "del", &tbl_str));
+                let _ = run_ip(&rule_uid0_uplink_args("-4", "add", &tbl_str));
+                logi!(
+                    "cell: configured {} IPv4 (table {}{}) from IRadioData",
+                    dc.ifname,
+                    table,
+                    mtu.map_or(String::new(), |m| format!(", mtu {m}"))
+                );
+                v4_cidr = Some(cidr);
+            }
+        }
+    }
+
+    let have_v6_on_host = ipv6.iter().any(|(n, _)| n == &dc.ifname);
+    if !have_v6_on_host {
+        if let Some(cidr6) = dc.ipv6_addr_cidr() {
+            if v4_cidr.is_none() {
+                if let Some(m) = mtu {
+                    let mtu_str = m.to_string();
+                    let _ = run_ip(&["link", "set", "dev", &dc.ifname, "mtu", &mtu_str, "up"]);
+                } else {
+                    let _ = run_ip(&["link", "set", "dev", &dc.ifname, "up"]);
+                }
+            }
+            if run_ip(&["-6", "addr", "replace", &cidr6, "dev", &dc.ifname]) {
+                let route_ok = if let Some(gw6) = dc.ipv6_gateway() {
+                    let gw_str = gw6.to_string();
+                    run_ip(&[
+                        "-6", "route", "replace", "default", "via", &gw_str, "dev", &dc.ifname, "onlink", "table",
+                        &tbl_str,
+                    ]) || run_ip(&["-6", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
+                } else {
+                    run_ip(&["-6", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
+                };
+                if !route_ok {
+                    logi!("cell: warning: failed setting default IPv6 route on {} (table {tbl_str})", dc.ifname);
+                }
+                let _ = run_ip(&rule_oif_uid0_args("-6", "del", &dc.ifname, &tbl_str));
+                let _ = run_ip(&rule_oif_uid0_args("-6", "add", &dc.ifname, &tbl_str));
+                let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl_str));
+                let _ = run_ip(&rule_uid0_uplink_args("-6", "add", &tbl_str));
+                logi!(
+                    "cell: configured {} IPv6 (table {}{}) from IRadioData",
+                    dc.ifname,
+                    table,
+                    mtu.map_or(String::new(), |m| format!(", mtu {m}"))
+                );
+                v6_cidr = Some(cidr6);
+            }
+        }
+    }
+
+    (v4_cidr.is_some() || v6_cidr.is_some()).then_some(CellLinkGuard {
+        ifname: dc.ifname.clone(),
+        v4_cidr,
+        v6_cidr,
+        table,
+    })
+}
+
 fn ensure_data_call_link(
     dc: &onecell::iradio::SetupDataCallResult,
     ipv4: &[(String, String)],
 ) -> Option<CellLinkGuard> {
-    if dc.active != onecell::iradio::DataCallActive::Active || !valid_net_ifname(&dc.ifname) {
+    let ipv6 = if dc.ipv6_addr_cidr().is_some() { host_ipv6() } else { Vec::new() };
+    ensure_data_call_link_with_v6(dc, ipv4, &ipv6)
+}
+
+fn build_volatile_sim_operator_numeric(current_raw: &str, slot_idx: usize, sim_prefix: &str) -> Option<String> {
+    let prefix = sim_prefix.trim();
+    if !(5..=6).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let clat_name = format!("v4-{}", dc.ifname);
-    if ipv4.iter().any(|(n, _)| n == &dc.ifname || n == &clat_name) {
-        return None;
-    }
-    let cidr = dc.ipv4_addr_cidr()?;
-    let table = cell_table_number(&dc.ifname)?;
-    let tbl_str = table.to_string();
-    if let Some(mtu) = dc.effective_mtu_v4() {
-        let mtu_str = mtu.to_string();
-        let _ = run_ip(&["link", "set", "dev", &dc.ifname, "mtu", &mtu_str, "up"]);
+    let mut parts: Vec<String> = if current_raw.trim().is_empty() {
+        Vec::new()
     } else {
-        let _ = run_ip(&["link", "set", "dev", &dc.ifname, "up"]);
+        current_raw.split(',').map(|s| s.trim().to_owned()).collect()
+    };
+    while parts.len() <= slot_idx {
+        parts.push(String::new());
     }
-    if !run_ip(&["-4", "addr", "replace", &cidr, "dev", &dc.ifname]) {
-        return None;
+    if !parts[slot_idx].is_empty() {
+        return None; // slot already populated; never overwrite
     }
-    if let Some(gw) = dc.ipv4_gateway() {
-        let gw_str = gw.to_string();
-        let _ = run_ip(&[
-            "-4", "route", "replace", "default", "via", &gw_str, "dev", &dc.ifname, "onlink", "table", &tbl_str,
-        ]);
-    } else {
-        let _ = run_ip(&["-4", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str]);
+    parts[slot_idx] = prefix.to_owned();
+    Some(parts.join(","))
+}
+
+fn restore_volatile_sim_operator_numeric_if_empty(getprop: &str, slot_idx: usize, sim_prefix: &str) {
+    let raw = onecell_parse::props::parse_getprop(getprop).get("gsm.sim.operator.numeric").cloned().unwrap_or_default();
+    let Some(next) = build_volatile_sim_operator_numeric(&raw, slot_idx, sim_prefix) else {
+        return;
+    };
+    match std::process::Command::new("setprop").args(["gsm.sim.operator.numeric", &next]).output() {
+        Ok(o) if o.status.success() => {
+            logi!("cell: restored volatile gsm.sim.operator.numeric for slot{}", slot_idx + 1);
+        }
+        Ok(o) => {
+            logi!("cell: setprop gsm.sim.operator.numeric failed (exit {:?})", o.status.code());
+        }
+        Err(e) => {
+            logi!("cell: setprop gsm.sim.operator.numeric failed: {e}");
+        }
     }
-    let _ = run_ip(&[
-        "-4", "rule", "del", "from", "all", "iif", "lo", "oif", &dc.ifname, "lookup", &tbl_str, "priority", "11000",
-    ]);
-    let _ = run_ip(&[
-        "-4", "rule", "add", "from", "all", "iif", "lo", "oif", &dc.ifname, "uidrange", "0-0", "lookup", &tbl_str,
-        "priority", "11000",
-    ]);
-    logi!(
-        "cell: configured {} (table {}{}) from IRadioData",
-        dc.ifname,
-        table,
-        dc.effective_mtu_v4().map_or(String::new(), |m| format!(", mtu {m}"))
-    );
-    Some(CellLinkGuard { ifname: dc.ifname.clone(), cidr, table })
 }
 
 fn cellular_slot(data_slot: Option<usize>) -> onecell::iradio::RadioSlot {
@@ -1264,11 +1502,12 @@ impl Bridges {
         activate_data: bool,
         cell_apn_override: Option<&str>,
     ) -> (onecell::Snapshot, Option<String>) {
-        use onecell::iradio::{AccessNetwork, AppState, CardState, DataCallActive, DataRequestReason};
+        use onecell::iradio::{AccessNetwork, AppState, CardState, DataRequestReason};
 
         let (snap, getprop) = log_cell_startup();
         let data_slot = snap.data_slot();
         let base_cell = cell_state_from_snapshot(&snap);
+        cell_status.set_data_enabled(self.cell_data_enabled.load(Acquire));
         cell_status.update(base_cell);
         let mut cell_uplink: Option<String> = None;
 
@@ -1278,17 +1517,9 @@ impl Bridges {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| env_apn.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-            let sim_numeric = onecell::apn::sim_numeric_from_getprop(&getprop, data_slot);
-            let (profile, profile_src) = onecell::apn::resolve_data_profile(apn_ov, sim_numeric.as_deref());
-            let apn_display = if profile.apn.is_empty() { "<empty>" } else { profile.apn.as_str() };
-            logi!(
-                "cell: resolved data profile apn={apn_display} proto={} infra={} (source: {profile_src})",
-                profile.protocol.name(),
-                profile.infrastructure_bitmap
-            );
-            self.cell_profile = Some(profile.clone());
 
             let slot = cellular_slot(data_slot);
+            let slot_idx = slot.index() as usize;
             match onecell::client::RadioClient::open(None, slot) {
                 Ok(client) => {
                     let status_cb = Arc::clone(cell_status);
@@ -1299,13 +1530,43 @@ impl Bridges {
                             let _ = tx.send(CellArbMsg::RadioChanged);
                         }
                     })));
+
                     let mut st = client.refresh_all(Duration::from_millis(1500));
+                    let imsi_prefix = match client.get_imsi_prefix_for_slot(Duration::from_millis(1200)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            logi!("cell: slot{} getImsiForApp skipped: {e}", slot.number());
+                            None
+                        }
+                    };
+                    let prop_sim_numeric = onecell::apn::sim_numeric_from_getprop(&getprop, Some(slot_idx));
+                    if prop_sim_numeric.is_none() {
+                        if let Some(prefix) = imsi_prefix.as_deref() {
+                            restore_volatile_sim_operator_numeric_if_empty(&getprop, slot_idx, prefix);
+                        }
+                    }
+                    let effective_sim_numeric = prop_sim_numeric.or_else(|| imsi_prefix.clone());
+                    let registered_plmn =
+                        st.data_reg.as_ref().map(|r| r.registered_plmn.as_str()).filter(|s| !s.is_empty());
+                    let (profile, profile_src) = onecell::apn::resolve_data_profile_with_context(
+                        apn_ov,
+                        effective_sim_numeric.as_deref(),
+                        registered_plmn,
+                        Some(slot_idx),
+                    );
+                    let apn_display = if profile.apn.is_empty() { "<empty>" } else { profile.apn.as_str() };
+                    logi!(
+                        "cell: resolved data profile apn={apn_display} proto={} infra={} (source: {profile_src})",
+                        profile.protocol.name(),
+                        profile.infrastructure_bitmap
+                    );
+                    self.cell_profile = Some(profile.clone());
+                    self.cell_imsi_prefix = imsi_prefix;
+
                     if activate_data
+                        && self.cell_data_enabled.load(Acquire)
                         && !snap.props.airplane
-                        && !st
-                            .data_calls
-                            .iter()
-                            .any(|d| d.active == DataCallActive::Active && d.ipv4_addr_cidr().is_some())
+                        && select_internet_data_call(&client, &st.data_calls).is_none()
                     {
                         let sim_ready = st.card.as_ref().is_some_and(|c| {
                             c.card_state == CardState::Present
@@ -1316,6 +1577,9 @@ impl Bridges {
                             if let Some(rat) = reg_rat {
                                 let an = AccessNetwork::from_radio_tech(rat);
                                 let prep = client.prepare_data_call(&profile, Duration::from_millis(1500));
+                                if let Err(e) = prep.preferred_modem {
+                                    logi!("cell: setPreferredDataModem returned: {e}");
+                                }
                                 if let Err(e) = prep.data_allowed {
                                     logi!("cell: setDataAllowed(true) returned: {e}");
                                 }
@@ -1329,9 +1593,10 @@ impl Bridges {
                                     DataRequestReason::Normal,
                                     Duration::from_millis(5000),
                                 ) {
-                                    Ok(dc) if dc.cause == 0 && dc.active == DataCallActive::Active => {
+                                    Ok(dc) if dc.cause == 0 && dc.active.is_up() => {
                                         logi!(
-                                            "cell: iradio setupDataCall active on {}{}",
+                                            "cell: iradio setupDataCall {} on {}{}",
+                                            dc.active.word(),
                                             if dc.ifname.is_empty() { "modem" } else { dc.ifname.as_str() },
                                             if dc.ipv4_addr_cidr().is_some() {
                                                 ""
@@ -1356,12 +1621,8 @@ impl Bridges {
                     }
                     cell_status.update(cell_state_merge_radio(&base_cell, &st));
                     logi!("{}", st.summary_line());
-                    if activate_data {
-                        if let Some(dc) = st
-                            .data_calls
-                            .iter()
-                            .find(|d| d.active == DataCallActive::Active && valid_net_ifname(&d.ifname))
-                        {
+                    if activate_data && self.cell_data_enabled.load(Acquire) {
+                        if let Some(dc) = select_internet_data_call(&client, &st.data_calls) {
                             let ipv4 = host_ipv4();
                             if self.cell_route_cleanup.is_none() {
                                 self.cell_route_cleanup = ensure_data_call_link(dc, &ipv4);
@@ -1372,19 +1633,35 @@ impl Bridges {
                                 cell_uplink = Some(clat);
                             } else if refreshed.iter().any(|(n, _)| n == &dc.ifname) {
                                 cell_uplink = Some(dc.ifname.clone());
+                            } else if dc.ipv4_addr_cidr().is_none() && dc.ipv6_addr_cidr().is_some() {
+                                logi!(
+                                    "cell: {} is IPv6-only without IPv4 or v4-{} 464XLAT (IPv4 NAT/relay unavailable)",
+                                    dc.ifname,
+                                    dc.ifname
+                                );
                             }
                             let dns = dc.ipv4_dns();
                             if !dns.is_empty() {
                                 onebridges::net::set_dns_servers(&dns);
                             }
-                            if let Some(mtu) = dc.effective_mtu_v4() {
+                            if let Some(mtu) = dc.effective_mtu_v4().or_else(|| dc.effective_mtu_v6()) {
                                 onebridges::net::set_tap_mtu(mtu);
                             }
                         }
                     }
                     self.cell = Some(Arc::new(client));
                 }
-                Err(e) => logi!("cell: iradio slot{}: {e}", slot.number()),
+                Err(e) => {
+                    let prop_sim_numeric = onecell::apn::sim_numeric_from_getprop(&getprop, Some(slot_idx));
+                    let (profile, profile_src) = onecell::apn::resolve_data_profile_with_context(
+                        apn_ov,
+                        prop_sim_numeric.as_deref(),
+                        None,
+                        Some(slot_idx),
+                    );
+                    self.cell_profile = Some(profile);
+                    logi!("cell: iradio slot{}: {e} (fallback APN source: {profile_src})", slot.number());
+                }
             }
         }
         (snap, cell_uplink)
@@ -1785,6 +2062,15 @@ impl Bridges {
         };
         let oslog = open_oslog_sink(&config.session);
         let cell_status = Arc::new(bridge_dev::CellStatus::new(None));
+        let cell_data_enabled = Arc::new(AtomicBool::new(true));
+        self.cell_data_enabled = Arc::clone(&cell_data_enabled);
+        let toggle_arb_tx = Arc::clone(&self.cell_arbitrator_tx);
+        cell_status.on_set_data(Some(Arc::new(move |enabled| {
+            cell_data_enabled.store(enabled, Release);
+            if let Some(tx) = toggle_arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                let _ = tx.send(CellArbMsg::UserDataEnabled(enabled));
+            }
+        })));
         self.cell_status = Some(Arc::clone(&cell_status));
         let bridge = BridgeConfig {
             haptic: self.haptic.clone(),
@@ -1928,11 +2214,11 @@ impl Bridges {
                 let (_, probed_uplink) = self.start_cell(&cell_status, true, false, apn_override);
                 if let Some(client) = &self.cell {
                     let st = client.state();
-                    if let Some(dc) = st.data_calls.iter().find(|d| {
-                        d.active == onecell::iradio::DataCallActive::Active
-                            && valid_net_ifname(&d.ifname)
-                            && d.ipv4_addr_cidr().is_some()
-                    }) {
+                    if let Some(dc) = st
+                        .data_calls
+                        .iter()
+                        .find(|d| d.active.is_up() && valid_net_ifname(&d.ifname) && d.ipv4_addr_cidr().is_some())
+                    {
                         self.cell_route_cleanup = ensure_data_call_link(dc, &ipv4);
                         let refreshed = host_ipv4();
                         let clat = format!("v4-{}", dc.ifname);
@@ -2044,15 +2330,19 @@ impl Bridges {
                             cell_status: Arc::clone(&cell_status),
                             base_cell,
                             data_profile,
+                            imsi_prefix: self.cell_imsi_prefix.clone(),
                             cell_prefer: env_or_conf_default(None, "ONEIOS_CELL_PREFER", false),
+                            user_data_enabled: self.cell_data_enabled.load(Acquire),
                             net_up: Arc::clone(&self.net_up_dynamic),
                             route_cleanup: Arc::clone(&self.cell_arb_cleanup),
                             wifi_joined: false,
                             last_uplink: None,
+                            last_v6_only_ifname: None,
                             last_setup_attempt: None,
                             last_skip_reason: None,
                             last_net_changes: initial_radio.as_ref().map_or(0, |s| s.network_state_changes),
                             last_sim_changes: initial_radio.as_ref().map_or(0, |s| s.sim_status_changes),
+                            deactivated_for_user: false,
                         };
                         if let Some(arb) = CellUplinkArbitrator::start(ctx) {
                             let arb_tx = arb.tx.clone();
@@ -2295,6 +2585,7 @@ impl Bridges {
             cell.close(); // detach IRadio* callbacks cleanly before One UI's com.android.phone restarts
         }
         if let Some(status) = self.cell_status.take() {
+            status.on_set_data(None);
             status.listen(None);
         }
     }
@@ -2444,6 +2735,7 @@ mod uplink_tests {
         assert_ne!(base.flags & OB_CELL_FLAG_RADIO_ON, 0);
         assert_ne!(base.flags & OB_CELL_FLAG_DUAL_SIM, 0);
         assert_ne!(base.flags & OB_CELL_FLAG_XLAT464, 0);
+        assert_ne!(base.flags & OB_CELL_FLAG_DATA_ENABLED, 0);
 
         // Live IRadio* state refines eSIM flag, roaming, signal bars/dBm, RAT, and operator name (never PLMN/PII).
         use onecell::iradio::*;
@@ -2638,5 +2930,48 @@ mod uplink_tests {
         assert_eq!(onebridges::net::relay_payload_max_for(1436), 1408);
         onebridges::net::set_dns_uplink(None);
         onebridges::net::set_tap_mtu(1500);
+    }
+
+    #[test]
+    fn ip_rule_del_matches_uidrange_for_11000_and_11050() {
+        let add4 = super::rule_oif_uid0_args("-4", "add", "rmnet_data0", "1037");
+        let del4 = super::rule_oif_uid0_args("-4", "del", "rmnet_data0", "1037");
+        assert_eq!(add4[3..], del4[3..]);
+        assert!(add4.windows(2).any(|w| w == ["uidrange", "0-0"]));
+        assert!(del4.windows(2).any(|w| w == ["uidrange", "0-0"]));
+
+        let dns_add = super::rule_uid0_uplink_args("-4", "add", "1037");
+        let dns_del = super::rule_uid0_uplink_args("-4", "del", "1037");
+        assert_eq!(dns_add[3..], dns_del[3..]);
+        assert!(dns_del.windows(2).any(|w| w == ["uidrange", "0-0"]));
+        assert_eq!(dns_del.last().copied(), Some("11050"));
+
+        let dns6_add = super::rule_uid0_uplink_args("-6", "add", "1037");
+        assert_eq!(dns6_add[0], "-6");
+    }
+
+    #[test]
+    fn dormant_data_call_and_volatile_sim_operator_numeric_handling() {
+        use onecell::iradio::*;
+        let dormant = onecell::client::RadioSlotState {
+            data_calls: vec![SetupDataCallResult {
+                active: DataCallActive::Dormant,
+                addresses: vec![LinkAddress { address: "2607:fc20::1/64".into(), ..Default::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let merged = cell_state_merge_radio(&ObCellState::default(), &dormant);
+        assert_ne!(merged.flags & OB_CELL_FLAG_DATA_CONNECTED, 0);
+        assert_ne!(merged.flags & OB_CELL_FLAG_XLAT464, 0);
+
+        // Volatile fallback populates only empty slots and never overwrites non-empty slots.
+        assert_eq!(
+            super::build_volatile_sim_operator_numeric(",310260", 0, "310280").as_deref(),
+            Some("310280,310260")
+        );
+        assert_eq!(super::build_volatile_sim_operator_numeric("310280,310260", 0, "310280"), None);
+        assert_eq!(super::build_volatile_sim_operator_numeric("", 1, "310280").as_deref(), Some(",310280"));
+        assert_eq!(super::build_volatile_sim_operator_numeric("", 0, "123"), None);
     }
 }

@@ -130,6 +130,41 @@ bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *he
     return true;
 }
 
+bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out) {
+    const char *val = NULL;
+    size_t len = 0;
+    if (!find_bootarg_token(bootargs, "oneios-s25u-ui-jindo-dy", &val, &len) || len == 0 || len >= 64) {
+        return false;
+    }
+    char buf[64];
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+
+    char *end = NULL;
+    double dy = strtod(buf, &end);
+    if (!end || end == buf || *end != '\0' || !isfinite(dy) || dy < 0.0 || dy > 12.0) {
+        return false;
+    }
+    if (dy == 0.0) {
+        dy = 0.0;
+    }
+    if (dy_out) {
+        *dy_out = dy;
+    }
+    return true;
+}
+
+double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs) {
+    if (!isfinite(screen_w) || !isfinite(screen_h) || screen_w <= 0.0 || screen_h <= 0.0 || screen_w > screen_h) {
+        return 0.0;
+    }
+    double ov = 0.0;
+    if (s25u_ui_parse_jindo_dy_override(bootargs, &ov)) {
+        return ov;
+    }
+    return (screen_w >= 420.0) ? 5.5 : 6.0;
+}
+
 s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double scale, const char *bootargs) {
     s25u_ui_layout_t out;
     memset(&out, 0, sizeof(out));
@@ -239,6 +274,7 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     out.safe_area.bottom = is_qhd ? 26.0 : 22.0;
     out.safe_area.left = 0.0;
     out.safe_area.right = 0.0;
+    out.jindo_dy = s25u_ui_jindo_portrait_dy(screen_w, screen_h, bootargs);
 
     return out;
 }
@@ -326,4 +362,26 @@ void s25u_ui_overlay_visibility(bool show_island,
     if (show_clock) {
         *show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible;
     }
+}
+
+bool s25u_ui_fallback_clock_rect(const s25u_ui_layout_t *layout,
+                                 double occupied_max_x,
+                                 s25u_rect_t *rect_out) {
+    if (!layout || !layout->valid || !layout->show_island || !rect_out) {
+        return false;
+    }
+    double ear_right = layout->left_ear.x + layout->left_ear.w;
+    double min_x = layout->left_ear.x;
+    if (isfinite(occupied_max_x) && occupied_max_x > 0.0) {
+        min_x = fmax(min_x, occupied_max_x + 6.0);
+    }
+    double avail_w = ear_right - min_x;
+    if (!isfinite(avail_w) || avail_w < 46.0) {
+        return false;
+    }
+    rect_out->x = min_x;
+    rect_out->y = layout->ear_center_y - 11.0;
+    rect_out->w = avail_w;
+    rect_out->h = 22.0;
+    return true;
 }

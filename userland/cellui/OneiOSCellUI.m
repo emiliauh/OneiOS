@@ -5,25 +5,41 @@
  * Reads zero-PII cellular telemetry from XNU (`sysctl kern.oneios_cell_state`) and updates:
  *   1. SpringBoard Status Bar cellular bars, RAT badge (5G/LTE/3G), and carrier name via
  *      `STStatusBarOverridesStatusDomainPublisher` + defensive `STTelephony*` subscription hooks.
- *   2. Preferences (Settings -> General -> About `Carrier` / `Modem Firmware` and Settings -> `Cellular`
- *      read-only summary) via defensive `PSListController` hooks (`NSClassFromString` + `respondsToSelector:`).
+ *   2. SpringBoard Control Center Cellular Data tile (`CCUICellularDataModuleViewController` and
+ *      in-process `_CTServerConnection*CellularData*` interposition) to display and toggle Cellular Data.
+ *   3. Preferences (Settings -> `Cellular` via `MobileGestalt` unhiding in Preferences +
+ *      `PSUICellularController` / `PSListController` hooks, and Settings -> General -> About
+ *      `Carrier` / `Modem Firmware` via `PSGAboutDataSource` / `PSListController` / CoreTelephony).
  *
  * Completely inert on processes other than SpringBoard / Preferences, when `oneios-cell=0` /
  * `oneios-cell-ui=0`, or when `kern.oneios_cell_state` is absent (e.g. S24 Ultra default `wifi=auto`).
  */
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+#import <pthread.h>
 #import <stdatomic.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #include "cellui_map.h"
+
+#ifndef ONEIOS_HAVE_MG_TYPED_GETTERS
+#define ONEIOS_HAVE_MG_TYPED_GETTERS 0
+#endif
+
+_Static_assert((uint32_t)_IOW('C', 1, uint32_t) == (uint32_t)OB_CELL_IOC_SET_DATA,
+               "OB_CELL_IOC_SET_DATA must match _IOW('C', 1, uint32_t)");
 
 static bool
 read_bootargs(char *buf, size_t cap)
@@ -49,6 +65,376 @@ read_cell_state(struct ob_cell_state *out)
 		return false;
 	}
 	return cellui_decode_state(raw, len, out);
+}
+
+static int
+cellui_effective_proc_kind(void)
+{
+	static int cached_kind = CELLUI_PROCESS_IGNORE;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		int kind = cellui_classify_process(getprogname());
+		if (kind == CELLUI_PROCESS_IGNORE) {
+			cached_kind = CELLUI_PROCESS_IGNORE;
+			return;
+		}
+		char bootargs[1024];
+		if (read_bootargs(bootargs, sizeof(bootargs)) && cellui_bootargs_disabled(bootargs)) {
+			cached_kind = CELLUI_PROCESS_IGNORE;
+			return;
+		}
+		cached_kind = kind;
+	});
+	return cached_kind;
+}
+
+static void schedule_cc_refresh(BOOL animated);
+
+static bool
+write_cell_data_enabled(bool enabled)
+{
+	int v = enabled ? 1 : 0;
+	if (sysctlbyname("kern.oneios_cell_data_enabled", NULL, NULL, &v, sizeof(v)) == 0) {
+		os_log(OS_LOG_DEFAULT, "oneios-cellui: set cellular data enabled=%d via sysctl ok", v);
+		return true;
+	}
+	int sysctl_err = errno;
+	int fd = open("/dev/oneios-cell", O_RDONLY);
+	if (fd >= 0) {
+		uint32_t u = enabled ? 1u : 0u;
+		int rc = ioctl(fd, (unsigned long)OB_CELL_IOC_SET_DATA, &u);
+		int io_err = errno;
+		close(fd);
+		if (rc == 0) {
+			os_log(OS_LOG_DEFAULT,
+			       "oneios-cellui: set cellular data enabled=%d via ioctl ok (sysctl errno=%d)",
+			       v,
+			       sysctl_err);
+			return true;
+		}
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: set cellular data enabled=%d FAILED (sysctl errno=%d ioctl errno=%d)",
+		       v,
+		       sysctl_err,
+		       io_err);
+		return false;
+	}
+	os_log(OS_LOG_DEFAULT,
+	       "oneios-cellui: set cellular data enabled=%d FAILED (sysctl errno=%d open errno=%d)",
+	       v,
+	       sysctl_err,
+	       errno);
+	return false;
+}
+
+/* ---- In-process MobileGestalt + CoreTelephony interposition ---- */
+
+struct oneios_interpose_entry {
+	const void *replacement;
+	const void *original;
+};
+
+#define ONEIOS_INTERPOSE(_replacement, _original)                                             \
+	__attribute__((used))                                                                 \
+	static const struct oneios_interpose_entry _oneios_interpose_##_replacement           \
+	    __attribute__((section("__DATA,__interpose"))) = {                                \
+		    (const void *)&_replacement,                                              \
+		    (const void *)&_original,                                                 \
+	    }
+
+enum {
+	LOG_BIT_MG_BOOL         = 1u << 0,
+	LOG_BIT_MG_COPY         = 1u << 1,
+	LOG_BIT_MG_CELL_CAP     = 1u << 2,
+	LOG_BIT_MG_TEL_CAP      = 1u << 3,
+	LOG_BIT_MG_BASEBAND     = 1u << 4,
+	LOG_BIT_MG_CELLTEL_CAP  = 1u << 5,
+	LOG_BIT_MG_RADIO_CAP    = 1u << 6,
+	LOG_BIT_CT_GET_SETTINGS = 1u << 7,
+	LOG_BIT_CT_GET_ENABLED  = 1u << 8,
+	LOG_BIT_CT_COPY_FW      = 1u << 9,
+};
+
+static atomic_uint g_interpose_logged_mask = 0;
+
+static void
+log_once_bit(unsigned int bit, const char *msg, const char *detail)
+{
+	if ((atomic_fetch_or(&g_interpose_logged_mask, bit) & bit) == 0u) {
+		os_log(OS_LOG_DEFAULT, "oneios-cellui: %{public}s %{public}s", msg, detail ? detail : "");
+	}
+}
+
+extern bool MGGetBoolAnswer(CFStringRef question);
+extern CFTypeRef MGCopyAnswer(CFStringRef question, CFDictionaryRef options);
+#if ONEIOS_HAVE_MG_TYPED_GETTERS
+extern bool MobileGestalt_get_cellularDataCapability(const void *device);
+extern bool MobileGestalt_get_telephonyCapability(const void *device);
+extern bool MobileGestalt_get_hasBaseband(const void *device);
+extern bool MobileGestalt_get_cellularTelephonyCapability(const void *device);
+extern bool MobileGestalt_get_containsCellularRadioCapability(const void *device);
+#endif
+
+typedef struct __CTServerConnection *CTServerConnectionRef;
+struct oneios_ct_error {
+	int32_t domain;
+	int32_t error;
+};
+
+extern struct oneios_ct_error _CTServerConnectionGetCellularDataSettings(
+    CTServerConnectionRef conn, bool *capable, bool *enabled, bool *airplaneMode);
+extern struct oneios_ct_error _CTServerConnectionGetCellularDataIsEnabled(
+    CTServerConnectionRef conn, bool *enabled);
+extern struct oneios_ct_error _CTServerConnectionSetCellularDataIsEnabled(
+    CTServerConnectionRef conn, bool enabled);
+extern struct oneios_ct_error _CTServerConnectionCopyFirmwareVersion(
+    CTServerConnectionRef conn, CFStringRef *version);
+
+static bool
+mg_cf_key_override(CFStringRef question, unsigned int log_bit, bool *out_val)
+{
+	if (!question) {
+		return false;
+	}
+	int procKind = cellui_effective_proc_kind();
+	if (procKind != CELLUI_PROCESS_PREFERENCES) {
+		return false;
+	}
+	char keybuf[128];
+	if (!CFStringGetCString(question, keybuf, (CFIndex)sizeof(keybuf), kCFStringEncodingUTF8)) {
+		return false;
+	}
+	struct ob_cell_state st;
+	if (!read_cell_state(&st)) {
+		return false;
+	}
+	if (cellui_mg_bool_override(procKind, &st, keybuf, out_val)) {
+		log_once_bit(log_bit, "Preferences MobileGestalt override", keybuf);
+		return true;
+	}
+	return false;
+}
+
+static bool
+hook_MGGetBoolAnswer(CFStringRef question)
+{
+	bool val = false;
+	if (mg_cf_key_override(question, LOG_BIT_MG_BOOL, &val)) {
+		return val;
+	}
+	return MGGetBoolAnswer(question);
+}
+ONEIOS_INTERPOSE(hook_MGGetBoolAnswer, MGGetBoolAnswer);
+
+static CFTypeRef
+hook_MGCopyAnswer(CFStringRef question, CFDictionaryRef options)
+{
+	bool val = false;
+	if (mg_cf_key_override(question, LOG_BIT_MG_COPY, &val)) {
+		return CFRetain(val ? kCFBooleanTrue : kCFBooleanFalse);
+	}
+	return MGCopyAnswer(question, options);
+}
+ONEIOS_INTERPOSE(hook_MGCopyAnswer, MGCopyAnswer);
+
+#if ONEIOS_HAVE_MG_TYPED_GETTERS
+static bool
+mg_typed_override_or_orig(
+    const char *key, unsigned int log_bit, const void *device, bool (*orig_fn)(const void *))
+{
+	int procKind = cellui_effective_proc_kind();
+	if (procKind == CELLUI_PROCESS_PREFERENCES) {
+		struct ob_cell_state st;
+		bool val = false;
+		if (read_cell_state(&st) && cellui_mg_bool_override(procKind, &st, key, &val)) {
+			log_once_bit(log_bit, "Preferences typed MobileGestalt override", key);
+			return val;
+		}
+	}
+	return orig_fn(device);
+}
+
+static bool
+hook_MG_get_cellularDataCapability(const void *device)
+{
+	return mg_typed_override_or_orig(
+	    "cellular-data", LOG_BIT_MG_CELL_CAP, device, MobileGestalt_get_cellularDataCapability);
+}
+ONEIOS_INTERPOSE(hook_MG_get_cellularDataCapability, MobileGestalt_get_cellularDataCapability);
+
+static bool
+hook_MG_get_telephonyCapability(const void *device)
+{
+	return mg_typed_override_or_orig(
+	    "telephony", LOG_BIT_MG_TEL_CAP, device, MobileGestalt_get_telephonyCapability);
+}
+ONEIOS_INTERPOSE(hook_MG_get_telephonyCapability, MobileGestalt_get_telephonyCapability);
+
+static bool
+hook_MG_get_hasBaseband(const void *device)
+{
+	return mg_typed_override_or_orig(
+	    "HasBaseband", LOG_BIT_MG_BASEBAND, device, MobileGestalt_get_hasBaseband);
+}
+ONEIOS_INTERPOSE(hook_MG_get_hasBaseband, MobileGestalt_get_hasBaseband);
+
+static bool
+hook_MG_get_cellularTelephonyCapability(const void *device)
+{
+	return mg_typed_override_or_orig(
+	    "CellularTelephonyCapability",
+	    LOG_BIT_MG_CELLTEL_CAP,
+	    device,
+	    MobileGestalt_get_cellularTelephonyCapability);
+}
+ONEIOS_INTERPOSE(hook_MG_get_cellularTelephonyCapability, MobileGestalt_get_cellularTelephonyCapability);
+
+static bool
+hook_MG_get_containsCellularRadioCapability(const void *device)
+{
+	return mg_typed_override_or_orig(
+	    "contains-cellular-radio",
+	    LOG_BIT_MG_RADIO_CAP,
+	    device,
+	    MobileGestalt_get_containsCellularRadioCapability);
+}
+ONEIOS_INTERPOSE(hook_MG_get_containsCellularRadioCapability, MobileGestalt_get_containsCellularRadioCapability);
+#endif /* ONEIOS_HAVE_MG_TYPED_GETTERS */
+
+static struct oneios_ct_error
+hook_CTServerConnectionGetCellularDataSettings(
+    CTServerConnectionRef conn, bool *capable, bool *enabled, bool *airplaneMode)
+{
+	int procKind = cellui_effective_proc_kind();
+	if (procKind == CELLUI_PROCESS_SPRINGBOARD || procKind == CELLUI_PROCESS_PREFERENCES) {
+		struct ob_cell_state st;
+		if (read_cell_state(&st)) {
+			cellui_cc_settings(&st, capable, enabled, airplaneMode);
+			if ((atomic_fetch_or(&g_interpose_logged_mask, LOG_BIT_CT_GET_SETTINGS) &
+			     LOG_BIT_CT_GET_SETTINGS) == 0u) {
+				os_log(OS_LOG_DEFAULT,
+				       "oneios-cellui: _CTServerConnectionGetCellularDataSettings active cap=%d en=%d air=%d",
+				       (capable && *capable) ? 1 : 0,
+				       (enabled && *enabled) ? 1 : 0,
+				       (airplaneMode && *airplaneMode) ? 1 : 0);
+			}
+			return (struct oneios_ct_error){ 0, 0 };
+		}
+	}
+	return _CTServerConnectionGetCellularDataSettings(conn, capable, enabled, airplaneMode);
+}
+ONEIOS_INTERPOSE(hook_CTServerConnectionGetCellularDataSettings, _CTServerConnectionGetCellularDataSettings);
+
+static struct oneios_ct_error
+hook_CTServerConnectionGetCellularDataIsEnabled(CTServerConnectionRef conn, bool *enabled)
+{
+	int procKind = cellui_effective_proc_kind();
+	if (procKind == CELLUI_PROCESS_SPRINGBOARD || procKind == CELLUI_PROCESS_PREFERENCES) {
+		struct ob_cell_state st;
+		if (read_cell_state(&st)) {
+			bool en = cellui_is_data_enabled(&st);
+			if (enabled) {
+				*enabled = en;
+			}
+			log_once_bit(LOG_BIT_CT_GET_ENABLED, "_CTServerConnectionGetCellularDataIsEnabled", en ? "1" : "0");
+			return (struct oneios_ct_error){ 0, 0 };
+		}
+	}
+	return _CTServerConnectionGetCellularDataIsEnabled(conn, enabled);
+}
+ONEIOS_INTERPOSE(hook_CTServerConnectionGetCellularDataIsEnabled, _CTServerConnectionGetCellularDataIsEnabled);
+
+static struct oneios_ct_error
+hook_CTServerConnectionSetCellularDataIsEnabled(CTServerConnectionRef conn, bool enabled)
+{
+	int procKind = cellui_effective_proc_kind();
+	if (procKind == CELLUI_PROCESS_SPRINGBOARD || procKind == CELLUI_PROCESS_PREFERENCES) {
+		struct ob_cell_state st;
+		if (read_cell_state(&st)) {
+			bool ok = write_cell_data_enabled(enabled);
+			if (procKind == CELLUI_PROCESS_SPRINGBOARD) {
+				schedule_cc_refresh(YES);
+			}
+			os_log(OS_LOG_DEFAULT,
+			       "oneios-cellui: _CTServerConnectionSetCellularDataIsEnabled(%d) ok=%d",
+			       enabled ? 1 : 0,
+			       ok ? 1 : 0);
+			return ok ? (struct oneios_ct_error){ 0, 0 } : (struct oneios_ct_error){ 1, EIO };
+		}
+	}
+	return _CTServerConnectionSetCellularDataIsEnabled(conn, enabled);
+}
+ONEIOS_INTERPOSE(hook_CTServerConnectionSetCellularDataIsEnabled, _CTServerConnectionSetCellularDataIsEnabled);
+
+static struct oneios_ct_error
+hook_CTServerConnectionCopyFirmwareVersion(CTServerConnectionRef conn, CFStringRef *version)
+{
+	if (cellui_effective_proc_kind() == CELLUI_PROCESS_PREFERENCES) {
+		struct ob_cell_state st;
+		if (read_cell_state(&st)) {
+			char fw[OB_CELL_BASEBAND_MAX + 8];
+			cellui_modem_firmware_display(&st, fw, sizeof(fw));
+			if (fw[0] != '\0') {
+				if (version) {
+					*version = CFStringCreateWithCString(
+					    kCFAllocatorDefault, fw, kCFStringEncodingUTF8);
+				}
+				log_once_bit(LOG_BIT_CT_COPY_FW, "_CTServerConnectionCopyFirmwareVersion", fw);
+				return (struct oneios_ct_error){ 0, 0 };
+			}
+		}
+	}
+	return _CTServerConnectionCopyFirmwareVersion(conn, version);
+}
+ONEIOS_INTERPOSE(hook_CTServerConnectionCopyFirmwareVersion, _CTServerConnectionCopyFirmwareVersion);
+
+/* ---- Shared ObjC runtime helpers ---- */
+
+static BOOL
+cellui_class_implements_own_method(Class cls, SEL sel)
+{
+	if (!cls || !sel) {
+		return NO;
+	}
+	Method m = class_getInstanceMethod(cls, sel);
+	if (!m) {
+		return NO;
+	}
+	Class sup = class_getSuperclass(cls);
+	Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
+	return m != sm;
+}
+
+static BOOL
+cellui_hook_method_own(Class cls, SEL sel, IMP hookImp, IMP *origOut)
+{
+	if (!cls || !sel || !hookImp || !origOut) {
+		return NO;
+	}
+	if (*origOut != NULL) {
+		return YES;
+	}
+	Method m = class_getInstanceMethod(cls, sel);
+	if (!m) {
+		return NO;
+	}
+	IMP cur = method_getImplementation(m);
+	if (cur == hookImp) {
+		return YES;
+	}
+	const char *types = method_getTypeEncoding(m);
+	if (!cellui_class_implements_own_method(cls, sel)) {
+		if (class_addMethod(cls, sel, hookImp, types ? types : "v@:")) {
+			*origOut = cur;
+			return YES;
+		}
+	}
+	m = class_getInstanceMethod(cls, sel);
+	if (!m || method_getImplementation(m) == hookImp) {
+		return YES;
+	}
+	*origOut = method_setImplementation(m, hookImp);
+	return YES;
 }
 
 static NSString *
@@ -402,6 +788,260 @@ install_telephony_hooks(void)
 	}
 }
 
+/* ---- Control Center: CCUICellularDataModuleViewController hooks ---- */
+
+static NSHashTable *
+cc_controllers_table(void)
+{
+	static NSHashTable *table = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		table = [NSHashTable weakObjectsHashTable];
+	});
+	return table;
+}
+
+static IMP orig_cc_viewDidLoad = NULL;
+static IMP orig_cc_toggleState = NULL;
+static IMP orig_cc_applyState = NULL;
+static IMP orig_cc_planName = NULL;
+static atomic_bool g_cc_hooks_done = false;
+static atomic_bool g_sb_dyld_dispatch_pending = false;
+
+static void
+refresh_cc_cellular_controllers(BOOL animated)
+{
+	if (![NSThread isMainThread]) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			refresh_cc_cellular_controllers(animated);
+		});
+		return;
+	}
+	NSArray *controllers = [cc_controllers_table() allObjects];
+	if (controllers.count == 0) {
+		return;
+	}
+	SEL pubSel = NSSelectorFromString(@"updateStateAnimated:");
+	SEL privSel = NSSelectorFromString(@"_updateStateAnimated:");
+	SEL applySel = NSSelectorFromString(@"_applyStateWithCapable:enabled:airplaneMode:animated:");
+	struct ob_cell_state st;
+	bool has_st = read_cell_state(&st);
+	bool cap = false;
+	bool en = false;
+	bool air = false;
+	if (has_st) {
+		cellui_cc_settings(&st, &cap, &en, &air);
+	}
+	for (id ctrl in controllers) {
+		@try {
+			if (has_st && [ctrl respondsToSelector:applySel]) {
+				((void (*)(id, SEL, uint8_t, uint8_t, uint8_t, BOOL))objc_msgSend)(
+				    ctrl, applySel, cap ? 1u : 0u, en ? 1u : 0u, air ? 1u : 0u, animated);
+			} else if ([ctrl respondsToSelector:pubSel]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, pubSel, animated);
+			} else if ([ctrl respondsToSelector:privSel]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, privSel, animated);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+}
+
+static void
+schedule_cc_refresh(BOOL animated)
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		refresh_cc_cellular_controllers(animated);
+	});
+}
+
+static void
+cc_register_and_sync_controller(id ctrl, BOOL animated)
+{
+	if (!ctrl) {
+		return;
+	}
+	[cc_controllers_table() addObject:ctrl];
+	SEL privSel = NSSelectorFromString(@"_updateStateAnimated:");
+	SEL pubSel = NSSelectorFromString(@"updateStateAnimated:");
+	@try {
+		if ([ctrl respondsToSelector:privSel]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, privSel, animated);
+		} else if ([ctrl respondsToSelector:pubSel]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, pubSel, animated);
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+}
+
+static void
+hook_cc_viewDidLoad(id self, SEL _cmd)
+{
+	if (orig_cc_viewDidLoad) {
+		((void (*)(id, SEL))orig_cc_viewDidLoad)(self, _cmd);
+	}
+	if ([NSThread isMainThread]) {
+		cc_register_and_sync_controller(self, NO);
+	} else {
+		__weak id weakSelf = self;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			cc_register_and_sync_controller(weakSelf, NO);
+		});
+	}
+	static atomic_bool logged = false;
+	if (!atomic_exchange(&logged, true)) {
+		os_log(OS_LOG_DEFAULT, "oneios-cellui: CCUICellularDataModuleViewController viewDidLoad attached");
+	}
+}
+
+static void
+hook_cc_applyState(
+    id self, SEL _cmd, uint8_t capable, uint8_t enabled, uint8_t airplaneMode, BOOL animated)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		bool cap = false;
+		bool en = false;
+		bool air = false;
+		cellui_cc_settings(&st, &cap, &en, &air);
+		capable = cap ? 1u : 0u;
+		enabled = en ? 1u : 0u;
+		airplaneMode = air ? 1u : 0u;
+	}
+	if (orig_cc_applyState) {
+		((void (*)(id, SEL, uint8_t, uint8_t, uint8_t, BOOL))orig_cc_applyState)(
+		    self, _cmd, capable, enabled, airplaneMode, animated);
+	}
+}
+
+static void
+hook_cc_toggleState(id self, SEL _cmd)
+{
+	struct ob_cell_state st;
+	if (!read_cell_state(&st)) {
+		if (orig_cc_toggleState) {
+			((void (*)(id, SEL))orig_cc_toggleState)(self, _cmd);
+		}
+		return;
+	}
+	bool sim_present = (st.flags & OB_CELL_FLAG_SIM_PRESENT) != 0;
+	bool radio_on = (st.flags & OB_CELL_FLAG_RADIO_ON) != 0;
+	if (!sim_present || !radio_on) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: CC toggle ignored (sim_present=%d radio_on=%d)",
+		       sim_present ? 1 : 0,
+		       radio_on ? 1 : 0);
+		refresh_cc_cellular_controllers(YES);
+		return;
+	}
+	bool target = !cellui_is_data_enabled(&st);
+	bool ok = write_cell_data_enabled(target);
+	bool applied_en = ok ? target : cellui_is_data_enabled(&st);
+	os_log(OS_LOG_DEFAULT,
+	       "oneios-cellui: CC toggle -> next=%d ok=%d",
+	       target ? 1 : 0,
+	       ok ? 1 : 0);
+	[cc_controllers_table() addObject:self];
+	SEL applySel = NSSelectorFromString(@"_applyStateWithCapable:enabled:airplaneMode:animated:");
+	@try {
+		if ([self respondsToSelector:applySel]) {
+			((void (*)(id, SEL, uint8_t, uint8_t, uint8_t, BOOL))objc_msgSend)(
+			    self, applySel, 1u, applied_en ? 1u : 0u, 0u, YES);
+		}
+		struct ob_cell_state after;
+		if (read_cell_state(&after) && cellui_is_data_enabled(&after) == applied_en) {
+			SEL privSel = NSSelectorFromString(@"_updateStateAnimated:");
+			if ([self respondsToSelector:privSel]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(self, privSel, YES);
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+}
+
+static id
+hook_cc_planName(id self, SEL _cmd)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		char carrier[OB_CELL_OPERATOR_MAX + 16];
+		cellui_carrier_display(&st, carrier, sizeof(carrier));
+		if (carrier[0] != '\0') {
+			return ns_string_or_empty(carrier);
+		}
+	}
+	return orig_cc_planName ? ((id(*)(id, SEL))orig_cc_planName)(self, _cmd) : nil;
+}
+
+static void
+install_cc_hooks(void)
+{
+	if (atomic_load(&g_cc_hooks_done)) {
+		return;
+	}
+	@try {
+		Class ccCls = NSClassFromString(@"CCUICellularDataModuleViewController");
+		if (!ccCls) {
+			return;
+		}
+		BOOL ok1 = cellui_hook_method_own(
+		    ccCls, NSSelectorFromString(@"viewDidLoad"), (IMP)hook_cc_viewDidLoad, &orig_cc_viewDidLoad);
+		BOOL ok2 = cellui_hook_method_own(
+		    ccCls, NSSelectorFromString(@"_toggleState"), (IMP)hook_cc_toggleState, &orig_cc_toggleState);
+		BOOL ok3 = cellui_hook_method_own(
+		    ccCls,
+		    NSSelectorFromString(@"_applyStateWithCapable:enabled:airplaneMode:animated:"),
+		    (IMP)hook_cc_applyState,
+		    &orig_cc_applyState);
+		(void)cellui_hook_method_own(
+		    ccCls,
+		    NSSelectorFromString(@"_currentCellularPlanName"),
+		    (IMP)hook_cc_planName,
+		    &orig_cc_planName);
+		if (ok1 && ok2 && ok3 && !atomic_exchange(&g_cc_hooks_done, true)) {
+			os_log(OS_LOG_DEFAULT,
+			       "oneios-cellui: hooked CCUICellularDataModuleViewController "
+			       "(viewDidLoad=%d toggle=%d apply=%d plan=%d)",
+			       orig_cc_viewDidLoad != NULL,
+			       orig_cc_toggleState != NULL,
+			       orig_cc_applyState != NULL,
+			       orig_cc_planName != NULL);
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+}
+
+static void
+install_springboard_dynamic_hooks(void)
+{
+	install_telephony_hooks();
+	install_cc_hooks();
+}
+
+static void
+springboard_dyld_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (atomic_load(&g_cc_hooks_done)) {
+		return;
+	}
+	if (pthread_main_np() != 0 && objc_lookUpClass("CCUICellularDataModuleViewController") != Nil) {
+		install_springboard_dynamic_hooks();
+		return;
+	}
+	if (!atomic_exchange(&g_sb_dyld_dispatch_pending, true)) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			atomic_store(&g_sb_dyld_dispatch_pending, false);
+			install_springboard_dynamic_hooks();
+		});
+	}
+}
+
 static void
 trigger_statusbar_republish(const char *reason)
 {
@@ -409,17 +1049,34 @@ trigger_statusbar_republish(const char *reason)
 	if (!read_cell_state(&st)) {
 		return;
 	}
-	install_telephony_hooks();
+	install_springboard_dynamic_hooks();
 	publish_statusbar_state(&st, reason);
 }
 
 static void
 start_springboard_hooks(void)
 {
-	install_telephony_hooks();
+	install_springboard_dynamic_hooks();
+	_dyld_register_func_for_add_image(springboard_dyld_add_image);
 
 	NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 	NSOperationQueue *mainQ = [NSOperationQueue mainQueue];
+	(void)[nc addObserverForName:NSBundleDidLoadNotification
+	                      object:nil
+	                       queue:nil
+	                  usingBlock:^(NSNotification *note) {
+		                  (void)note;
+		                  if (atomic_load(&g_cc_hooks_done)) {
+			                  return;
+		                  }
+		                  if (pthread_main_np() != 0) {
+			                  install_springboard_dynamic_hooks();
+		                  } else {
+			                  dispatch_async(dispatch_get_main_queue(), ^{
+				                  install_springboard_dynamic_hooks();
+			                  });
+		                  }
+	                  }];
 	(void)[nc addObserverForName:@"UIApplicationDidFinishLaunchingNotification"
 	                      object:nil
 	                       queue:mainQ
@@ -433,6 +1090,7 @@ start_springboard_hooks(void)
 	                  usingBlock:^(NSNotification *note) {
 		                  (void)note;
 		                  trigger_statusbar_republish("didBecomeActive");
+		                  refresh_cc_cellular_controllers(NO);
 	                  }];
 
 	dispatch_queue_t q = dispatch_queue_create("com.oneios.cellui.poll", DISPATCH_QUEUE_SERIAL);
@@ -457,14 +1115,18 @@ start_springboard_hooks(void)
 		if (!cellui_should_poll_publish(st.seq, last_seq, seq_valid, pub_ok, cur_tick)) {
 			return;
 		}
+		bool seq_changed = !seq_valid || st.seq != last_seq;
 		bool is_retry = cellui_is_retry_tick(cur_tick) || !pub_ok;
 		last_seq = st.seq;
 		seq_valid = true;
 		struct ob_cell_state copy = st;
 		const char *reason = is_retry ? "retry" : "poll";
 		dispatch_async(dispatch_get_main_queue(), ^{
-			install_telephony_hooks();
+			install_springboard_dynamic_hooks();
 			publish_statusbar_state(&copy, reason);
+			if (seq_changed) {
+				refresh_cc_cellular_controllers(YES);
+			}
 		});
 	});
 	dispatch_resume(timer);
@@ -490,7 +1152,8 @@ cellui_specifier_id(id spec)
 }
 
 static id
-make_title_value_specifier(NSString *title, NSString *identifier, id target, SEL getter)
+make_cellui_specifier(
+    NSString *title, NSString *identifier, id target, SEL setter, SEL getter, Class detailCls, long cellType)
 {
 	Class specCls = NSClassFromString(@"PSSpecifier");
 	if (!specCls) {
@@ -501,8 +1164,7 @@ make_title_value_specifier(NSString *title, NSString *identifier, id target, SEL
 		return nil;
 	}
 	typedef id (*SpecFn)(Class, SEL, NSString *, id, SEL, SEL, Class, long, Class);
-	/* cell = 4 is PSTitleValueCell */
-	id spec = ((SpecFn)objc_msgSend)(specCls, createSel, title, target, NULL, getter, Nil, 4L, Nil);
+	id spec = ((SpecFn)objc_msgSend)(specCls, createSel, title, target, setter, getter, detailCls, cellType, Nil);
 	if (spec && identifier) {
 		SEL setIdSel = NSSelectorFromString(@"setIdentifier:");
 		if ([spec respondsToSelector:setIdSel]) {
@@ -510,6 +1172,23 @@ make_title_value_specifier(NSString *title, NSString *identifier, id target, SEL
 		}
 	}
 	return spec;
+}
+
+static void
+specifier_set_enabled(id spec, BOOL enabled)
+{
+	if (!spec) {
+		return;
+	}
+	SEL setPropSel = NSSelectorFromString(@"setProperty:forKey:");
+	if ([spec respondsToSelector:setPropSel]) {
+		@try {
+			((void (*)(id, SEL, id, NSString *))objc_msgSend)(
+			    spec, setPropSel, enabled ? @YES : @NO, @"enabled");
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
 }
 
 static id
@@ -530,34 +1209,30 @@ preferences_cell_value(id self, SEL _cmd, id spec)
 		}
 		return ns_string_or_empty(buf);
 	}
-	if ([ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] || [ident isEqualToString:@"MODEM_FIRMWARE"]) {
+	if ([ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] || [ident isEqualToString:@"MODEM_FIRMWARE"] ||
+	    [ident isEqualToString:@"ModemVersion"]) {
 		char buf[OB_CELL_BASEBAND_MAX + 8];
 		cellui_modem_firmware_display(&st, buf, sizeof(buf));
 		return buf[0] ? ns_string_or_empty(buf) : @"—";
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_RAT"]) {
-		return [NSString stringWithUTF8String:ob_cell_rat_name(st.rat)];
+		return ns_string_or_empty(ob_cell_rat_name(st.rat));
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_SIGNAL"]) {
-		long bars = cellui_effective_bars(&st);
-		if (st.signal_dbm != OB_CELL_SIGNAL_UNKNOWN && cellui_is_registered(&st)) {
-			return [NSString stringWithFormat:@"%ld/4 bars (%d dBm)", bars, (int)st.signal_dbm];
-		}
-		return [NSString stringWithFormat:@"%ld/4 bars", bars];
+		char buf[48];
+		cellui_signal_display(&st, buf, sizeof(buf));
+		return ns_string_or_empty(buf);
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_SIM"]) {
-		const char *type = ((st.flags & OB_CELL_FLAG_ESIM) != 0) ? "eSIM" : "pSIM";
-		if (st.active_slot > 0) {
-			return [NSString stringWithFormat:@"Slot %u (%s, %s)",
-			    (unsigned)st.active_slot, type, ob_cell_sim_name(st.sim_state)];
-		}
-		return [NSString stringWithUTF8String:ob_cell_sim_name(st.sim_state)];
+		char buf[48];
+		cellui_sim_display(&st, buf, sizeof(buf));
+		return ns_string_or_empty(buf);
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_DATA"]) {
-		if ((st.flags & OB_CELL_FLAG_DATA_CONNECTED) != 0) {
-			return ((st.flags & OB_CELL_FLAG_XLAT464) != 0) ? @"Connected (464XLAT)" : @"Connected";
-		}
-		return @"Disconnected";
+		return ns_string_or_empty(cellui_data_link_display(&st));
+	}
+	if ([ident isEqualToString:@"ONEIOS_CELL_ROAMING"]) {
+		return ns_string_or_empty(cellui_roaming_display(&st));
 	}
 	if ([ident isEqualToString:@"ONEIOS_CELL_ROOT"]) {
 		char op[OB_CELL_OPERATOR_MAX + 16];
@@ -568,6 +1243,169 @@ preferences_cell_value(id self, SEL _cmd, id spec)
 		return op[0] ? ns_string_or_empty(op) : @"Off";
 	}
 	return @"";
+}
+
+static id
+preferences_get_cellular_data_enabled(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	struct ob_cell_state st;
+	if (!read_cell_state(&st)) {
+		return @NO;
+	}
+	return cellui_is_data_enabled(&st) ? @YES : @NO;
+}
+
+static void
+preferences_set_cellular_data_enabled(id self, SEL _cmd, id value, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	BOOL enabled = [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : NO;
+	bool ok = write_cell_data_enabled(enabled ? true : false);
+	os_log(OS_LOG_DEFAULT,
+	       "oneios-cellui: Preferences Cellular Data switch -> %d ok=%d",
+	       enabled ? 1 : 0,
+	       ok ? 1 : 0);
+	SEL reloadSel = NSSelectorFromString(@"reloadSpecifierID:animated:");
+	if ([self respondsToSelector:reloadSel]) {
+		__weak id weakSelf = self;
+		dispatch_after(
+		    dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			    id strongSelf = weakSelf;
+			    if (strongSelf && [strongSelf respondsToSelector:reloadSel]) {
+				    @try {
+					    ((void (*)(id, SEL, NSString *, BOOL))objc_msgSend)(
+					        strongSelf, reloadSel, @"ONEIOS_CELL_DATA", YES);
+				    } @catch (NSException *ex) {
+					    (void)ex;
+				    }
+			    }
+		    });
+	}
+}
+
+static void
+ensure_cellui_target_methods(Class cls)
+{
+	if (!cls) {
+		return;
+	}
+	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
+	if (!class_getInstanceMethod(cls, valSel)) {
+		class_addMethod(cls, valSel, (IMP)preferences_cell_value, "@@:@");
+	}
+	SEL getDataSel = NSSelectorFromString(@"oneiosCellularDataEnabled:");
+	if (!class_getInstanceMethod(cls, getDataSel)) {
+		class_addMethod(cls, getDataSel, (IMP)preferences_get_cellular_data_enabled, "@@:@");
+	}
+	SEL setDataSel = NSSelectorFromString(@"setOneiosCellularDataEnabled:specifier:");
+	if (!class_getInstanceMethod(cls, setDataSel)) {
+		class_addMethod(cls, setDataSel, (IMP)preferences_set_cellular_data_enabled, "v@:@@");
+	}
+}
+
+static void
+append_group_specifier(NSMutableArray *list, NSString *name)
+{
+	Class specCls = NSClassFromString(@"PSSpecifier");
+	SEL groupSel = NSSelectorFromString(@"groupSpecifierWithName:");
+	if (specCls && [specCls respondsToSelector:groupSel]) {
+		id grp = ((id(*)(Class, SEL, NSString *))objc_msgSend)(specCls, groupSel, name);
+		if (grp) {
+			[list addObject:grp];
+		}
+	}
+}
+
+static NSMutableArray *
+build_cellular_page_specifiers(id target, const struct ob_cell_state *st)
+{
+	ensure_cellui_target_methods([target class]);
+	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
+	SEL getDataSel = NSSelectorFromString(@"oneiosCellularDataEnabled:");
+	SEL setDataSel = NSSelectorFromString(@"setOneiosCellularDataEnabled:specifier:");
+
+	NSMutableArray *list = [NSMutableArray array];
+	append_group_specifier(list, @"Cellular");
+
+	/* cell = 6 is PSSwitchCell */
+	id switchSp = make_cellui_specifier(
+	    @"Cellular Data", @"ONEIOS_CELL_DATA_SWITCH", target, setDataSel, getDataSel, Nil, 6L);
+	if (switchSp) {
+		BOOL interactive = st && (st->flags & OB_CELL_FLAG_SIM_PRESENT) != 0 &&
+		                   (st->flags & OB_CELL_FLAG_RADIO_ON) != 0;
+		specifier_set_enabled(switchSp, interactive);
+		[list addObject:switchSp];
+	}
+
+	struct {
+		NSString *title;
+		NSString *ident;
+	} section1Rows[] = {
+		{ @"Data Link", @"ONEIOS_CELL_DATA" },
+		{ @"Roaming",   @"ONEIOS_CELL_ROAMING" },
+	};
+	for (size_t i = 0; i < sizeof(section1Rows) / sizeof(section1Rows[0]); i++) {
+		/* cell = 4 is PSTitleValueCell */
+		id sp = make_cellui_specifier(
+		    section1Rows[i].title, section1Rows[i].ident, target, NULL, valSel, Nil, 4L);
+		if (sp) {
+			[list addObject:sp];
+		}
+	}
+
+	char op[OB_CELL_OPERATOR_MAX + 16];
+	cellui_carrier_display(st, op, sizeof(op));
+	NSString *sec2Header = (op[0] != '\0') ? ns_string_or_empty(op) : @"SIM & Modem";
+	append_group_specifier(list, sec2Header);
+
+	struct {
+		NSString *title;
+		NSString *ident;
+	} section2Rows[] = {
+		{ @"Carrier",        @"ONEIOS_CELL_CARRIER" },
+		{ @"Network",        @"ONEIOS_CELL_RAT" },
+		{ @"Signal",         @"ONEIOS_CELL_SIGNAL" },
+		{ @"Active SIM",     @"ONEIOS_CELL_SIM" },
+		{ @"Modem Firmware", @"ONEIOS_CELL_MODEM_FW" },
+	};
+	for (size_t i = 0; i < sizeof(section2Rows) / sizeof(section2Rows[0]); i++) {
+		id sp = make_cellui_specifier(
+		    section2Rows[i].title, section2Rows[i].ident, target, NULL, valSel, Nil, 4L);
+		if (sp) {
+			[list addObject:sp];
+		}
+	}
+	return list;
+}
+
+static NSArray *
+build_and_cache_cellular_specifiers(id self)
+{
+	Ivar iv = class_getInstanceVariable([self class], "_specifiers");
+	if (iv) {
+		id cached = object_getIvar(self, iv);
+		if ([cached isKindOfClass:[NSArray class]] && [(NSArray *)cached count] > 0) {
+			return (NSArray *)cached;
+		}
+	}
+	struct ob_cell_state st;
+	ob_cell_state_init(&st);
+	(void)read_cell_state(&st);
+	NSMutableArray *list = build_cellular_page_specifiers(self, &st);
+	if (iv) {
+		object_setIvar(self, iv, list);
+	}
+	static atomic_bool logged = false;
+	if (!atomic_exchange(&logged, true)) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: rendered Cellular page (%lu specifiers)",
+		       (unsigned long)list.count);
+	}
+	return list;
 }
 
 static Class
@@ -585,42 +1423,9 @@ ensure_cell_detail_controller_class(void)
 			detailCls = NSClassFromString(@"OneiOSCellDetailController");
 			return;
 		}
-		SEL valueSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
-		class_addMethod(c, valueSel, (IMP)preferences_cell_value, "@@:@");
-
+		ensure_cellui_target_methods(c);
 		IMP specImp = imp_implementationWithBlock(^id(id self) {
-			SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
-			NSMutableArray *list = [NSMutableArray array];
-			Class specCls = NSClassFromString(@"PSSpecifier");
-			SEL groupSel = NSSelectorFromString(@"groupSpecifierWithName:");
-			if (specCls && [specCls respondsToSelector:groupSel]) {
-				id grp = ((id(*)(Class, SEL, NSString *))objc_msgSend)(specCls, groupSel, @"Cellular Status");
-				if (grp) {
-					[list addObject:grp];
-				}
-			}
-			struct {
-				NSString *title;
-				NSString *ident;
-			} rows[] = {
-				{ @"Carrier",        @"ONEIOS_CELL_CARRIER" },
-				{ @"Network",        @"ONEIOS_CELL_RAT" },
-				{ @"Signal",         @"ONEIOS_CELL_SIGNAL" },
-				{ @"Data Link",      @"ONEIOS_CELL_DATA" },
-				{ @"Active SIM",     @"ONEIOS_CELL_SIM" },
-				{ @"Modem Firmware", @"ONEIOS_CELL_MODEM_FW" },
-			};
-			for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-				id sp = make_title_value_specifier(rows[i].title, rows[i].ident, self, valSel);
-				if (sp) {
-					[list addObject:sp];
-				}
-			}
-			Ivar iv = class_getInstanceVariable([self class], "_specifiers");
-			if (iv) {
-				object_setIvar(self, iv, list);
-			}
-			return list;
+			return build_and_cache_cellular_specifiers(self);
 		});
 		class_addMethod(c, NSSelectorFromString(@"specifiers"), specImp, "@@:");
 		objc_registerClassPair(c);
@@ -629,14 +1434,32 @@ ensure_cell_detail_controller_class(void)
 	return detailCls;
 }
 
-static IMP orig_listController_specifiers = NULL;
-
-static id
-hook_listController_specifiers(id self, SEL _cmd)
+static BOOL
+about_specifier_value_is_empty(id sp)
 {
-	id specs = orig_listController_specifiers
-	    ? ((id(*)(id, SEL))orig_listController_specifiers)(self, _cmd)
-	    : nil;
+	SEL performSel = NSSelectorFromString(@"performGetter");
+	if (![sp respondsToSelector:performSel]) {
+		return NO;
+	}
+	@try {
+		id val = ((id(*)(id, SEL))objc_msgSend)(sp, performSel);
+		if (!val || ![val isKindOfClass:[NSString class]]) {
+			return YES;
+		}
+		NSString *s = (NSString *)val;
+		if (s.length == 0 || [s isEqualToString:@"—"] || [s isEqualToString:@"-"] ||
+		    [s isEqualToString:@"N/A"] || [s isEqualToString:@"Not Available"]) {
+			return YES;
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return NO;
+}
+
+static NSArray *
+inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
+{
 	if (![specs isKindOfClass:[NSArray class]]) {
 		return specs;
 	}
@@ -644,54 +1467,181 @@ hook_listController_specifiers(id self, SEL _cmd)
 	if (!read_cell_state(&st)) {
 		return specs;
 	}
-	NSString *clsName = NSStringFromClass([self class]);
+	ensure_cellui_target_methods([target class]);
 	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
-	if (!class_getInstanceMethod([self class], valSel)) {
-		class_addMethod([self class], valSel, (IMP)preferences_cell_value, "@@:@");
+
+	NSMutableArray *arr = [specs mutableCopy];
+	BOOL modified = NO;
+	BOOL hasCarrier = NO;
+	BOOL hasModem = NO;
+	BOOL wantCarrier = ((st.flags & OB_CELL_FLAG_SIM_PRESENT) != 0 || (st.flags & OB_CELL_FLAG_RADIO_ON) != 0);
+	char fw[OB_CELL_BASEBAND_MAX + 8];
+	cellui_modem_firmware_display(&st, fw, sizeof(fw));
+	BOOL wantModem = (fw[0] != '\0');
+
+	for (NSUInteger i = 0; i < arr.count; i++) {
+		id sp = arr[i];
+		NSString *ident = cellui_specifier_id(sp);
+		NSString *name = [sp respondsToSelector:@selector(name)]
+		    ? ((id(*)(id, SEL))objc_msgSend)(sp, @selector(name))
+		    : nil;
+		BOOL isCarrier = [ident isEqualToString:@"CARRIER"] ||
+		                 [ident isEqualToString:@"CARRIER_VERSION"] ||
+		                 [ident isEqualToString:@"ONEIOS_CELL_CARRIER"] ||
+		                 [name isEqualToString:@"Carrier"];
+		BOOL isModem = [ident isEqualToString:@"MODEM_FIRMWARE"] ||
+		               [ident isEqualToString:@"ModemVersion"] ||
+		               [ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] ||
+		               [name isEqualToString:@"Modem Firmware"];
+		if (isCarrier) {
+			if (![ident isEqualToString:@"ONEIOS_CELL_CARRIER"] && wantCarrier &&
+			    about_specifier_value_is_empty(sp)) {
+				id rep = make_cellui_specifier(
+				    @"Carrier", @"ONEIOS_CELL_CARRIER", target, NULL, valSel, Nil, 4L);
+				if (rep) {
+					arr[i] = rep;
+					modified = YES;
+				}
+			}
+			hasCarrier = YES;
+		} else if (isModem) {
+			if (![ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] && wantModem &&
+			    about_specifier_value_is_empty(sp)) {
+				id rep = make_cellui_specifier(
+				    @"Modem Firmware", @"ONEIOS_CELL_MODEM_FW", target, NULL, valSel, Nil, 4L);
+				if (rep) {
+					arr[i] = rep;
+					modified = YES;
+				}
+			}
+			hasModem = YES;
+		}
+	}
+	if (!hasCarrier && wantCarrier) {
+		id carrierSp = make_cellui_specifier(
+		    @"Carrier", @"ONEIOS_CELL_CARRIER", target, NULL, valSel, Nil, 4L);
+		if (carrierSp) {
+			[arr addObject:carrierSp];
+			modified = YES;
+		}
+	}
+	if (!hasModem && wantModem) {
+		id modemSp = make_cellui_specifier(
+		    @"Modem Firmware", @"ONEIOS_CELL_MODEM_FW", target, NULL, valSel, Nil, 4L);
+		if (modemSp) {
+			[arr addObject:modemSp];
+			modified = YES;
+		}
+	}
+	if (modified) {
+		static atomic_bool logged = false;
+		if (!atomic_exchange(&logged, true)) {
+			os_log(OS_LOG_DEFAULT,
+			       "oneios-cellui: About populated Carrier/Modem Firmware (target=%{public}s)",
+			       class_getName([target class]));
+		}
+		if (syncIvar) {
+			Ivar iv = class_getInstanceVariable([target class], "_specifiers");
+			if (iv) {
+				object_setIvar(target, iv, arr);
+			}
+		}
+		return arr;
+	}
+	return specs;
+}
+
+static IMP orig_listController_specifiers = NULL;
+static IMP orig_cellularController_specifiers = NULL;
+static IMP orig_aboutController_specifiers = NULL;
+static IMP orig_aboutDataSource_specifiers = NULL;
+static atomic_uint g_prefs_hooks_mask = 0;
+static atomic_bool g_prefs_dyld_dispatch_pending = false;
+
+enum {
+	PREF_HOOK_LIST       = 1u << 0,
+	PREF_HOOK_CELLULAR   = 1u << 1,
+	PREF_HOOK_ABOUT_DS   = 1u << 2,
+	PREF_HOOK_ABOUT_CTRL = 1u << 3,
+};
+
+static id
+hook_cellularController_specifiers(id self, SEL _cmd)
+{
+	struct ob_cell_state st;
+	if (!read_cell_state(&st)) {
+		return orig_cellularController_specifiers
+		    ? ((id(*)(id, SEL))orig_cellularController_specifiers)(self, _cmd)
+		    : nil;
+	}
+	@try {
+		return build_and_cache_cellular_specifiers(self);
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return orig_cellularController_specifiers
+	    ? ((id(*)(id, SEL))orig_cellularController_specifiers)(self, _cmd)
+	    : nil;
+}
+
+static id
+hook_aboutController_specifiers(id self, SEL _cmd)
+{
+	id specs = orig_aboutController_specifiers
+	    ? ((id(*)(id, SEL))orig_aboutController_specifiers)(self, _cmd)
+	    : nil;
+	@try {
+		return inject_about_specifiers(self, specs, YES);
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return specs;
+}
+
+static id
+hook_aboutDataSource_specifiers(id self, SEL _cmd, id specifier, id observer)
+{
+	id specs = orig_aboutDataSource_specifiers
+	    ? ((id(*)(id, SEL, id, id))orig_aboutDataSource_specifiers)(self, _cmd, specifier, observer)
+	    : nil;
+	@try {
+		return inject_about_specifiers(self, specs, NO);
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return specs;
+}
+
+static id
+hook_listController_specifiers(id self, SEL _cmd)
+{
+	NSString *clsName = NSStringFromClass([self class]);
+	struct ob_cell_state st;
+	if ([clsName isEqualToString:@"PSUICellularController"] && read_cell_state(&st)) {
+		@try {
+			return build_and_cache_cellular_specifiers(self);
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+
+	id specs = orig_listController_specifiers
+	    ? ((id(*)(id, SEL))orig_listController_specifiers)(self, _cmd)
+	    : nil;
+	if (![specs isKindOfClass:[NSArray class]]) {
+		return specs;
+	}
+	if (!read_cell_state(&st)) {
+		return specs;
 	}
 
 	@try {
 		if ([clsName containsString:@"About"]) {
-			NSMutableArray *arr = [specs mutableCopy];
-			BOOL hasCarrier = NO;
-			BOOL hasModem = NO;
-			for (id sp in arr) {
-				NSString *ident = cellui_specifier_id(sp);
-				NSString *name = [sp respondsToSelector:@selector(name)]
-				    ? ((id(*)(id, SEL))objc_msgSend)(sp, @selector(name))
-				    : nil;
-				if ([ident isEqualToString:@"CARRIER"] || [ident isEqualToString:@"ONEIOS_CELL_CARRIER"] ||
-				    [name isEqualToString:@"Carrier"]) {
-					hasCarrier = YES;
-				}
-				if ([ident isEqualToString:@"MODEM_FIRMWARE"] || [ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] ||
-				    [name isEqualToString:@"Modem Firmware"]) {
-					hasModem = YES;
-				}
-			}
-			if (!hasCarrier && ((st.flags & OB_CELL_FLAG_SIM_PRESENT) != 0 || (st.flags & OB_CELL_FLAG_RADIO_ON) != 0)) {
-				id carrierSp = make_title_value_specifier(@"Carrier", @"ONEIOS_CELL_CARRIER", self, valSel);
-				if (carrierSp) {
-					[arr addObject:carrierSp];
-				}
-			}
-			if (!hasModem) {
-				char fw[OB_CELL_BASEBAND_MAX + 8];
-				cellui_modem_firmware_display(&st, fw, sizeof(fw));
-				if (fw[0] != '\0') {
-					id modemSp = make_title_value_specifier(@"Modem Firmware", @"ONEIOS_CELL_MODEM_FW", self, valSel);
-					if (modemSp) {
-						[arr addObject:modemSp];
-					}
-				}
-			}
-			Ivar iv = class_getInstanceVariable([self class], "_specifiers");
-			if (iv) {
-				object_setIvar(self, iv, arr);
-			}
-			return arr;
+			return inject_about_specifiers(self, specs, YES);
 		}
 		if ([clsName containsString:@"PrefsListController"] && (st.flags & OB_CELL_FLAG_SIM_PRESENT) != 0) {
+			ensure_cellui_target_methods([self class]);
+			SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
 			NSMutableArray *arr = [specs mutableCopy];
 			BOOL hasCell = NO;
 			NSUInteger insertAt = arr.count;
@@ -707,20 +1657,12 @@ hook_listController_specifiers(id self, SEL _cmd)
 				}
 			}
 			if (!hasCell) {
-				Class specCls = NSClassFromString(@"PSSpecifier");
 				Class detailCls = ensure_cell_detail_controller_class();
-				SEL createSel = NSSelectorFromString(@"preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
-				if (specCls && detailCls && [specCls respondsToSelector:createSel]) {
-					typedef id (*SpecFn)(Class, SEL, NSString *, id, SEL, SEL, Class, long, Class);
+				if (detailCls) {
 					/* cell = 2 is PSLinkListCell */
-					id cellSp = ((SpecFn)objc_msgSend)(
-					    specCls, createSel, @"Cellular", self, NULL, valSel, detailCls, 2L, Nil);
+					id cellSp = make_cellui_specifier(
+					    @"Cellular", @"ONEIOS_CELL_ROOT", self, NULL, valSel, detailCls, 2L);
 					if (cellSp) {
-						SEL setIdSel = NSSelectorFromString(@"setIdentifier:");
-						if ([cellSp respondsToSelector:setIdSel]) {
-							((void (*)(id, SEL, NSString *))objc_msgSend)(
-							    cellSp, setIdSel, @"ONEIOS_CELL_ROOT");
-						}
 						[arr insertObject:cellSp atIndex:insertAt];
 						Ivar iv = class_getInstanceVariable([self class], "_specifiers");
 						if (iv) {
@@ -738,16 +1680,44 @@ hook_listController_specifiers(id self, SEL _cmd)
 }
 
 static void
-start_preferences_hooks(void)
+install_preferences_dynamic_hooks(void)
 {
 	@try {
-		Class listCls = NSClassFromString(@"PSListController");
 		SEL specSel = NSSelectorFromString(@"specifiers");
-		if (listCls) {
-			Method m = class_getInstanceMethod(listCls, specSel);
-			if (m) {
-				orig_listController_specifiers =
-				    method_setImplementation(m, (IMP)hook_listController_specifiers);
+		Class listCls = NSClassFromString(@"PSListController");
+		if (listCls &&
+		    cellui_hook_method_own(listCls, specSel, (IMP)hook_listController_specifiers, &orig_listController_specifiers)) {
+			if ((atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_LIST) & PREF_HOOK_LIST) == 0u) {
+				os_log(OS_LOG_DEFAULT, "oneios-cellui: hooked PSListController -specifiers");
+			}
+		}
+
+		Class cellCls = NSClassFromString(@"PSUICellularController");
+		if (cellCls &&
+		    cellui_hook_method_own(
+		        cellCls, specSel, (IMP)hook_cellularController_specifiers, &orig_cellularController_specifiers)) {
+			if ((atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_CELLULAR) & PREF_HOOK_CELLULAR) == 0u) {
+				os_log(OS_LOG_DEFAULT, "oneios-cellui: hooked PSUICellularController -specifiers");
+			}
+		}
+
+		Class aboutDsCls = NSClassFromString(@"PSGAboutDataSource");
+		SEL dsSel = NSSelectorFromString(@"specifiersForSpecifier:observer:");
+		if (aboutDsCls &&
+		    cellui_hook_method_own(
+		        aboutDsCls, dsSel, (IMP)hook_aboutDataSource_specifiers, &orig_aboutDataSource_specifiers)) {
+			if ((atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_ABOUT_DS) & PREF_HOOK_ABOUT_DS) == 0u) {
+				os_log(OS_LOG_DEFAULT,
+				       "oneios-cellui: hooked PSGAboutDataSource -specifiersForSpecifier:observer:");
+			}
+		}
+
+		Class aboutCls = NSClassFromString(@"PSGAboutController");
+		if (aboutCls && cellui_class_implements_own_method(aboutCls, specSel) &&
+		    cellui_hook_method_own(
+		        aboutCls, specSel, (IMP)hook_aboutController_specifiers, &orig_aboutController_specifiers)) {
+			if ((atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_ABOUT_CTRL) & PREF_HOOK_ABOUT_CTRL) == 0u) {
+				os_log(OS_LOG_DEFAULT, "oneios-cellui: hooked PSGAboutController -specifiers");
 			}
 		}
 	} @catch (NSException *ex) {
@@ -755,16 +1725,57 @@ start_preferences_hooks(void)
 	}
 }
 
+static void
+preferences_dyld_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	const unsigned int desired = PREF_HOOK_LIST | PREF_HOOK_CELLULAR | PREF_HOOK_ABOUT_DS;
+	if ((atomic_load(&g_prefs_hooks_mask) & desired) == desired) {
+		return;
+	}
+	if (pthread_main_np() != 0 &&
+	    (objc_lookUpClass("PSUICellularController") != Nil ||
+	     objc_lookUpClass("PSGAboutDataSource") != Nil ||
+	     objc_lookUpClass("PSGAboutController") != Nil)) {
+		install_preferences_dynamic_hooks();
+		return;
+	}
+	if (!atomic_exchange(&g_prefs_dyld_dispatch_pending, true)) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			atomic_store(&g_prefs_dyld_dispatch_pending, false);
+			install_preferences_dynamic_hooks();
+		});
+	}
+}
+
+static void
+start_preferences_hooks(void)
+{
+	install_preferences_dynamic_hooks();
+	_dyld_register_func_for_add_image(preferences_dyld_add_image);
+	(void)[[NSNotificationCenter defaultCenter]
+	    addObserverForName:NSBundleDidLoadNotification
+	                object:nil
+	                 queue:nil
+	            usingBlock:^(NSNotification *note) {
+		            (void)note;
+		            if (pthread_main_np() != 0) {
+			            install_preferences_dynamic_hooks();
+		            } else {
+			            dispatch_async(dispatch_get_main_queue(), ^{
+				            install_preferences_dynamic_hooks();
+			            });
+		            }
+	            }];
+}
+
 __attribute__((constructor))
 static void
 oneios_cellui_init(void)
 {
-	int procKind = cellui_classify_process(getprogname());
+	int procKind = cellui_effective_proc_kind();
 	if (procKind == CELLUI_PROCESS_IGNORE) {
-		return;
-	}
-	char bootargs[1024];
-	if (read_bootargs(bootargs, sizeof(bootargs)) && cellui_bootargs_disabled(bootargs)) {
 		return;
 	}
 	struct ob_cell_state probe;

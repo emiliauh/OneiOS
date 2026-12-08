@@ -70,6 +70,7 @@ static void test_qhd_portrait_geometry(void) {
     assert(approx(l.safe_area.bottom, 26.0));
     assert(approx(l.safe_area.left, 0.0));
     assert(approx(l.safe_area.right, 0.0));
+    assert(approx(l.jindo_dy, 5.5));
 }
 
 static void test_fhd_fallback_and_landscape(void) {
@@ -82,6 +83,7 @@ static void test_fhd_fallback_and_landscape(void) {
     assert(fhd.left_ear.w >= 100.0);
     assert(approx(fhd.safe_area.top, 46.0));
     assert(approx(fhd.safe_area.bottom, 22.0));
+    assert(approx(fhd.jindo_dy, 6.0));
 
     s25u_ui_layout_t land = s25u_ui_compute_layout(1040.0, 480.0, 3.0, "oneios-s25u-ui=1");
     assert(land.valid);
@@ -90,6 +92,7 @@ static void test_fhd_fallback_and_landscape(void) {
     assert(approx(land.safe_area.left, 46.0));
     assert(approx(land.safe_area.right, 46.0));
     assert(approx(land.safe_area.bottom, 21.0));
+    assert(approx(land.jindo_dy, 0.0));
 }
 
 static void test_pill_override_and_clamping(void) {
@@ -213,6 +216,50 @@ static void test_overlay_visibility(void) {
     s25u_ui_overlay_visibility(true, false, false, false, false, NULL, NULL);
 }
 
+static void test_jindo_dy_and_fallback_clock_collision(void) {
+    double dy = 0.0;
+    assert(s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=0", &dy) && approx(dy, 0.0));
+    assert(s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=7.25", &dy) && approx(dy, 7.25));
+    assert(s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=12", &dy) && approx(dy, 12.0));
+    assert(s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=4 oneios-s25u-ui-jindo-dy=8.5", &dy) &&
+           approx(dy, 8.5));
+    assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=-1", &dy));
+    assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=12.5", &dy));
+    assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=abc", &dy));
+    assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=5pt", &dy));
+
+    // Portrait defaults: 5.5 pt for width >= 420 (QHD+), 6.0 pt for width < 420 (FHD+), 0.0 in landscape.
+    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, ""), 5.5));
+    assert(approx(s25u_ui_jindo_portrait_dy(420.0, 900.0, NULL), 5.5));
+    assert(approx(s25u_ui_jindo_portrait_dy(360.0, 780.0, ""), 6.0));
+    assert(approx(s25u_ui_jindo_portrait_dy(1040.0, 480.0, "oneios-s25u-ui-jindo-dy=8"), 0.0));
+    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, "oneios-s25u-ui-jindo-dy=6.5"), 6.5));
+    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, "oneios-s25u-ui-jindo-dy=0"), 0.0));
+
+    s25u_ui_layout_t qhd = s25u_ui_compute_layout(480.0, 1040.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t fhd = s25u_ui_compute_layout(360.0, 780.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t land = s25u_ui_compute_layout(1040.0, 480.0, 3.0, "oneios-s25u-ui=1");
+    s25u_rect_t r = {0};
+
+    // Clear left ear keeps full left_ear box.
+    assert(s25u_ui_fallback_clock_rect(&qhd, 0.0, &r));
+    assert(approx(r.x, qhd.left_ear.x) && approx(r.w, qhd.left_ear.w));
+
+    // FHD+ with `CARRIER` occupying x=12..82 (ear_right=118) leaves 30 pt < 46 pt -> hidden to prevent overlap.
+    assert(!s25u_ui_fallback_clock_rect(&fhd, 82.0, &r));
+
+    // QHD+ with `CARRIER` occupying x=16..86 (ear_right=169) shifts fallback clock right to 92..169.
+    assert(s25u_ui_fallback_clock_rect(&qhd, 86.0, &r));
+    assert(approx(r.x, 92.0) && approx(r.x + r.w, qhd.left_ear.x + qhd.left_ear.w));
+
+    // QHD+ with long label occupying x=16..140 leaves 23 pt < 46 pt -> hidden.
+    assert(!s25u_ui_fallback_clock_rect(&qhd, 140.0, &r));
+
+    // Landscape or NULL layout never returns a fallback clock rect.
+    assert(!s25u_ui_fallback_clock_rect(&land, 0.0, &r));
+    assert(!s25u_ui_fallback_clock_rect(NULL, 0.0, &r));
+}
+
 int main(void) {
     test_bootarg_gates();
     test_process_roles();
@@ -222,6 +269,7 @@ int main(void) {
     test_unrecognized_screen_inert();
     test_strip_ampm();
     test_overlay_visibility();
+    test_jindo_dy_and_fallback_clock_collision();
     printf("s25u-ui geometry tests: all checks passed\n");
     return 0;
 }

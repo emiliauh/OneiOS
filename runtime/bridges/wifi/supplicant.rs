@@ -259,6 +259,10 @@ pub fn plan_join(join: &OwJoin, seen: Option<&Security>) -> Result<Plan, i32> {
         };
     }
     plan.key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256;
+    if seen.is_some_and(|s| s.pmf_required) {
+        plan.set_pmf = true;
+        plan.require_pmf = true;
+    }
     if seen.is_none_or(|s| s.wpa || s.tkip) {
         // an old network, or one not seen: WPA and TKIP allowed too
         plan.proto |= PROTO_WPA;
@@ -1089,6 +1093,15 @@ mod tests {
         assert!(s.sae && s.psk && s.pmf_capable && !s.pmf_required);
         let plan = plan_join(&pass, Some(&s)).unwrap();
         assert!(plan.psk_passphrase && plan.key_mgmt == KM_WPA_PSK | KM_WPA_PSK_SHA256 && !plan.set_pmf);
+        // WPA2 PSK-SHA256 with PMF required (MFPR=1): must enforce PMF on supplicant network.
+        let s = security_parse(&ies(&rsn(&[4], &[6], 0x00cc)));
+        assert!(s.psk_sha256 && !s.sae && s.pmf_capable && s.pmf_required);
+        let plan = plan_join(&pass, Some(&s)).unwrap();
+        assert!(
+            plan.psk_passphrase && plan.key_mgmt == KM_WPA_PSK | KM_WPA_PSK_SHA256 && plan.set_pmf && plan.require_pmf
+        );
+        let plan = plan_join(&raw, Some(&s)).unwrap();
+        assert!(plan.psk_raw && plan.set_pmf && plan.require_pmf);
         // WPA (version 1) with TKIP beside WPA2: both protocols and TKIP allowed.
         let wpa1 = [
             221u8, 22, 0x00, 0x50, 0xf2, 1, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50,

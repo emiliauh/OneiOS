@@ -18,6 +18,14 @@
 
 #include "../../drivers/cell/oneios_cell_proto.h"
 
+/* Shared ABI contract with drivers/cell (bit 7 is OB_CELL_FLAG_XLAT464). */
+#ifndef OB_CELL_FLAG_DATA_ENABLED
+#define OB_CELL_FLAG_DATA_ENABLED (1u << 8)
+#endif
+#ifndef OB_CELL_IOC_SET_DATA
+#define OB_CELL_IOC_SET_DATA 0x80044301u
+#endif
+
 enum {
 	CELLUI_PROCESS_IGNORE = 0,
 	CELLUI_PROCESS_SPRINGBOARD = 1,
@@ -238,6 +246,121 @@ cellui_modem_firmware_display(const struct ob_cell_state *st, char *out, size_t 
 	} else if ((st->flags & OB_CELL_FLAG_RADIO_ON) != 0 || (st->flags & OB_CELL_FLAG_SIM_PRESENT) != 0) {
 		snprintf(out, out_cap, "Host Modem");
 	}
+}
+
+static inline bool
+cellui_is_data_enabled(const struct ob_cell_state *st)
+{
+	return st && (st->flags & OB_CELL_FLAG_DATA_ENABLED) != 0;
+}
+
+static inline void
+cellui_cc_settings(const struct ob_cell_state *st, bool *capable, bool *enabled, bool *airplane_mode)
+{
+	bool sim_present = st && (st->flags & OB_CELL_FLAG_SIM_PRESENT) != 0;
+	bool radio_on = st && (st->flags & OB_CELL_FLAG_RADIO_ON) != 0;
+	bool data_enabled = cellui_is_data_enabled(st);
+	if (capable) {
+		*capable = sim_present;
+	}
+	if (enabled) {
+		*enabled = data_enabled;
+	}
+	if (airplane_mode) {
+		*airplane_mode = !radio_on;
+	}
+}
+
+static inline const char *
+cellui_data_link_display(const struct ob_cell_state *st)
+{
+	if (st && (st->flags & OB_CELL_FLAG_DATA_CONNECTED) != 0) {
+		return ((st->flags & OB_CELL_FLAG_XLAT464) != 0) ? "Connected (464XLAT)" : "Connected";
+	}
+	return "Disconnected";
+}
+
+static inline const char *
+cellui_roaming_display(const struct ob_cell_state *st)
+{
+	if (st && ((st->flags & OB_CELL_FLAG_ROAMING) != 0 || st->reg_state == OB_CELL_REG_ROAMING)) {
+		return "On";
+	}
+	return "Off";
+}
+
+static inline void
+cellui_signal_display(const struct ob_cell_state *st, char *out, size_t out_cap)
+{
+	if (!out || out_cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (!st) {
+		snprintf(out, out_cap, "0/4 bars");
+		return;
+	}
+	long bars = cellui_effective_bars(st);
+	if (st->signal_dbm != OB_CELL_SIGNAL_UNKNOWN && cellui_is_registered(st)) {
+		snprintf(out, out_cap, "%ld/4 (%d dBm)", bars, (int)st->signal_dbm);
+	} else {
+		snprintf(out, out_cap, "%ld/4 bars", bars);
+	}
+}
+
+static inline const char *
+cellui_sim_label(uint8_t sim_state)
+{
+	switch (sim_state) {
+	case OB_CELL_SIM_READY:      return "Ready";
+	case OB_CELL_SIM_NOT_READY:  return "Not Ready";
+	case OB_CELL_SIM_PIN_LOCKED: return "PIN Locked";
+	case OB_CELL_SIM_PUK_LOCKED: return "PUK Locked";
+	case OB_CELL_SIM_ERROR:      return "Error";
+	default:                     return "Absent";
+	}
+}
+
+static inline void
+cellui_sim_display(const struct ob_cell_state *st, char *out, size_t out_cap)
+{
+	if (!out || out_cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (!st || ((st->flags & OB_CELL_FLAG_SIM_PRESENT) == 0 && st->sim_state == OB_CELL_SIM_ABSENT)) {
+		snprintf(out, out_cap, "Absent");
+		return;
+	}
+	const char *type = ((st->flags & OB_CELL_FLAG_ESIM) != 0) ? "eSIM" : "pSIM";
+	const char *label = cellui_sim_label(st->sim_state);
+	if (st->active_slot > 0u) {
+		snprintf(out, out_cap, "Slot %u (%s, %s)", (unsigned)st->active_slot, type, label);
+	} else {
+		snprintf(out, out_cap, "%s", label);
+	}
+}
+
+static inline bool
+cellui_mg_bool_override(int proc_kind, const struct ob_cell_state *st, const char *key, bool *out_val)
+{
+	if (proc_kind != CELLUI_PROCESS_PREFERENCES || !st || !key) {
+		return false;
+	}
+	if ((st->flags & OB_CELL_FLAG_SIM_PRESENT) == 0) {
+		return false;
+	}
+	if (strcmp(key, "cellular-data") == 0 ||
+	    strcmp(key, "HasBaseband") == 0 ||
+	    strcmp(key, "CellularTelephonyCapability") == 0 ||
+	    strcmp(key, "telephony") == 0 ||
+	    strcmp(key, "contains-cellular-radio") == 0) {
+		if (out_val) {
+			*out_val = true;
+		}
+		return true;
+	}
+	return false;
 }
 
 #endif

@@ -30,6 +30,8 @@ pub const OBJ_DATA_RESP: u64 = OBJ_BASE | 0x07;
 pub const OBJ_DATA_IND: u64 = OBJ_BASE | 0x08;
 pub const OBJ_MSG_RESP: u64 = OBJ_BASE | 0x09;
 pub const OBJ_MSG_IND: u64 = OBJ_BASE | 0x0a;
+pub const OBJ_CONFIG_RESP: u64 = OBJ_BASE | 0x0b;
+pub const OBJ_CONFIG_IND: u64 = OBJ_BASE | 0x0c;
 
 fn slot_obj(slot: RadioSlot, base: u64) -> u64 {
     base | ((slot.number() as u64) << 8)
@@ -43,6 +45,7 @@ pub enum RadioDomain {
     Network,
     Data,
     Messaging,
+    Config,
 }
 
 impl RadioDomain {
@@ -53,6 +56,7 @@ impl RadioDomain {
             RadioDomain::Network => 2,
             RadioDomain::Data => 3,
             RadioDomain::Messaging => 4,
+            RadioDomain::Config => 5,
         }
     }
 
@@ -63,6 +67,7 @@ impl RadioDomain {
             RadioDomain::Network => RADIO_NETWORK,
             RadioDomain::Data => RADIO_DATA,
             RadioDomain::Messaging => RADIO_MESSAGING,
+            RadioDomain::Config => RADIO_CONFIG,
         }
     }
 
@@ -73,6 +78,7 @@ impl RadioDomain {
             RadioDomain::Network => NET_RESPONSE_ACK,
             RadioDomain::Data => DATA_RESPONSE_ACK,
             RadioDomain::Messaging => MSG_RESPONSE_ACK,
+            RadioDomain::Config => 0,
         }
     }
 
@@ -83,6 +89,7 @@ impl RadioDomain {
             RadioDomain::Network => NET_SET_RESPONSE_FUNCTIONS,
             RadioDomain::Data => DATA_SET_RESPONSE_FUNCTIONS,
             RadioDomain::Messaging => MSG_SET_RESPONSE_FUNCTIONS,
+            RadioDomain::Config => CONFIG_SET_RESPONSE_FUNCTIONS,
         }
     }
 }
@@ -187,18 +194,39 @@ pub fn probe_config(device: Option<&str>) -> Result<ServiceProbe, String> {
 
 // ---- Solicited response payloads & live slot state ----------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ResponsePayload {
     Void,
     BasebandVersion(String),
     ModemStackStatus(bool),
     CardStatus(CardStatus),
+    ImsiPrefix(Option<String>),
     Operator(OperatorInfo),
     DataRegState(RegStateResult),
     SignalStrength(SignalStrength),
     DataCallList(Vec<SetupDataCallResult>),
     SetupDataCall(SetupDataCallResult),
     SendSms(SendSmsResult),
+}
+
+impl std::fmt::Debug for ResponsePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResponsePayload::Void => f.write_str("Void"),
+            ResponsePayload::BasebandVersion(v) => f.debug_tuple("BasebandVersion").field(v).finish(),
+            ResponsePayload::ModemStackStatus(b) => f.debug_tuple("ModemStackStatus").field(b).finish(),
+            ResponsePayload::CardStatus(c) => f.debug_tuple("CardStatus").field(c).finish(),
+            ResponsePayload::ImsiPrefix(p) => {
+                f.debug_tuple("ImsiPrefix").field(&format_args!("digits={}", p.as_deref().map_or(0, str::len))).finish()
+            }
+            ResponsePayload::Operator(o) => f.debug_tuple("Operator").field(o).finish(),
+            ResponsePayload::DataRegState(r) => f.debug_tuple("DataRegState").field(r).finish(),
+            ResponsePayload::SignalStrength(s) => f.debug_tuple("SignalStrength").field(s).finish(),
+            ResponsePayload::DataCallList(l) => f.debug_tuple("DataCallList").field(l).finish(),
+            ResponsePayload::SetupDataCall(dc) => f.debug_tuple("SetupDataCall").field(dc).finish(),
+            ResponsePayload::SendSms(s) => f.debug_tuple("SendSms").field(s).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,9 +281,9 @@ impl RadioSlotState {
             },
             None => String::new(),
         };
-        let data_part = if let Some(dc) = self.data_calls.iter().find(|d| d.active == DataCallActive::Active) {
+        let data_part = if let Some(dc) = self.data_calls.iter().find(|d| d.active.is_up()) {
             let addr = dc.addresses.first().map(|a| a.address.as_str()).unwrap_or("-");
-            format!("; data active cid={} {} ({}, {})", dc.cid, dc.ifname, dc.protocol.name(), addr)
+            format!("; data {} cid={} {} ({}, {})", dc.active.word(), dc.cid, dc.ifname, dc.protocol.name(), addr)
         } else {
             format!("; data calls {}", self.data_calls.len())
         };
@@ -286,7 +314,7 @@ struct DispatcherInner {
     state: RadioSlotState,
     replies: BTreeMap<i32, SolicitedReply>,
     acks_sent: u64,
-    domain_versions: [i32; 5],
+    domain_versions: [i32; 6],
     on_change: Option<StateChangeFn>,
 }
 
@@ -303,7 +331,7 @@ impl RadioDispatcher {
                 state: RadioSlotState { slot: Some(slot), ..Default::default() },
                 replies: BTreeMap::new(),
                 acks_sent: 0,
-                domain_versions: [ver; 5],
+                domain_versions: [ver; 6],
                 on_change: None,
             }),
             wake: Condvar::new(),
@@ -392,6 +420,8 @@ impl RadioDispatcher {
         let obj_data_ind = slot_obj(self.slot, OBJ_DATA_IND);
         let obj_msg_resp = slot_obj(self.slot, OBJ_MSG_RESP);
         let obj_msg_ind = slot_obj(self.slot, OBJ_MSG_IND);
+        let obj_config_resp = slot_obj(self.slot, OBJ_CONFIG_RESP);
+        let obj_config_ind = slot_obj(self.slot, OBJ_CONFIG_IND);
 
         let (domain, desc) = if object == obj_modem_resp {
             (RadioDomain::Modem, RADIO_MODEM_RESPONSE)
@@ -413,6 +443,10 @@ impl RadioDispatcher {
             (RadioDomain::Messaging, RADIO_MESSAGING_RESPONSE)
         } else if object == obj_msg_ind {
             (RadioDomain::Messaging, RADIO_MESSAGING_INDICATION)
+        } else if object == obj_config_resp {
+            (RadioDomain::Config, RADIO_CONFIG_RESPONSE)
+        } else if object == obj_config_ind {
+            (RadioDomain::Config, RADIO_CONFIG_INDICATION)
         } else {
             return Err(aidl::UNKNOWN_TRANSACTION);
         };
@@ -503,6 +537,18 @@ impl RadioDispatcher {
                         g.state.card = Some(card.clone());
                     }
                     g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::CardStatus(card) });
+                    self.wake.notify_all();
+                }
+                SIM_RESP_GET_IMSI_FOR_APP => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let mut raw_imsi = r.string(64).ok_or(aidl::BAD_TYPE)?;
+                    let prefix = extract_imsi_prefix_and_zeroize(&mut raw_imsi);
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Sim);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies
+                        .insert(info.serial, SolicitedReply { info, payload: ResponsePayload::ImsiPrefix(prefix) });
                     self.wake.notify_all();
                 }
                 _ => return Err(aidl::UNKNOWN_TRANSACTION),
@@ -702,6 +748,25 @@ impl RadioDispatcher {
                 }
                 _ => {} // ignore cdmaNewSms / broadcast indications while still honouring ACK_EXP
             }
+        } else if object == obj_config_resp {
+            // IRadioConfigResponse has methods 1..=7 in v2 (1..=8 in v3) and no acknowledgeRequest/ACK_EXP.
+            let info = RadioResponseInfo::decode(r)?;
+            match code {
+                1..=8 => {
+                    let _ = CONFIG_RESP_SET_PREFERRED_DATA_MODEM;
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::Void });
+                    self.wake.notify_all();
+                }
+                _ => return Err(aidl::UNKNOWN_TRANSACTION),
+            }
+        } else if object == obj_config_ind {
+            let _ind_type = RadioIndicationType::from_i32(r.i32());
+            if r.is_bad() {
+                return Err(aidl::BAD_TYPE);
+            }
+            // Ignore simSlotsStatusChanged / onSimultaneousCallingSupportChanged details (zero ICCID/EID/ATR).
+            let _ = CONFIG_IND_SIM_SLOTS_STATUS_CHANGED;
         }
 
         self.notify_state_change();
@@ -746,6 +811,7 @@ struct Handles {
     network: Option<u32>,
     data: Option<u32>,
     messaging: Option<u32>,
+    config: Option<u32>,
 }
 
 impl Handles {
@@ -756,6 +822,7 @@ impl Handles {
             RadioDomain::Network => self.network,
             RadioDomain::Data => self.data,
             RadioDomain::Messaging => self.messaging,
+            RadioDomain::Config => self.config,
         }
     }
 
@@ -766,6 +833,7 @@ impl Handles {
             RadioDomain::Network => self.network = handle,
             RadioDomain::Data => self.data = handle,
             RadioDomain::Messaging => self.messaging = handle,
+            RadioDomain::Config => self.config = handle,
         }
     }
 
@@ -775,12 +843,14 @@ impl Handles {
             || self.network.is_some()
             || self.data.is_some()
             || self.messaging.is_some()
+            || self.config.is_some()
     }
 }
 
 /// Result of pre-call modem preparation (`set_preferred_data_modem` + `set_data_allowed` + `set_data_profile`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataPrepStatus {
+    pub preferred_modem: Result<(), RadioClientError>,
     pub data_allowed: Result<(), RadioClientError>,
     pub data_profile: Result<(), RadioClientError>,
 }
@@ -1022,33 +1092,110 @@ impl RadioClient {
         }
     }
 
-    /// Best-effort `IRadioConfig.setPreferredDataModem(modemId)` via `IRadioConfig/default` (oneway, ignores errors).
-    pub fn set_preferred_data_modem(&self, modem_id: i8) {
+    /// Queries `IRadioSim.getImsiForApp(aid)` and returns at most the first 6 MCC+MNC ASCII digits.
+    ///
+    /// Raw IMSI bytes are volatile-zeroized inside [`RadioDispatcher::dispatch`] before the reply is enqueued.
+    pub fn get_imsi_prefix_for_app(&self, aid: &str, timeout: Duration) -> Result<Option<String>, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_get_imsi_for_app(s, aid);
+        match self.request(RadioDomain::Sim, SIM_GET_IMSI_FOR_APP, &p, s, timeout)? {
+            ResponsePayload::ImsiPrefix(prefix) => Ok(prefix),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    /// Reads the slot's active SIM application `aid` from `CardStatus` (querying `getIccCardStatus` if not yet cached)
+    /// and invokes `IRadioSim.getImsiForApp(aid)`, returning at most the 5–6 digit home MCC+MNC prefix.
+    ///
+    /// Calling `getImsiForApp` also populates Samsung `rild`'s internal `GetImsi()` cache before `setupDataCall`.
+    pub fn get_imsi_prefix_for_slot(&self, timeout: Duration) -> Result<Option<String>, RadioClientError> {
+        let card = match self.state().card {
+            Some(c) => c,
+            None => self.get_icc_card_status(timeout)?,
+        };
+        let Some(app) = card.primary_app() else {
+            return Ok(None);
+        };
+        self.get_imsi_prefix_for_app(&app.aid, timeout)
+    }
+
+    /// Returns `true` if `cid` was created by this client via `setup_data_call`.
+    pub fn owns_cid(&self, cid: i32) -> bool {
+        self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).contains(&cid)
+    }
+
+    fn ensure_config_bound(&self) -> Result<u32, RadioClientError> {
+        if let Some(h) = self.handles.lock().unwrap_or_else(PoisonError::into_inner).config {
+            return Ok(h);
+        }
         let mut p = hal::parcel(SERVICE_MANAGER);
         p.put_str(RADIO_CONFIG_INSTANCE);
-        let Ok(handle) = self.conn.call(0, SM_GET_SERVICE, &p, |r| aidl::take_handle(&self.conn, r)) else {
-            return;
-        };
+        let handle = self
+            .conn
+            .call(0, SM_GET_SERVICE, &p, |r| aidl::take_handle(&self.conn, r))
+            .map_err(|_| RadioClientError::ServiceMissing(RADIO_CONFIG_INSTANCE.to_owned()))?;
         let ok_desc = self
             .conn
             .call(handle, aidl::INTERFACE, &Parcel::new(), |r| r.string(127).ok_or(-libc::EPROTO))
             .ok()
             .is_some_and(|d| d == RADIO_CONFIG);
-        if ok_desc {
-            let serial = self.next_serial();
-            let req = encode_set_preferred_data_modem(serial, modem_id);
-            let _ = self.conn.oneway(handle, CONFIG_SET_PREFERRED_DATA_MODEM, &req);
+        if !ok_desc {
+            self.conn.release(handle);
+            return Err(RadioClientError::ServiceMissing(RADIO_CONFIG_INSTANCE.to_owned()));
         }
-        self.conn.release(handle);
+        let ver = self
+            .conn
+            .call(handle, aidl::GET_VERSION, &hal::parcel(RADIO_CONFIG), aidl::take_i32)
+            .unwrap_or(RADIO_AIDL_VERSION);
+        self.dispatcher.set_domain_version(RadioDomain::Config, ver);
+        let _ = self.conn.watch(handle, slot_obj(self.slot, OBJ_CONFIG_RESP));
+        {
+            let mut h = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = h.config {
+                self.conn.release(handle);
+                return Ok(existing);
+            }
+            h.config = Some(handle);
+        }
+        let set_p = encode_set_response_functions(
+            RADIO_CONFIG,
+            Some(slot_obj(self.slot, OBJ_CONFIG_RESP)),
+            Some(slot_obj(self.slot, OBJ_CONFIG_IND)),
+        );
+        if let Err(err) = self.conn.oneway(handle, CONFIG_SET_RESPONSE_FUNCTIONS, &set_p) {
+            self.handles.lock().unwrap_or_else(PoisonError::into_inner).config = None;
+            self.conn.release(handle);
+            return Err(RadioClientError::BinderCall(err));
+        }
+        Ok(handle)
     }
 
-    /// Prepares Samsung `rild` for `setupDataCall`: selects preferred data modem, enables data (`setDataAllowed`),
-    /// and pushes the resolved carrier APN profile (`setDataProfile`).
+    /// Registers `IRadioConfigResponse` / `IRadioConfigIndication` on `IRadioConfig/default`, sends
+    /// `setPreferredDataModem(modem_id)`, and waits (bounded by `timeout`) for `setPreferredDataModemResponse`.
+    pub fn try_set_preferred_data_modem(&self, modem_id: i8, timeout: Duration) -> Result<(), RadioClientError> {
+        let handle = self.ensure_config_bound()?;
+        let serial = self.next_serial();
+        let req = encode_set_preferred_data_modem(serial, modem_id);
+        self.conn.oneway(handle, CONFIG_SET_PREFERRED_DATA_MODEM, &req).map_err(RadioClientError::BinderCall)?;
+        let reply = self.dispatcher.wait_reply(serial, timeout)?;
+        if reply.info.error != 0 {
+            return Err(RadioClientError::RadioError(reply.info.error));
+        }
+        Ok(())
+    }
+
+    /// Best-effort `IRadioConfig.setPreferredDataModem(modemId)` via `IRadioConfig/default` with response wait.
+    pub fn set_preferred_data_modem(&self, modem_id: i8) {
+        let _ = self.try_set_preferred_data_modem(modem_id, Duration::from_secs(2));
+    }
+
+    /// Prepares Samsung `rild` for `setupDataCall`: selects preferred data modem (and waits for confirmation so
+    /// `setDataAllowed` does not race it), enables data (`setDataAllowed`), and pushes the carrier APN (`setDataProfile`).
     pub fn prepare_data_call(&self, profile: &DataProfileInfo, timeout: Duration) -> DataPrepStatus {
-        self.set_preferred_data_modem(self.slot.index());
+        let preferred_modem = self.try_set_preferred_data_modem(self.slot.index(), timeout);
         let data_allowed = self.set_data_allowed(true, timeout);
         let data_profile = self.set_data_profile(std::slice::from_ref(profile), timeout);
-        DataPrepStatus { data_allowed, data_profile }
+        DataPrepStatus { preferred_modem, data_allowed, data_profile }
     }
 
     pub fn setup_data_call(
@@ -1158,6 +1305,7 @@ impl RadioClient {
             (RadioDomain::Network, h.network.take()),
             (RadioDomain::Data, h.data.take()),
             (RadioDomain::Messaging, h.messaging.take()),
+            (RadioDomain::Config, h.config.take()),
         ] {
             if let Some(handle) = slot_handle {
                 let clear = encode_set_response_functions(domain.descriptor(), None, None);

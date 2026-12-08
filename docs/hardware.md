@@ -283,8 +283,8 @@ the old route; xnuhost runs them only with `wifi=tap`.
      |---|---|---|
      | no RSN or WPA element | no key | `NONE` |
      | OWE only | no key | `OWE`, PMF required |
-     | PSK (also beside SAE: a transition network) | a passphrase | `WPA_PSK | WPA_PSK_SHA256`, `setPskPassphrase`; WPA and TKIP allowed too when the network has a WPA element or TKIP |
-     | PSK | a 32-byte key (iOS's own PBKDF2 of the passphrase) | the same with `setPsk` |
+     | PSK (also beside SAE: a transition network) | a passphrase | `WPA_PSK | WPA_PSK_SHA256`, `setPskPassphrase`; WPA and TKIP allowed too when the network has a WPA element or TKIP; sets `requirePmf(true)` if the scanned BSS sets `pmf_required` |
+     | PSK | a 32-byte key (iOS's own PBKDF2 of the passphrase) | the same with `setPsk` (and `requirePmf(true)` if `pmf_required`); `station::select_join_bss` prefers an exact `j.bssid` match when `j.bssid != [0; 6]` and prefers non-`sae_only` BSS entries when `j.key_raw != 0` |
      | SAE only | a passphrase | `SAE`, `setSaePassword`, PMF required, `setSaeH2eMode(optional)` |
      | SAE only | a 32-byte key | refused before the supplicant is asked: WPA3 needs the password itself |
      | not in the last scan | either | as PSK or open, with `setScanSsid(true)` (a probe for the name) |
@@ -1620,14 +1620,14 @@ PowerState|restarting"`) which of the two it was.
 
 - **The faults [F]** (boot10 `ioslog.txt` and boot11 `xnuhost.log`, S24 Ultra WCN785x, iOS 27 `24B156`):
   1. `bluetoothd[91]` emitted **1,092,652** log lines (8,274 retries at ~18 Hz over 16 minutes) and burned **9–11% permanent idle CPU** (`~2,690 os_channel_sync / 30 s`) repeating `StartAdvertising tech=1 handle=0` -> `multipleAdvStartCb Could not start advertising : STATUS 718` (HCI `0x12` Invalid HCI Command Parameters) -> 125-line `Stack.UNKNOWN` dump -> `LE_GAP_StopAdvertising Force stop` until the 978 s `PrivateAddressTimer` fired (`04:54:28`), after which advertising succeeded 5/5 times (`Started advertising successfully status=0`).
-  2. `bluetoothd[91]` logged **12,447** `connection handle 0x0000000000000000 is invalid, ignoring ACL packet` errors (Qualcomm WCN785x HAL emits unsolicited firmware diagnostic ACL packets on handle `0x0000` immediately after HAL init, before `HCI_Reset`).
+  2. `bluetoothd[91]` logged **12,447** `connection handle 0x0000000000000000 is invalid, ignoring ACL packet` errors (Qualcomm WCN785x HAL emits unsolicited firmware diagnostic ACL packets on handle `0x0000` immediately after HAL init, before `HCI_Reset`, and on SM-S938U Boot 3 also emitted **1,444** unsolicited ACL packets on Qualcomm debug handle `0x0edc`, reported by iOS as handle `0x0000000000000000`).
   3. (Also noted: `addScanFilterByUUID failed 0xFE25` / `0xFCA0` appeared 146 times total — `0xFE25` and `0xFCA0` are 16-bit BLE Service UUIDs, not HCI errors; in VM mode `chipset=6000` registers the generic stub VSC table and falls back to software UUID filtering on normal LE Extended Scan reports.)
 - **The causes [F, read in `24B156` `/usr/sbin/bluetoothd`]:**
   1. During init (`_refreshLeAddressHelper`), `bluetoothd` sends `LE_Set_Advertising_Set_Random_Address` (`0x2035`) for handle 0 *before* `LE_Set_Extended_Advertising_Parameters` (`0x2036`) creates that advertising set, immediately caches the address in `gLastSetAdvAddr[0]`, and ignores `0x2035`'s HCI status. Strict Bluetooth 5.3 controllers (WCN785x) reject `0x2035` for an unconfigured handle with `0x42` (Unknown Advertising Identifier, Core Spec 7.8.52). When `sharingd` starts advertising, `bluetoothd` sends `0x2036` (`Own_Address_Type=1`) and `0x2037`, skips `0x2035` because `gLastSetAdvAddr[0]` already matches, and calls `LE_Set_Extended_Advertising_Enable` (`0x2039`), which WCN785x rejects with `0x12` (Core Spec 7.8.56) because handle 0 has no random address set.
-  2. `runtime/bridges/bt/hci.rs` forwarded all valid-length H4 ACL frames directly to the guest, including WCN785x's unsolicited handle-`0x0000` diagnostic ACL packets.
+  2. `runtime/bridges/bt/hci.rs` forwarded all valid-length H4 ACL frames directly to the guest, including WCN785x's unsolicited handle-`0x0000` and Qualcomm debug handle-`0x0edc` (`QUALCOMM_DEBUG_HANDLE`) ACL packets (earlier filtering only caught `0x0000`).
 - **The fixes (host-tested only, not yet phone-booted):**
   1. `runtime/bridges/bt/le_adv.rs` (wired into `runtime/bridges/bt/hci.rs`) caches the last `0x2035` random address per advertising handle and tracks whether the controller accepted it (`status == 0x00`). Whenever `0x2036` (or `0x207f` v2) succeeds for a random-address set whose cached address was rejected earlier, the bridge replays `0x2035` immediately (before forwarding the `0x2036` Command Complete to the guest) and swallows the replayed Command Complete; as a second guard, `0x2039` enable prepends `0x2035` if still unapplied.
-  2. `runtime/bridges/bt/hci.rs` tracks active ACL/LE connection handles from `0x03`, `0x05`, and `0x3e` (`0x01`/`0x0a`/`0x29`) events (cleared on `0x0c03` / `close()`) and drops unsolicited handle-`0x0000` ACL packets when `0x0000` is not an active connection handle.
+  2. `runtime/bridges/bt/hci.rs` tracks active ACL/LE connection handles from `0x03`, `0x05`, and `0x3e` (`0x01`/`0x0a`/`0x29`) events (cleared on `0x0c03` / `close()`) and drops any `H4_ACL` packet where `handle == 0x0edc` (`QUALCOMM_DEBUG_HANDLE`) or `!active_handles.contains(&handle)`, logging `{handle:#06x}` on the first drop. Note: `tests/test_hidl_binder.rs` must establish a handle via `0x03` before echoing ACL if exercising `0x0001`.
 
 ### Missing, unknown
 
@@ -3628,6 +3628,10 @@ guest still gets 0 periods, the capture line's `reads from the helper` and `no f
   which may mean silent, so UI sounds may be muted), and the microphone in a session.
 - Playback from uid 0 with system_server gone works (above). [U] Recording in a session: whether the record app-op
   silences uid 0 without system_server (AppOpsManager is a system_server service) is not measured yet.
+- **Post-idle MMAP startup prefill (`runtime/bridges/audio/aaudio_helper.rs`):** `start_dir()` now passes
+  `output && self.settings.probe_prefill` (instead of `false`) to `start_dir_with()`, so when `ONEIOS_AUDIO_PROBE_PREFILL=1`
+  is opted in (S25U), post-idle speaker MMAP reopens also prefill all-zero silence before `AAudioStream_requestStart()`
+  (never emitting audible audio automatically; S24 Ultra default `probe_prefill = false` stays unchanged).
 - [U] Whether VirtualAudio of iPhone18,2 builds its speaker route on "Speaker" and "Mic" (UniXNU-droidvm's iPad
   UIDs). iOSPlus10's iOS 16 iPhone needed "Speaker" with a silent stereo input and "Hawking"; the UIDs are boot
   arguments now, a third device would be a change of the staged source.

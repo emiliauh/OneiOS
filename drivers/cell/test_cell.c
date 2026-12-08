@@ -31,7 +31,9 @@
 void oneios_cell_start(void);
 void oneios_cell_rx(void *context, uint16_t type, const uint8_t *payload, uint32_t length);
 bool oneios_cell_copy_state(struct ob_cell_state *out);
+int oneios_cell_set_data_enabled(bool enabled);
 extern int (*oneios_test_sysctl_oneios_cell_state)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+extern int (*oneios_test_sysctl_oneios_cell_data_enabled)(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
 /* Mock kernel/bridge environment controlled per forked test case. */
 static uint32_t mock_boot_enabled = 1;
@@ -39,6 +41,8 @@ static bool mock_bridge_up = true;
 static uint32_t mock_channels = (1u << ONEIOS_CH_CELL);
 static int mock_bridge_calls = 0;
 static int mock_queries_sent = 0;
+static int mock_set_data_sent = 0;
+static struct ob_cell_set_data mock_last_set_data;
 static int mock_cdev_added = 0;
 static int mock_devfs_mode = 0;
 static char mock_devfs_name[64];
@@ -73,9 +77,14 @@ oneios_bridge_channels(void)
 int
 oneios_bridge_send(uint16_t channel, uint16_t type, const void *payload, uint32_t length)
 {
-	(void)payload;
 	if (channel == ONEIOS_CH_CELL && type == OB_CELL_QUERY && length == 0) {
 		mock_queries_sent++;
+		return 0;
+	}
+	if (channel == ONEIOS_CH_CELL && type == OB_CELL_SET_DATA && payload != NULL &&
+	    length == sizeof(struct ob_cell_set_data)) {
+		memcpy(&mock_last_set_data, payload, sizeof(struct ob_cell_set_data));
+		mock_set_data_sent++;
 		return 0;
 	}
 	return -1;
@@ -144,8 +153,12 @@ test_proto_sanitize_and_wire(void)
 
 	assert(sizeof(struct ob_cell_state_v1) == 52);
 	assert(sizeof(struct ob_cell_state) == 84);
+	assert(sizeof(struct ob_cell_set_data) == 8);
+	assert(OB_CELL_FLAG_DATA_ENABLED == (1u << 8));
+	assert(OB_CELL_IOC_SET_DATA == 0x80044301u);
 	ob_cell_state_init(&st);
 	assert(st.version == OB_CELL_PROTO_VERSION);
+	assert(st.flags == OB_CELL_FLAG_DATA_ENABLED);
 	assert(st.signal_dbm == OB_CELL_SIGNAL_UNKNOWN);
 
 	/* Out-of-range fields are clamped and non-ASCII/tail garbage after NUL is scrubbed. */
@@ -248,6 +261,9 @@ case_disabled_by_boot_arg(void)
 	assert(mock_cdev_added == 0);
 	assert(!oneios_cell_copy_state(&snap));
 	assert(oneios_test_sysctl_oneios_cell_state(NULL, NULL, 0, &req) == ENOENT);
+	assert(oneios_test_sysctl_oneios_cell_data_enabled(NULL, (void *)1, 0, &req) == ENOENT);
+	assert(oneios_cell_set_data_enabled(false) == ENXIO);
+	assert(mock_set_data_sent == 0);
 }
 
 static void
@@ -336,6 +352,37 @@ case_active_channel_updates_and_readers(void)
 	memset(&snap, 0, sizeof(snap));
 	uio = (struct uio){ &snap, sizeof(snap), 0 };
 	assert(mock_cdev->d_read(0, &uio, 0) == 0 && uio.resid == 0 && snap.seq == 3 && snap.active_slot == 2);
+
+	/* Bidirectional cellular data toggle via sysctl and read-only /dev/oneios-cell ioctl. */
+	int data_val = -1;
+	struct sysctl_req data_req = { &data_val, sizeof(data_val), 0 };
+	/* Toggle via sysctl (write 0 disables OB_CELL_FLAG_DATA_ENABLED and sends OB_CELL_SET_DATA). */
+	assert(oneios_test_sysctl_oneios_cell_data_enabled(NULL, (void *)1, 0, &data_req) == 0);
+	assert(data_req.written == sizeof(data_val) && data_val == 0);
+	assert(mock_set_data_sent == 1);
+	assert(mock_last_set_data.version == OB_CELL_PROTO_VERSION && mock_last_set_data.enabled == 0);
+	assert(mock_last_set_data.reserved[0] == 0 && mock_last_set_data.reserved[1] == 0 &&
+	    mock_last_set_data.reserved[2] == 0);
+	assert(oneios_cell_copy_state(&snap));
+	assert(snap.seq == 4 && (snap.flags & OB_CELL_FLAG_DATA_ENABLED) == 0u);
+
+	/* Read back current sysctl value (0). */
+	data_val = -1;
+	data_req = (struct sysctl_req){ &data_val, sizeof(data_val), 0 };
+	assert(oneios_test_sysctl_oneios_cell_data_enabled(NULL, NULL, 0, &data_req) == 0);
+	assert(data_req.written == sizeof(data_val) && data_val == 0);
+
+	/* Null data pointer on OB_CELL_IOC_SET_DATA is rejected with EINVAL. */
+	assert(mock_cdev->d_ioctl(0, (u_long)OB_CELL_IOC_SET_DATA, NULL, 0, NULL) == EINVAL);
+
+	/* Re-enable via OB_CELL_IOC_SET_DATA on read-only fd. */
+	uint32_t ioc_enable = 1u;
+	assert(mock_cdev->d_ioctl(0, (u_long)OB_CELL_IOC_SET_DATA, (caddr_t)&ioc_enable, 0, NULL) == 0);
+	assert(mock_set_data_sent == 2);
+	assert(mock_last_set_data.version == OB_CELL_PROTO_VERSION && mock_last_set_data.enabled == 1);
+	assert(oneios_cell_copy_state(&snap));
+	assert(snap.seq == 5 && (snap.flags & OB_CELL_FLAG_DATA_ENABLED) == OB_CELL_FLAG_DATA_ENABLED);
+
 	assert(mock_cdev->d_close(0, 0, 0, NULL) == 0);
 }
 

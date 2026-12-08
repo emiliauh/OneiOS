@@ -77,7 +77,7 @@ new file mode 100644
 index 0000000..1ba41df
 --- /dev/null
 +++ b/bsd/kern/oneios_hosted_root.c
-@@ -0,0 +1,1230 @@
+@@ -0,0 +1,1234 @@
 +/*
 + * OneiOS: what the hosted kernel does between its root mount and launchd, on top of UniXNU's owner-root path
 + * (load_init_program in kern_exec.c: the SystemOS union mount, the Data mount, the board launch policy).
@@ -132,6 +132,7 @@ index 0000000..1ba41df
 +extern int oneios_hosted_disk_device(const char *role, dev_t *device, char *name, size_t size, uint64_t *bytes, char sha256[65]);
 +extern int oneios_hosted_data_volume(dev_t *device, char *path, size_t size);
 +extern int oneios_hosted_disk_zero(const char *role, uint64_t bytes);
++extern void oneios_hosted_data_prepare_existing(int fix_role);
 +extern int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
 +extern int native_verified_block_root_authorized(dev_t device);
 +/* bsd/vfs/vfs_syscalls.c */
@@ -353,6 +354,7 @@ index 0000000..1ba41df
 +		printf("OneiOS Data: %s cannot be read: %d\n", whole_path, error);
 +		return error;
 +	}
++	int formatted_plain = 0;
 +	if (!container) {
 +		static const char volume_name[] = "Data";
 +		const char *tool = NULL;
@@ -371,7 +373,7 @@ index 0000000..1ba41df
 +		 * iOS 16.5's newfs_apfs (20F66, the Galaxy A56) has no -x: it ends with EX_USAGE (64) and formats nothing
 +		 * (OneiOS issue 73, 2026-11-24: "newfs_apfs failed: wait status 0x4000", then "offline scratch Data mount
 +		 * failed: 5"). Then it runs again without -x, case-sensitive still. */
-+		const char *const argv[] = {tool, "-e", "-x", "-v", volume_name, whole_path, NULL};
++		const char *const argv[] = {tool, "-e", "-x", "-R", "D", "-v", volume_name, whole_path, NULL};
 +		const char *const argv_plain[] = {tool, "-e", "-v", volume_name, whole_path, NULL};
 +		printf("OneiOS Data: first start: %s -e -x -v %s %s\n", tool, volume_name, whole_path);
 +		for (int plain = 0;; plain = 1) {
@@ -382,9 +384,10 @@ index 0000000..1ba41df
 +				return error;
 +			}
 +			if (plain || !WIFEXITED(status) || WEXITSTATUS(status) != 64) {
++				formatted_plain = plain;
 +				break;
 +			}
-+			printf("OneiOS Data: %s has no -x (exit 64, usage): again as %s -e -v %s %s\n", tool, tool, volume_name,
++			printf("OneiOS Data: %s has no -x/-R (exit 64, usage): again as %s -e -v %s %s\n", tool, tool, volume_name,
 +			    whole_path);
 +		}
 +		if (!WIFEXITED(status) || WEXITSTATUS(status)) {
@@ -403,6 +406,7 @@ index 0000000..1ba41df
 +		delay(50 * 1000);
 +	}
 +	printf("OneiOS Data: %s on %s%s\n", path, whole_path, container ? "" : " (new)");
++	oneios_hosted_data_prepare_existing(formatted_plain);
 +	return 0;
 +}
 +

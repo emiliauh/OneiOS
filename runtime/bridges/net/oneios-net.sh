@@ -193,9 +193,12 @@ check() {
   UP6=$(uplink_v6)
   [ -n "$UP6" ] && say "ipv6 uplink: $UP6"
   GW=$(ip -4 route show table "$TABLE" 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1)
-  case "$GW" in
-    192.0.0.*)
+  case "$UP:$GW" in
+    *:192.0.0.*)
       say "464xlat: peer $GW, mtu $TAP_MTU"
+      say "gateway: none"
+      ;;
+    rmnet*:*|v4-rmnet*:*|ccmni*:*|v4-ccmni*:*)
       say "gateway: none"
       ;;
     *) say "gateway: ${GW:-none}" ;;

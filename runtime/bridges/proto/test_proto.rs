@@ -125,7 +125,9 @@ fn cell_proto_matches_the_c_header() {
         ("OB_CELL_OPERATOR_MAX", OB_CELL_OPERATOR_MAX as i64),
         ("OB_CELL_BASEBAND_MAX", OB_CELL_BASEBAND_MAX as i64),
         ("OB_CELL_STATE_V1_SIZE", OB_CELL_STATE_V1_SIZE as i64),
-        ("OB_CELL_QUERY", OB_CELL_QUERY.into()), ("OB_CELL_STATE", OB_CELL_STATE.into()),
+        ("OB_CELL_QUERY", OB_CELL_QUERY.into()),
+        ("OB_CELL_STATE", OB_CELL_STATE.into()),
+        ("OB_CELL_SET_DATA", OB_CELL_SET_DATA.into()),
         ("OB_CELL_FLAG_SIM_PRESENT", OB_CELL_FLAG_SIM_PRESENT.into()),
         ("OB_CELL_FLAG_SIM_READY", OB_CELL_FLAG_SIM_READY.into()),
         ("OB_CELL_FLAG_ESIM", OB_CELL_FLAG_ESIM.into()),
@@ -134,6 +136,7 @@ fn cell_proto_matches_the_c_header() {
         ("OB_CELL_FLAG_RADIO_ON", OB_CELL_FLAG_RADIO_ON.into()),
         ("OB_CELL_FLAG_DUAL_SIM", OB_CELL_FLAG_DUAL_SIM.into()),
         ("OB_CELL_FLAG_XLAT464", OB_CELL_FLAG_XLAT464.into()),
+        ("OB_CELL_FLAG_DATA_ENABLED", OB_CELL_FLAG_DATA_ENABLED.into()),
         ("OB_CELL_SIM_ABSENT", OB_CELL_SIM_ABSENT.into()), ("OB_CELL_SIM_NOT_READY", OB_CELL_SIM_NOT_READY.into()),
         ("OB_CELL_SIM_PIN_LOCKED", OB_CELL_SIM_PIN_LOCKED.into()), ("OB_CELL_SIM_PUK_LOCKED", OB_CELL_SIM_PUK_LOCKED.into()),
         ("OB_CELL_SIM_READY", OB_CELL_SIM_READY.into()), ("OB_CELL_SIM_ERROR", OB_CELL_SIM_ERROR.into()),
@@ -150,6 +153,7 @@ fn cell_proto_matches_the_c_header() {
     assert_eq!(OB_CELL_SIGNAL_UNKNOWN, -32768);
     assert_eq!(ObCellStateV1::SIZE, 52);
     assert_eq!(ObCellState::SIZE, 84);
+    assert_eq!(ObCellSetData::SIZE, 8);
     #[rustfmt::skip]
     check_struct::<ObCellStateV1>(&h, "ob_cell_state_v1", &[
         "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
@@ -159,5 +163,9 @@ fn cell_proto_matches_the_c_header() {
     check_struct::<ObCellState>(&h, "ob_cell_state", &[
         "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
         "rat", "bars", "signal_dbm", "seq", "operator_name", "baseband_version",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellSetData>(&h, "ob_cell_set_data", &[
+        "version", "enabled", "reserved",
     ]);
 }

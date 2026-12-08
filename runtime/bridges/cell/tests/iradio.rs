@@ -4,8 +4,9 @@
 
 use onebridges::hal::aidl::{self, Object, Parcel, Reader};
 use onecell::client::{
-    RadioClientError, RadioDispatcher, RadioDomain, ResponsePayload, OBJ_DATA_IND, OBJ_DATA_RESP, OBJ_MODEM_IND,
-    OBJ_MODEM_RESP, OBJ_MSG_IND, OBJ_MSG_RESP, OBJ_NET_IND, OBJ_NET_RESP, OBJ_SIM_IND, OBJ_SIM_RESP,
+    RadioClientError, RadioDispatcher, RadioDomain, ResponsePayload, OBJ_CONFIG_IND, OBJ_CONFIG_RESP, OBJ_DATA_IND,
+    OBJ_DATA_RESP, OBJ_MODEM_IND, OBJ_MODEM_RESP, OBJ_MSG_IND, OBJ_MSG_RESP, OBJ_NET_IND, OBJ_NET_RESP, OBJ_SIM_IND,
+    OBJ_SIM_RESP,
 };
 use onecell::iradio::*;
 use std::sync::Arc;
@@ -46,6 +47,7 @@ fn card_status_round_trip_and_privacy_stripping() {
                 app_type: AppType::Usim,
                 app_state: AppState::Ready,
                 perso_substate: 0,
+                aid: "A0000000871002".into(),
                 pin1_replaced: false,
                 pin1: PinState::Disabled,
                 pin2: PinState::EnabledNotVerified,
@@ -54,6 +56,7 @@ fn card_status_round_trip_and_privacy_stripping() {
                 app_type: AppType::Isim,
                 app_state: AppState::Ready,
                 perso_substate: 0,
+                aid: String::new(),
                 pin1_replaced: true,
                 pin1: PinState::Disabled,
                 pin2: PinState::Disabled,
@@ -75,9 +78,12 @@ fn card_status_round_trip_and_privacy_stripping() {
     assert!(decoded.has_eid);
     assert_eq!(decoded.primary_app().unwrap().app_state, AppState::Ready);
 
-    // Privacy check: neither fake ICCID nor fake EID may exist in debug representation.
+    // Privacy check: neither fake ICCID, fake EID, nor SIM AID may exist in debug representation.
     let dbg = format!("{decoded:?}");
     assert!(!dbg.contains(fake_iccid));
+    assert!(!dbg.contains(fake_eid));
+    assert!(!dbg.contains("A0000000871002"), "{dbg}");
+    assert!(dbg.contains("aid_len: 14"), "{dbg}");
     assert!(!dbg.contains(fake_eid));
     assert!(!dbg.contains("890126"));
     assert!(!dbg.contains("890490"));
@@ -684,4 +690,55 @@ fn setup_data_call_ipv4_mtu_dns_and_access_network_helpers() {
     assert_eq!(v6_only.ipv4_gateway(), None);
     assert!(v6_only.ipv4_dns().is_empty());
     assert_eq!(v6_only.effective_mtu_v4(), None);
+    assert_eq!(v6_only.ipv6_addr_cidr().as_deref(), Some("2607:fc20:f22d:421::1/64"));
+    assert_eq!(v6_only.ipv6_gateway(), Some("fe80::a".parse().unwrap()));
+    assert!(v6_only.has_any_ip());
+    assert!(DataCallActive::Dormant.is_up());
+    assert!(DataCallActive::Active.is_up());
+    assert!(!DataCallActive::Inactive.is_up());
+}
+
+#[test]
+fn get_imsi_for_app_prefix_zeroizes_and_iradio_config_dispatches() {
+    // 1. Parcel encoding for getImsiForApp(serial, aid).
+    let req = encode_get_imsi_for_app(55, "A0000000871002");
+    let mut r = req.reader();
+    assert!(r.token(RADIO_SIM));
+    assert_eq!(r.i32(), 55);
+    assert_eq!(r.string(64).as_deref(), Some("A0000000871002"));
+
+    // 2. extract_imsi_prefix_and_zeroize wipes full raw IMSI immediately.
+    let mut raw = String::from("310280987654321");
+    let prefix = extract_imsi_prefix_and_zeroize(&mut raw);
+    assert_eq!(prefix.as_deref(), Some("310280"));
+    assert!(raw.is_empty());
+
+    // 3. Dispatcher decodes getImsiForAppResponse, redacts Debug, and handles ACK_EXP.
+    let slot = RadioSlot::Slot1;
+    let disp = RadioDispatcher::new_with_version(slot, 3);
+    let mut resp = Parcel::with_token(RADIO_SIM_RESPONSE);
+    RadioResponseInfo { response_type: RadioResponseType::SolicitedAckExp, serial: 56, error: 0 }.encode(&mut resp);
+    resp.put_str("310280112233445");
+    let (_, ack) = disp.dispatch(slot_obj(slot, OBJ_SIM_RESP), SIM_RESP_GET_IMSI_FOR_APP, &mut resp.reader()).unwrap();
+    assert_eq!(ack, Some(RadioDomain::Sim));
+    let reply = disp.wait_reply(56, Duration::from_millis(50)).unwrap();
+    assert_eq!(reply.payload, ResponsePayload::ImsiPrefix(Some("310280".to_owned())));
+    let dbg = format!("{reply:?}");
+    assert!(!dbg.contains("310280") && !dbg.contains("112233445"), "{dbg}");
+
+    // 4. IRadioConfigResponse & IRadioConfigIndication dispatch without ack domain.
+    let mut cfg_resp = Parcel::with_token(RADIO_CONFIG_RESPONSE);
+    RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 57, error: 0 }.encode(&mut cfg_resp);
+    let (_, cfg_ack) = disp
+        .dispatch(slot_obj(slot, OBJ_CONFIG_RESP), CONFIG_RESP_SET_PREFERRED_DATA_MODEM, &mut cfg_resp.reader())
+        .unwrap();
+    assert_eq!(cfg_ack, None);
+    assert_eq!(disp.wait_reply(57, Duration::from_millis(50)).unwrap().payload, ResponsePayload::Void);
+
+    let mut cfg_ind = Parcel::with_token(RADIO_CONFIG_INDICATION);
+    cfg_ind.put_i32(RadioIndicationType::Unsolicited as i32);
+    let (_, ind_ack) = disp
+        .dispatch(slot_obj(slot, OBJ_CONFIG_IND), CONFIG_IND_SIM_SLOTS_STATUS_CHANGED, &mut cfg_ind.reader())
+        .unwrap();
+    assert_eq!(ind_ack, None);
 }

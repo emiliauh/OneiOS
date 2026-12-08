@@ -444,6 +444,9 @@ fn serve(tr: &TransactionData) {
                 }
                 println!("  fake HAL: command {opcode:#06x}");
                 wait_job(post(BT_CB_EVENT, &event)); // the event goes out before the command returns
+                if opcode == 0x1009 {
+                    wait_job(post(BT_CB_EVENT, &CONN_COMPLETE_H1));
+                }
             }
             BT_SEND_ACL => {
                 let data = r.vec(false);
@@ -636,6 +639,9 @@ fn aidl_incoming(object: u64, code: u32, r: &mut Reader<'_>) -> Result<Parcel, i
             }
             alog(&format!("command {opcode:#06x}"));
             wait_job(post(ap::CB_EVENT, &event)); // the event goes out before the command returns
+            if opcode == 0x1009 {
+                wait_job(post(ap::CB_EVENT, &CONN_COMPLETE_H1));
+            }
         }
         ap::HCI_SEND_ACL | ap::HCI_SEND_ISO | ap::HCI_SEND_SCO => {
             let data = r.bytes().unwrap_or_default();
@@ -795,6 +801,7 @@ impl Client {
 
 const RESET: [u8; 3] = [0x03, 0x0c, 0];
 const READ_ADDRESS: [u8; 3] = [0x09, 0x10, 0];
+const CONN_COMPLETE_H1: [u8; 13] = [0x03, 11, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 1, 0];
 const ACL: [u8; 8] = [0x01, 0x00, 4, 0, 0xde, 0xad, 0xbe, 0xef];
 
 fn full_session(device: &str, mode: Mode) {
@@ -813,15 +820,16 @@ fn full_session(device: &str, mode: Mode) {
     check!(h.send(1, &RESET).is_ok());
     check!(h.send(1, &READ_ADDRESS).is_ok());
     check!(h.send(2, &ACL).is_ok());
-    check!(c.wait(3000, |g| g.packets.len() == 3));
+    check!(c.wait(3000, |g| g.packets.len() == 4));
     {
         let g = c.got.lock().unwrap();
         let p = &g.packets;
-        check!(p.len() == 3);
-        if p.len() == 3 {
+        check!(p.len() == 4);
+        if p.len() == 4 {
             check!(p[0].0 == 4 && p[0].1 == b"\x0e\x04\x01\x03\x0c\x00");
             check!(p[1].0 == 4 && p[1].1.len() == 12 && p[1].1[6..12] == *b"\x66\x55\x44\x33\x22\x11");
-            check!(p[2].0 == 2 && p[2].1 == ACL);
+            check!(p[2].0 == 4 && p[2].1 == CONN_COMPLETE_H1);
+            check!(p[3].0 == 2 && p[3].1 == ACL);
         }
     }
     h.close();
@@ -871,18 +879,19 @@ fn aidl_session(binder: &str, mode: AidlMode) {
     check!(h.send(2, &big).is_ok());
     check!(h.send(5, &ISO).is_ok());
     check!(h.send(3, &SCO).is_ok());
-    check!(c.wait(3000, |g| g.packets.len() == 6));
+    check!(c.wait(3000, |g| g.packets.len() == 7));
     {
         let g = c.got.lock().unwrap();
         let p = &g.packets;
-        check!(p.len() == 6);
-        if p.len() == 6 {
+        check!(p.len() == 7);
+        if p.len() == 7 {
             check!(p[0].0 == 4 && p[0].1 == b"\x0e\x04\x01\x03\x0c\x00");
             check!(p[1].0 == 4 && p[1].1.len() == 12 && p[1].1[6..12] == *b"\x66\x55\x44\x33\x22\x11");
-            check!(p[2].0 == 2 && p[2].1 == ACL);
-            check!(p[3].0 == 2 && p[3].1 == big);
-            check!(p[4].0 == 5 && p[4].1 == ISO);
-            check!(p[5].0 == 3 && p[5].1 == SCO);
+            check!(p[2].0 == 4 && p[2].1 == CONN_COMPLETE_H1);
+            check!(p[3].0 == 2 && p[3].1 == ACL);
+            check!(p[4].0 == 2 && p[4].1 == big);
+            check!(p[5].0 == 5 && p[5].1 == ISO);
+            check!(p[6].0 == 3 && p[6].1 == SCO);
         }
     }
     h.close();
@@ -894,7 +903,7 @@ fn aidl_session(binder: &str, mode: AidlMode) {
     )));
     check!(log.has("bluetooth: HAL initialisation complete: the controller is on (status 0)"));
     check!(log.has("bluetooth: first packet from the controller (H4 type 4, 6 bytes)"));
-    check!(log.has("bluetooth: HAL closed (6 packets from the controller, 0 dropped: queue full)"));
+    check!(log.has("bluetooth: HAL closed (7 packets from the controller, 0 dropped: queue full)"));
     // the close before initialize took the HAL over, with the header it takes; initialize then used that header
     check!(log.has(&format!("bluetooth: AIDL ownership: any previous client's session closed (token header {header})")));
     check!(!log.has("bluetooth: the AIDL HAL refused initialize with the system token header"));
@@ -926,7 +935,7 @@ fn aidl_session(binder: &str, mode: AidlMode) {
     check!(answered("0x5f4e5446") == 1); // INTERFACE: our descriptor, as libbinder_ndk asks
     check!(answered("0xffffff") == 1); // getInterfaceVersion: 1
     check!(answered("0x3") == 1); // initializationComplete
-    check!(answered("0x2") == 2); // hciEventReceived, each before its command returned
+    check!(answered("0x2") == 3); // hciEventReceived, each before its command returned (plus Conn Complete on 0x0001)
     check!(answered("0x1") == 2 && answered("0x4") == 1 && answered("0x5") == 1); // ACL, ISO, SCO echoed
     check!(!seen.contains("NO"));
     if failures != common::FAILURES.load(std::sync::atomic::Ordering::Relaxed) {

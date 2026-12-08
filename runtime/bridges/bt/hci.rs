@@ -16,6 +16,7 @@ pub const H4_ACL: u8 = 2;
 pub const H4_SCO: u8 = 3;
 pub const H4_EVENT: u8 = 4;
 pub const H4_ISO: u8 = 5;
+const QUALCOMM_DEBUG_HANDLE: u16 = 0x0edc;
 
 /// The controller's state as the guest's transport sees it (OB_HCI_STATE_*).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,7 +49,7 @@ struct Inner {
     open: bool,
     scan: LeScan, // extended LE scan as legacy commands, if the controller refuses them (le_scan.rs)
     adv: LeAdv,   // replay 0x2035 random address after 0x2036 on strict BT 5.x controllers (le_adv.rs)
-    active_handles: HashSet<u16>, // live ACL/LE connection handles (used to filter unsolicited handle-0x0000 diag ACL)
+    active_handles: HashSet<u16>, // live ACL/LE connection handles (used to filter unsolicited/inactive diag ACL)
 }
 
 pub struct Hci {
@@ -60,7 +61,7 @@ pub struct Hci {
     received: AtomicU64,
     dropped: AtomicU64,
     reports: AtomicU64,          // advertising and inquiry reports: devices the controller heard
-    unsolicited_acl0: AtomicU64, // Qualcomm controller diagnostic ACL packets on inactive handle 0x0000
+    unsolicited_acl0: AtomicU64, // Qualcomm diagnostic/inactive-handle ACL packets (0x0000, 0x0edc, ...)
 }
 
 /// One HCI packet's own length field against its length.
@@ -176,16 +177,17 @@ impl Hci {
             return;
         }
         self.received.fetch_add(1, Ordering::Relaxed);
-        // Qualcomm WCN785x BT HAL emits unsolicited firmware diagnostic ACL packets on handle 0x0000
-        // (even before HCI Reset), causing bluetoothd to log thousands of "connection handle 0x0 is invalid"
-        // errors. Drop handle-0x0000 ACL packets unless 0x0000 is an active connection handle.
+        // Qualcomm WCN785x BT HAL emits unsolicited firmware diagnostic ACL packets on handle 0x0000 and
+        // debug handle 0x0edc (`kQualcommDebugHandle`, even before HCI Reset), causing bluetoothd to log
+        // thousands of "connection handle ... is invalid" errors. Drop 0x0edc and any ACL packet whose
+        // handle is not an active connection handle.
         if kind == H4_ACL && packet.len() >= 4 {
             let handle = le::u16(packet, 0) & 0x0fff;
-            if handle == 0x0000 && !self.lock().active_handles.contains(&0x0000) {
+            if handle == QUALCOMM_DEBUG_HANDLE || !self.lock().active_handles.contains(&handle) {
                 let n = self.unsolicited_acl0.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 {
                     crate::br_info!(
-                        "bluetooth: dropping unsolicited controller diagnostic ACL packets on inactive handle 0x0000 ({} bytes)",
+                        "bluetooth: dropping unsolicited controller diagnostic ACL packets on handle {handle:#06x} ({} bytes)",
                         packet.len()
                     );
                 }
@@ -586,26 +588,54 @@ pub(crate) mod tests {
         h.set_state(HciState::On);
 
         let diag_acl0 = [0x00u8, 0x20, 0x03, 0x00, 0xaa, 0xbb, 0xcc]; // handle 0x0000, PB=2
+        let diag_qcom = [0xdcu8, 0x2e, 0x03, 0x00, 0xaa, 0xbb, 0xcc]; // handle 0x0edc (kQualcommDebugHandle), PB=2
         let real_acl = [0x40u8, 0x20, 0x03, 0x00, 0x01, 0x02, 0x03]; // handle 0x0040, PB=2
+        let other_acl = [0x41u8, 0x20, 0x03, 0x00, 0x04, 0x05, 0x06]; // handle 0x0041, PB=2
 
-        // Handle 0x0000 not active -> dropped; non-zero handle -> delivered.
+        // Handles 0x0000, 0x0edc, and unknown inactive handle 0x0040 are all dropped before connection complete.
         h.deliver(H4_ACL, &diag_acl0);
-        assert_eq!(rec.lock().unwrap().packets, 0);
+        h.deliver(H4_ACL, &diag_qcom);
         h.deliver(H4_ACL, &real_acl);
+        assert_eq!(rec.lock().unwrap().packets, 0);
+
+        // Connection Complete (0x03, status=0x00) for handle 0x0040 activates 0x0040 while 0x0000/0x0edc/0x0041 stay dropped.
+        let mut conn_complete = vec![0x03u8, 11, 0x00, 0x40, 0x00];
+        conn_complete.resize(13, 0);
+        h.deliver(H4_EVENT, &conn_complete);
         assert_eq!(rec.lock().unwrap().packets, 1);
+        h.deliver(H4_ACL, &real_acl);
+        assert_eq!(rec.lock().unwrap().packets, 2);
+        h.deliver(H4_ACL, &diag_acl0);
+        h.deliver(H4_ACL, &diag_qcom);
+        h.deliver(H4_ACL, &other_acl);
+        assert_eq!(rec.lock().unwrap().packets, 2);
+
+        // Even if a controller tried to report 0x0edc in Connection Complete, 0x0edc stays dropped.
+        let mut qcom_conn = vec![0x03u8, 11, 0x00, 0xdc, 0x0e];
+        qcom_conn.resize(13, 0);
+        h.deliver(H4_EVENT, &qcom_conn);
+        assert_eq!(rec.lock().unwrap().packets, 3);
+        h.deliver(H4_ACL, &diag_qcom);
+        assert_eq!(rec.lock().unwrap().packets, 3);
+
+        // Disconnection Complete (0x05) for handle 0x0040 filters 0x0040 again.
+        h.deliver(H4_EVENT, &[0x05, 4, 0x00, 0x40, 0x00, 0x13]);
+        assert_eq!(rec.lock().unwrap().packets, 4);
+        h.deliver(H4_ACL, &real_acl);
+        assert_eq!(rec.lock().unwrap().packets, 4);
 
         // If a controller legitimately assigns handle 0x0000 via LE Connection Complete, it passes through.
         let mut le_conn = vec![0x3eu8, 19, 0x01, 0x00, 0x00, 0x00];
         le_conn.resize(21, 0);
         h.deliver(H4_EVENT, &le_conn);
-        assert_eq!(rec.lock().unwrap().packets, 2);
+        assert_eq!(rec.lock().unwrap().packets, 5);
         h.deliver(H4_ACL, &diag_acl0);
-        assert_eq!(rec.lock().unwrap().packets, 3);
+        assert_eq!(rec.lock().unwrap().packets, 6);
 
         // After Disconnection Complete for handle 0x0000, handle 0x0000 ACL is filtered again.
         h.deliver(H4_EVENT, &[0x05, 4, 0x00, 0x00, 0x00, 0x13]);
-        assert_eq!(rec.lock().unwrap().packets, 4);
+        assert_eq!(rec.lock().unwrap().packets, 7);
         h.deliver(H4_ACL, &diag_acl0);
-        assert_eq!(rec.lock().unwrap().packets, 4);
+        assert_eq!(rec.lock().unwrap().packets, 7);
     }
 }

@@ -32,9 +32,14 @@ static BOOL g_hooks_installed = NO;
 
 typedef UIEdgeInsets (*SafeAreaIMP)(id, SEL);
 typedef CGFloat (*CornerRadiusIMP)(id, SEL);
+typedef void (*SetTransformIMP)(id, SEL, CGAffineTransform);
 
 static SafeAreaIMP g_orig_window_safe_area = NULL;
 static CornerRadiusIMP g_orig_screen_corner_radius = NULL;
+static SetTransformIMP g_orig_aperture_set_transform = NULL;
+static Class g_hooked_aperture_class = Nil;
+static double g_aperture_portrait_dy = 0.0;
+static BOOL g_applying_aperture_transform = NO;
 
 @interface OneiOSS25UIslandOverlay : NSObject
 @property(nonatomic, strong) UIWindow *window;
@@ -173,6 +178,52 @@ static CGFloat hook_screen_display_corner_radius(id self_obj, SEL _cmd) {
     return orig;
 }
 
+static BOOL is_identity_or_near(CGAffineTransform t) {
+    return fabs(t.a - 1.0) < 1e-4 && fabs(t.b) < 1e-4 &&
+           fabs(t.c) < 1e-4 && fabs(t.d - 1.0) < 1e-4 &&
+           fabs(t.tx) < 1e-4 && fabs(t.ty) < 1e-4;
+}
+
+static void hook_aperture_set_transform(id self_obj, SEL _cmd, CGAffineTransform transform) {
+    CGAffineTransform target = transform;
+    if (!g_applying_aperture_transform && g_aperture_portrait_dy > 0.0 &&
+        g_hooked_aperture_class && [self_obj isKindOfClass:g_hooked_aperture_class] &&
+        is_identity_or_near(transform)) {
+        target = CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy);
+    }
+    if (g_orig_aperture_set_transform) {
+        g_orig_aperture_set_transform(self_obj, _cmd, target);
+    }
+}
+
+static void install_aperture_window_hook_once(Class candidate) {
+    if (g_hooked_aperture_class) {
+        return;
+    }
+    Class ap_cls = objc_getClass("SBSystemApertureWindow");
+    if (!ap_cls) {
+        ap_cls = candidate;
+    }
+    if (!ap_cls) {
+        return;
+    }
+    SEL sel = @selector(setTransform:);
+    Method m = class_getInstanceMethod(ap_cls, sel);
+    const char *enc = m ? method_getTypeEncoding(m) : NULL;
+    if (!m || !enc || enc[0] != 'v' || strstr(enc, "CGAffineTransform") == NULL) {
+        return;
+    }
+    IMP orig = method_getImplementation(m);
+    if (!orig) {
+        return;
+    }
+    g_orig_aperture_set_transform = (SetTransformIMP)orig;
+    if (!class_addMethod(ap_cls, sel, (IMP)hook_aperture_set_transform, enc)) {
+        method_setImplementation(m, (IMP)hook_aperture_set_transform);
+    }
+    g_hooked_aperture_class = ap_cls;
+}
+
 static void install_uikit_hooks_once(void) {
     if (g_hooks_installed) {
         return;
@@ -196,6 +247,9 @@ static void install_uikit_hooks_once(void) {
             method_setImplementation(m, (IMP)hook_screen_display_corner_radius);
         }
     }
+    if (g_role == S25U_ROLE_SPRINGBOARD) {
+        install_aperture_window_hook_once(Nil);
+    }
     g_hooks_installed = YES;
 }
 
@@ -213,35 +267,47 @@ static id safe_objc_object_getter(id obj, const char *sel_name) {
 }
 
 // Shallow bounded scan of SBStatusBarWindow to detect whether SystemStatusUI already renders
-// a visible clock in the left ear (`x < island_left_x`) and inspect active status ink color.
+// a visible clock in the left ear (`x < island_left_x`), track any other visible left-ear
+// text right edge (`occupiedMaxX`, e.g. `CARRIER`), and inspect active status ink color.
 static void inspect_status_bar_tree(UIView *view, UIView *rootWin, double islandLeftX,
-                                    BOOL *foundClock, UIColor **sampledInk, NSUInteger *budget) {
+                                    BOOL *foundClock, double *occupiedMaxX,
+                                    UIColor **sampledInk, NSUInteger *budget) {
     if (!view || *budget == 0 || view.hidden || view.alpha < 0.05) {
         return;
     }
     (*budget)--;
 
+    NSString *txt = nil;
     if ([view isKindOfClass:[UILabel class]]) {
         UILabel *lbl = (UILabel *)view;
-        NSString *txt = lbl.text;
+        txt = lbl.text ?: lbl.attributedText.string;
         CGRect f = [view convertRect:view.bounds toView:rootWin];
-        if (txt && txt.length >= 4 && txt.length <= 16 &&
-            [txt rangeOfString:@":"].location != NSNotFound &&
-            f.origin.x < islandLeftX && f.size.width >= 14.0 && f.size.height >= 8.0) {
-            *foundClock = YES;
-        }
         if (lbl.textColor && !*sampledInk && f.size.width >= 6.0 && f.size.height >= 6.0) {
             *sampledInk = lbl.textColor;
         }
     } else {
         id txtObj = safe_objc_object_getter(view, "text");
         if ([txtObj isKindOfClass:[NSString class]]) {
-            NSString *txt = (NSString *)txtObj;
-            CGRect f = [view convertRect:view.bounds toView:rootWin];
+            txt = (NSString *)txtObj;
+        } else {
+            id attrObj = safe_objc_object_getter(view, "attributedText");
+            if ([attrObj isKindOfClass:[NSAttributedString class]]) {
+                txt = ((NSAttributedString *)attrObj).string;
+            }
+        }
+    }
+    if (txt && txt.length > 0 && txt.length <= 32) {
+        CGRect f = [view convertRect:view.bounds toView:rootWin];
+        if (f.origin.x < islandLeftX && f.origin.y < 70.0 && f.size.width >= 4.0 && f.size.height >= 6.0) {
             if (txt.length >= 4 && txt.length <= 16 &&
                 [txt rangeOfString:@":"].location != NSNotFound &&
-                f.origin.x < islandLeftX && f.size.width >= 14.0 && f.size.height >= 8.0) {
+                f.size.width >= 14.0 && f.size.height >= 8.0) {
                 *foundClock = YES;
+            } else if (occupiedMaxX) {
+                double maxX = (double)CGRectGetMaxX(f);
+                if (maxX > *occupiedMaxX) {
+                    *occupiedMaxX = maxX;
+                }
             }
         }
     }
@@ -264,11 +330,11 @@ static void inspect_status_bar_tree(UIView *view, UIView *rootWin, double island
         if (*foundClock && *sampledInk) {
             break;
         }
-        inspect_status_bar_tree(sub, rootWin, islandLeftX, foundClock, sampledInk, budget);
+        inspect_status_bar_tree(sub, rootWin, islandLeftX, foundClock, occupiedMaxX, sampledInk, budget);
     }
 }
 
-static BOOL layer_has_aperture_pill(CALayer *layer, NSUInteger depth, NSUInteger *budget) {
+static BOOL layer_has_aperture_pill(CALayer *layer, NSUInteger depth, NSUInteger *budget, CGFloat *maxWidthOut) {
     if (!layer || *budget == 0 || layer.hidden || layer.opacity < 0.05f || depth > 2) {
         return NO;
     }
@@ -277,6 +343,9 @@ static BOOL layer_has_aperture_pill(CALayer *layer, NSUInteger depth, NSUInteger
     if (b.size.width >= 30.0 && b.size.width <= 460.0 &&
         b.size.height >= 24.0 && b.size.height <= 220.0 &&
         layer.cornerRadius >= 10.0) {
+        if (maxWidthOut && b.size.width > *maxWidthOut) {
+            *maxWidthOut = b.size.width;
+        }
         return YES;
     }
     if (depth == 2) {
@@ -289,27 +358,78 @@ static BOOL layer_has_aperture_pill(CALayer *layer, NSUInteger depth, NSUInteger
         if (sub.delegate && [sub.delegate isKindOfClass:[UIView class]]) {
             continue;
         }
-        if (layer_has_aperture_pill(sub, depth + 1, budget)) {
+        if (layer_has_aperture_pill(sub, depth + 1, budget, maxWidthOut)) {
             return YES;
         }
     }
     return NO;
 }
 
-static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
+static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget, CGFloat *maxWidthOut) {
     if (!view || *budget == 0 || view.hidden || view.alpha < 0.05) {
         return NO;
     }
     (*budget)--;
-    if (layer_has_aperture_pill(view.layer, 0, budget)) {
+    if (layer_has_aperture_pill(view.layer, 0, budget, maxWidthOut)) {
         return YES;
     }
     for (UIView *sub in view.subviews) {
-        if (window_has_visible_aperture_pill(sub, budget)) {
+        if (window_has_visible_aperture_pill(sub, budget, maxWidthOut)) {
             return YES;
         }
     }
     return NO;
+}
+
+static BOOL is_system_aperture_scene(UIScene *scene) {
+    if (!scene) {
+        return NO;
+    }
+    NSString *cls = NSStringFromClass([scene class]);
+    if (cls && [cls rangeOfString:@"SystemAperture" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return YES;
+    }
+    NSString *pid = scene.session.persistentIdentifier;
+    if (pid && [pid rangeOfString:@"systemAperture" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL is_system_aperture_window(UIWindow *w) {
+    if (!w) {
+        return NO;
+    }
+    Class ap_cls = g_hooked_aperture_class ?: objc_getClass("SBSystemApertureWindow");
+    if (ap_cls && [w isKindOfClass:ap_cls]) {
+        return YES;
+    }
+    NSString *cls = NSStringFromClass([w class]);
+    return cls && [cls containsString:@"SBSystemApertureWindow"];
+}
+
+static void apply_aperture_windows_transform(double shiftPt) {
+    g_aperture_portrait_dy = shiftPt > 0.0 ? shiftPt : 0.0;
+    CGAffineTransform desired = (g_aperture_portrait_dy > 0.0)
+        ? CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy)
+        : CGAffineTransformIdentity;
+    NSSet<UIScene *> *scenes = [[UIApplication sharedApplication] connectedScenes];
+    for (UIScene *s in scenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (!is_system_aperture_window(w)) {
+                continue;
+            }
+            install_aperture_window_hook_once([w class]);
+            if (!CGAffineTransformEqualToTransform(w.transform, desired)) {
+                g_applying_aperture_transform = YES;
+                w.transform = desired;
+                g_applying_aperture_transform = NO;
+            }
+        }
+    }
 }
 
 @interface OneiOSS25URootViewController : UIViewController
@@ -352,20 +472,37 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
 
 - (UIWindowScene *)activeMainWindowScene {
     NSSet<UIScene *> *scenes = [[UIApplication sharedApplication] connectedScenes];
-    UIWindowScene *fallback = nil;
+    UIWindowScene *statusBarScene = nil;
+    UIWindowScene *activeFallback = nil;
+    UIWindowScene *anyFallback = nil;
     for (UIScene *scene in scenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) {
+        if (![scene isKindOfClass:[UIWindowScene class]] || is_system_aperture_scene(scene)) {
             continue;
         }
         UIWindowScene *ws = (UIWindowScene *)scene;
-        if (!fallback) {
-            fallback = ws;
+        BOOL hasStatusBar = NO;
+        for (UIWindow *w in ws.windows) {
+            if ([NSStringFromClass([w class]) containsString:@"StatusBarWindow"]) {
+                hasStatusBar = YES;
+                break;
+            }
         }
-        if (ws.activationState == UISceneActivationStateForegroundActive) {
-            return ws;
+        if (hasStatusBar) {
+            if (ws.activationState == UISceneActivationStateForegroundActive) {
+                return ws;
+            }
+            if (!statusBarScene) {
+                statusBarScene = ws;
+            }
+        }
+        if (!activeFallback && ws.activationState == UISceneActivationStateForegroundActive) {
+            activeFallback = ws;
+        }
+        if (!anyFallback) {
+            anyFallback = ws;
         }
     }
-    return fallback;
+    return statusBarScene ?: (activeFallback ?: anyFallback);
 }
 
 - (void)armMinuteTimer {
@@ -459,6 +596,7 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
         BOOL nativeAperture;
         BOOL nativeClock;
         BOOL coverSheet;
+        double jindoDy;
     } s25u_overlay_log_state_t;
     static s25u_overlay_log_state_t s_last_log_state = {0};
 
@@ -486,6 +624,7 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
     if (UIInterfaceOrientationIsLandscape(effectiveOrient) ||
         UIInterfaceOrientationIsLandscape(sceneOrient) ||
         bounds.size.width > bounds.size.height) {
+        apply_aperture_windows_transform(0.0);
         self.pillView.hidden = YES;
         self.leftClockLabel.hidden = YES;
         self.window.hidden = YES;
@@ -497,6 +636,7 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
             s_last_log_state.nativeAperture = NO;
             s_last_log_state.nativeClock = NO;
             s_last_log_state.coverSheet = NO;
+            s_last_log_state.jindoDy = 0.0;
             os_log(OS_LOG_DEFAULT,
                    "oneios-s25u-ui: hidden in landscape bounds=%.0fx%.0f@%.0fx orient=%ld/%ld",
                    bounds.size.width, bounds.size.height, scale,
@@ -508,11 +648,14 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
     s25u_ui_layout_t layout =
         s25u_ui_compute_layout(bounds.size.width, bounds.size.height, scale, g_bootargs);
     if (!layout.valid || !layout.show_island) {
+        apply_aperture_windows_transform(0.0);
         self.pillView.hidden = YES;
         self.leftClockLabel.hidden = YES;
         self.window.hidden = YES;
         return;
     }
+
+    apply_aperture_windows_transform(layout.jindo_dy);
 
     BOOL nativeClockFound = NO;
     BOOL sawStatusBarWindow = NO;
@@ -520,10 +663,17 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
     BOOL nativeApertureActive = NO;
     BOOL coverSheetVisible = NO;
     CGFloat apertureLevel = 0.0;
+    CGFloat apertureMaxWidth = 0.0;
+    double leftEarOccupiedMaxX = 0.0;
     UIColor *sampledInk = nil;
 
-    if (scene) {
-        for (UIWindow *w in scene.windows) {
+    NSSet<UIScene *> *allScenes = [[UIApplication sharedApplication] connectedScenes];
+    for (UIScene *s in allScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        UIWindowScene *ws = (UIWindowScene *)s;
+        for (UIWindow *w in ws.windows) {
             if (self.window && w == self.window) {
                 continue;
             }
@@ -532,16 +682,23 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
                 sawStatusBarWindow = YES;
                 if (!w.hidden && w.alpha >= 0.05) {
                     visibleStatusBarWindow = YES;
-                    NSUInteger budget = 256;
-                    inspect_status_bar_tree(w, w, layout.island_pill.x, &nativeClockFound, &sampledInk, &budget);
+                    NSUInteger budget = 1024;
+                    inspect_status_bar_tree(w, w, layout.island_pill.x, &nativeClockFound,
+                                            &leftEarOccupiedMaxX, &sampledInk, &budget);
                 }
             }
             if ([clsName containsString:@"SystemAperture"]) {
                 if (!w.hidden && w.alpha >= 0.05) {
                     NSUInteger budget = 256;
-                    if (window_has_visible_aperture_pill(w, &budget)) {
+                    CGFloat winMaxW = 0.0;
+                    if (window_has_visible_aperture_pill(w, &budget, &winMaxW)) {
                         nativeApertureActive = YES;
-                        apertureLevel = w.windowLevel;
+                        if (w.windowLevel > apertureLevel) {
+                            apertureLevel = w.windowLevel;
+                        }
+                        if (winMaxW > apertureMaxWidth) {
+                            apertureMaxWidth = winMaxW;
+                        }
                     }
                 }
             }
@@ -554,6 +711,7 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
     }
 
     BOOL statusBarHidden = (sawStatusBarWindow && !visibleStatusBarWindow);
+    BOOL expandedAperture = (apertureMaxWidth > layout.island_pill.w + 20.0);
     bool showPill = false;
     bool showClock = false;
     s25u_ui_overlay_visibility(layout.show_island,
@@ -563,6 +721,12 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
                                coverSheetVisible ? true : false,
                                &showPill,
                                &showClock);
+
+    s25u_rect_t clockRect = {0};
+    if (showClock &&
+        (expandedAperture || !s25u_ui_fallback_clock_rect(&layout, leftEarOccupiedMaxX, &clockRect))) {
+        showClock = false;
+    }
 
     if (!showPill && !showClock) {
         self.pillView.hidden = YES;
@@ -613,10 +777,9 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
                     ? [UIColor blackColor]
                     : [UIColor whiteColor];
             }
-            self.leftClockLabel.frame = CGRectMake(layout.left_ear.x,
-                                                   layout.ear_center_y - 11.0,
-                                                   layout.left_ear.w,
-                                                   22.0);
+            self.leftClockLabel.textAlignment =
+                (leftEarOccupiedMaxX > 0.0) ? NSTextAlignmentRight : NSTextAlignmentCenter;
+            self.leftClockLabel.frame = CGRectMake(clockRect.x, clockRect.y, clockRect.w, clockRect.h);
             self.leftClockLabel.hidden = NO;
         } else {
             self.leftClockLabel.hidden = YES;
@@ -633,7 +796,8 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
         s_last_log_state.showClock != bShowClock ||
         s_last_log_state.nativeAperture != nativeApertureActive ||
         s_last_log_state.nativeClock != nativeClockFound ||
-        s_last_log_state.coverSheet != coverSheetVisible) {
+        s_last_log_state.coverSheet != coverSheetVisible ||
+        fabs(s_last_log_state.jindoDy - layout.jindo_dy) > 1e-4) {
         s_last_log_state.initialized = YES;
         s_last_log_state.isLandscape = NO;
         s_last_log_state.showPill = bShowPill;
@@ -641,12 +805,14 @@ static BOOL window_has_visible_aperture_pill(UIView *view, NSUInteger *budget) {
         s_last_log_state.nativeAperture = nativeApertureActive;
         s_last_log_state.nativeClock = nativeClockFound;
         s_last_log_state.coverSheet = coverSheetVisible;
+        s_last_log_state.jindoDy = layout.jindo_dy;
         os_log(OS_LOG_DEFAULT,
-               "oneios-s25u-ui: bounds=%.0fx%.0f@%.0fx showPill=%d showClock=%d nativeAperture=%d nativeTime=%d coverSheet=%d statusHidden=%d pill=(%.1f,%.1f %.1fx%.1f) safeTop=%.1f corner=%.1f",
+               "oneios-s25u-ui: bounds=%.0fx%.0f@%.0fx showPill=%d showClock=%d nativeAperture=%d nativeTime=%d coverSheet=%d statusHidden=%d jindoDy=%.1f pill=(%.1f,%.1f %.1fx%.1f) safeTop=%.1f corner=%.1f",
                bounds.size.width, bounds.size.height, scale,
                showPill ? 1 : 0, showClock ? 1 : 0,
                nativeApertureActive ? 1 : 0, nativeClockFound ? 1 : 0,
                coverSheetVisible ? 1 : 0, statusBarHidden ? 1 : 0,
+               layout.jindo_dy,
                layout.island_pill.x, layout.island_pill.y,
                layout.island_pill.w, layout.island_pill.h,
                layout.safe_area.top, layout.corner_radius);

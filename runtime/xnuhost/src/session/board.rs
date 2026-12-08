@@ -48,23 +48,6 @@ fn kernel_has_legacy_wake_gesture(kernel_bytes: &[u8]) -> bool {
     kernel_bytes.windows(LEGACY_WAKE_GESTURE_HID.len()).any(|w| w == LEGACY_WAKE_GESTURE_HID)
 }
 
-/// Available host filesystem bytes in the parent directory of `path`.
-fn host_avail_bytes(path: &str) -> Option<u64> {
-    let dir = match std::path::Path::new(path).parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => std::path::Path::new("."),
-    };
-    let c_dir = std::ffi::CString::new(dir.to_str()?).ok()?;
-    // SAFETY: `libc::statvfs` is plain old data; all fields are overwritten by `statvfs`.
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_dir` is a valid NUL-terminated path and `st` is writable.
-    if unsafe { libc::statvfs(c_dir.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    let block = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
-    Some(st.f_bavail.saturating_mul(block))
-}
-
 /// Whether `boot_args` enables `oneios-motion` with a non-zero mask.
 fn motion_boot_arg_on(boot_args: &str) -> bool {
     boot_args.split_whitespace().any(|w| w.starts_with("oneios-motion=") && w != "oneios-motion=0")
@@ -480,16 +463,29 @@ impl Session {
         );
         self.disk_identity = vec![DiskIdentity::default(); config.disks.len()];
         let manifest_store_gib = self.image_set.as_ref().map(|s| s.store_gib).filter(|&g| g > 0);
+        let ro_images_bytes: u64 = config
+            .disks
+            .iter()
+            .filter(|d| !d.data_store)
+            .map(|d| std::fs::metadata(&d.path).map(|m| m.len()).unwrap_or(0))
+            .sum();
         for i in 0..config.disks.len() {
             let c = config.disks[i].clone();
             let disk = if c.data_store {
-                let target = config.resolved_data_store_bytes(
+                let fs_stats = crate::blk::fs_stats(&c.path);
+                let target = config.resolved_data_store_bytes_for(
                     crate::blk::DATA_DEFAULT_BYTES,
                     manifest_store_gib,
-                    host_avail_bytes(&c.path),
+                    fs_stats.map(|s| s.0),
+                    fs_stats.map(|s| s.1),
+                    ro_images_bytes,
                     None,
                 );
-                Blk::open_with_data_size(&c, Some(target))
+                let opened = Blk::open_with_data_size(&c, Some(target));
+                if let Ok(ref d) = opened {
+                    d.enable_host_stats(ro_images_bytes, crate::config::HOST_DATA_HEADROOM);
+                }
+                opened
             } else {
                 Blk::open(&c)
             }
@@ -961,6 +957,8 @@ impl Session {
         machine.s25u_ui = config.s25u_ui;
         machine.cell_ui = config.cell_ui;
         machine.container_fix = config.container_fix;
+        machine.host_storage_statfs = config.host_storage_statfs;
+        machine.cpufreq_classes = config.cpufreq_classes;
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;

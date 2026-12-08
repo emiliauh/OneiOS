@@ -94,6 +94,8 @@ const ONEIOS_MESA_PATCHES: &[&str] = &[
     "patches/mesa/turnip-a750-sysmem-clear-coherency.patch",
     // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
     "patches/mesa/turnip-a750-sysmem-prim-mode.patch",
+    // userland/metal/turnip-darwin-device-va-refresh.patch: refresh dev->va_{start,size} after dw_open_connection() and seed darwin_allocate_iova from dev->va_*.
+    "patches/mesa/turnip-darwin-device-va-refresh.patch",
 ];
 
 /// Append `patch` to a JSON patch array unless it is already recorded.

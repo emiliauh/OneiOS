@@ -335,6 +335,9 @@ impl DtU32x5 {
     }
 }
 
+/// Host Data filesystem reserve headroom kept untouched by `data-store-size=auto` and host statfs clamping.
+pub const HOST_DATA_HEADROOM: u64 = 8 << 30;
+
 /// data-store-size=: size chosen when creating a new sparse `data.img`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataStoreSize {
@@ -344,6 +347,8 @@ pub enum DataStoreSize {
     Manifest,
     /// Largest standard capacity tier (`16..=512 GiB`) that fits safely under the Data filesystem's free space.
     Auto,
+    /// Full host Data filesystem capacity minus read-only image sizes, rounded down to 4 KiB.
+    Host,
     /// Explicit size in `1 GiB..=4096 GiB` (4 KiB-aligned down when creating the sparse store).
     Fixed(u64),
 }
@@ -692,6 +697,8 @@ const GIVEN_KEYS: &[&str] = &[
     "s25u-ui",
     "cell-ui",
     "container-fix",
+    "host-storage-statfs",
+    "cpufreq-classes",
 ];
 
 /// xnuhost's settings. Before [`Config::finish`] they are what was set; after it, what the session uses.
@@ -969,11 +976,13 @@ pub struct Config {
     pub front_cam_offset: DtU32x5,
     /// side-button-location=off|auto|A,B,C,D,E (off): `/product side-button-location` (`u32[5]`).
     pub side_button_location: DtU32x5,
-    /// Zero-bootarg dylib/container gating flags under `/chosen/xnuhost` (`s25u-ui`, `cell-ui`, `container-fix`) for
-    /// hosted `0124`/`0127`.
+    /// Zero-bootarg dylib/container/statfs/cpufreq settings under `/chosen/xnuhost`
+    /// (`s25u-ui`, `cell-ui`, `container-fix`, `host-storage-statfs`, `cpufreq-classes`) for hosted `0115`/`0124`/`0127`/`0130`.
     pub s25u_ui: bool,
     pub cell_ui: bool,
     pub container_fix: bool,
+    pub host_storage_statfs: bool,
+    pub cpufreq_classes: u32,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1174,21 +1183,39 @@ impl Config {
         host_avail_bytes: Option<u64>,
         raw_seed_bytes: Option<u64>,
     ) -> u64 {
+        self.resolved_data_store_bytes_for(default_bytes, manifest_store_gib, None, host_avail_bytes, 0, raw_seed_bytes)
+    }
+
+    /// Virtual size in bytes when creating a new sparse `data.img` (`blk.rs`), including `host_total_bytes` and
+    /// `ro_images_bytes` for `data-store-size=host`, never below `raw_seed_bytes`.
+    pub fn resolved_data_store_bytes_for(
+        &self,
+        default_bytes: u64,
+        manifest_store_gib: Option<u32>,
+        host_total_bytes: Option<u64>,
+        host_avail_bytes: Option<u64>,
+        ro_images_bytes: u64,
+        raw_seed_bytes: Option<u64>,
+    ) -> u64 {
         const DATA_TIERS_GIB: &[u64] = &[512, 256, 128, 64, 32, 16];
-        const HOST_DATA_HEADROOM: u64 = 8 << 30;
         let manifest_bytes =
             manifest_store_gib.filter(|&gib| (1..=4096).contains(&gib)).map(|gib| u64::from(gib) * GIB);
+        let auto_bytes = || match host_avail_bytes {
+            Some(avail) if avail > 0 => {
+                let safe = avail.saturating_sub(HOST_DATA_HEADROOM);
+                DATA_TIERS_GIB.iter().copied().map(|gib| gib * GIB).find(|&tier| tier <= safe).unwrap_or(16 * GIB)
+            }
+            _ => manifest_bytes.unwrap_or(default_bytes),
+        };
         let base = match self.data_store_size {
             DataStoreSize::Default => default_bytes,
             DataStoreSize::Manifest => manifest_bytes.unwrap_or(default_bytes),
-            DataStoreSize::Fixed(bytes) => (bytes & !4095).max(GIB),
-            DataStoreSize::Auto => match host_avail_bytes {
-                Some(avail) if avail > 0 => {
-                    let safe = avail.saturating_sub(HOST_DATA_HEADROOM);
-                    DATA_TIERS_GIB.iter().copied().map(|gib| gib * GIB).find(|&tier| tier <= safe).unwrap_or(16 * GIB)
-                }
-                _ => manifest_bytes.unwrap_or(default_bytes),
+            DataStoreSize::Auto => auto_bytes(),
+            DataStoreSize::Host => match host_total_bytes {
+                Some(total) if total > 0 => (total.saturating_sub(ro_images_bytes) & !4095).max(GIB),
+                _ => auto_bytes(),
             },
+            DataStoreSize::Fixed(bytes) => (bytes & !4095).max(GIB),
         };
         base.max(raw_seed_bytes.unwrap_or(0))
     }
@@ -1260,12 +1287,13 @@ fn parse_dt_u32x5(value: &str) -> Result<DtU32x5, BadSetting> {
     }
 }
 
-/// data-store-size=: `default`, `manifest`, `auto`, or a size in `1 GiB..=4096 GiB`.
+/// data-store-size=: `default`, `manifest`, `auto`, `host`, or a size in `1 GiB..=4096 GiB`.
 fn parse_data_store_size(value: &str) -> Result<DataStoreSize, BadSetting> {
     match value {
         "default" => Ok(DataStoreSize::Default),
         "manifest" => Ok(DataStoreSize::Manifest),
         "auto" => Ok(DataStoreSize::Auto),
+        "host" => Ok(DataStoreSize::Host),
         other => match parse_size(other) {
             Some(bytes) if (GIB..=4096 * GIB).contains(&bytes) => Ok(DataStoreSize::Fixed(bytes)),
             _ => Err(BadSetting),
@@ -1483,6 +1511,8 @@ impl Config {
             s25u_ui: false,
             cell_ui: false,
             container_fix: false,
+            host_storage_statfs: false,
+            cpufreq_classes: 0,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1774,6 +1804,8 @@ impl Config {
             "s25u-ui" => self.s25u_ui = flag(value)?,
             "cell-ui" => self.cell_ui = flag(value)?,
             "container-fix" => self.container_fix = flag(value)?,
+            "host-storage-statfs" => self.host_storage_statfs = flag(value)?,
+            "cpufreq-classes" => self.cpufreq_classes = number(value, 0, 1023)?,
             "astc" => self.astc = flag(value)?,
             "display-post" => {
                 self.display_post_serial = named(match value {
@@ -2325,6 +2357,8 @@ impl Config {
         take_device!(self, image, device, "s25u-ui", s25u_ui);
         take_device!(self, image, device, "cell-ui", cell_ui);
         take_device!(self, image, device, "container-fix", container_fix);
+        take_device!(self, image, device, "host-storage-statfs", host_storage_statfs);
+        take_device!(self, image, device, "cpufreq-classes", cpufreq_classes);
         take!(self, image, "ios16-fixup", ios16_fixup);
         if self.text_fixups.is_empty() {
             self.text_fixups = image.text_fixups.clone();
@@ -2809,6 +2843,8 @@ impl Config {
             | "s25u-ui"
             | "cell-ui"
             | "container-fix"
+            | "host-storage-statfs"
+            | "cpufreq-classes"
             | "display-zero-copy"
             | "task-trim-idle"
             | "wifi-cell-if-no-wifi"
@@ -2959,6 +2995,8 @@ fn device_key(key: &str) -> bool {
             | "s25u-ui"
             | "cell-ui"
             | "container-fix"
+            | "host-storage-statfs"
+            | "cpufreq-classes"
             | "display-zero-copy"
             | "task-trim-idle"
             | "wifi-cell-if-no-wifi"

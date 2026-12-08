@@ -1461,8 +1461,8 @@ fn host_device() {
         assert_eq!(host_clear(c), off);
     }
     // The S25 Ultra: 1440x3120@120 panel fallback, built-in side keys, deferred libmalloc reclaim, background job
-    // disables, S Pen, hardware encoder, zero-copy display, 3-tier A830 GPU deadline pacing, opt-in V54 DT + UI/cell
-    // dylibs, 1792M reserve, auto data-store sizing, and SoC thermal + Oryon CPU placement environment defaults.
+    // disables, S Pen, hardware encoder, hold A830 GPU pacing, opt-in V54 DT + UI/cell dylibs, 2048M reserve, auto
+    // data-store sizing, live host-storage statfs clamping, and SoC thermal + Oryon CPU placement environment defaults.
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
@@ -1471,14 +1471,16 @@ fn host_device() {
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
-    assert!(c.display_ack_send && c.display_zero_copy && c.gpu_level == GpuLevel::Deadline);
-    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (0, 250, 20));
-    assert_eq!(c.ram_session_reserve, 1792 << 20);
+    assert!(c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Hold);
+    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 250, 20));
+    assert_eq!(c.ram_session_reserve, 2048 << 20);
     assert_eq!(c.ram_view, RAM_VIEW_AUTO);
     assert_eq!(c.memory_class, MemoryClass::Auto);
-    assert_eq!(c.task_trim_idle, 15);
-    assert_eq!(c.ram_tasks_awake, 120);
+    assert_eq!(c.task_trim_idle, 30);
+    assert_eq!(c.ram_tasks_awake, 150);
     assert_eq!(c.data_store_size, DataStoreSize::Auto);
+    assert!(c.host_storage_statfs);
+    assert_eq!(c.cpufreq_classes, 0x3c8);
     assert_eq!((c.wifi_cell_if_no_wifi, c.cell_iradio, c.wifi_mac), (Some(true), Some(true), WifiMac::Host));
     assert_eq!(
         (
@@ -1508,25 +1510,33 @@ fn host_device() {
             && c.container_fix
     );
     assert_eq!(c.corner_radius, 19);
+    assert_eq!(c.artwork_subtype, 2868);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(448), 120_000));
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
             && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
             && c.boot_args.contains("oneios-disable-jobs-add=.mediaanalysisd,")
+            && !c.boot_args.contains("oneios-cpufreq-classes=")
     );
     assert!(
         c.host_line.contains(
             "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
-        ) && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1"),
+        ) && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
+            && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1")
+            && c.host_line.contains("ONEIOS_BRIGHT_MAX=2550")
+            && c.host_line.contains("ONEIOS_AUDIO_PROBE_PREFILL=1"),
         "{}",
         c.host_line
     );
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
+    assert!(std::env::var_os("ONEIOS_BRIGHT_MAX").is_none());
+    assert!(std::env::var_os("ONEIOS_AUDIO_PROBE_PREFILL").is_none());
     let mut c = host_clear(c);
     c.panel_fallback = None;
     c.corner_radius = 0;
+    c.artwork_subtype = 0;
     c.pen = Pen::Off;
     c.encoder = Encoder::Off;
     c.session_mode = SessionMode::Hosted;
@@ -1543,6 +1553,8 @@ fn host_device() {
     c.task_trim_idle = off.task_trim_idle;
     c.ram_tasks_awake = off.ram_tasks_awake;
     c.data_store_size = off.data_store_size;
+    c.host_storage_statfs = false;
+    c.cpufreq_classes = 0;
     c.wifi_cell_if_no_wifi = off.wifi_cell_if_no_wifi;
     c.cell_iradio = off.cell_iradio;
     c.wifi_mac = off.wifi_mac;
@@ -3399,6 +3411,8 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     assert!(!def.s25u_ui);
     assert!(!def.cell_ui);
     assert!(!def.container_fix);
+    assert!(!def.host_storage_statfs);
+    assert_eq!(def.cpufreq_classes, 0);
 
     // Every new + promoted device-table key is registered with GIVEN_KEYS, device_key(), and given_above().
     for key in [
@@ -3413,6 +3427,8 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
         "island-notch-location",
         "oled-display",
         "data-store-size",
+        "host-storage-statfs",
+        "cpufreq-classes",
         "soc-generation",
         "front-cam-offset",
         "side-button-location",
@@ -3435,9 +3451,11 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
             | "s25u-ui"
             | "cell-ui"
             | "container-fix"
+            | "host-storage-statfs"
             | "display-zero-copy"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio" => "1",
+            "cpufreq-classes" => "968",
             "task-trim-idle" => "15",
             "data-store-size" => "manifest",
             _ => "auto",
@@ -3477,7 +3495,10 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     );
     assert!(c.s25u_ui && c.cell_ui);
     c.set("container-fix", "1").unwrap();
-    assert!(c.container_fix);
+    c.set("host-storage-statfs", "1").unwrap();
+    c.set("cpufreq-classes", "968").unwrap();
+    assert!(c.container_fix && c.host_storage_statfs);
+    assert_eq!(c.cpufreq_classes, 0x3c8);
 
     for (k, v) in [
         ("wifi-mac", "real"),
@@ -3503,6 +3524,9 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
         ("s25u-ui", "2"),
         ("cell-ui", "2"),
         ("container-fix", "2"),
+        ("host-storage-statfs", "2"),
+        ("cpufreq-classes", "-1"),
+        ("cpufreq-classes", "1024"),
     ] {
         assert!(Config::default().set(k, v).is_err(), "{k}={v:?} must be refused");
     }
@@ -3524,6 +3548,8 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     assert_eq!(s24.island_notch_location, DtU32::Off);
     assert!(!s24.oled_display);
     assert_eq!(s24.data_store_size, DataStoreSize::Default);
+    assert!(!s24.host_storage_statfs);
+    assert_eq!(s24.cpufreq_classes, 0);
 
     // Session conf enabling V54 DT + host MAC + manifest storage.
     fs::write(
@@ -3555,6 +3581,17 @@ fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
     assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(42 << 30), None), 32 << 30);
     assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(20 << 30), None), 16 << 30);
     assert_eq!(s.resolved_data_store_bytes(def32, Some(64), None, None), 64 << 30);
+    s.set("data-store-size", "host").unwrap();
+    assert_eq!(s.data_store_size, DataStoreSize::Host);
+    assert_eq!(
+        s.resolved_data_store_bytes_for(def32, Some(16), Some(256 << 30), Some(100 << 30), 18 << 30, None),
+        238 << 30
+    );
+    assert_eq!(
+        s.resolved_data_store_bytes_for(def32, Some(16), Some((256 << 30) + 8191), Some(100 << 30), 18 << 30, None),
+        (238 << 30) + 4096
+    );
+    assert_eq!(s.resolved_data_store_bytes_for(def32, Some(16), None, Some(100 << 30), 18 << 30, None), 64 << 30);
     s.set("data-store-size", "1073745921").unwrap(); // 1 GiB + 4 KiB + 1 B -> aligned down to 4 KiB
     assert_eq!(s.resolved_data_store_bytes(def32, None, None, None), (1 << 30) + 4096);
     assert_eq!(s.resolved_data_store_bytes(def32, None, None, Some(24 << 30)), 24 << 30);

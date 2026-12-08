@@ -147,8 +147,19 @@ static TABLE: [HostDevice; 10] = [
     // junction spikes (68 -> 104 -> 68 C between polls). With the trips (115/120 C) and the lowest of 3 readings (15 s)
     // the SoC rule stayed under them in sessions 3-7; the levels came from the case, as on the S24. The SoC rule takes no
     // step (only the case and the cell do): this changes what iOS is told, not what xnuhost runs.
-    // Not set: the backlight (panel0-backlight max 12750 [F], One UI's manual top not measured on this phone: the S26's
-    // 2300 is not assumed).
+    // ONEIOS_BRIGHT_MAX=2550 [I] (S25U Boot 3, panel0-backlight max 12750): SDR manual-top cap (matching One UI's SDR ceiling
+    // without driving HBM current/heat); ONEIOS_AUDIO_PROBE_PREFILL=1: silent zero-PCM prefill before MMAP AU_PROBE start
+    // (S25U Boot 3 had `speaker latency not measured (I/O error)` without prefill).
+    // Boot 3 regression fixes (2026-12-08):
+    // - display-zero-copy=0: use `display-present=ahb` AES tile diffing (~0.4 ms + unchanged-frame skip) instead of
+    //   `XHDB`'s unconditional 9.64 MiB/frame CPU copy (`1.61-2.75 ms`).
+    // - gpu-level=hold, gpu-anim-hold-ms=1200: prevent KGSL governor/deadline clock dips during animations/scrolling.
+    // - ram-session-reserve=2048M, ram-tasks-awake=150, task-trim-idle=30: eliminate Boot 3's 75 s memory shortage
+    //   (`MemAvailable 1485 MiB < 1792 MiB`, +207 pressure trims).
+    // - artwork-subtype=2868: Dynamic Island / status bar subtype; host-storage-statfs=1: opt-in host statfs metrics.
+    // - cpufreq-classes=968 (`0x3c8`): passed via `/chosen/xnuhost` (DT property `cpufreq-classes`) rather than
+    //   `boot-args-add` because Boot 3's rendered `boot-args` is already 974 B (~1000 B with `oneios-audio-latency=...`),
+    //   and adding `oneios-cpufreq-classes=0x3c8` (+29 B) overflows `BOOT_ARGS_SIZE=1024` (breaking tail parsing).
     // DriftCore647/OneiOS-S25-Ultra (2c07baaf, SM-S938B sessions 1-19 on 2026-11-29..12-01, backported on metal2vulkan-rt):
     // - ONEIOS_CPU_FAST_FIRST=1 [F]: XNU fills P vCPUs from the lowest index, so placing P vCPUs fastest-first puts the
     //   busiest UI vCPUs on the 4.47 GHz Oryon prime cores instead of 3.53 GHz cores.
@@ -176,17 +187,19 @@ static TABLE: [HostDevice; 10] = [
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
-            "display-zero-copy=1",
-            "gpu-level=deadline",
-            "gpu-anim-hold-ms=0",
+            "display-zero-copy=0",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
-            "ram-session-reserve=1792M",
+            "ram-session-reserve=2048M",
             "ram-view=auto",
             "memory-class=auto",
-            "task-trim-idle=15",
-            "ram-tasks-awake=120",
+            "task-trim-idle=30",
+            "ram-tasks-awake=150",
             "data-store-size=auto",
+            "host-storage-statfs=1",
+            "cpufreq-classes=968",
             "wifi-cell-if-no-wifi=1",
             "cell-iradio=1",
             "wifi-mac=host",
@@ -203,6 +216,7 @@ static TABLE: [HostDevice; 10] = [
             "cell-ui=1",
             "container-fix=1",
             "corner-radius=19",
+            "artwork-subtype=2868",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
         ],
@@ -212,6 +226,8 @@ static TABLE: [HostDevice; 10] = [
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
+            "ONEIOS_BRIGHT_MAX=2550",
+            "ONEIOS_AUDIO_PROBE_PREFILL=1",
         ],
         takeover: true,
     },

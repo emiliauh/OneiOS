@@ -624,7 +624,7 @@ impl DnsRelay {
         };
         // The first ID from the clock, so the relay's IDs are not 0, 1, 2 after every boot.
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        Some(DnsRelay {
+        let relay = DnsRelay {
             sock,
             pending,
             next: std::sync::atomic::AtomicU32::new(seed),
@@ -635,7 +635,9 @@ impl DnsRelay {
             running,
             wake: wake_tx,
             thread: Some(thread),
-        })
+        };
+        relay.sync_uplink();
+        Some(relay)
     }
 
     /// The servers for a query to `asked`: the gateway, `asked` (a unicast address off the tap's network), any active
@@ -670,15 +672,27 @@ impl DnsRelay {
             return;
         }
         let target = RELAY_UPLINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ok = match target.as_deref() {
-            Some(iface) => bind_socket_device(self.sock.as_raw_fd(), Some(iface)),
+        match target.as_deref() {
+            Some(iface) => {
+                if bind_socket_device(self.sock.as_raw_fd(), Some(iface)) {
+                    let mut bound = self.bound_iface.lock().unwrap_or_else(|e| e.into_inner());
+                    if bound.as_deref() != Some(iface) {
+                        crate::br_info!("net: dns relay bound to {iface}");
+                        *bound = Some(iface.to_owned());
+                    }
+                    self.bound_gen.store(gen, Ordering::Release);
+                } else {
+                    *self.bound_iface.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    crate::br_info!("net: dns relay SO_BINDTODEVICE({iface}) failed: {}", strerror(errno()));
+                }
+            }
             None => {
                 let _ = bind_socket_device(self.sock.as_raw_fd(), None);
-                false
+                *self.bound_iface.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.bound_gen.store(gen, Ordering::Release);
             }
-        };
-        *self.bound_iface.lock().unwrap_or_else(|e| e.into_inner()) = if ok { target } else { None };
-        self.bound_gen.store(gen, Ordering::Release);
+        }
     }
 
     /// Sends `q` on. False: not taken (the frame goes to the tap as it is).
@@ -738,6 +752,8 @@ impl DnsRelay {
                     let mut bound = self.bound_iface.lock().unwrap_or_else(|e| e.into_inner());
                     if bound.take().is_some() {
                         let _ = bind_socket_device(self.sock.as_raw_fd(), None);
+                        // Force future queries to re-attempt SO_BINDTODEVICE once the interface settles.
+                        self.bound_gen.store(u64::MAX, Ordering::Release);
                         n = send_once();
                     }
                 }
@@ -1014,5 +1030,27 @@ mod counts_tests {
             line.contains("; dns relay: 3 asked, 2 answered, 0 sends failed (servers 192.168.1.254, 8.8.8.8)"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn relay_uplink_gen_advances_and_servers_respect_carrier_and_gateway() {
+        set_dns_gateway(None);
+        set_dns_servers(&[[10, 177, 0, 34], [10, 177, 0, 34], [127, 0, 0, 53], [192, 168, 77, 1]]);
+        let g0 = RELAY_UPLINK_GEN.load(Ordering::Acquire);
+        set_dns_uplink(Some("rmnet_data0"));
+        let g1 = RELAY_UPLINK_GEN.load(Ordering::Acquire);
+        assert!(g1 > g0);
+        // Setting identical uplink is a no-op on generation.
+        set_dns_uplink(Some(" rmnet_data0 "));
+        assert_eq!(RELAY_UPLINK_GEN.load(Ordering::Acquire), g1);
+
+        let relay = DnsRelay::open(&NetConfig::default(), Arc::new(|_| true), Arc::new(Counts::default())).unwrap();
+        let srvs = relay.servers([8, 8, 4, 4]);
+        assert_eq!(srvs[0], [8, 8, 4, 4]); // gateway is None so not probed before asked
+        assert!(srvs.contains(&[10, 177, 0, 34]));
+        assert!(!srvs.contains(&[127, 0, 0, 53]));
+        assert!(!srvs.contains(&[192, 168, 77, 1]));
+        set_dns_uplink(None);
+        set_dns_servers(&[]);
     }
 }

@@ -46,6 +46,7 @@ typedef struct s25u_ui_layout {
     s25u_rect_t left_ear;
     s25u_rect_t right_ear;
     s25u_edge_insets_t safe_area;
+    double jindo_dy;
 } s25u_ui_layout_t;
 
 // Returns true iff kern.bootargs explicitly opts in with `oneios-s25u-ui=1`
@@ -67,6 +68,16 @@ s25u_process_role_t s25u_ui_process_role(const char *progname);
 // Parses an optional `oneios-s25u-ui-pill=WxH@Y` bootarg override; returns true
 // when valid positive bounds are supplied.
 bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *height, double *top_y);
+
+// Parses an optional `oneios-s25u-ui-jindo-dy=<0..12>` bootarg override (portrait upward
+// translation in UIKit points for SBSystemApertureWindow). Returns true when valid.
+bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out);
+
+// Computes the portrait-only upward vertical shift in UIKit points (>= 0.0, applied as -dy)
+// for SBSystemApertureWindow so Apple's Dynamic Island pill covers S25U's top camera lens:
+// 0.0 in landscape or invalid bounds, otherwise 5.5 pt for width >= 420 pt (QHD+ 480 pt)
+// or 6.0 pt for width < 420 pt (FHD+ 360 pt), overridable via `oneios-s25u-ui-jindo-dy=<0..12>`.
+double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs);
 
 // Computes S25 Ultra island, ear, corner, and safe-area geometry in @3x UIKit points
 // for the given screen dimensions (`screen_w`, `screen_h`, `scale`). Supports
@@ -91,6 +102,13 @@ void s25u_ui_overlay_visibility(bool show_island,
                                 bool cover_sheet_visible,
                                 bool *show_pill,
                                 bool *show_clock);
+
+// Computes a non-overlapping fallback left-ear clock frame inside `layout->left_ear`, given
+// the right edge (`occupied_max_x`, <= 0.0 if clear) of any visible left-ear status item
+// (e.g. `CARRIER`). Returns false when fewer than 46 pt remain so the clock stays hidden.
+bool s25u_ui_fallback_clock_rect(const s25u_ui_layout_t *layout,
+                                 double occupied_max_x,
+                                 s25u_rect_t *rect_out);
 
 #ifdef __cplusplus
 }

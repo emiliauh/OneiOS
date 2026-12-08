@@ -6,6 +6,7 @@
 //! - `android.hardware.radio.network.IRadioNetwork` / `IRadioNetworkResponse` / `IRadioNetworkIndication`
 //! - `android.hardware.radio.data.IRadioData` / `IRadioDataResponse` / `IRadioDataIndication`
 //! - `android.hardware.radio.messaging.IRadioMessaging` / `IRadioMessagingResponse` / `IRadioMessagingIndication`
+//! - `android.hardware.radio.config.IRadioConfig` / `IRadioConfigResponse` / `IRadioConfigIndication`
 //!
 //! Transaction codes and parcelable field layouts match AOSP's frozen `aidl_api/.../{2,3}/` snapshots,
 //! whose SHA-1 hashes were verified directly against live SM-S928B (`S928BXXS6EZJ1`, v2) and SM-S938U (Android 17 /
@@ -13,9 +14,9 @@
 //! only appends new methods at the end of `IRadioModemIndication`, `IRadioNetwork{,Response,Indication}`,
 //! `IRadioConfig`, and appends `infrastructureBitmap` at the end of `DataProfileInfo`.
 //!
-//! Privacy invariant: ICCID, EID, ATR, SIM AID/labels, `CellIdentity` (MCC/MNC/CI/TAC/PCI/LAC), SMSC numbers, sender
-//! phone numbers, and SMS bodies/raw PDUs are never stored in decoded structs; they are skipped or reduced to presence
-//! booleans (`has_iccid`, `has_eid`, `has_ack_pdu`) or structural header counts during parcel decoding.
+//! Privacy invariant: ICCID, EID, ATR, SIM AID/labels (redacted in `Debug`), raw IMSIs (zeroized immediately after
+//! extracting at most 6 home MCC+MNC prefix digits), `CellIdentity` (MCC/MNC/CI/TAC/PCI/LAC), SMSC numbers, sender
+//! phone numbers, and SMS bodies/raw PDUs are never persisted in decoded structs or logged.
 
 use onebridges::hal::aidl::{Parcel, Reader};
 use std::fmt;
@@ -57,6 +58,8 @@ pub const RADIO_MESSAGING_HASH: &str = "50aefda34c9dd40090c8d5925e71d5b84530c3d0
 pub const RADIO_MESSAGING_V3_HASH: &str = "30b0bc0e84679bc3b5ccb3a52da34c47cda6b7eb";
 
 pub const RADIO_CONFIG: &str = "android.hardware.radio.config.IRadioConfig";
+pub const RADIO_CONFIG_RESPONSE: &str = "android.hardware.radio.config.IRadioConfigResponse";
+pub const RADIO_CONFIG_INDICATION: &str = "android.hardware.radio.config.IRadioConfigIndication";
 pub const RADIO_CONFIG_INSTANCE: &str = "android.hardware.radio.config.IRadioConfig/default";
 pub const RADIO_CONFIG_HASH: &str = "0be135cf3de9586d6aab5b8cb6af0ba425431743";
 pub const RADIO_CONFIG_V3_HASH: &str = "1e3dcfffc1e90fc886cf5a22ecaa94601b115710";
@@ -91,7 +94,9 @@ pub fn expected_hashes(descriptor: &str) -> Option<(&'static str, &'static str)>
         RADIO_MESSAGING | RADIO_MESSAGING_RESPONSE | RADIO_MESSAGING_INDICATION => {
             Some((RADIO_MESSAGING_HASH, RADIO_MESSAGING_V3_HASH))
         }
-        RADIO_CONFIG => Some((RADIO_CONFIG_HASH, RADIO_CONFIG_V3_HASH)),
+        RADIO_CONFIG | RADIO_CONFIG_RESPONSE | RADIO_CONFIG_INDICATION => {
+            Some((RADIO_CONFIG_HASH, RADIO_CONFIG_V3_HASH))
+        }
         _ => None,
     }
 }
@@ -141,11 +146,13 @@ pub const MODEM_IND_ON_IMEI_MAPPING_CHANGED: u32 = 11; // v3 only (ignored, zero
 
 // IRadioSim (v2 & v3 identical)
 pub const SIM_GET_ICC_CARD_STATUS: u32 = 9;
+pub const SIM_GET_IMSI_FOR_APP: u32 = 10;
 pub const SIM_RESPONSE_ACK: u32 = 20;
 pub const SIM_SET_RESPONSE_FUNCTIONS: u32 = 28;
 // IRadioSimResponse
 pub const SIM_RESP_ACK_REQUEST: u32 = 1;
 pub const SIM_RESP_GET_ICC_CARD_STATUS: u32 = 10;
+pub const SIM_RESP_GET_IMSI_FOR_APP: u32 = 11;
 // IRadioSimIndication
 pub const SIM_IND_SIM_STATUS_CHANGED: u32 = 6;
 
@@ -187,9 +194,13 @@ pub const DATA_RESP_SETUP_DATA_CALL: u32 = 12;
 // IRadioDataIndication
 pub const DATA_IND_DATA_CALL_LIST_CHANGED: u32 = 1;
 
-// IRadioConfig (v2 & v3 share ordinals 1..=8)
+// IRadioConfig (v2 & v3 share ordinals 1..=8; no ack method)
 pub const CONFIG_SET_PREFERRED_DATA_MODEM: u32 = 6;
 pub const CONFIG_SET_RESPONSE_FUNCTIONS: u32 = 7;
+// IRadioConfigResponse (v2 methods 1..=7; v3 appends #8)
+pub const CONFIG_RESP_SET_PREFERRED_DATA_MODEM: u32 = 6;
+// IRadioConfigIndication
+pub const CONFIG_IND_SIM_SLOTS_STATUS_CHANGED: u32 = 1;
 
 // IRadioMessaging (v2 & v3 identical)
 pub const MSG_ACKNOWLEDGE_LAST_INCOMING_GSM_SMS: u32 = 3;
@@ -525,14 +536,33 @@ impl AppState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// `android.hardware.radio.sim.AppStatus` (v2 & v3).
+///
+/// `aid` is kept in memory only so `IRadioSim.getImsiForApp` can query the active SIM application's home MCC/MNC;
+/// custom [`fmt::Debug`] redacts `aid` to byte length so SIM application identifiers never log.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AppStatus {
     pub app_type: AppType,
     pub app_state: AppState,
     pub perso_substate: i32,
+    pub aid: String,
     pub pin1_replaced: bool,
     pub pin1: PinState,
     pub pin2: PinState,
+}
+
+impl fmt::Debug for AppStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppStatus")
+            .field("app_type", &self.app_type)
+            .field("app_state", &self.app_state)
+            .field("perso_substate", &self.perso_substate)
+            .field("aid_len", &self.aid.len())
+            .field("pin1_replaced", &self.pin1_replaced)
+            .field("pin1", &self.pin1)
+            .field("pin2", &self.pin2)
+            .finish()
+    }
 }
 
 impl AppStatus {
@@ -541,7 +571,7 @@ impl AppStatus {
             p.put_i32(self.app_type.to_i32());
             p.put_i32(self.app_state.to_i32());
             p.put_i32(self.perso_substate);
-            p.put_str(""); // aidPtr (never stored)
+            p.put_str(&self.aid);
             p.put_str(""); // appLabelPtr (never stored)
             p.put_i32(self.pin1_replaced as i32);
             p.put_i32(self.pin1.to_i32());
@@ -554,7 +584,7 @@ impl AppStatus {
         let app_type = AppType::from_i32(r.i32());
         let app_state = AppState::from_i32(r.i32());
         let perso_substate = r.i32();
-        let _aid = r.string(128).ok_or(-libc::EPROTO)?;
+        let aid = r.string(128).ok_or(-libc::EPROTO)?;
         let _label = r.string(128).ok_or(-libc::EPROTO)?;
         let pin1_replaced = r.i32() != 0;
         let pin1 = PinState::from_i32(r.i32());
@@ -563,7 +593,7 @@ impl AppStatus {
             return Err(-libc::EPROTO);
         }
         r.set_position(end);
-        Ok(AppStatus { app_type, app_state, perso_substate, pin1_replaced, pin1, pin2 })
+        Ok(AppStatus { app_type, app_state, perso_substate, aid, pin1_replaced, pin1, pin2 })
     }
 }
 
@@ -1307,6 +1337,11 @@ impl DataCallActive {
             DataCallActive::Unknown(_) => "unknown",
         }
     }
+
+    /// Returns `true` when the PDP/PDU session is up (`Active` = 2 or `Dormant` = 1).
+    pub fn is_up(self) -> bool {
+        matches!(self, DataCallActive::Active | DataCallActive::Dormant)
+    }
 }
 
 /// `DataProfileInfo.infrastructureBitmap` bitmask flags (AIDL v3).
@@ -1691,6 +1726,40 @@ impl SetupDataCallResult {
     pub fn effective_mtu_v4(&self) -> Option<u16> {
         u16::try_from(self.mtu_v4).ok().filter(|&m| (576..=1500).contains(&m))
     }
+
+    /// Returns the first valid global unicast IPv6 address from `addresses` as `ADDR/P` (default `/64`).
+    pub fn ipv6_addr_cidr(&self) -> Option<String> {
+        self.addresses.iter().find_map(|a| normalize_ipv6_cidr(&a.address))
+    }
+
+    /// Returns the first valid unicast IPv6 gateway (including link-local next-hop) from `gateways`.
+    pub fn ipv6_gateway(&self) -> Option<std::net::Ipv6Addr> {
+        self.gateways.iter().find_map(|g| parse_gateway_ipv6(g))
+    }
+
+    /// Returns deduplicated valid unicast IPv6 DNS servers from `dnses`.
+    pub fn ipv6_dns(&self) -> Vec<[u8; 16]> {
+        let mut out = Vec::new();
+        for raw in &self.dnses {
+            if let Some(ip) = parse_gateway_ipv6(raw) {
+                let octets = ip.octets();
+                if !out.contains(&octets) {
+                    out.push(octets);
+                }
+            }
+        }
+        out
+    }
+
+    /// Clamped IPv6 MTU (`1280..=1500`) if reported by the modem.
+    pub fn effective_mtu_v6(&self) -> Option<u16> {
+        u16::try_from(self.mtu_v6).ok().filter(|&m| (1280..=1500).contains(&m))
+    }
+
+    /// Returns `true` if the call has at least one usable IPv4 or global IPv6 address.
+    pub fn has_any_ip(&self) -> bool {
+        self.ipv4_addr_cidr().is_some() || self.ipv6_addr_cidr().is_some()
+    }
 }
 
 fn parse_unicast_ipv4(raw: &str) -> Option<std::net::Ipv4Addr> {
@@ -1712,6 +1781,34 @@ fn normalize_ipv4_cidr(raw: &str) -> Option<String> {
         None => (trimmed, 32),
     };
     let ip = parse_unicast_ipv4(ip_part)?;
+    Some(format!("{ip}/{prefix}"))
+}
+
+fn parse_gateway_ipv6(raw: &str) -> Option<std::net::Ipv6Addr> {
+    let host = raw.trim().split('/').next()?.trim();
+    let ip: std::net::Ipv6Addr = host.parse().ok()?;
+    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()).then_some(ip)
+}
+
+fn parse_global_unicast_ipv6(raw: &str) -> Option<std::net::Ipv6Addr> {
+    let ip = parse_gateway_ipv6(raw)?;
+    let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+    (!is_link_local).then_some(ip)
+}
+
+fn normalize_ipv6_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (ip_part, prefix) = match trimmed.split_once('/') {
+        Some((ip, p)) => {
+            let p: u8 = p.trim().parse().ok()?;
+            if p > 128 {
+                return None;
+            }
+            (ip, p)
+        }
+        None => (trimmed, 64),
+    };
+    let ip = parse_global_unicast_ipv6(ip_part)?;
     Some(format!("{ip}/{prefix}"))
 }
 
@@ -1984,6 +2081,39 @@ pub fn encode_set_preferred_data_modem(serial: i32, modem_id: i8) -> Parcel {
     p.put_i32(serial);
     p.put_i32(i32::from(modem_id));
     p
+}
+
+/// Encodes `IRadioSim.getImsiForApp(serial, aid)` (v2 & v3).
+pub fn encode_get_imsi_for_app(serial: i32, aid: &str) -> Parcel {
+    let mut p = Parcel::with_token(RADIO_SIM);
+    p.put_i32(serial);
+    p.put_str(aid);
+    p
+}
+
+/// Overwrites every allocated byte of `s` with zeroes using volatile stores and clears its length.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: `as_mut_vec` exposes the heap buffer exclusively via `&mut String`, every offset in `0..cap` lies within
+    // the live allocation when `cap > 0`, and `set_len(0)` leaves an empty (trivially valid UTF-8) string.
+    unsafe {
+        let vec = s.as_mut_vec();
+        let cap = vec.capacity();
+        if cap > 0 {
+            let ptr = vec.as_mut_ptr();
+            for i in 0..cap {
+                std::ptr::write_volatile(ptr.add(i), 0);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        vec.set_len(0);
+    }
+}
+
+/// Extracts at most the first 6 ASCII MCC+MNC digits from `imsi` and immediately volatile-zeroizes `imsi`.
+pub fn extract_imsi_prefix_and_zeroize(imsi: &mut String) -> Option<String> {
+    let prefix: String = imsi.trim().chars().take_while(char::is_ascii_digit).take(6).collect();
+    zeroize_string(imsi);
+    (!prefix.is_empty()).then_some(prefix)
 }
 
 /// Encodes `IRadioMessaging.sendSms(serial, GsmSmsMessage)` (v2 & v3).

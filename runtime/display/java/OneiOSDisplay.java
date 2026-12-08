@@ -227,6 +227,8 @@ public final class OneiOSDisplay {
     private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical) {
         Object token = null;
         int[] mode = null;                 // pick(): active width, height, hz; native width, height, hz, id; active id
+        boolean preStagedProjection = false;
+        int projW = 0, projH = 0;
         try {
             Object[] display = display();
             token = display[1];
@@ -238,7 +240,12 @@ public final class OneiOSDisplay {
                 // resolution with the refresh ranges capped at 60 Hz (Motion smoothness: Standard), which neither the
                 // size nor the mode id shows (the port of orumanayurpanjayat-ux/OneiOS 84cb2ef).
                 boolean was = isNative(mode);
-                boolean asked = nativeMode(transaction, token, mode[6], mode[5]);
+                if (project && !was) {
+                    projW = mode[3];
+                    projH = mode[4];
+                    preStagedProjection = projW > 0 && projH > 0;
+                }
+                boolean asked = nativeMode(transaction, token, mode[6], mode[5], projW, projH);
                 if (asked && !was) {
                     // the switch happens at a vsync of surfaceflinger's: wait for it to be the active mode
                     for (int tries = 0; tries < 20 && !isNative(mode); tries++) {
@@ -255,12 +262,13 @@ public final class OneiOSDisplay {
         if (project && token != null && mode != null) {
             try {
                 Class<?> rect = Class.forName("android.graphics.Rect");
-                Object full = rect.getConstructor(int.class, int.class, int.class, int.class).newInstance(0, 0, mode[0], mode[1]);
-                TX.getMethod("setDisplayProjection", Class.forName("android.os.IBinder"), int.class, rect, rect)
-                    .invoke(transaction, token, 0, full, full);
-                TX.getMethod("apply").invoke(transaction);
-                log("display projection set to the active mode " + mode[0] + "x" + mode[1]);
-                return new int[]{mode[0], mode[1], hz};
+                Class<?> binder = Class.forName("android.os.IBinder");
+                boolean rolledBack = preStagedProjection && (mode[0] != projW || mode[1] != projH);
+                if (applyProjection(TX, binder, rect, transaction, token, mode[0], mode[1])) {
+                    log((rolledBack ? "display projection rolled back to the active mode "
+                            : "display projection set to the active mode ") + mode[0] + "x" + mode[1]);
+                    return new int[]{mode[0], mode[1], hz};
+                }
             } catch (Throwable refused) {
                 log("the display projection could not be set (" + refused + ")");
             }
@@ -286,9 +294,11 @@ public final class OneiOSDisplay {
      * otherwise owns these specs, is gone in a session; the return restarts surfaceflinger, which starts from
      * its own boot mode again and gets One UI's specs when the framework is back.
      */
-    private static boolean nativeMode(Object transaction, Object token, int id, int hz) {
+    private static boolean nativeMode(Object transaction, Object token, int id, int hz, int projW, int projH) {
         try {
-            return nativeMode(SC, TX, Class.forName("android.os.IBinder"), transaction, token, id, hz);
+            Class<?> binder = Class.forName("android.os.IBinder");
+            Class<?> rect = (projW > 0 && projH > 0) ? Class.forName("android.graphics.Rect") : null;
+            return nativeMode(SC, TX, binder, rect, transaction, token, id, hz, projW, projH);
         } catch (Throwable refused) {
             log("the native mode could not be asked for (" + refused + ")");
             return false;
@@ -296,6 +306,11 @@ public final class OneiOSDisplay {
     }
 
     static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Object transaction, Object token, int id, int hz) {
+        return nativeMode(sc, tx, binder, null, transaction, token, id, hz, 0, 0);
+    }
+
+    static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Class<?> rect,
+            Object transaction, Object token, int id, int hz, int projW, int projH) {
         try {
             Object specs = sc.getMethod("getDesiredDisplayModeSpecs", binder).invoke(null, token);
             if (specs == null) throw new IllegalStateException("no desired mode specs");
@@ -318,6 +333,17 @@ public final class OneiOSDisplay {
             }
             boolean arrayApi = applyModeSpecs(sc, tx, binder, token, specs);
             if (transaction != null && tx != null) {
+                if (rect != null && projW > 0 && projH > 0) {
+                    try {
+                        Object targetRect = rect.getConstructor(int.class, int.class, int.class, int.class)
+                            .newInstance(0, 0, projW, projH);
+                        tx.getMethod("setDisplayProjection", binder, int.class, rect, rect)
+                            .invoke(transaction, token, 0, targetRect, targetRect);
+                        log("pre-staged native display projection " + projW + "x" + projH);
+                    } catch (Throwable refused) {
+                        log("the native display projection could not be pre-staged (" + refused + ")");
+                    }
+                }
                 tx.getMethod("apply").invoke(transaction);
             }
             log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz"
@@ -325,6 +351,24 @@ public final class OneiOSDisplay {
             return true;
         } catch (Throwable refused) {
             log("the native mode could not be asked for (" + refused + ")");
+            return false;
+        }
+    }
+
+    static boolean applyProjection(Class<?> tx, Class<?> binder, Class<?> rect,
+            Object transaction, Object token, int width, int height) {
+        if (tx == null || binder == null || rect == null || transaction == null || token == null
+                || width <= 0 || height <= 0) {
+            return false;
+        }
+        try {
+            Object full = rect.getConstructor(int.class, int.class, int.class, int.class).newInstance(0, 0, width, height);
+            tx.getMethod("setDisplayProjection", binder, int.class, rect, rect)
+                .invoke(transaction, token, 0, full, full);
+            tx.getMethod("apply").invoke(transaction);
+            return true;
+        } catch (Throwable refused) {
+            log("the display projection could not be set (" + refused + ")");
             return false;
         }
     }

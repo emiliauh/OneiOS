@@ -27,11 +27,15 @@ use crate::blk::Blk;
 pub const F_RO: u64 = 1 << 5;
 pub const F_BLK_SIZE: u64 = 1 << 6;
 pub const F_FLUSH: u64 = 1 << 9;
+pub const F_DISCARD: u64 = 1 << 13;
 pub const F_LATE_FLUSH: u64 = 1 << 23;
+pub const F_HOST_STATS: u64 = 1 << 24;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
 const T_GET_ID: u32 = 8;
+const T_DISCARD: u32 = 11;
+const T_HOST_STATS: u32 = 0x8001;
 const S_OK: u8 = 0;
 const S_IOERR: u8 = 1;
 const S_UNSUPP: u8 = 2;
@@ -231,38 +235,89 @@ impl Device for BlkDev {
         let mut status = S_OK;
         let start = sector.wrapping_mul(512);
         let (mut offset, mut written) = (start, 0u64);
-        if sector > u64::MAX / 512 {
-            status = S_IOERR;
-        }
-        for part in &iov[1..n - 1] {
-            if status != S_OK {
-                break;
-            }
-            match kind {
-                T_IN => match self.disk.read_iov(offset, part) {
-                    Ok(()) => written += part.len() as u64,
-                    Err(_) => status = S_IOERR,
-                },
-                T_OUT => {
-                    if part.writable() || self.disk.write_iov(offset, part).is_err() {
-                        status = S_IOERR;
-                    }
-                }
-                T_GET_ID => {
-                    if part.writable() && part.len() >= 20 {
-                        let mut id = [0u8; 20];
-                        id[..14].copy_from_slice(b"oneios-xnuhost");
-                        part.write_at(0, &id);
-                        written += 20;
-                    }
-                }
-                _ => status = S_UNSUPP,
-            }
-            offset = offset.wrapping_add(part.len() as u64);
-        }
+        let parts = &iov[1..n - 1];
         if kind == T_FLUSH {
             status = if self.disk.flush().is_ok() { S_OK } else { S_IOERR };
-        } else if !matches!(kind, T_IN | T_OUT | T_GET_ID) {
+        } else if kind == T_DISCARD {
+            let total = xh_core::virtio::readable_len(parts);
+            if !self.disk.writable() || parts.iter().any(Viov::writable) || total == 0 || total % 16 != 0 {
+                status = S_IOERR;
+            } else {
+                let mut discarded = 0u64;
+                let mut pos = 0usize;
+                while pos < total {
+                    let mut ent = [0u8; 16];
+                    if xh_core::virtio::read_chain(parts, pos, &mut ent) != 16 {
+                        status = S_IOERR;
+                        break;
+                    }
+                    let d_sector = u64::from_le_bytes(ent[..8].try_into().expect("8 bytes"));
+                    let num_sectors = u32::from_le_bytes(ent[8..12].try_into().expect("4 bytes"));
+                    let flags = u32::from_le_bytes(ent[12..16].try_into().expect("4 bytes"));
+                    if flags != 0 {
+                        status = S_UNSUPP;
+                        break;
+                    }
+                    let Some(off) = d_sector.checked_mul(512) else {
+                        status = S_IOERR;
+                        break;
+                    };
+                    let len = u64::from(num_sectors) * 512;
+                    if self.disk.discard(off, len).is_err() {
+                        status = S_IOERR;
+                        break;
+                    }
+                    discarded = discarded.saturating_add(len);
+                    pos += 16;
+                }
+                offset = start.wrapping_add(discarded);
+            }
+        } else if kind == T_HOST_STATS {
+            if let Some([total, avail, ro, reserve]) = self.disk.host_stats_snapshot() {
+                if xh_core::virtio::writable_len(parts) >= 32 {
+                    let mut buf = [0u8; 32];
+                    buf[0..8].copy_from_slice(&total.to_le_bytes());
+                    buf[8..16].copy_from_slice(&avail.to_le_bytes());
+                    buf[16..24].copy_from_slice(&ro.to_le_bytes());
+                    buf[24..32].copy_from_slice(&reserve.to_le_bytes());
+                    written += xh_core::virtio::write_chain(parts, 0, &buf) as u64;
+                } else {
+                    status = S_IOERR;
+                }
+            } else {
+                status = S_UNSUPP;
+            }
+        } else if matches!(kind, T_IN | T_OUT | T_GET_ID) {
+            if sector > u64::MAX / 512 {
+                status = S_IOERR;
+            }
+            for part in parts {
+                if status != S_OK {
+                    break;
+                }
+                match kind {
+                    T_IN => match self.disk.read_iov(offset, part) {
+                        Ok(()) => written += part.len() as u64,
+                        Err(_) => status = S_IOERR,
+                    },
+                    T_OUT => {
+                        if part.writable() || self.disk.write_iov(offset, part).is_err() {
+                            status = S_IOERR;
+                        }
+                    }
+                    T_GET_ID => {
+                        if part.writable() && part.len() >= 20 {
+                            let mut id = [0u8; 20];
+                            id[..14].copy_from_slice(b"oneios-xnuhost");
+                            part.write_at(0, &id);
+                            written += 20;
+                        }
+                    }
+                    _ => status = S_UNSUPP,
+                }
+                offset = offset.wrapping_add(part.len() as u64);
+            }
+        } else {
             status = S_UNSUPP;
         }
         let done = monotonic_ns();
@@ -286,11 +341,17 @@ impl Device for BlkDev {
     }
 
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, size: u32) -> u32 {
-        // capacity (u64), size_max, seg_max, geometry (4 bytes), blk_size, the rest: 64 bytes
+        // capacity (u64), size_max, seg_max, geometry (4 bytes), blk_size, topology/queues, discard fields: 64 bytes
         let mut c = [0u8; 64];
         c[..8].copy_from_slice(&(self.disk.bytes() / 512).to_le_bytes());
         c[12..16].copy_from_slice(&62u32.to_le_bytes());
         c[20..24].copy_from_slice(&512u32.to_le_bytes());
+        if self.disk.writable() {
+            let max_discard = u32::try_from(self.disk.bytes() / 512).unwrap_or(u32::MAX).min(1_048_576);
+            c[36..40].copy_from_slice(&max_discard.to_le_bytes());
+            c[40..44].copy_from_slice(&1u32.to_le_bytes());
+            c[44..48].copy_from_slice(&8u32.to_le_bytes());
+        }
         let (offset, size) = (offset as usize, size as usize);
         let mut v = [0u8; 4];
         if offset < c.len() && size <= c.len() - offset {
@@ -313,8 +374,12 @@ impl Device for BlkDev {
 pub fn create(base: u64, spi: u32, disk: Arc<Blk>, late_flush: bool) -> Option<BlkDevice> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let writable = disk.writable();
-    let features =
-        if writable { 0 } else { F_RO } | F_BLK_SIZE | F_FLUSH | if writable && late_flush { F_LATE_FLUSH } else { 0 };
+    let features = if writable { F_DISCARD } else { 0 }
+        | if writable { 0 } else { F_RO }
+        | F_BLK_SIZE
+        | F_FLUSH
+        | if writable && late_flush { F_LATE_FLUSH } else { 0 }
+        | if disk.has_host_stats() { F_HOST_STATS } else { 0 };
     let info = Info { device_id: 2, features, nqueues: 1, manual: 0 };
     let late = Late {
         thread_up: false,
@@ -342,3 +407,83 @@ pub fn create(base: u64, spi: u32, disk: Arc<Blk>, late_flush: bool) -> Option<B
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+    use crate::config::DiskConfig;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use xh_core::mmio::MmioDevice;
+    use xh_core::virtio::testing::{self, Driver, GuestRam};
+
+    #[test]
+    fn discard_and_host_stats_over_virtio() {
+        testing::install();
+        let dir = std::env::temp_dir().join(format!("xnuhost-vblk-discard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.img");
+        let cfg =
+            DiskConfig { path: path.to_str().unwrap().into(), writable: true, data_store: true, ..Default::default() };
+        let disk = Blk::open_with_data_size(&cfg, Some(64 * 4096)).unwrap();
+        disk.enable_host_stats(12 << 30, 8 << 30);
+        disk.write(8 * 4096, &vec![0x7b; 16 * 4096]).unwrap();
+
+        let dev = create(0, 41, disk.clone(), false).unwrap();
+        let r = |off: u64| dev.mmio_read(off, 4) as u32;
+        let w = |off: u64, v: u32| dev.mmio_write(off, 4, v as u64);
+        w(0x14, 0);
+        let feat_lo = r(0x10);
+        assert!(feat_lo & F_DISCARD as u32 != 0);
+        assert!(feat_lo & F_HOST_STATS as u32 != 0);
+        assert!(feat_lo & F_RO as u32 == 0);
+
+        let ram = GuestRam::new(0x30000);
+        let mut drv =
+            Driver::up(dev.clone() as Arc<dyn MmioDevice>, F_DISCARD | F_HOST_STATS, 1, 16, ram.pa(0x10000)).unwrap();
+        assert_eq!(r(0x124), 512); // max_discard_sectors = 64 * 8
+        assert_eq!(r(0x128), 1); // max_discard_seg
+        assert_eq!(r(0x12c), 8); // discard_sector_alignment (4 KiB)
+
+        // Issue VIRTIO_BLK_T_DISCARD across sectors 80..96 (offset 40 KiB, length 8 KiB).
+        ram.set_u32(0x20000, T_DISCARD);
+        ram.set_u32(0x20004, 0);
+        ram.set_u64(0x20008, 0);
+        ram.set_u64(0x20010, 80); // sector
+        ram.set_u32(0x20018, 16); // num_sectors (8 KiB)
+        ram.set_u32(0x2001c, 0); // flags
+        ram.fill(0x22000, 0xff, 1);
+        let chain = [(ram.pa(0x20000), 16, false), (ram.pa(0x20010), 16, false), (ram.pa(0x22000), 1, true)];
+        assert_eq!(drv.send(0, &chain, true), Some(1));
+        assert_eq!(ram.read(0x22000, 1)[0], S_OK);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 64 * 4096);
+        let mut check = [0u8; 4096];
+        disk.read(10 * 4096, &mut check).unwrap();
+        assert!(check.iter().all(|&b| b == 0));
+        disk.read(8 * 4096, &mut check).unwrap();
+        assert!(check.iter().all(|&b| b == 0x7b));
+        assert_eq!(disk.discards(), 1);
+        let _ = fs::metadata(&path).unwrap().blocks();
+
+        // Issue T_HOST_STATS query (32 bytes out).
+        ram.set_u32(0x20000, T_HOST_STATS);
+        ram.set_u32(0x20004, 0);
+        ram.set_u64(0x20008, 0);
+        ram.fill(0x21000, 0, 32);
+        ram.fill(0x22000, 0xff, 1);
+        let stats_chain = [(ram.pa(0x20000), 16, false), (ram.pa(0x21000), 32, true), (ram.pa(0x22000), 1, true)];
+        assert_eq!(drv.send(0, &stats_chain, true), Some(33));
+        assert_eq!(ram.read(0x22000, 1)[0], S_OK);
+        let buf = ram.read(0x21000, 32);
+        let host_total = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let host_avail = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let ro_bytes = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let reserve_bytes = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+        assert!(host_total >= host_avail && host_total > 0);
+        assert_eq!(ro_bytes, 12 << 30);
+        assert_eq!(reserve_bytes, 8 << 30);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

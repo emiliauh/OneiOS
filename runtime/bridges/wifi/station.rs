@@ -308,15 +308,7 @@ impl Station {
                 }
                 let known = {
                     let mut i = self.lock();
-                    let found = i
-                        .scan
-                        .iter()
-                        .filter(|b| b.bss.ssid() == j.ssid())
-                        .fold(None::<&Bss>, |best, b| match best {
-                            Some(x) if x.bss.signal_dbm >= b.bss.signal_dbm => Some(x),
-                            _ => Some(b),
-                        })
-                        .cloned();
+                    let found = select_join_bss(&i.scan, &j);
                     i.current = found.clone().unwrap_or_else(|| {
                         let mut c = Bss::default();
                         c.bss.ssid_length = j.ssid_length;
@@ -348,6 +340,32 @@ impl Station {
             _ => {}
         }
     }
+}
+
+fn is_sae_only(b: &Bss) -> bool {
+    let sec = super::supplicant::security_parse(&b.ies);
+    sec.sae && !sec.psk && !sec.psk_sha256
+}
+
+/// Picks the best matching BSS from the last scan for `j`:
+/// - when `j.key_raw != 0`, prefers non-`sae_only` BSS entries (e.g. 5 GHz PSK+SAE over 6 GHz SAE-only);
+/// - when `j.bssid != [0; 6]`, prefers an exact BSSID match;
+/// - breaks ties by strongest `signal_dbm` (preserving scan order on equal signal).
+fn select_join_bss(scan: &[Bss], j: &OwJoin) -> Option<Bss> {
+    let want_bssid = j.bssid != [0; 6];
+    let avoid_sae = j.key_raw != 0;
+    let rank = |b: &Bss| {
+        let non_sae_ok = !avoid_sae || !is_sae_only(b);
+        let exact_bssid = want_bssid && b.bss.bssid == j.bssid;
+        (non_sae_ok, exact_bssid, b.bss.signal_dbm)
+    };
+    scan.iter()
+        .filter(|b| b.bss.ssid() == j.ssid())
+        .fold(None::<&Bss>, |best, b| match best {
+            Some(x) if rank(x) >= rank(b) => Some(x),
+            _ => Some(b),
+        })
+        .cloned()
 }
 
 /// The networks that answer a scan instead of the radio: the last good scan's (`last`: when it ended, its
@@ -688,5 +706,88 @@ pub(crate) mod tests {
         assert!(r.lock().unwrap().scans == 3 && s.lock().unwrap().is_empty());
         sta.scan_done(-libc::ECANCELED); // a failed scan is not kept
         assert!(sta.lock().last_scan.as_ref().unwrap().0 < kept2);
+    }
+
+    fn rsn_ie(akms: &[u8], caps: u16) -> Vec<u8> {
+        let mut o = vec![48, 0, 1, 0, 0x00, 0x0f, 0xac, 0x04, 1, 0, 0x00, 0x0f, 0xac, 0x04];
+        o.extend_from_slice(&[akms.len() as u8, 0]);
+        for a in akms {
+            o.extend_from_slice(&[0x00, 0x0f, 0xac, *a]);
+        }
+        o.extend_from_slice(&caps.to_le_bytes());
+        o[1] = (o.len() - 2) as u8;
+        o
+    }
+
+    #[test]
+    fn join_prefers_exact_bssid_and_avoids_sae_only_for_raw_psk() {
+        let radio = FakeRadio::default();
+        let r = radio.0.clone();
+        let (_s, to_guest) = sink();
+        let sta = Station::new(Box::new(radio), MAC, None, to_guest);
+        let msg = |kind, payload: &[u8]| sta.message(&guest_frame(&MAC, kind, payload));
+
+        let bss_6g_sae = OwBss {
+            bssid: [0x60; 6],
+            freq_mhz: 6175,
+            signal_dbm: -42,
+            ssid_length: 4,
+            ssid: ssid32(b"mesh"),
+            ..Default::default()
+        };
+        let bss_5g_trans = OwBss {
+            bssid: [0x50; 6],
+            freq_mhz: 5180,
+            signal_dbm: -58,
+            ssid_length: 4,
+            ssid: ssid32(b"mesh"),
+            ..Default::default()
+        };
+        let bss_24g_psk = OwBss {
+            bssid: [0x24; 6],
+            freq_mhz: 2437,
+            signal_dbm: -72,
+            ssid_length: 4,
+            ssid: ssid32(b"mesh"),
+            ..Default::default()
+        };
+
+        msg(OW_SCAN, &[]);
+        sta.scan_add(&bss_6g_sae, &[b"\x00\x04mesh", &rsn_ie(&[8], 0x00cc)[..]].concat());
+        sta.scan_add(&bss_5g_trans, &[b"\x00\x04mesh", &rsn_ie(&[2, 8], 0x008c)[..]].concat());
+        sta.scan_add(&bss_24g_psk, &[b"\x00\x04mesh", &rsn_ie(&[2], 0x000c)[..]].concat());
+        sta.scan_done(0);
+
+        // 1. Wildcard BSSID with raw 32-byte PSK skips stronger 6 GHz SAE-only and selects strongest non-SAE-only (5 GHz).
+        let mut raw = OwJoin::new(b"mesh", OW_SECURITY_AUTO, &[0x11; 32], true);
+        raw.key_length = 32;
+        msg(OW_JOIN, &raw.to_bytes());
+        assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x50; 6]));
+
+        // 2. Exact BSSID match overrides stronger RSSI (selects 2.4 GHz [0x24; 6] over -58 dBm 5 GHz).
+        raw.bssid = [0x24; 6];
+        msg(OW_JOIN, &raw.to_bytes());
+        assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x24; 6]));
+
+        // 3. Even if iOS names the 6 GHz SAE-only BSSID with raw PSK, non-sae_only still wins to avoid -EINVAL.
+        raw.bssid = [0x60; 6];
+        msg(OW_JOIN, &raw.to_bytes());
+        assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x50; 6]));
+
+        // 4. Passphrase join (key_raw == 0) keeps strongest 6 GHz SAE-only when BSSID is wildcard, or obeys exact BSSID.
+        let mut pass = OwJoin::new(b"mesh", OW_SECURITY_AUTO, b"password", false);
+        msg(OW_JOIN, &pass.to_bytes());
+        assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x60; 6]));
+        pass.bssid = [0x24; 6];
+        msg(OW_JOIN, &pass.to_bytes());
+        assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x24; 6]));
+
+        // 5. Network with only SAE-only BSSs still returns it on raw PSK so supplicant logs the -EINVAL refusal.
+        msg(OW_SCAN, &[]);
+        sta.scan_add(&bss_6g_sae, &[b"\x00\x04mesh", &rsn_ie(&[8], 0x00cc)[..]].concat());
+        sta.scan_done(0);
+        raw.bssid = [0; 6];
+        msg(OW_JOIN, &raw.to_bytes());
+        assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x60; 6]));
     }
 }

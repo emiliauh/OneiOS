@@ -98,7 +98,17 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   `SurfaceControl.setDesiredDisplayModeSpecs(IBinder, DesiredDisplayModeSpecs)` with the array overload
   `(IBinder, DesiredDisplayModeSpecs[])` and requires each element's `displayToken` field to be non-null; `applyModeSpecs`
   tries the single-object signature first and falls back to populating `displayToken` and passing a 1-element array
-  (`TestModes.java` host-tested on JVM, 21 checks, 0 failed; not yet iOS-booted after this fix). Then the display's projection is set to the active
+  (`TestModes.java` host-tested on JVM). When `project` is enabled and the active mode is smaller than the panel's
+  native mode (`!isNative(mode)`), `nativeMode()` also stages `setDisplayProjection(token, 0, targetRect, targetRect)`
+  for `mode[3]xmode[4]` on the `Transaction` before `tx.apply()`, waits up to 1 s for `isNative(mode)`, and rolls the
+  projection back to `mode[0]xmode[1]` if SurfaceFlinger kept a smaller resolution (for example, Android 17 Samsung
+  SurfaceFlinger waiting on a stopped `system_server` `ResolutionCallback`). Because that Android 17 callback blocks
+  mid-session resolution switches once One UI stops, `oneios-tool phone switch` also checks `dumpsys display`
+  before stopping One UI and issues a non-persistent `cmd display set-user-preferred-display-mode <W> <H> <HZ> 0 false`
+  (recording `/data/local/tmp/oneios/control/display_mode.restore`) when One UI is below native resolution, then
+  clears it with `cmd display reset-user-preferred-display-mode 0` on `oneios-tool phone return` (`cmd display`
+  switch+reset verified live under One UI on SM-S938U Android 17 `R5CXC3LHCEZ`; full session boot at QHD+ not yet
+  phone-booted). Otherwise the display's projection is set to the active
   mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
   refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
@@ -370,9 +380,11 @@ extended sRGB: components below 0 and above 1), white at 1.0, white at 2.0. What
   `getDesiredDisplayModeSpecs(IBinder)`, `setDisplayProjection`, `getDynamicDisplayInfo`, and
   `display-present=ahb` via `ASurfaceControl_create` all succeeded, while
   `setDesiredDisplayModeSpecs(IBinder, DesiredDisplayModeSpecs)` hit `NoSuchMethodException`;
-  `java/OneiOSDisplay.java` now falls back through both `(IBinder, DesiredDisplayModeSpecs[])`
-  and `(DesiredDisplayModeSpecs[])` with `specs.displayToken` populated — host-tested in
-  `tests/TestModes.java`, not yet phone-booted): the hidden methods used are all
+  `java/OneiOSDisplay.java` falls back through both `(IBinder, DesiredDisplayModeSpecs[])`
+  and `(DesiredDisplayModeSpecs[])` with `specs.displayToken` populated and pre-stages native `setDisplayProjection`
+  before `tx.apply()` with rollback if needed — host-tested in `tests/TestModes.java`, while `oneios-tool phone switch`
+  pre-switches non-persistently on One UI before stopping `system_server`; full Android 17 QHD+ session boot is not
+  yet phone-booted): the hidden methods used are all
   in `java/OneiOSDisplay.java`, and each has a fallback or a logged failure.
 - The default copy path is not yet zero-copy: one CPU copy a frame remains (`docs/booter.md` 2.8 says why; `display-present=ahb` takes
   away the cache maintenance of the whole buffer around it, not the copy), while the opt-in Step 3 `OPTION_ZERO_COPY` / `XHDZ` zero-copy helper path awaits `xnuhost`/`gpu3d_kgsl` wiring and Linux/phone testing. The helper maps all of

@@ -21,6 +21,9 @@
 #include <sys/filio.h>
 #include <sys/proc.h>
 #include <sys/uio.h>
+#ifndef ONEIOS_GNSS_TEST_PARAM_H
+#include <sys/vnode.h>
+#endif
 #include <miscfs/devfs/devfs.h>
 #include <kern/locks.h>
 #include <pexpert/pexpert.h>

@@ -407,9 +407,10 @@ fn the_zero_copy_option_and_xhdb_receipt() {
                     }
                 }
                 if send_valid_xhdb {
-                    let b0 = dsys::memfd("xhdb-0", 4096).ok()?;
-                    let b1 = dsys::memfd("xhdb-1", 4096).ok()?;
-                    let b2 = dsys::memfd("xhdb-2", 4096).ok()?;
+                    let zc_bytes = 1472 * 4 * 3120;
+                    let b0 = dsys::memfd("xhdb-0", zc_bytes).ok()?;
+                    let b1 = dsys::memfd("xhdb-1", zc_bytes).ok()?;
+                    let b2 = dsys::memfd("xhdb-2", zc_bytes).ok()?;
                     xhd::send_buffers(fd.as_fd(), 1440, 3120, 1472, 5, &[b0.as_fd(), b1.as_fd(), b2.as_fd()]).ok()?;
                 } else {
                     // Malformed XHDB (0 fds): xnuhost rejects cleanly and keeps AHB/window fallback.

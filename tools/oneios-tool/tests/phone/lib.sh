@@ -77,6 +77,7 @@ if [ -f "$f" ]; then sed -n "s/^\[$1\]: \[\(.*\)\]\$/\1/p" "$f"; exit 0; fi
 case "$1" in ro.product.model) echo SM-S928B ;; esac
 SH
   printf '#!/bin/sh\n[ "$1" = path ] && [ -f "$FAKE_PHONE/data/app/~~fake==/$2-1==/base.apk" ] && echo "package:/data/app/~~fake==/$2-1==/base.apk"\nexit 0\n' > "$P/.fake/bin/pm"
+  printf '#!/bin/sh\n[ "$1" = -u ] && echo 2000 || echo "uid=2000(shell) gid=2000(shell)"\n' > "$P/.fake/bin/id"
   # su: `su -c CMD`. As on the phone, the command runs as root: `id -u` there says 0.
   cat > "$P/.fake/bin/su" <<'SU'
 #!/bin/bash

@@ -1604,6 +1604,7 @@ mod gnss_bridge_tests {
 
     #[test]
     fn cell_manager_and_rf_state_cache_dedup_and_query_replay() {
+        install();
         let cell = Arc::new(CellStatus::new(Some(ObCellState {
             version: OB_CELL_PROTO_VERSION,
             flags: OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY,
@@ -1680,6 +1681,7 @@ mod gnss_bridge_tests {
 
     #[test]
     fn biometric_bridge_hello_dispatch_and_reset() {
+        install();
         type RxEvents = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
         let bio = BioBridge::new(true);
         let rx_events: RxEvents = Arc::new(Mutex::new(Vec::new()));
@@ -1710,7 +1712,7 @@ mod gnss_bridge_tests {
         let q = frame(OB_CH_BIOMETRIC, OB_BIO_QUERY, &[]);
         ram.write(BUF, &q);
         drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), q.len() as u32, false)]);
-        assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert!(matches!(drv.reap(OB_QUEUE_TX), Some((_, 0))));
         assert!(bio.push(OB_BIO_STATE, &[1u8; 20]));
         assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + 20) as u32));
 

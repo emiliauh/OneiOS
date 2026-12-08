@@ -900,12 +900,13 @@ fn mkkernel_wraps_an_elf() {
 
 #[test]
 fn machine_cell_pdp_and_baseband_dt_flags() {
-    let def_tree = Machine { ncpu: 4, ..Machine::default() }.tree().unwrap();
+    let def_tree = machine_default().tree().unwrap();
     assert!(def_tree.find("chosen/xnuhost/pdp").is_none());
     assert!(def_tree.find("baseband").is_none());
     assert!(def_tree.find("product/baseband-chipset").is_none());
 
-    let pdp_machine = Machine { ncpu: 4, cell_pdp: true, ..Machine::default() };
+    let mut pdp_machine = machine_default();
+    pdp_machine.cell_pdp = true;
     let pdp_tree = pdp_machine.tree().unwrap();
     assert_eq!(
         pdp_tree.find("chosen").unwrap().child("xnuhost").unwrap().get("pdp").unwrap().value,
@@ -914,8 +915,9 @@ fn machine_cell_pdp_and_baseband_dt_flags() {
     assert!(pdp_tree.find("baseband").is_none());
     assert!(pdp_tree.find("product").unwrap().get("baseband-chipset").is_none());
 
-    let bb_machine =
-        Machine { ncpu: 4, cell_baseband: true, imei: Some("353912345678901".into()), ..Machine::default() };
+    let mut bb_machine = machine_default();
+    bb_machine.cell_baseband = true;
+    bb_machine.imei = Some("353912345678901".into());
     let bb_tree = bb_machine.tree().unwrap();
     let bb = bb_tree.find("baseband").unwrap();
     assert_eq!(bb.get("compatible").unwrap().value, b"baseband,n41\0");

@@ -1332,6 +1332,11 @@ struct HostRig {
 impl HostRig {
     /// The command line of the OneOS fork's session plus the host settings, finished.
     fn finish(&self, props: Option<&str>, device: Option<&str>, extra: Option<&str>) -> Result<Config, ConfigError> {
+        let extra = extra.map(|e| [e]);
+        self.finish_sets(props, device, extra.as_ref().map_or(&[][..], |e| &e[..]))
+    }
+
+    fn finish_sets(&self, props: Option<&str>, device: Option<&str>, extra: &[&str]) -> Result<Config, ConfigError> {
         let ram_meminfo = format!("ram-meminfo={}", self.meminfo);
         let host_root = format!("host-root={}", self.root);
         let mut a: Vec<String> = ["--image", &self.image, "--ram", "4G", "--set", &ram_meminfo, "--set", &host_root]
@@ -1343,8 +1348,8 @@ impl HostRig {
         if let Some(d) = device {
             a.extend(["--set".into(), format!("host-device={d}")]);
         }
-        if let Some(e) = extra {
-            a.extend(["--set".into(), e.to_owned()]);
+        for e in extra {
+            a.extend(["--set".into(), (*e).to_owned()]);
         }
         run(&a.iter().map(String::as_str).collect::<Vec<_>>())
     }
@@ -3773,10 +3778,10 @@ fn cell_pdp_baseband_and_display_switches_defaults_and_overrides() {
 
     // Opt-in switches append matching boot-args, while explicit boot-args overrides win per key.
     let s24_opt = rig
-        .finish(
+        .finish_sets(
             Some(&props_s24),
             None,
-            Some("cell-pdp=1\ncell-baseband=1\ndisplay-bgrx-opaque=1\ndisplay-rotation=1\n"),
+            &["cell-pdp=1", "cell-baseband=1", "display-bgrx-opaque=1", "display-rotation=1"],
         )
         .unwrap();
     assert!(s24_opt.cell_pdp && s24_opt.cell_baseband && s24_opt.display_bgrx_opaque && s24_opt.display_rotation);
@@ -3785,7 +3790,7 @@ fn cell_pdp_baseband_and_display_switches_defaults_and_overrides() {
     assert!(words(&s24_opt.boot_args).any(|w| w == "oneios-display-rotation=1"));
 
     let s24_override =
-        rig.finish(Some(&props_s24), None, Some("cell-pdp=1\nboot-args=debug=0x14e oneios-pdp=0\n")).unwrap();
+        rig.finish_sets(Some(&props_s24), None, &["cell-pdp=1", "boot-args=debug=0x14e oneios-pdp=0"]).unwrap();
     assert!(words(&s24_override.boot_args).any(|w| w == "oneios-pdp=0"));
     assert!(!words(&s24_override.boot_args).any(|w| w == "oneios-pdp=1"));
 

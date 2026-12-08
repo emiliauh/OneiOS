@@ -307,6 +307,11 @@ fn archive_device(root: &Path, device: &Path) -> Result<()> {
     Ok(())
 }
 
+fn rewrite_external_paths(text: &str, root: &Path) -> String {
+    let external = format!("{}/external/", root.display());
+    text.replace("../../../../external/", &external)
+}
+
 fn set_os_profile(board: &str, profile: &str) -> Result<String> {
     let replacement = format!("os_profile = \"{profile}\"");
     let mut found = false;
@@ -455,9 +460,16 @@ fn build(config: &Config<'_>) -> Result<PathBuf> {
     .with_context(|| defconfig.display().to_string())?;
     let board_text =
         std::fs::read_to_string(&board).with_context(|| board.display().to_string())?;
-    let external = format!("{}/external/", root.display());
-    let board_text = board_text.replace("../../../../external/", &external);
+    let board_text = rewrite_external_paths(&board_text, &root);
     std::fs::write(&board, board_text).with_context(|| board.display().to_string())?;
+    let board_series = device.join("patches/xnu-12377/series");
+    if board_series.is_file() {
+        let series_text = std::fs::read_to_string(&board_series)
+            .with_context(|| board_series.display().to_string())?;
+        let series_text = rewrite_external_paths(&series_text, &root);
+        std::fs::write(&board_series, series_text)
+            .with_context(|| board_series.display().to_string())?;
+    }
 
     let entries: Vec<String> = ARCHIVES
         .iter()
@@ -707,6 +719,15 @@ mod tests {
             "# board\nos_profile = \"new\"\nname = \"oneios\"\n"
         );
         assert!(set_os_profile("name = \"oneios\"\n", "new").is_err());
+    }
+
+    #[test]
+    fn external_paths_rewrite_for_symlinked_out() {
+        let series = "# board\n../../../../external/UniXNU-droidvm/a.patch\noneios-board-start.patch\n";
+        assert_eq!(
+            rewrite_external_paths(series, Path::new("/repo")),
+            "# board\n/repo/external/UniXNU-droidvm/a.patch\noneios-board-start.patch\n"
+        );
     }
 
     #[test]

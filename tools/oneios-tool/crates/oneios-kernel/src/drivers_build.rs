@@ -15,6 +15,7 @@
 //! so that a new driver is one line there and no change of this tool).
 //!
 //! --records  default: the newest build under out/kernel/unixnu/oneios/*/oneios/tree/build/xnu/ios-obj/*
+//!            or out/kernel-hosted*/unixnu/oneios/*/oneios_hosted/tree/build/xnu/ios-obj/*
 //! --out      default: out/drivers  ->  liboneiosdrivers.a, objects.json (path and SHA-256 of each source)
 //! --check    compile only (no archive): the syntax and type check of a change, a few seconds
 //!
@@ -68,11 +69,20 @@ pub fn sources(here: &Path) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// The newest kernel build's records under the checkout's out/kernel (by the time of its startup.o.json).
+/// The newest kernel build's records under out/kernel or out/kernel-hosted* (by the time of its startup.o.json).
 fn find_records(root: &Path) -> Option<PathBuf> {
     let subfolders = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
-    subfolders(root.join("out/kernel/unixnu/oneios"))
-        .flat_map(|profile| subfolders(profile.join("oneios/tree/build/xnu/ios-obj")))
+    let mut bases = vec![(root.join("out/kernel/unixnu/oneios"), "oneios")];
+    for entry in subfolders(root.join("out")) {
+        if entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("kernel-hosted")) {
+            bases.push((entry.join("unixnu/oneios"), "oneios_hosted"));
+        }
+    }
+    bases
+        .into_iter()
+        .flat_map(|(base, variant)| {
+            subfolders(base).flat_map(move |profile| subfolders(profile.join(variant).join("tree/build/xnu/ios-obj")))
+        })
         .filter_map(|config| Some((std::fs::metadata(config.join(record_name("mach"))).ok()?.modified().ok()?, config)))
         .max_by_key(|(time, _)| *time)
         .map(|(_, config)| config)
@@ -202,5 +212,16 @@ mod tests {
                        "-I", "/r/drivers/camera"]);
         let cpp = command(Path::new("/r/drivers"), &rec, Path::new("/s/b.cpp"), Path::new("/o/b.o"));
         assert!(cpp.contains(&"-Wno-macro-redefined".to_string()));
+    }
+
+    #[test]
+    fn find_records_discovers_hosted_kernel_trees() {
+        let root = std::env::temp_dir().join(format!("oneios-drivers-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hosted = root.join("out/kernel-hosted-test-24B156/unixnu/oneios/ios-27.2.1-24B156/oneios_hosted/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837");
+        std::fs::create_dir_all(hosted.join("osfmk/DEVELOPMENT")).unwrap();
+        std::fs::write(hosted.join("osfmk/DEVELOPMENT/startup.o.json"), "{}").unwrap();
+        assert_eq!(find_records(&root).as_deref(), Some(hosted.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

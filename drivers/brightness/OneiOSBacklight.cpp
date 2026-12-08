@@ -414,7 +414,8 @@ OneiOSBacklight::aabCalibration(void)
 			dtBacklight = existing;
 		} else {
 			IORegistryEntry *node = new IORegistryEntry;
-			if (node != NULL && node->init((OSDictionary *)NULL) && node->setName("backlight", gIODTPlane)) {
+			if (node != NULL && node->init((OSDictionary *)NULL)) {
+				node->setName("backlight", gIODTPlane);
 				node->setName("backlight");
 				if (node->attachToParent(root, gIODTPlane)) {
 					dtBacklight = node;

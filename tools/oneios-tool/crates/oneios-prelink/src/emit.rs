@@ -1094,6 +1094,12 @@ pub fn run(args: Args) -> Result<()> {
                         applied["known_good_absent"].push(row(&[("original", orig.into()), ("native", full.into()), ("was", was(&previous))]));
                         continue;
                     }
+                    if kind == "functions" && truthy(entry.get("leaf")) && side.contains_key(orig) {
+                        // Compiler-numbered local leaves (e.g. block-invoke suffixes) can differ across
+                        // clang versions; keep the already-matched leaf and let prelink audit verify
+                        // its exact instruction bytes against the original.
+                        continue;
+                    }
                     bail!("{name} (known-good pair of {orig}) is not in this kernel");
                 };
                 let address = found + if offset.is_empty() { 0 } else { unhex(offset)? };

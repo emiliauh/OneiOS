@@ -9,6 +9,7 @@
 #        (kernel/tests/host.sh checks they reach cc1); on an older host clang [I] they are not implied, and its
 #        kernel would have no signed calls or returns. Taken from the Galaxy A56 fork (Musicalista/OneiOS-A56 691eeeb).
 #   -mllvm -disable-atexit-based-global-dtor-lowering  C++ static destructors go to __mod_term_func
+#   -D__PTRAUTH_INTRINSICS__=1                        XNU's EXTERNAL_HEADERS/ptrauth.h gates on it (Ubuntu 26.04 clang 21 defines __PTRAUTH__, not __PTRAUTH_INTRINSICS__)
 #   -D__ARM_ARCH_8_2__ .. 8_5__                       Apple clang predefines them for its CPUs
 # Dropped: -mno-implicit-sme (Apple-only; upstream emits no SME here).
 # -w: stock clang 23 has diagnostics Apple's clang of Xcode 27.1 does not, on nearly every kernel header; with 20
@@ -46,6 +47,7 @@ if [ "$arch" = arm64e ]; then
   exec "$real" -target "arm64e-apple-ios$ios" -Wa,-march=armv8.5-a -fptrauth-intrinsics -fptrauth-calls -fptrauth-returns \
     -fptrauth-function-pointer-type-discrimination \
     -mllvm -disable-atexit-based-global-dtor-lowering \
+    -D__PTRAUTH_INTRINSICS__=1 \
     -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1 "${args[@]}"
 fi
 exec "$real" -target "arm64-apple-ios$ios" -mllvm -disable-atexit-based-global-dtor-lowering "${args[@]}"

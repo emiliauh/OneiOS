@@ -30,6 +30,18 @@ static void test_bootarg_gates(void) {
     assert(s25u_ui_should_activate("", false, NULL, "/System/Library/Extensions/liboneios-s25u-ui.dylib"));
     assert(!s25u_ui_should_activate("oneios-s25u-ui=0", true, "1",
                                     "/System/Library/Extensions/liboneios-s25u-ui.dylib"));
+
+    // Fallback left-ear clock is OFF by default and requires explicit `oneios-s25u-ui-clock=1`.
+    assert(!s25u_ui_clock_fallback_enabled(NULL));
+    assert(!s25u_ui_clock_fallback_enabled(""));
+    assert(!s25u_ui_clock_fallback_enabled("oneios-s25u-ui=1"));
+    assert(!s25u_ui_clock_fallback_enabled("oneios-s25u-ui-clock=0"));
+    assert(!s25u_ui_clock_fallback_enabled("foooneios-s25u-ui-clock=1"));
+    assert(!s25u_ui_clock_fallback_enabled("oneios-s25u-ui-clock=12"));
+    assert(s25u_ui_clock_fallback_enabled("oneios-s25u-ui-clock=1"));
+    assert(s25u_ui_clock_fallback_enabled("console=tty0 oneios-s25u-ui-clock=1"));
+    assert(!s25u_ui_clock_fallback_enabled("oneios-s25u-ui-clock=1 oneios-s25u-ui-clock=0"));
+    assert(s25u_ui_clock_fallback_enabled("oneios-s25u-ui-clock=0 oneios-s25u-ui-clock=1"));
 }
 
 static void test_process_roles(void) {
@@ -51,11 +63,11 @@ static void test_qhd_portrait_geometry(void) {
     assert(approx(l.punch_hole.y, 11.0));
     assert(approx(l.punch_hole.w, 23.0));
     assert(approx(l.punch_hole.h, 23.0));
-    assert(approx(l.island_pill.x, 177.0));
+    assert(approx(l.island_pill.x, 180.0));
     assert(approx(l.island_pill.y, 8.0));
-    assert(approx(l.island_pill.w, 126.0));
-    assert(approx(l.island_pill.h, 37.0));
-    assert(approx(l.island_corner_radius, 18.5));
+    assert(approx(l.island_pill.w, 120.0));
+    assert(approx(l.island_pill.h, 34.0));
+    assert(approx(l.island_corner_radius, 17.0));
     // Island pill strictly encloses physical camera hole + ring on every side.
     assert(l.island_pill.x < l.punch_hole.x);
     assert(l.island_pill.y < l.punch_hole.y);
@@ -66,7 +78,7 @@ static void test_qhd_portrait_geometry(void) {
     assert(approx(l.left_ear.w, l.right_ear.w));
     assert(l.left_ear.x + l.left_ear.w < l.island_pill.x);
     assert(l.right_ear.x > l.island_pill.x + l.island_pill.w);
-    assert(approx(l.safe_area.top, 54.0));
+    assert(approx(l.safe_area.top, 51.0));
     assert(approx(l.safe_area.bottom, 26.0));
     assert(approx(l.safe_area.left, 0.0));
     assert(approx(l.safe_area.right, 0.0));
@@ -183,37 +195,46 @@ static void test_overlay_visibility(void) {
     bool pill = false;
     bool clock = false;
 
-    // Landscape disables both pill and clock.
-    s25u_ui_overlay_visibility(false, false, false, false, false, &pill, &clock);
+    // Landscape disables both pill and clock (even when fallback clock opt-in is set).
+    s25u_ui_overlay_visibility(false, false, false, false, false, false, &pill, &clock);
+    assert(!pill && !clock);
+    s25u_ui_overlay_visibility(false, false, false, false, false, true, &pill, &clock);
     assert(!pill && !clock);
 
+    // Default (enable_fallback_clock = false): never draw a duplicate clock over foreground apps' native status bars.
+    s25u_ui_overlay_visibility(true, false, false, false, false, false, &pill, &clock);
+    assert(pill && !clock);
+    s25u_ui_overlay_visibility(true, true, false, false, false, false, &pill, &clock);
+    assert(!pill && !clock);
+
+    // Opt-in fallback clock (oneios-s25u-ui-clock=1):
     // Native SBSystemAperture suppresses fallback pill (never duplicate Dynamic Island).
-    s25u_ui_overlay_visibility(true, true, true, false, false, &pill, &clock);
+    s25u_ui_overlay_visibility(true, true, true, false, false, true, &pill, &clock);
     assert(!pill && !clock);
 
-    s25u_ui_overlay_visibility(true, true, false, false, false, &pill, &clock);
+    s25u_ui_overlay_visibility(true, true, false, false, false, true, &pill, &clock);
     assert(!pill && clock);
 
     // Cover Sheet / Lock Screen suppresses fallback clock even when SystemStatusUI omits left-ear time.
-    s25u_ui_overlay_visibility(true, true, false, false, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, true, false, false, true, true, &pill, &clock);
     assert(!pill && !clock);
 
-    s25u_ui_overlay_visibility(true, false, false, false, true, &pill, &clock);
+    s25u_ui_overlay_visibility(true, false, false, false, true, true, &pill, &clock);
     assert(pill && !clock);
 
     // Hidden status bar suppresses clock; absent native aperture allows fallback pill.
-    s25u_ui_overlay_visibility(true, false, false, true, false, &pill, &clock);
+    s25u_ui_overlay_visibility(true, false, false, true, false, true, &pill, &clock);
     assert(pill && !clock);
 
-    s25u_ui_overlay_visibility(true, false, false, false, false, &pill, &clock);
+    s25u_ui_overlay_visibility(true, false, false, false, false, true, &pill, &clock);
     assert(pill && clock);
 
     // NULL output pointers are guarded.
-    s25u_ui_overlay_visibility(true, false, false, false, false, &pill, NULL);
+    s25u_ui_overlay_visibility(true, false, false, false, false, false, &pill, NULL);
     assert(pill);
-    s25u_ui_overlay_visibility(true, true, false, false, false, NULL, &clock);
+    s25u_ui_overlay_visibility(true, true, false, false, false, true, NULL, &clock);
     assert(clock);
-    s25u_ui_overlay_visibility(true, false, false, false, false, NULL, NULL);
+    s25u_ui_overlay_visibility(true, false, false, false, false, false, NULL, NULL);
 }
 
 static void test_jindo_dy_and_fallback_clock_collision(void) {

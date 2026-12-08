@@ -450,7 +450,8 @@ set` (no image restage, refused during a session). xnuhost logs one line each bo
   `auto` -> `144`), `oled-display=0|1` (`/product oled-display`), `soc-generation=off|auto|TEXT` (`/arm-io soc-generation`,
   `auto` -> `"H18"`), `front-cam-offset=off|auto|A,B,C,D,E` (`/product front-cam-offset-from-center`, `u32[5]`),
   `side-button-location=off|auto|A,B,C,D,E` (`/product side-button-location`, `u32[5]`), and zero-bootarg `/chosen/xnuhost`
-  flags `s25u-ui=0|1`, `cell-ui=0|1`, and `host-storage-statfs=0|1` (keeping `boot-args` free and `oneios-identity` hash
+  flags `s25u-ui=0|1`, `cell-ui=0|1`, `cell-sms=0|1`, `cell-voice=0|1`, `container-fix=0|1`,
+  `host-storage-statfs=0|1`, and `aks-passcode=0|1` (keeping `boot-args` free and `oneios-identity` hash
   untouched). When `island-notch-location` is set (`island_notch_location.is_some()`), `Machine` keeps
   `artwork-device-subtype = 2868` and `large-format-phone = 1` even if SurfaceFlinger falls back to `1080x2340`,
   preventing `[SystemApertureHosting] unknown artwork subtype 2340`. All default to `off`/`0` so S24 Ultra keeps its
@@ -884,20 +885,42 @@ without touching S24 Ultra (`S24U` defaults and non-matching screen geometries r
   overridable via `oneios-s25u-ui-jindo-dy=<0..12>`) plus a `-[SBSystemApertureWindow setTransform:]` hook so
   SpringBoard resets cannot push the pill back below the physical punch hole (restored to identity in landscape).
 - **No Dynamic Island duplication & no left-ear clock collision (`s25u_ui_overlay_visibility`,
-  `s25u_ui_fallback_clock_rect`):** When Apple's native `SBSystemAperture` pill is visible
-  (`window_has_visible_aperture_pill`), the fallback pill is suppressed (`show_pill = show_island && !native_aperture`);
-  when Cover Sheet / Lock Screen is visible (`CoverSheet`/`LockScreen` window visible with `alpha >= 0.05`), the
-  status bar is hidden, an expanded aperture pill is visible, `SystemStatusUI` renders a left-ear clock, or fewer
-  than `46 pt` remain beside left-ear items (`CARRIER`), the fallback clock stays hidden
-  (`show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible`). When both are `false`,
-  `self.window.hidden = YES` draws zero pixels while keeping `safeAreaInsets` and `_displayCornerRadius` hooks active.
-- **Rimless fallback pill & U+202F time formatting (`s25u_ui_strip_ampm`):** Fallback `pillView` uses `borderWidth = 0.0`
-  and `borderColor = nil`; `s25u_ui_strip_ampm` strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F
-  narrow no-break space (`\xE2\x80\xAF`), and AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
+  `s25u_ui_clock_fallback_enabled`):** Fallback clock rendering (`leftClockLabel`) is **off by default** in
+  v0.1.61-s25u.7 because `SpringBoard` and foreground apps already draw iOS's native left-ear clock (showing both caused
+  doubled time digits in Boot 4 when `nativeTime=0`); set `oneios-s25u-ui-clock=1` only if debugging without native
+  time. The fallback pill (`120x34 pt` at `y = 8 pt`) renders via a cached `UIGraphicsImageRenderer`/`UIBezierPath`
+  `UIImageView` (`r = 17 pt` pure black capsule) instead of a `CALayer` `cornerRadius` that showed square corners under
+  `metal2vulkan-rt`, and hides immediately on foreground app landscape rotation (via `activeInterfaceOrientation`, scene
+  traits, and status-bar orientation observers).
 - **Proof & test status:** Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and on `(isLandscape, showPill,
-  showClock, nativeAperture, nativeTime, coverSheet)` transitions for `ioslog`. Host C11 ASan/UBSan geometry + visibility
-  tests and macOS `arm64e` iOS dylib build/sign pass via `userland/s25u-ui/tests/host.sh`; **not yet phone-booted**
-  (pending S25 Ultra phone boot).
+  showClock, nativeAperture, nativeTime, coverSheet)` transitions for `ioslog`. Host C11 geometry + visibility tests and
+  macOS `arm64e` iOS dylib build/sign pass via `userland/s25u-ui/tests/host.sh`; initial `safeAreaInsets`/notch/corner
+  radius proved in Boot 4 (`1440x3120`), while capsule bitmap + landscape hide + default-off fallback clock are **host-tested
+  only (pending Boot 5)**.
+
+### 7.6 Cellular UI & Settings About hook (`userland/cellui`)
+
+`liboneios-cellui.dylib` (`userland/cellui/`, see [userland/cellui/README.md](../userland/cellui/README.md)) reads
+`kern.oneios_cell_state` via `OB_CH_CELL` (`drivers/cell/`) to drive `SpringBoard` cellular status bars (`5G`/`LTE` +
+bars + operator name + bidirectional Cellular Data toggle) and `Settings -> General -> About` (`Carrier` / `Modem Firmware`).
+Boot 4 proved Settings Cellular/Carrier/5G NR live, while tapping `About` crashed `Preferences` (`SIGABRT`) because
+`hook_aboutDataSource_specifiers` returned a detached `mutableCopy` array instead of updating `PSGAboutDataSource`'s
+internal specifiers in place and called `[sp performGetter]` prematurely. `inject_about_specifiers` now locates the
+`WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` anchor via `cellui_plan_about_injection`, creates read-only string
+specifiers once without calling getters, and mutates `PSGAboutDataSource`'s own `NSMutableArray` in place (**host-tested,
+pending Boot 5**).
+
+### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`)
+
+Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{cell-sms,cell-voice}=1`,
+`oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**, **host-tested only /
+not yet booted**):
+- `liboneios-cellsms.dylib` (`userland/cellsms/`, `ONEIOS_INJECT_CELL_SMS`): injected into `imagent` and `MobileSMS`,
+  speaking non-blocking `struct ob_cell_ipc_frame` (`2056 B`) `read()`/`write()` + `poll()` over `/dev/oneios-cell-sms`
+  for `IMServiceImpl`/`IMDMessageServicesCenter` MO/MT SMS routing (keeping Phone/SMS contents unlogged).
+- `liboneios-cellvoice.dylib` (`userland/cellvoice/`, `ONEIOS_INJECT_CELL_VOICE`): injected into `callservicesd` and
+  `MobilePhone`, speaking the same `ob_cell_ipc_frame` `read()`/`write()` + `poll()` transport over
+  `/dev/oneios-cell-voice` to bridge `CXProvider`/`TUCallCenter`/dial URLs with host `VoiceBridge` (`IRadioVoice` + IMS).
 
 ## 8. What launchd, backboardd and SpringBoard need
 

@@ -267,6 +267,65 @@ test_mobilegestalt_override_policy(void)
 	assert(!cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, NULL, "cellular-data", &val));
 }
 
+static void
+test_about_anchor_selection_and_idempotency(void)
+{
+	/* Full About list: prefers WIFI_ADDRESS / BLUETOOTH_ADDRESS after SERIAL_NUMBER, ahead of CoreRepair tail. */
+	const char *full_idents[] = {
+		"NAME", "SW_VERSION", "MODEL_NUMBER", "SERIAL_NUMBER", "CAPACITY",
+		"WIFI_ADDRESS", "BLUETOOTH_ADDRESS", "COREREPAIR_PARTS"
+	};
+	struct cellui_about_plan p = cellui_plan_about_injection(
+	    full_idents, NULL, sizeof(full_idents) / sizeof(full_idents[0]));
+	assert(!p.has_carrier && !p.has_modem);
+	assert(p.insert_index == 7);
+
+	/* Network anchor without BLUETOOTH_ADDRESS lands right after WIFI_ADDRESS. */
+	const char *wifi_only[] = { "NAME", "MODEL_NUMBER", "SERIAL_NUMBER", "WIFI_ADDRESS", "COREREPAIR_PARTS" };
+	p = cellui_plan_about_injection(wifi_only, NULL, sizeof(wifi_only) / sizeof(wifi_only[0]));
+	assert(!p.has_carrier && !p.has_modem);
+	assert(p.insert_index == 4);
+
+	/* Without WIFI_ADDRESS / BLUETOOTH_ADDRESS, falls back to SERIAL_NUMBER. */
+	const char *serial_only[] = { "NAME", "MODEL_NUMBER", "SERIAL_NUMBER", "COREREPAIR_PARTS" };
+	p = cellui_plan_about_injection(serial_only, NULL, sizeof(serial_only) / sizeof(serial_only[0]));
+	assert(p.insert_index == 3);
+
+	/* Without network IDs or SERIAL_NUMBER, falls back to NAME / MODEL_NUMBER. */
+	const char *model_only[] = { "NAME", "MODEL_NUMBER", "COREREPAIR_PARTS" };
+	p = cellui_plan_about_injection(model_only, NULL, sizeof(model_only) / sizeof(model_only[0]));
+	assert(p.insert_index == 2);
+
+	const char *name_only[] = { "NAME", "OTHER" };
+	p = cellui_plan_about_injection(name_only, NULL, sizeof(name_only) / sizeof(name_only[0]));
+	assert(p.insert_index == 1);
+
+	/* No known anchors falls back to end of list; empty list inserts at 0. */
+	const char *unknown_idents[] = { "FOO", "BAR" };
+	p = cellui_plan_about_injection(unknown_idents, NULL, 2);
+	assert(p.insert_index == 2);
+	p = cellui_plan_about_injection(NULL, NULL, 0);
+	assert(!p.has_carrier && !p.has_modem && p.insert_index == 0);
+
+	/* Idempotency across injected and native specifiers (by identifier or display name). */
+	const char *already_injected[] = {
+		"NAME", "WIFI_ADDRESS", "BLUETOOTH_ADDRESS",
+		"ONEIOS_CELL_CARRIER", "ONEIOS_CELL_MODEM_FW", "COREREPAIR_PARTS"
+	};
+	p = cellui_plan_about_injection(
+	    already_injected, NULL, sizeof(already_injected) / sizeof(already_injected[0]));
+	assert(p.has_carrier && p.has_modem && p.insert_index == 3);
+
+	const char *native_by_id[] = { "NAME", "CARRIER", "WIFI_ADDRESS", "MODEM_FIRMWARE" };
+	p = cellui_plan_about_injection(native_by_id, NULL, sizeof(native_by_id) / sizeof(native_by_id[0]));
+	assert(p.has_carrier && p.has_modem);
+
+	const char *null_idents[] = { NULL, NULL, NULL };
+	const char *native_by_name[] = { "Name", "Carrier", "Modem Firmware" };
+	p = cellui_plan_about_injection(null_idents, native_by_name, 3);
+	assert(p.has_carrier && p.has_modem);
+}
+
 int
 main(void)
 {
@@ -275,6 +334,7 @@ main(void)
 	test_display_raw_and_poll_retry();
 	test_cc_settings_and_ui_formatters();
 	test_mobilegestalt_override_policy();
-	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, status bar & firmware ok\n");
+	test_about_anchor_selection_and_idempotency();
+	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

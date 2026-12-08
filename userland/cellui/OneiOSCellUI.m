@@ -1434,29 +1434,6 @@ ensure_cell_detail_controller_class(void)
 	return detailCls;
 }
 
-static BOOL
-about_specifier_value_is_empty(id sp)
-{
-	SEL performSel = NSSelectorFromString(@"performGetter");
-	if (![sp respondsToSelector:performSel]) {
-		return NO;
-	}
-	@try {
-		id val = ((id(*)(id, SEL))objc_msgSend)(sp, performSel);
-		if (!val || ![val isKindOfClass:[NSString class]]) {
-			return YES;
-		}
-		NSString *s = (NSString *)val;
-		if (s.length == 0 || [s isEqualToString:@"—"] || [s isEqualToString:@"-"] ||
-		    [s isEqualToString:@"N/A"] || [s isEqualToString:@"Not Available"]) {
-			return YES;
-		}
-	} @catch (NSException *ex) {
-		(void)ex;
-	}
-	return NO;
-}
-
 static NSArray *
 inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 {
@@ -1467,69 +1444,63 @@ inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 	if (!read_cell_state(&st)) {
 		return specs;
 	}
-	ensure_cellui_target_methods([target class]);
-	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
 
-	NSMutableArray *arr = [specs mutableCopy];
-	BOOL modified = NO;
-	BOOL hasCarrier = NO;
-	BOOL hasModem = NO;
+	BOOL isMutable = [specs isKindOfClass:[NSMutableArray class]];
+	struct cellui_about_plan plan;
+	cellui_about_plan_init(&plan, (size_t)specs.count);
+
+	for (NSUInteger i = 0; i < specs.count; i++) {
+		id sp = specs[i];
+		NSString *ident = cellui_specifier_id(sp);
+		NSString *name = nil;
+		if ([sp respondsToSelector:@selector(name)]) {
+			id rawName = ((id(*)(id, SEL))objc_msgSend)(sp, @selector(name));
+			if ([rawName isKindOfClass:[NSString class]]) {
+				name = (NSString *)rawName;
+			}
+		}
+		cellui_about_plan_step(
+		    &plan,
+		    (size_t)i,
+		    ident ? [ident UTF8String] : NULL,
+		    name ? [name UTF8String] : NULL);
+	}
+
 	BOOL wantCarrier = ((st.flags & OB_CELL_FLAG_SIM_PRESENT) != 0 || (st.flags & OB_CELL_FLAG_RADIO_ON) != 0);
 	char fw[OB_CELL_BASEBAND_MAX + 8];
 	cellui_modem_firmware_display(&st, fw, sizeof(fw));
 	BOOL wantModem = (fw[0] != '\0');
 
-	for (NSUInteger i = 0; i < arr.count; i++) {
-		id sp = arr[i];
-		NSString *ident = cellui_specifier_id(sp);
-		NSString *name = [sp respondsToSelector:@selector(name)]
-		    ? ((id(*)(id, SEL))objc_msgSend)(sp, @selector(name))
-		    : nil;
-		BOOL isCarrier = [ident isEqualToString:@"CARRIER"] ||
-		                 [ident isEqualToString:@"CARRIER_VERSION"] ||
-		                 [ident isEqualToString:@"ONEIOS_CELL_CARRIER"] ||
-		                 [name isEqualToString:@"Carrier"];
-		BOOL isModem = [ident isEqualToString:@"MODEM_FIRMWARE"] ||
-		               [ident isEqualToString:@"ModemVersion"] ||
-		               [ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] ||
-		               [name isEqualToString:@"Modem Firmware"];
-		if (isCarrier) {
-			if (![ident isEqualToString:@"ONEIOS_CELL_CARRIER"] && wantCarrier &&
-			    about_specifier_value_is_empty(sp)) {
-				id rep = make_cellui_specifier(
-				    @"Carrier", @"ONEIOS_CELL_CARRIER", target, NULL, valSel, Nil, 4L);
-				if (rep) {
-					arr[i] = rep;
-					modified = YES;
-				}
-			}
-			hasCarrier = YES;
-		} else if (isModem) {
-			if (![ident isEqualToString:@"ONEIOS_CELL_MODEM_FW"] && wantModem &&
-			    about_specifier_value_is_empty(sp)) {
-				id rep = make_cellui_specifier(
-				    @"Modem Firmware", @"ONEIOS_CELL_MODEM_FW", target, NULL, valSel, Nil, 4L);
-				if (rep) {
-					arr[i] = rep;
-					modified = YES;
-				}
-			}
-			hasModem = YES;
-		}
+	BOOL needCarrier = (!plan.has_carrier && wantCarrier);
+	BOOL needModem = (!plan.has_modem && wantModem);
+	if (!needCarrier && !needModem) {
+		return specs;
 	}
-	if (!hasCarrier && wantCarrier) {
+
+	ensure_cellui_target_methods([target class]);
+	SEL valSel = NSSelectorFromString(@"oneiosCellSpecifierValue:");
+	NSMutableArray *arr = isMutable ? (NSMutableArray *)specs : [specs mutableCopy];
+	NSUInteger insertAt = (NSUInteger)plan.insert_index;
+	if (insertAt > arr.count) {
+		insertAt = arr.count;
+	}
+	BOOL modified = NO;
+
+	if (needCarrier) {
 		id carrierSp = make_cellui_specifier(
 		    @"Carrier", @"ONEIOS_CELL_CARRIER", target, NULL, valSel, Nil, 4L);
 		if (carrierSp) {
-			[arr addObject:carrierSp];
+			[arr insertObject:carrierSp atIndex:insertAt];
+			insertAt++;
 			modified = YES;
 		}
 	}
-	if (!hasModem && wantModem) {
+	if (needModem) {
 		id modemSp = make_cellui_specifier(
 		    @"Modem Firmware", @"ONEIOS_CELL_MODEM_FW", target, NULL, valSel, Nil, 4L);
 		if (modemSp) {
-			[arr addObject:modemSp];
+			[arr insertObject:modemSp atIndex:insertAt];
+			insertAt++;
 			modified = YES;
 		}
 	}
@@ -1540,13 +1511,13 @@ inject_about_specifiers(id target, NSArray *specs, BOOL syncIvar)
 			       "oneios-cellui: About populated Carrier/Modem Firmware (target=%{public}s)",
 			       class_getName([target class]));
 		}
-		if (syncIvar) {
+		if (!isMutable && syncIvar) {
 			Ivar iv = class_getInstanceVariable([target class], "_specifiers");
 			if (iv) {
 				object_setIvar(target, iv, arr);
 			}
 		}
-		return arr;
+		return isMutable ? specs : arr;
 	}
 	return specs;
 }

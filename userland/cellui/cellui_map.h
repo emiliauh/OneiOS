@@ -363,4 +363,93 @@ cellui_mg_bool_override(int proc_kind, const struct ob_cell_state *st, const cha
 	return false;
 }
 
+struct cellui_about_plan {
+	bool has_carrier;
+	bool has_modem;
+	size_t insert_index;
+	int best_rank;
+};
+
+static inline bool
+cellui_about_is_carrier_spec(const char *ident, const char *name)
+{
+	return (ident && (strcmp(ident, "CARRIER") == 0 ||
+	                  strcmp(ident, "CARRIER_VERSION") == 0 ||
+	                  strcmp(ident, "ONEIOS_CELL_CARRIER") == 0)) ||
+	       (name && strcmp(name, "Carrier") == 0);
+}
+
+static inline bool
+cellui_about_is_modem_spec(const char *ident, const char *name)
+{
+	return (ident && (strcmp(ident, "MODEM_FIRMWARE") == 0 ||
+	                  strcmp(ident, "ModemVersion") == 0 ||
+	                  strcmp(ident, "ONEIOS_CELL_MODEM_FW") == 0)) ||
+	       (name && strcmp(name, "Modem Firmware") == 0);
+}
+
+static inline int
+cellui_about_anchor_rank(const char *ident)
+{
+	if (!ident) {
+		return 0;
+	}
+	if (strcmp(ident, "WIFI_ADDRESS") == 0 ||
+	    strcmp(ident, "BLUETOOTH_ADDRESS") == 0) {
+		return 3;
+	}
+	if (strcmp(ident, "SERIAL_NUMBER") == 0) {
+		return 2;
+	}
+	if (strcmp(ident, "NAME") == 0 ||
+	    strcmp(ident, "MODEL_NUMBER") == 0) {
+		return 1;
+	}
+	return 0;
+}
+
+static inline void
+cellui_about_plan_init(struct cellui_about_plan *plan, size_t count)
+{
+	if (!plan) {
+		return;
+	}
+	plan->has_carrier = false;
+	plan->has_modem = false;
+	plan->insert_index = count;
+	plan->best_rank = 0;
+}
+
+static inline void
+cellui_about_plan_step(
+    struct cellui_about_plan *plan, size_t idx, const char *ident, const char *name)
+{
+	if (!plan) {
+		return;
+	}
+	if (cellui_about_is_carrier_spec(ident, name)) {
+		plan->has_carrier = true;
+	}
+	if (cellui_about_is_modem_spec(ident, name)) {
+		plan->has_modem = true;
+	}
+	int rank = cellui_about_anchor_rank(ident);
+	if (rank > 0 && rank >= plan->best_rank) {
+		plan->best_rank = rank;
+		plan->insert_index = idx + 1;
+	}
+}
+
+static inline struct cellui_about_plan
+cellui_plan_about_injection(const char *const *idents, const char *const *names, size_t count)
+{
+	struct cellui_about_plan plan;
+	cellui_about_plan_init(&plan, count);
+	for (size_t i = 0; i < count; i++) {
+		cellui_about_plan_step(
+		    &plan, i, idents ? idents[i] : NULL, names ? names[i] : NULL);
+	}
+	return plan;
+}
+
 #endif

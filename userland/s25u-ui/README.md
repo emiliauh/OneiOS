@@ -15,7 +15,11 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
   centered at `(240.0, ~22.0) pt`, `y ≈ 11..34 pt`):
   - Portrait-locked (`OneiOSS25URootViewController` returns `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`);
     `installOrUpdate` immediately hides the pill, clock, and overlay window whenever `scene.effectiveGeometry.interfaceOrientation`,
-    `scene.interfaceOrientation`, or `bounds.size.width > bounds.size.height` indicates landscape.
+    `scene.interfaceOrientation`, `[UIApplication sharedApplication]` `activeInterfaceOrientation`, any active/visible
+    foreground non-aperture scene or window (`bounds.size.width > bounds.size.height` / landscape interface orientation),
+    or `bounds.size.width > bounds.size.height` indicates landscape, and observes
+    `UIApplicationWillChangeStatusBarOrientationNotification` / `UIApplicationDidChangeStatusBarOrientationNotification`
+    in addition to scene/window/device notifications so landscape apps hide the portrait capsule immediately.
   - Multi-scene aware: `activeMainWindowScene` iterates `connectedScenes`, skipping `SystemAperture`/`systemAperture`
     scenes and preferring the scene owning `SBStatusBarWindow`, while `installOrUpdate` inspects windows across all
     `connectedScenes` (`SBStatusBarWindow`, `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`).
@@ -24,21 +28,25 @@ Guest `arm64e` Objective-C/C dylib for Galaxy S25 Ultra (`SM-S938*`) running iOS
     landscape via `s25u_ui_jindo_portrait_dy`), `installOrUpdate` translates `SBSystemApertureWindow` upward by `-jindo_dy`
     and hooks `-[SBSystemApertureWindow setTransform:]` so SpringBoard resets cannot restore `CGAffineTransformIdentity`
     while in portrait (no polling; restores identity in landscape).
-  - Suppresses duplication and clock overlap (`s25u_ui_overlay_visibility`, `s25u_ui_fallback_clock_rect`): hides the
-    fallback pill whenever Apple's native `SBSystemAperture` Dynamic Island pill is active (`!native_aperture`); hides
-    the fallback left-ear clock whenever `SystemStatusUI` renders native time, Cover Sheet / Lock Screen is active,
-    an expanded aperture pill is present, or fewer than `46 pt` remain beside left-ear items (`CARRIER`). When neither
-    fallback pill nor fallback clock is needed, `self.window.hidden = YES` draws zero pixels while keeping
+  - Suppresses duplication and clock overlap (`s25u_ui_clock_fallback_enabled`, `s25u_ui_overlay_visibility`,
+    `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Apple's native `SBSystemAperture` Dynamic Island
+    pill is active (`!native_aperture`); disables the fallback left-ear clock **by default** (`showClock=0`, opt-in via
+    `oneios-s25u-ui-clock=1`) so SpringBoard's overlay never draws a second clock over foreground apps' native status
+    bars, and even when opted in hides it whenever `SystemStatusUI` renders native time, Cover Sheet / Lock Screen is
+    active, an expanded aperture pill is present, or fewer than `46 pt` remain beside left-ear items (`CARRIER`). When
+    neither fallback pill nor fallback clock is needed, `self.window.hidden = YES` draws zero pixels while keeping
     `UIWindow.safeAreaInsets` and `UIScreen._displayCornerRadius` active.
-  - When shown as a fallback, the `126 x 37 pt` (`cornerRadius = 18.5 pt`, `continuous` curve) capsule at
-    `x = 177.0..303.0 pt`, `y = 8.0..45.0 pt` has no rim (`borderWidth = 0.0`, `borderColor = nil`), and `s25u_ui_strip_ampm`
-    strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F narrow no-break space (`\xE2\x80\xAF`), and
-    AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
+  - When shown as a fallback, the `120 x 34 pt` (`cornerRadius = 17.0 pt`) capsule at
+    `x = 180.0..300.0 pt`, `y = 8.0..42.0 pt` (covering the `11..34 pt` punch hole with `3 pt` top / `8 pt` bottom margin)
+    is rendered into a transparent `UIImageView` rasterized via `UIGraphicsImageRenderer` + `UIBezierPath` whenever
+    `(w, h, scale)` changes for smooth anti-aliased semicircular end-caps without `CALayer` corner quirks, and
+    `s25u_ui_strip_ampm` strips trailing ASCII spaces, UTF-8 NBSP (`\xC2\xA0`), UTF-8 U+202F narrow no-break space
+    (`\xE2\x80\xAF`), and AM/PM markers (`"9:50\u202FPM"` -> `"9:50"`).
   - Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and whenever `(isLandscape, showPill, showClock, nativeAperture, nativeTime, coverSheet)` transitions.
-  - Defensively clamps full-screen `UIWindow.safeAreaInsets` (`top >= 54.0 pt`, `bottom >= 26.0 pt` in QHD+ portrait;
+  - Defensively clamps full-screen `UIWindow.safeAreaInsets` (`top >= 51.0 pt`, `bottom >= 26.0 pt` in QHD+ portrait;
     `left/right >= 46.0 pt`, `bottom >= 21.0 pt` in landscape) and `UIScreen._displayCornerRadius` (`19.0 pt` QHD+ /
     `14.0 pt` FHD+ when missing/44/62 fallback) after verifying method type encodings.
-  - `oneios-s25u-ui-pill=WxH@Y` and `oneios-s25u-ui-jindo-dy=<0..12>` allow runtime tuning, clamped safely.
+  - `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-ui-jindo-dy=<0..12>`, and `oneios-s25u-ui-clock=1` allow runtime tuning.
 
 ## Build & Test
 

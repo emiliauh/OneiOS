@@ -63,6 +63,15 @@ bool s25u_ui_bootarg_disabled(const char *bootargs) {
     return len == 1 && val[0] == '0';
 }
 
+bool s25u_ui_clock_fallback_enabled(const char *bootargs) {
+    const char *val = NULL;
+    size_t len = 0;
+    if (!find_bootarg_token(bootargs, "oneios-s25u-ui-clock", &val, &len)) {
+        return false;
+    }
+    return len == 1 && val[0] == '1';
+}
+
 bool s25u_ui_should_activate(const char *bootargs, bool dt_flag, const char *env_flag, const char *dyld_insert) {
     if (s25u_ui_bootarg_disabled(bootargs)) {
         return false;
@@ -218,10 +227,10 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     out.punch_hole.h = hole_dia;
 
     // Default compact iPhone Dynamic Island enclosing the punch-hole cleanly:
-    // QHD+: 126x37 pt at y = 8..45 pt (3 pt margin above 11 pt hole, 11 pt margin below 34 pt ring).
+    // QHD+: 120x34 pt at y = 8..42 pt (3 pt margin above 11 pt hole, 8 pt margin below 34 pt ring).
     // FHD+: 112x32 pt at y = 6..38 pt (2.25 pt above, 12.5 pt below).
-    double pill_w = is_qhd ? 126.0 : 112.0;
-    double pill_h = is_qhd ? 37.0 : 32.0;
+    double pill_w = is_qhd ? 120.0 : 112.0;
+    double pill_h = is_qhd ? 34.0 : 32.0;
     double pill_y = is_qhd ? 8.0 : 6.0;
 
     double ov_w = 0.0, ov_h = 0.0, ov_y = 0.0;
@@ -354,13 +363,15 @@ void s25u_ui_overlay_visibility(bool show_island,
                                 bool native_clock,
                                 bool status_bar_hidden,
                                 bool cover_sheet_visible,
+                                bool enable_fallback_clock,
                                 bool *show_pill,
                                 bool *show_clock) {
     if (show_pill) {
         *show_pill = show_island && !native_aperture;
     }
     if (show_clock) {
-        *show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible;
+        *show_clock = enable_fallback_clock && show_island &&
+                      !native_clock && !status_bar_hidden && !cover_sheet_visible;
     }
 }
 

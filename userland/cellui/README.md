@@ -6,9 +6,16 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
 1. **SpringBoard (`STStatusBarOverridesStatusDomainPublisher` + `STTelephony*`):** live status bar cellular signal
    bars, RAT indicator (`5G`, `LTE`, `3G`), SIM slot badge on dual-SIM devices, and carrier label (`Searching...`,
    `No Service`, `SIM Locked`, or operator short name).
-2. **Preferences (`PSListController` defensive hooks):** read-only `Carrier` and `Modem Firmware` (`baseband_version`,
-   e.g. `S938USQUDDZJB`) rows in Settings -> General -> About, plus a Settings -> `Cellular` read-only status summary
-   when a SIM is present.
+2. **Preferences (`PSGAboutDataSource` + `PSListController` defensive hooks):** read-only `Carrier` and
+   `Modem Firmware` (`baseband_version`, e.g. `S938USQUDDZJB`) rows in Settings -> General -> About, plus a Settings ->
+   `Cellular` interactive toggle and status summary (`PSUICellularController` / `OneiOSCellDetailController`) when a
+   SIM is present:
+   - `inject_about_specifiers` mutates `NSMutableArray` instances in place (preserving `PSGAboutDataSource` internal
+     `_specifiers` identity across asynchronous `CoreRepair` `performUpdates:` refreshes without throwing
+     `NSInternalInconsistencyException`) and copies/syncs `_specifiers` only for immutable `NSArray` callers.
+   - Never triggers `[sp performGetter]` prematurely or replaces existing native specifiers; inserts missing rows
+     idempotently via `cellui_plan_about_injection()` after `WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` (falling
+     back to `NAME`/`MODEL_NUMBER`, or end only if none exist) ahead of late-loading bottom sections.
 
 ## Safety & Zero-PII Guarantees
 

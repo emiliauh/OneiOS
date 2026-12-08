@@ -56,6 +56,11 @@ bool s25u_ui_bootarg_enabled(const char *bootargs);
 // Returns true iff kern.bootargs explicitly opts out (`oneios-s25u-ui=0`).
 bool s25u_ui_bootarg_disabled(const char *bootargs);
 
+// Returns true iff kern.bootargs explicitly opts into the fallback left-ear clock
+// (`oneios-s25u-ui-clock=1`). False by default so SpringBoard's overlay never
+// draws a second clock over a foreground app's native status-bar clock.
+bool s25u_ui_clock_fallback_enabled(const char *bootargs);
+
 // Returns true iff any explicit activation signal is present (bootarg `oneios-s25u-ui=1`,
 // DT `/chosen/xnuhost/s25u-ui == 1`, `ONEIOS_S25U_UI=1`, or `DYLD_INSERT_LIBRARIES`
 // naming `liboneios-s25u-ui.dylib`) and `oneios-s25u-ui=0` is not set.
@@ -93,13 +98,14 @@ void s25u_ui_strip_ampm(const char *in, char *out, size_t out_cap);
 
 // Computes overlay pill and fallback left-ear clock visibility:
 // - `*show_pill = show_island && !native_aperture` (never duplicate SBSystemAperture)
-// - `*show_clock = show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible`
+// - `*show_clock = enable_fallback_clock && show_island && !native_clock && !status_bar_hidden && !cover_sheet_visible`
 // Guards NULL output pointers safely.
 void s25u_ui_overlay_visibility(bool show_island,
                                 bool native_aperture,
                                 bool native_clock,
                                 bool status_bar_hidden,
                                 bool cover_sheet_visible,
+                                bool enable_fallback_clock,
                                 bool *show_pill,
                                 bool *show_clock);
 

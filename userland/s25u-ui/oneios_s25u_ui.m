@@ -43,7 +43,10 @@ static BOOL g_applying_aperture_transform = NO;
 
 @interface OneiOSS25UIslandOverlay : NSObject
 @property(nonatomic, strong) UIWindow *window;
-@property(nonatomic, strong) UIView *pillView;
+@property(nonatomic, strong) UIImageView *pillView;
+@property(nonatomic, assign) double pillImageW;
+@property(nonatomic, assign) double pillImageH;
+@property(nonatomic, assign) double pillImageScale;
 @property(nonatomic, strong) UILabel *leftClockLabel;
 @property(nonatomic, strong) NSDateFormatter *timeFormatter;
 @property(nonatomic, strong) NSTimer *minuteTimer;
@@ -264,6 +267,22 @@ static id safe_objc_object_getter(id obj, const char *sel_name) {
         return nil;
     }
     return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static UIInterfaceOrientation safe_objc_interface_orientation(id obj, const char *sel_name) {
+    if (!obj || !sel_name) {
+        return UIInterfaceOrientationUnknown;
+    }
+    SEL sel = sel_registerName(sel_name);
+    if (![obj respondsToSelector:sel]) {
+        return UIInterfaceOrientationUnknown;
+    }
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    const char *enc = m ? method_getTypeEncoding(m) : NULL;
+    if (!m || !enc || (enc[0] != 'q' && enc[0] != 'l' && enc[0] != 'i')) {
+        return UIInterfaceOrientationUnknown;
+    }
+    return (UIInterfaceOrientation)((long (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
 // Shallow bounded scan of SBStatusBarWindow to detect whether SystemStatusUI already renders
@@ -561,12 +580,11 @@ static void apply_aperture_windows_transform(double shiftPt) {
         root.view.userInteractionEnabled = NO;
         win.rootViewController = root;
 
-        UIView *pill = [[UIView alloc] initWithFrame:CGRectZero];
+        UIImageView *pill = [[UIImageView alloc] initWithFrame:CGRectZero];
+        pill.opaque = NO;
+        pill.backgroundColor = [UIColor clearColor];
+        pill.contentMode = UIViewContentModeScaleToFill;
         pill.userInteractionEnabled = NO;
-        pill.backgroundColor = [UIColor blackColor];
-        pill.layer.masksToBounds = YES;
-        pill.layer.borderColor = nil;
-        pill.layer.borderWidth = 0.0;
         pill.hidden = YES;
         [root.view addSubview:pill];
 
@@ -621,9 +639,64 @@ static void apply_aperture_windows_transform(double shiftPt) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIInterfaceOrientation sceneOrient = scene ? scene.interfaceOrientation : UIInterfaceOrientationUnknown;
 #pragma clang diagnostic pop
-    if (UIInterfaceOrientationIsLandscape(effectiveOrient) ||
+    UIApplication *app = [UIApplication sharedApplication];
+    UIInterfaceOrientation appActiveOrient = safe_objc_interface_orientation(app, "activeInterfaceOrientation");
+    NSSet<UIScene *> *allScenes = app ? app.connectedScenes : nil;
+
+    BOOL foregroundLandscape =
+        UIInterfaceOrientationIsLandscape(effectiveOrient) ||
         UIInterfaceOrientationIsLandscape(sceneOrient) ||
-        bounds.size.width > bounds.size.height) {
+        UIInterfaceOrientationIsLandscape(appActiveOrient) ||
+        (bounds.size.width > bounds.size.height);
+    if (!foregroundLandscape) {
+        for (UIScene *s in allScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]] || is_system_aperture_scene(s)) {
+                continue;
+            }
+            if (s.activationState != UISceneActivationStateForegroundActive &&
+                s.activationState != UISceneActivationStateForegroundInactive) {
+                continue;
+            }
+            UIWindowScene *ws = (UIWindowScene *)s;
+            UIInterfaceOrientation wsEff = ws.effectiveGeometry.interfaceOrientation;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            UIInterfaceOrientation wsOrient = ws.interfaceOrientation;
+#pragma clang diagnostic pop
+            CGRect wsBounds = ws.effectiveGeometry.coordinateSpace.bounds;
+            if (UIInterfaceOrientationIsLandscape(wsEff) ||
+                UIInterfaceOrientationIsLandscape(wsOrient) ||
+                (!CGRectIsEmpty(wsBounds) && wsBounds.size.width > wsBounds.size.height &&
+                 wsBounds.size.height >= 300.0)) {
+                foregroundLandscape = YES;
+                break;
+            }
+            for (UIWindow *w in ws.windows) {
+                if ((self.window && w == self.window) || w.hidden || w.alpha < 0.05 ||
+                    is_system_aperture_window(w)) {
+                    continue;
+                }
+                CGRect wb = w.bounds;
+                if (wb.size.width > wb.size.height && wb.size.height >= 300.0) {
+                    foregroundLandscape = YES;
+                    break;
+                }
+                UIInterfaceOrientation wo = safe_objc_interface_orientation(w, "interfaceOrientation");
+                if (wo == UIInterfaceOrientationUnknown) {
+                    wo = safe_objc_interface_orientation(w, "_windowInterfaceOrientation");
+                }
+                if (UIInterfaceOrientationIsLandscape(wo)) {
+                    foregroundLandscape = YES;
+                    break;
+                }
+            }
+            if (foregroundLandscape) {
+                break;
+            }
+        }
+    }
+
+    if (foregroundLandscape) {
         apply_aperture_windows_transform(0.0);
         self.pillView.hidden = YES;
         self.leftClockLabel.hidden = YES;
@@ -638,9 +711,9 @@ static void apply_aperture_windows_transform(double shiftPt) {
             s_last_log_state.coverSheet = NO;
             s_last_log_state.jindoDy = 0.0;
             os_log(OS_LOG_DEFAULT,
-                   "oneios-s25u-ui: hidden in landscape bounds=%.0fx%.0f@%.0fx orient=%ld/%ld",
+                   "oneios-s25u-ui: hidden in landscape bounds=%.0fx%.0f@%.0fx orient=%ld/%ld app=%ld",
                    bounds.size.width, bounds.size.height, scale,
-                   (long)effectiveOrient, (long)sceneOrient);
+                   (long)effectiveOrient, (long)sceneOrient, (long)appActiveOrient);
         }
         return;
     }
@@ -667,7 +740,6 @@ static void apply_aperture_windows_transform(double shiftPt) {
     double leftEarOccupiedMaxX = 0.0;
     UIColor *sampledInk = nil;
 
-    NSSet<UIScene *> *allScenes = [[UIApplication sharedApplication] connectedScenes];
     for (UIScene *s in allScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) {
             continue;
@@ -712,6 +784,7 @@ static void apply_aperture_windows_transform(double shiftPt) {
 
     BOOL statusBarHidden = (sawStatusBarWindow && !visibleStatusBarWindow);
     BOOL expandedAperture = (apertureMaxWidth > layout.island_pill.w + 20.0);
+    bool clockFallbackEnabled = s25u_ui_clock_fallback_enabled(g_bootargs);
     bool showPill = false;
     bool showClock = false;
     s25u_ui_overlay_visibility(layout.show_island,
@@ -719,6 +792,7 @@ static void apply_aperture_windows_transform(double shiftPt) {
                                nativeClockFound ? true : false,
                                statusBarHidden ? true : false,
                                coverSheetVisible ? true : false,
+                               clockFallbackEnabled,
                                &showPill,
                                &showClock);
 
@@ -745,15 +819,28 @@ static void apply_aperture_windows_transform(double shiftPt) {
         }
 
         if (showPill) {
-            CGRect pillFrame = CGRectMake(layout.island_pill.x, layout.island_pill.y,
-                                          layout.island_pill.w, layout.island_pill.h);
-            self.pillView.frame = pillFrame;
-            self.pillView.layer.cornerRadius = layout.island_corner_radius;
-            if (@available(iOS 13.0, *)) {
-                self.pillView.layer.cornerCurve = kCACornerCurveContinuous;
+            double pillW = layout.island_pill.w;
+            double pillH = layout.island_pill.h;
+            double renderScale = scale > 0.0 ? scale : 3.0;
+            if (!self.pillView.image ||
+                fabs(self.pillImageW - pillW) > 1e-4 ||
+                fabs(self.pillImageH - pillH) > 1e-4 ||
+                fabs(self.pillImageScale - renderScale) > 1e-4) {
+                UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+                fmt.opaque = NO;
+                fmt.scale = (CGFloat)renderScale;
+                UIGraphicsImageRenderer *renderer =
+                    [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(pillW, pillH) format:fmt];
+                self.pillView.image = [renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+                    [[UIColor blackColor] setFill];
+                    [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0.0, 0.0, pillW, pillH)
+                                                cornerRadius:(CGFloat)(pillH * 0.5)] fill];
+                }];
+                self.pillImageW = pillW;
+                self.pillImageH = pillH;
+                self.pillImageScale = renderScale;
             }
-            self.pillView.layer.borderColor = nil;
-            self.pillView.layer.borderWidth = 0.0;
+            self.pillView.frame = CGRectMake(layout.island_pill.x, layout.island_pill.y, pillW, pillH);
             self.pillView.hidden = NO;
         } else {
             self.pillView.hidden = YES;
@@ -849,10 +936,14 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
     if (g_role == S25U_ROLE_SPRINGBOARD) {
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         NSOperationQueue *mq = [NSOperationQueue mainQueue];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         NSArray<NSNotificationName> *names = @[
             UIApplicationDidFinishLaunchingNotification,
             UIApplicationDidBecomeActiveNotification,
             UIApplicationSignificantTimeChangeNotification,
+            UIApplicationWillChangeStatusBarOrientationNotification,
+            UIApplicationDidChangeStatusBarOrientationNotification,
             UISceneDidActivateNotification,
             UISceneWillEnterForegroundNotification,
             UIWindowDidBecomeVisibleNotification,
@@ -860,6 +951,7 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
             UIDeviceOrientationDidChangeNotification,
             NSSystemClockDidChangeNotification,
         ];
+#pragma clang diagnostic pop
         for (NSNotificationName name in names) {
             [nc addObserverForName:name
                             object:nil

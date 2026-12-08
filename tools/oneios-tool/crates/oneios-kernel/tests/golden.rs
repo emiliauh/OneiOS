@@ -287,7 +287,8 @@ fn the_motion_edits_fit_the_pinned_sources() {
     assert!(motion.contains("static const unsigned char compass[] = DROIDVM_MOTION_VECTOR(0x0a, 0x83, 0x85);"));
     assert!(motion.contains("? (int64_t)raw[i] * 1000 / 16"));
     assert!(motion.contains("        source->setTimeoutMS(1000);\n") && !motion.contains("        source->setTimeoutMS(10);\n"));
-    assert!(motion.contains("if (kind < 4) oneios_motion_timers[kind] = timer;"));
+    assert!(motion.contains("oneios_motion_timers[kind] = timer;"));
+    assert!(motion.contains("oneios_motion_demand_active[kind] = demandMode ? 0u : 1u;"));
     assert!(motion.contains("oneios_motion_reports[self->kind] = oneios_motion_reports[self->kind] + 1;"));
     assert!(!motion.contains("0x06, 0x0c, 0xff, 0x09, 0x03"), "must not advertise {{0xff0c, 3}} Wake Gesture");
     assert!(motion.trim_end().ends_with("if (timer) timer->setTimeoutUS(1);\n    }\n}"));
@@ -317,7 +318,7 @@ fn the_contact_identifier_is_a_free_one_of_1_to_28_and_the_pointer_gets_29() {
 #[test]
 fn an_anchor_that_is_gone_stops_the_generator() {
     let error = build_oneios_keystore::staged_text("namespace {\n".to_string()).unwrap_err().to_string();
-    assert_eq!(error, "build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one default: break;");
+    assert_eq!(error, "build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one else switch (selector) {");
     let twice = golden("synthetic/net_transport.in").repeat(2);
     assert!(build_oneios_net::staged_text(twice).unwrap_err().to_string().starts_with("build-oneios-net: DroidVMVirtioNet.c no longer has exactly one 'if ("));
 }
@@ -446,4 +447,33 @@ fn the_net_transport_edit_fits_the_pinned_source() {
     assert!(staged.contains("if (broadcast || ours || (dst[0] & 1))"));
     assert!(staged.contains("raw[12] == 0x88 && raw[13] == 0xb5) ? (DROIDVM_NET_BUFFER - DROIDVM_NET_HDR) : DROIDVM_NET_FRAME"));
     assert!(build_oneios_net::staged_text(staged).is_err()); // applied twice: anchors are gone
+}
+
+#[test]
+fn the_keystore_edit_fits_the_pinned_source() {
+    assert!(build_oneios_keystore::REQUIRED.contains(&"_oneios_keystore_passcode"));
+    let source = repo().join("external/Droid-VM-UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp");
+    if !source.exists() {
+        eprintln!("external/Droid-VM-UniXNU/drivers/AppleKeyStoreState is not here: the keystore edit was checked on the synthetic source only");
+        return;
+    }
+    let raw = std::fs::read_to_string(&source).unwrap();
+    let staged = build_oneios_keystore::staged_text(raw).unwrap();
+    // Passcode interception runs BEFORE switch(selector), gated on oneios_aks_passcode == 1, so existing
+    // switch cases (7/kSelLockState, 9, 12, 13, 17/kSelDeviceState, 26, 35/kSelExtendedDeviceState) never duplicate.
+    let at_gate = staged.find("else if (oneios_aks_passcode == 1 &&").expect("passcode gate");
+    let at_switch = staged.find("else switch (selector) {").expect("selector switch");
+    assert!(at_gate < at_switch, "passcode gate must precede switch(selector)");
+    assert_eq!(staged.matches("oneios_keystore_passcode(selector, args)").count(), 1);
+    assert_eq!(staged.matches("case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;").count(), 1);
+    assert_eq!(staged.matches("case 34: case 93: rc = oneios_keystore_migration(selector, args); break;").count(), 1);
+    for sel in [7, 8, 9, 12, 13, 15, 17, 26, 32, 35, 40, 105] {
+        assert!(staged.contains(&format!("selector == {sel}")), "selector {sel} covered by passcode gate");
+    }
+    // Verify no duplicate numeric case labels were introduced inside switch(selector).
+    let switch_body = &staged[at_switch..];
+    for sel in [7, 8, 9, 12, 13, 15, 17, 26, 32, 35, 40, 105] {
+        let count = switch_body.matches(&format!("case {sel}:")).count();
+        assert!(count <= 1, "duplicate case {sel}: in switch(selector) ({count})");
+    }
 }

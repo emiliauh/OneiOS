@@ -130,6 +130,142 @@ impl OsLogSink {
     }
 }
 
+/// Host-side sanitized cellular status store for Stage 4 `OB_CH_CELL` (`drivers/cell/oneios_cell_proto.h`).
+///
+/// Privacy invariant: holds only the 52-byte [`ObCellState`] wire struct (SIM presence/ready/eSIM/roaming/data/radio
+/// flags, active slot, slot count, SIM/reg/RAT enums, bars, dBm, and sanitized ASCII short operator name — strictly
+/// zero ICCID, IMSI, EID, IMEI, phone numbers, or cell tower IDs).
+pub struct CellStatus {
+    inner: Mutex<CellStatusInner>,
+}
+
+type CellListener = Arc<dyn Fn(&ObCellState) + Send + Sync>;
+
+struct CellStatusInner {
+    state: Option<ObCellState>,
+    listener: Option<CellListener>,
+}
+
+const OB_CELL_VALID_FLAGS: u32 = OB_CELL_FLAG_SIM_PRESENT
+    | OB_CELL_FLAG_SIM_READY
+    | OB_CELL_FLAG_ESIM
+    | OB_CELL_FLAG_ROAMING
+    | OB_CELL_FLAG_DATA_CONNECTED
+    | OB_CELL_FLAG_RADIO_ON
+    | OB_CELL_FLAG_DUAL_SIM
+    | OB_CELL_FLAG_XLAT464;
+
+/// Sanitizes an [`ObCellState`] in place, matching `ob_cell_sanitize_state` in `drivers/cell/oneios_cell_proto.h`.
+pub fn sanitize_cell_state(st: &mut ObCellState) {
+    st.version = OB_CELL_PROTO_VERSION;
+    st.flags &= OB_CELL_VALID_FLAGS;
+    if st.active_slot > 2 {
+        st.active_slot = 0;
+    }
+    if st.slot_count > 2 {
+        st.slot_count = 2;
+    }
+    if st.sim_state > OB_CELL_SIM_ERROR {
+        st.sim_state = OB_CELL_SIM_ABSENT;
+    }
+    if st.reg_state > OB_CELL_REG_EMERGENCY {
+        st.reg_state = OB_CELL_REG_NOT_REG;
+    }
+    if st.rat > OB_CELL_RAT_IWLAN {
+        st.rat = OB_CELL_RAT_NONE;
+    }
+    if st.bars > 4 {
+        st.bars = 4;
+    }
+    if st.signal_dbm != OB_CELL_SIGNAL_UNKNOWN && !(-150..=-30).contains(&st.signal_dbm) {
+        st.signal_dbm = OB_CELL_SIGNAL_UNKNOWN;
+    }
+    let mut i = 0usize;
+    while i < OB_CELL_OPERATOR_MAX - 1 && st.operator_name[i] != 0 {
+        let ch = st.operator_name[i];
+        if !(0x20..0x7f).contains(&ch) {
+            st.operator_name[i] = b'?';
+        }
+        i += 1;
+    }
+    while i < OB_CELL_OPERATOR_MAX {
+        st.operator_name[i] = 0;
+        i += 1;
+    }
+}
+
+/// Encodes a short carrier display name into a sanitized, NUL-terminated 32-byte ASCII buffer.
+pub fn encode_cell_operator(name: &str) -> [u8; OB_CELL_OPERATOR_MAX] {
+    let mut out = [0u8; OB_CELL_OPERATOR_MAX];
+    for (slot, &b) in out.iter_mut().take(OB_CELL_OPERATOR_MAX - 1).zip(name.as_bytes()) {
+        if b == 0 {
+            break;
+        }
+        *slot = if (0x20..0x7f).contains(&b) { b } else { b'?' };
+    }
+    out
+}
+
+/// Compares two sanitized [`ObCellState`] values ignoring `seq` (matching `ob_cell_states_equal` in C).
+pub fn cell_states_equal(a: &ObCellState, b: &ObCellState) -> bool {
+    a.version == b.version
+        && a.flags == b.flags
+        && a.active_slot == b.active_slot
+        && a.slot_count == b.slot_count
+        && a.sim_state == b.sim_state
+        && a.reg_state == b.reg_state
+        && a.rat == b.rat
+        && a.bars == b.bars
+        && a.signal_dbm == b.signal_dbm
+        && a.operator_name == b.operator_name
+}
+
+impl CellStatus {
+    /// Creates a new store, optionally seeded with an initial state (sanitized immediately).
+    pub fn new(initial: Option<ObCellState>) -> Self {
+        let state = initial.map(|mut st| {
+            sanitize_cell_state(&mut st);
+            st.seq = 1;
+            st
+        });
+        Self { inner: Mutex::new(CellStatusInner { state, listener: None }) }
+    }
+
+    /// True once cellular telemetry has been populated (`OB_CH_CELL` is advertised in `HELLO`).
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.is_some()
+    }
+
+    /// Returns the latest sanitized [`ObCellState`], if active.
+    pub fn get(&self) -> Option<ObCellState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).state
+    }
+
+    /// Updates the stored state after sanitizing. Returns `true` and notifies the registered guest listener only
+    /// when a sanitized field actually changed.
+    pub fn update(&self, mut next: ObCellState) -> bool {
+        sanitize_cell_state(&mut next);
+        let notify = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.state.as_ref().is_some_and(|cur| cell_states_equal(cur, &next)) {
+                return false;
+            }
+            next.seq = inner.state.as_ref().map_or(1, |cur| cur.seq.wrapping_add(1));
+            inner.state = Some(next);
+            inner.listener.clone()
+        };
+        if let Some(cb) = notify {
+            cb(&next);
+        }
+        true
+    }
+
+    /// Registers or clears the push listener invoked when [`CellStatus::update`] sees a state change.
+    pub fn listen(&self, listener: Option<CellListener>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).listener = listener;
+    }
+}
+
 /// What makes the HCI controller when the guest first opens it (bt::hci_hidl::open_hidl on the phone).
 pub type HciFactory = Box<dyn Fn(RxFn, StateFn) -> Option<Arc<Hci>> + Send + Sync>;
 
@@ -145,6 +281,7 @@ pub struct BridgeConfig {
     pub thermal: Option<Arc<Thermal>>,
     pub keystore: Option<Endpoint>,
     pub oslog: Option<Arc<OsLogSink>>,
+    pub cell: Option<Arc<CellStatus>>,
 }
 
 /// The device's state.
@@ -285,7 +422,8 @@ impl BridgeDevice {
             | bit(c.battery.is_some(), OB_CH_BATTERY)
             | bit(c.thermal.is_some(), OB_CH_THERMAL)
             | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE)
-            | bit(c.oslog.is_some(), OB_CH_OSLOG);
+            | bit(c.oslog.is_some(), OB_CH_OSLOG)
+            | bit(c.cell.as_ref().is_some_and(|cell| cell.is_active()), OB_CH_CELL);
         let reply = if c.haptic.as_ref().is_some_and(|h| h.impacts_available()) {
             ObCtlHelloExt { version: OB_PROTO_VERSION, channels, features: OB_FEAT_HAPTIC_IMPACT }.to_bytes()
         } else {
@@ -466,6 +604,17 @@ impl BridgeDevice {
                     oslog.write(payload);
                 }
             }
+            OB_CH_CELL if h.kind == OB_CELL_QUERY => {
+                if let Some(cell) = &self.config.cell {
+                    if let Some(state) = cell.get() {
+                        let send = sender(dev);
+                        cell.listen(Some(Arc::new(move |st: &ObCellState| {
+                            send(OB_CH_CELL, OB_CELL_STATE, &st.to_bytes());
+                        })));
+                        to_guest(dev, OB_CH_CELL, OB_CELL_STATE, &state.to_bytes());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -517,6 +666,9 @@ impl Device for BridgeDevice {
         }
         if let Some(t) = &self.config.thermal {
             t.on_report(None); // the reads go on: xnuhost's own step needs them
+        }
+        if let Some(cell) = &self.config.cell {
+            cell.listen(None);
         }
     }
 

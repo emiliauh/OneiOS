@@ -362,6 +362,77 @@ fn the_serial_post_option() {
     }
 }
 
+/// Zero-copy Step 2 (`display-zero-copy=1`, default OFF): sends `OPTION_PRESENT_AHB | OPTION_ZERO_COPY`, receives
+/// `XHDB` dma-buf fds via `SCM_RIGHTS`, ignores `XHDB` when opted out or malformed, and never emits
+/// `OPTION_ZERO_COPY` when `display-present=window`.
+#[test]
+fn the_zero_copy_option_and_xhdb_receipt() {
+    for (case, ahb, zero_copy, send_valid_xhdb) in [
+        ("zc-on-valid", true, true, true),
+        ("zc-on-fallback-invalid", true, true, false),
+        ("zc-off-ignores-xhdb", true, false, true),
+        ("zc-window-suppresses-opt", false, true, false),
+    ] {
+        in_child("the_zero_copy_option_and_xhdb_receipt", case, |dir| {
+            let mut c = config(dir, Mode::Takeover, (0, 0, 0), None);
+            if !ahb {
+                c.set("display-present", "window").unwrap();
+            }
+            if zero_copy {
+                c.set("display-zero-copy", "1").unwrap();
+            }
+            let want_options =
+                (if ahb { OPTION_PRESENT_AHB } else { 0 }) | (if ahb && zero_copy { OPTION_ZERO_COPY } else { 0 });
+            let path = dir.join("display.sock");
+            let helper = std::thread::spawn(move || {
+                let fd = xhd::connect(&path, 3000, &xhd::no_stop).ok()?;
+                xhd::send_panel(fd.as_fd(), 1440, 3120, 120, 0).ok()?;
+                let mut got_options = 0u32;
+                let mut saw_flush = false;
+                for _ in 0..4 {
+                    if saw_flush {
+                        break;
+                    }
+                    let revents = dsys::poll_one(fd.as_fd(), libc::POLLIN, 15000, true).ok()?;
+                    if revents == 0 {
+                        break;
+                    }
+                    let mut packet = [0u8; Message::BYTES];
+                    let got = dsys::recv_packet(fd.as_fd(), &mut packet, 0).ok()?;
+                    let m = Message::parse(&packet[..got.length])?;
+                    if m.is(Kind::Options) {
+                        got_options = m.a;
+                    } else if m.is(Kind::Flush) {
+                        saw_flush = true;
+                    }
+                }
+                if send_valid_xhdb {
+                    let b0 = dsys::memfd("xhdb-0", 4096).ok()?;
+                    let b1 = dsys::memfd("xhdb-1", 4096).ok()?;
+                    let b2 = dsys::memfd("xhdb-2", 4096).ok()?;
+                    xhd::send_buffers(fd.as_fd(), 1440, 3120, 1472, 5, &[b0.as_fd(), b1.as_fd(), b2.as_fd()]).ok()?;
+                } else {
+                    // Malformed XHDB (0 fds): xnuhost rejects cleanly and keeps AHB/window fallback.
+                    let _ = Message::new(Kind::Buffers, 1440, 3120, 1472, 5).send(fd.as_fd(), &[], 0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                Some((got_options, saw_flush))
+            });
+            init(&c).expect("display init");
+            if ahb && zero_copy && send_valid_xhdb {
+                assert!(wait_for(|| zero_copy_pool_meta().is_some()), "XHDB pool received");
+                assert_eq!(zero_copy_pool_meta(), Some((1440, 3120, 1472, 5, 3)));
+            }
+            let (got_options, saw_flush) = helper.join().unwrap().expect("helper result");
+            assert!(saw_flush);
+            assert_eq!(got_options, want_options);
+            if !(ahb && zero_copy && send_valid_xhdb) {
+                assert_eq!(zero_copy_pool_meta(), None);
+            }
+        });
+    }
+}
+
 /// The KMS back end's mode: the panel's largest, then its fastest, then the preferred one; never a zero mode (a
 /// connector list the kernel did not copy reads as zeros).
 #[test]

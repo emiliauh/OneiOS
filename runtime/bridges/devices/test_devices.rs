@@ -846,3 +846,84 @@ fn bridge_oslog_streams_and_rotates() {
     assert_eq!(sink.chunks(), 3);
     assert_eq!(sink.rotations(), 1);
 }
+
+#[test]
+fn bridge_cell_status_advertises_answers_and_pushes_sanitized_updates() {
+    use crate::devices::bridge_dev::{encode_cell_operator, CellStatus};
+
+    // Inactive CellStatus does NOT advertise OB_CH_CELL in HELLO (preserves default non-cell sessions).
+    let cell = Arc::new(CellStatus::new(None));
+    let dev =
+        bridge_dev::create(0, 44, BridgeConfig { cell: Some(Arc::clone(&cell)), ..BridgeConfig::default() }).unwrap();
+    let mut g = Guest::up(dev, 2, 0);
+    let hello = ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes();
+
+    g.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
+    g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &hello);
+    assert_eq!(g.reap(OB_QUEUE_RX), Some(16));
+    assert_eq!(ObCtlHello::read_from(&g.body(1, ObCtlHello::SIZE)).channels, 1 << OB_CH_CONTROL);
+
+    // Seed with unsanitized out-of-range fields and dirty tail bytes: CellStatus sanitizes before advertising/sending.
+    let mut raw_op = [0xAAu8; OB_CELL_OPERATOR_MAX];
+    raw_op[..8].copy_from_slice(b"Car\x07ier\0");
+    assert!(cell.update(ObCellState {
+        version: 99,
+        flags: OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_DATA_CONNECTED | 0xFFFF_0000,
+        active_slot: 1,
+        slot_count: 7,
+        sim_state: OB_CELL_SIM_READY,
+        reg_state: OB_CELL_REG_HOME,
+        rat: OB_CELL_RAT_5G_NR,
+        bars: 9,
+        signal_dbm: -92,
+        seq: 0,
+        operator_name: raw_op,
+    }));
+
+    // Once active, HELLO advertises 1 << OB_CH_CELL.
+    g.post1(OB_QUEUE_RX, 2, OB_MAX_MESSAGE, true);
+    g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &hello);
+    assert_eq!(g.reap(OB_QUEUE_RX), Some(16));
+    assert_eq!(ObCtlHello::read_from(&g.body(2, ObCtlHello::SIZE)).channels, (1 << OB_CH_CONTROL) | (1 << OB_CH_CELL));
+
+    // OB_CELL_QUERY returns the sanitized 52-byte ObCellState.
+    g.post1(OB_QUEUE_RX, 3, OB_MAX_MESSAGE, true);
+    g.send_message(OB_CH_CELL, OB_CELL_QUERY, &[]);
+    assert_eq!(g.reap(OB_QUEUE_RX), Some((ObHeader::SIZE + ObCellState::SIZE) as u32));
+    assert_eq!(ObCellState::SIZE, 52);
+    let h = g.header(3);
+    assert_eq!((h.channel, h.kind, h.length), (OB_CH_CELL, OB_CELL_STATE, 52));
+    let st = ObCellState::read_from(&g.body(3, ObCellState::SIZE));
+    assert_eq!(st.version, OB_CELL_PROTO_VERSION);
+    assert_eq!(st.flags, OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_DATA_CONNECTED);
+    assert_eq!(st.active_slot, 1);
+    assert_eq!(st.slot_count, 2);
+    assert_eq!(st.bars, 4);
+    assert_eq!(st.signal_dbm, -92);
+    assert_eq!(&st.operator_name[..7], b"Car?ier");
+    assert!(st.operator_name[7..].iter().all(|&b| b == 0), "tail bytes after NUL must be zeroed");
+
+    // Duplicate state update is suppressed (no spurious message to guest).
+    g.post1(OB_QUEUE_RX, 4, OB_MAX_MESSAGE, true);
+    assert!(!cell.update(st));
+    assert_eq!(g.reap(OB_QUEUE_RX), None);
+
+    // Real state change pushes OB_CELL_STATE to the guest immediately.
+    let mut updated = st;
+    updated.bars = 3;
+    updated.signal_dbm = -101;
+    updated.rat = OB_CELL_RAT_LTE_CA;
+    updated.operator_name = encode_cell_operator("Carrier5G");
+    assert!(cell.update(updated));
+    assert_eq!(g.reap(OB_QUEUE_RX), Some((ObHeader::SIZE + ObCellState::SIZE) as u32));
+    let st2 = ObCellState::read_from(&g.body(4, ObCellState::SIZE));
+    assert_eq!((st2.bars, st2.signal_dbm, st2.rat), (3, -101, OB_CELL_RAT_LTE_CA));
+    assert_eq!(&st2.operator_name[..9], b"Carrier5G");
+    assert!(st2.operator_name[9..].iter().all(|&b| b == 0));
+
+    // Device reset detaches the push listener so updates after reset do not queue into the old guest.
+    g.drv.write(0x70, 0);
+    updated.bars = 1;
+    assert!(cell.update(updated));
+    assert_eq!(g.reap(OB_QUEUE_RX), None);
+}

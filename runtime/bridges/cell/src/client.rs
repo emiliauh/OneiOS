@@ -272,6 +272,9 @@ impl RadioSlotState {
     }
 }
 
+/// Callback invoked on live `RadioSlotState` updates (solicited replies, unsolicited indications, HAL death).
+pub type StateChangeFn = Arc<dyn Fn(&RadioSlotState) + Send + Sync>;
+
 /// Callback dispatcher and state store shared between the binder looper thread and client callers.
 pub struct RadioDispatcher {
     slot: RadioSlot,
@@ -284,6 +287,7 @@ struct DispatcherInner {
     replies: BTreeMap<i32, SolicitedReply>,
     acks_sent: u64,
     domain_versions: [i32; 5],
+    on_change: Option<StateChangeFn>,
 }
 
 impl RadioDispatcher {
@@ -300,9 +304,24 @@ impl RadioDispatcher {
                 replies: BTreeMap::new(),
                 acks_sent: 0,
                 domain_versions: [ver; 5],
+                on_change: None,
             }),
             wake: Condvar::new(),
         })
+    }
+
+    pub fn on_state_change(&self, cb: Option<StateChangeFn>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).on_change = cb;
+    }
+
+    fn notify_state_change(&self) {
+        let pair = {
+            let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            g.on_change.as_ref().map(|cb| (Arc::clone(cb), g.state.clone()))
+        };
+        if let Some((cb, state)) = pair {
+            cb(&state);
+        }
     }
 
     pub fn set_domain_version(&self, domain: RadioDomain, version: i32) {
@@ -327,9 +346,12 @@ impl RadioDispatcher {
     }
 
     pub fn on_hal_death(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        g.state.hal_died = true;
-        self.wake.notify_all();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            g.state.hal_died = true;
+            self.wake.notify_all();
+        }
+        self.notify_state_change();
     }
 
     /// Waits on `Condvar` (zero polling!) until a solicited reply with `serial` arrives or `timeout` elapses.
@@ -679,6 +701,8 @@ impl RadioDispatcher {
             }
         }
 
+        self.notify_state_change();
+
         let mut reply = Parcel::new();
         reply.put_ok();
         Ok((reply, ack_domain))
@@ -847,6 +871,10 @@ impl RadioClient {
 
     pub fn state(&self) -> RadioSlotState {
         self.dispatcher.snapshot()
+    }
+
+    pub fn on_state_change(&self, cb: Option<StateChangeFn>) {
+        self.dispatcher.on_state_change(cb);
     }
 
     pub fn domain_version(&self, domain: RadioDomain) -> i32 {
@@ -1023,6 +1051,7 @@ impl RadioClient {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.dispatcher.on_state_change(None);
         // 1. Deactivate only data calls opened by this client.
         let cids: Vec<i32> = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
         if let Ok(data_handle) = self.handle(RadioDomain::Data) {

@@ -2052,6 +2052,13 @@ fn the_switches() {
     assert!(c.display_ack_send);
     assert!(c.memory_class == MemoryClass::Auto && c.brightness_hold_off && c.haptic_min_intensity == 150);
     assert!(Config::default().display_present_ahb, "display-present=ahb by default");
+    assert!(!Config::default().display_zero_copy, "display-zero-copy=0 by default (preserves S24U ahb)");
+    let mut zc = Config::default();
+    assert!(zc.set("display-zero-copy", "1").is_ok());
+    assert!(zc.display_zero_copy);
+    assert!(zc.set("display-zero-copy", "0").is_ok());
+    assert!(!zc.display_zero_copy);
+    assert!(zc.set("display-zero-copy", "maybe").is_err());
     for (k, v) in [
         ("gpu-blob-entries", "65533"),
         ("gpu-blob-entries", "1024"),

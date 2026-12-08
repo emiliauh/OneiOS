@@ -253,10 +253,14 @@ Host tests: `test_present_choice`, `test_present_fallbacks`, `test_present_ring`
 post whole with its dataspace, the damage), `test_present_in_flight_and_release` (the third lock waits for a
 completion, the fourth for its release fence), `test_present_gives_up`, `test_present_run` (xnuhost's option through
 the whole run loop onto a fake compositor), plus `test_xhdb_protocol_exchange`, `test_present_zero_copy_opt_in_and_fallback`,
-and `test_present_zero_copy_run_sends_xhdb` for Step 2 (`OPTION_ZERO_COPY` / `ONEIOS_DISPLAY_ZERO_COPY=1`, off by default:
+and `test_present_zero_copy_run_sends_xhdb` for Step 2 (`OPTION_ZERO_COPY` / `display-zero-copy=1` / `ONEIOS_DISPLAY_ZERO_COPY=1`, off by default:
 adds `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER`, duplicates each slot's primary dma-buf fd via `AHardwareBuffer_getNativeHandle`,
 and sends `XHDB` over `display.sock` via `SCM_RIGHTS`, falling back to standard AHB CPU copy if `GPU_FRAMEBUFFER` is
-unsupported). This covers step 1 and the helper/protocol half of step 2 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`).
+unsupported). On the `xnuhost` side (`runtime/xnuhost/src/{config.rs,display.rs}`, `runtime/switches/src/lib.rs`), opt-in
+`display-zero-copy=1` (default `0`, leaving S24 Ultra's `display-present=ahb` default unchanged) emits `OPTION_ZERO_COPY`
+alongside `OPTION_PRESENT_AHB`, receives and validates `XHDB` `SCM_RIGHTS` dma-buf fds in `reader_main` (tested by
+`display::tests::the_zero_copy_option_and_xhdb_receipt`), and falls back cleanly to `ahb`/`window` on any missing or
+malformed `XHDB`. This covers step 1 and both sides of step 2 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`; host-tested only, not yet iOS-booted).
 
 ## In a session
 

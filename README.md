@@ -77,15 +77,16 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 ### Host-tested & live SM-S938U HAL work (2026-12-06, not yet iOS-booted)
 
 Outside the synced S24 Ultra tracker block above (which reflects live iOS boots only), the following hardware and guest
-subsystems were implemented, host-tested, and live-probed beside One UI on SM-S938U (Android 17 / One UI 9.0, locked
-KernelSU root), and await a build-laptop kernel/`xnuhost` rebuild and phone boot:
+subsystems were implemented, host-tested, cross-compiled into the Android `aarch64` runtime stage (`drm2kgsl` enabled),
+and live-probed beside One UI on SM-S938U (Android 17 / One UI 9.0, locked KernelSU root), and await a kernel rebuild
+and full iOS phone boot:
 
-- **Cellular data + Stage 4 status & SMS ([docs/cellular.md](docs/cellular.md)):** multi-version AIDL `IRadio*` v2 (S24U) + v3 (S25U) + `IRadioMessaging`, 464XLAT (`192.0.0.0/24`) + IPv6 `wifi=cell` uplink handling (`oneios-net.sh`), and `drivers/cell/` (`OB_CH_CELL = 9`, `kern.oneios_cell_state`, `/dev/oneios-cell`). Live-verified on SM-S938U SIM2 (`cellctl probe` 11/11, `cellctl snapshot` NR_SA + `rmnet_data7` 464XLAT).
+- **Cellular data + Stage 4 status & SMS ([docs/cellular.md](docs/cellular.md)):** multi-version AIDL `IRadio*` v2 (S24U) + v3 (S25U) + `IRadioMessaging`, 464XLAT (`192.0.0.0/24`) + IPv6 `wifi=cell` uplink handling (`oneios-net.sh`, `Snapshot::parse_session_with_v6` in `xnuhost`), and Stage 4 `OB_CH_CELL = 9` end-to-end host+guest telemetry (`onebridges::devices::bridge_dev::CellStatus` fed from `wifi=cell` startup snapshot + live `RadioClient`, zero PII; `drivers/cell/` `kern.oneios_cell_state`, `/dev/oneios-cell`). Live-verified on SM-S938U SIM2 (`cellctl probe` 11/11, `cellctl snapshot` NR_SA + `rmnet_data7` 464XLAT).
 - **Sensors v2 FMQ, GNSS v4, demand gating & AAB ([docs/sensors-gnss.md](docs/sensors-gnss.md)):** `ISensors` v1/v2 AIDL FMQ + `sensorctl hal` (40 sensors live on SM-S938U), `onegnss` `IGnss` v1..v4 + `gnssctl probe` live on SM-S938U, opt-in `oneios-motion-demand=1`, and opt-in `oneios_bl_aab=1` V54 curve scaling.
 - **Camera, torch & Android 17 audio ([drivers/camera/README.md](drivers/camera/README.md)):** concurrent Control Center `ONEIOS_CAMERA_TORCH`, `pb_is_in_use()` buffer-reuse fix, `tele3`/`tele5` physical sub-camera enumeration, `ICameraProvider/internal/0` v3 ordinal verification on SM-S938U, and `libaudiobase.so` symbol fallback in `oneios-audio`.
-- **KeyMint v6 + opt-in passcode ([docs/keystore-tee.md](docs/keystore-tee.md)):** `oneios-keystore-tee probe` live on `IKeystoreService/default` v6 (SM-S938U), `OB_KS_SEAL_MASTER`/`OB_KS_OPEN_MASTER`, and opt-in `oneios-aks-passcode=1` (host C++ ASan/UBSan; `build_oneios_keystore.rs` pre-`switch` routing deferred to build laptop).
+- **KeyMint v6 + opt-in passcode ([docs/keystore-tee.md](docs/keystore-tee.md)):** `oneios-keystore-tee probe` live on `IKeystoreService/default` v6 (SM-S938U), `OB_KS_SEAL_MASTER`/`OB_KS_OPEN_MASTER`, and opt-in `oneios-aks-passcode=1` wired in `build_oneios_keystore.rs` before `switch (selector)` (verified against synthetic goldens and real pinned `NativeKeyStoreEvents.cpp`, plus host C++ ASan/UBSan).
 - **App Store / Anisette container fix ([docs/sapd.md](docs/sapd.md), [docs/userland.md](docs/userland.md)):** opt-in `0127-container-map-and-dataprotect.patch` (`oneios-container-fix=1` marking Data `MNTK_SYSTEM|MNTK_SYSTEMDATA`, exposing `MNT_CPROTECT` via statfs/`volattr`, pre-seeding container dirs, and capping `__mac_syscall` `ENOTSUP` logging).
-- **S25 Ultra & display Step 2 ([docs/s25.md](docs/s25.md), [runtime/display/README.md](runtime/display/README.md)):** Wonder 1.6+ AWDL subcmds, silent `EOPNOTSUPP` on `set 293`, and opt-in `XHDB` zero-copy `AHardwareBuffer` display protocol Step 2.
+- **S25 Ultra & display Step 2 ([docs/s25.md](docs/s25.md), [runtime/display/README.md](runtime/display/README.md)):** Wonder 1.6+ AWDL subcmds, silent `EOPNOTSUPP` on `set 293`, and opt-in `display-zero-copy=1` (`OPTION_ZERO_COPY` + `XHDB` `SCM_RIGHTS` dma-buf receipt in `xnuhost` & `oneios-display`, default off with automatic `ahb`/`window` fallback).
 - **Qualcomm OSS/AOSP survey ([docs/ports-2026-12-06-qcom-research.md](docs/ports-2026-12-06-qcom-research.md)):** 19-repo hardware/license/AIDL comparison.
 
 ---

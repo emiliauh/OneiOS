@@ -567,6 +567,7 @@ const GIVEN_KEYS: &[&str] = &[
     "identity-udid-version",
     "display-post",
     "display-present",
+    "display-zero-copy",
     "display-ack",
     "decoder",
     "decoder-codecs",
@@ -861,6 +862,9 @@ pub struct Config {
     /// layer (oneios-display xhd::present, ported from YumikoHayamato/OneiOS cdb297bbf: no CPU cache maintenance of the
     /// whole buffer at each lock and post); window: through the layer's window, as before
     pub display_present_ahb: bool,
+    /// display-zero-copy (0, off by default): opt-in Zero-Copy Display Step 2 (`OPTION_ZERO_COPY` + `XHDB` `SCM_RIGHTS`
+    /// dma-buf pool receipt from `oneios-display`); falls back automatically to `ahb`/`window` when unsupported
+    pub display_zero_copy: bool,
     /// decoder (auto), decoder-codecs (h264,hevc,vp9,av1; bits of oneencoder::proto::DECODER_CODECS): the video decoder
     pub decoder: Decoder,
     pub decoder_codecs: u32,
@@ -1249,6 +1253,7 @@ impl Config {
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
+            display_zero_copy: false,
             display_ack_send: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
@@ -1533,6 +1538,7 @@ impl Config {
                     _ => None,
                 })?
             }
+            "display-zero-copy" => self.display_zero_copy = flag(value)?,
             "display-ack" => {
                 self.display_ack_send = named(match value {
                     "send" => Some(true),
@@ -1913,6 +1919,7 @@ impl Config {
         take!(self, image, "keystore-tee-alias", keystore_tee_alias);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
+        take!(self, image, "display-zero-copy", display_zero_copy);
         take!(self, image, "display-ack", display_ack_send);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
             self.display_ack_send = device.display_ack_send;

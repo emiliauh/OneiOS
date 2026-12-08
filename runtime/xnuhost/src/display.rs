@@ -40,7 +40,8 @@ use xh_core::bytes::le;
 
 use oneios_display::sys::{self as dsys, Errno, Map};
 use oneios_display::xhd::{
-    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_DIRECT,
+    Kind, Message, PoolBuffers, Seg, Slot, DONE_FAILED, MAX_SIDE, OPTION_PRESENT_AHB, OPTION_SERIAL_POST,
+    OPTION_ZERO_COPY, PANEL_DIRECT,
 };
 use xh_core::{loge, logi, pixels};
 
@@ -175,6 +176,7 @@ struct Client {
     ram_phys: u64,
     ram_size: u64,
     table: Option<Table>,
+    zero_copy_pool: Option<PoolBuffers>,
     out: Vec<Outstanding>,
     stats: Stats,
 }
@@ -646,6 +648,8 @@ struct Display {
     serial_post: bool,
     /// display-present=ahb: the helper posts into write-only buffers on a child of its layer (docs/switches.md)
     present_ahb: bool,
+    /// display-zero-copy=1: opt-in Step 2 (`OPTION_ZERO_COPY` + `XHDB` dma-buf pool receipt; defaults OFF)
+    zero_copy: bool,
     /// display-ack=send: direct frames are answered at the send (docs/switches.md; config.rs "display-ack")
     ack_send: bool,
     /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
@@ -683,6 +687,15 @@ pub fn get() -> Option<Frame> {
 /// Always false for DRM, headless-by-design (`none`), and unit tests where no SHM display helper was disconnected.
 pub fn is_headless() -> bool {
     DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
+}
+
+/// Metadata of the currently attached helper's zero-copy `XHDB` dma-buf pool `(width, height, stride, format, fd_count)`,
+/// or `None` when `display-zero-copy=0` or the helper fell back to `ahb`/`window`.
+pub fn zero_copy_pool_meta() -> Option<(u32, u32, u32, u32, usize)> {
+    let d = DISPLAY.get()?;
+    let c = client(d);
+    let p = c.zero_copy_pool.as_ref()?;
+    Some((p.width, p.height, p.stride, p.format, p.fds.len()))
 }
 
 impl Client {
@@ -759,6 +772,7 @@ impl Client {
         self.gen += 1;
         self.direct = false;
         self.memory = false;
+        self.zero_copy_pool = None;
     }
 }
 
@@ -975,6 +989,41 @@ fn reader_main(fd: OwnedFd, gen: u64) {
                             c.direct = true;
                             c.send_memory(fd.as_fd(), d.direct_enabled);
                         }
+                    } else if let Some(m) = m.filter(|m| m.is(Kind::Buffers)) {
+                        let valid = !r.truncated
+                            && d.present_ahb
+                            && d.zero_copy
+                            && m.a > 0
+                            && m.b > 0
+                            && m.a <= MAX_SIDE
+                            && m.b <= MAX_SIDE
+                            && m.c >= m.a
+                            && m.c <= MAX_SIDE
+                            && !r.fds.is_empty();
+                        if valid {
+                            let count = r.fds.len();
+                            let pool = PoolBuffers { width: m.a, height: m.b, stride: m.c, format: m.d, fds: r.fds };
+                            let mut c = client(d);
+                            if gen == c.gen {
+                                c.zero_copy_pool = Some(pool);
+                                drop(c);
+                                logi!(
+                                    "display: received XHDB zero-copy pool: {} dma-buf fds ({}x{}, stride {} px, format {})",
+                                    count,
+                                    m.a,
+                                    m.b,
+                                    m.c,
+                                    m.d
+                                );
+                            }
+                        } else if d.present_ahb && d.zero_copy {
+                            let mut c = client(d);
+                            if gen == c.gen {
+                                c.zero_copy_pool = None;
+                            }
+                            drop(c);
+                            loge!("display: unusable XHDB buffer message; keeping AHB/window fallback");
+                        }
                     }
                     false
                 }
@@ -1064,8 +1113,9 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
     // display-post=serial: the old timing (a helper older than 2026-11-24 ignores the message and has it anyway);
     // display-present=ahb (the default): write-only buffers on a child of the layer (a helper older than 2026-11-25
     // ignores the bit and keeps the window). Nothing is sent when neither is asked.
-    let options =
-        (if d.serial_post { OPTION_SERIAL_POST } else { 0 }) | (if d.present_ahb { OPTION_PRESENT_AHB } else { 0 });
+    let options = (if d.serial_post { OPTION_SERIAL_POST } else { 0 })
+        | (if d.present_ahb { OPTION_PRESENT_AHB } else { 0 })
+        | (if d.present_ahb && d.zero_copy { OPTION_ZERO_COPY } else { 0 });
     if options != 0 {
         let _ = Message::new(Kind::Options, options, 0, 0, 0).send(fd.as_fd(), &[], 0);
     }
@@ -1080,6 +1130,7 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         d.headless.store(false, Ordering::Release);
         c.direct = d.direct_enabled && flags & PANEL_DIRECT != 0;
         c.memory = false;
+        c.zero_copy_pool = None;
         let raw = c.fd.as_ref().unwrap().as_raw_fd();
         // SAFETY: the client's descriptor, held by `c`.
         c.send_memory(unsafe { BorrowedFd::borrow_raw(raw) }, d.direct_enabled);
@@ -4079,6 +4130,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         direct_enabled: c.display_direct,
         serial_post: c.display_post_serial,
         present_ahb: c.display_present_ahb,
+        zero_copy: c.display_zero_copy,
         ack_send: c.display_ack_send,
         headless: AtomicBool::new(false),
         drm_wake: drm.as_ref().and_then(|_| {
@@ -4101,6 +4153,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
             ram_phys: 0,
             ram_size: 0,
             table: None,
+            zero_copy_pool: None,
             out: Vec::with_capacity(OUTSTANDING),
             stats: Stats::default(),
         }),

@@ -10,6 +10,7 @@
 #endif
 typedef int64_t user_ssize_t;
 typedef char *caddr_t;
+typedef unsigned long u_long;
 #ifndef makedev
 #define makedev(maj, min) ((dev_t)((((uint32_t)(maj)) << 24) | ((uint32_t)(min))))
 #endif

@@ -7,7 +7,7 @@ pub mod bridge_dev; // devices/bridge_dev.c: "oneios,bridge"
 pub mod virtio_net; // devices/virtio_net.c: "droidvm,net"
 pub mod virtio_snd; // devices/virtio_snd.c: "droidvm,virtio-snd"
 
-pub use bridge_dev::{request_shutdown, BridgeConfig, BridgeDevice, HciFactory};
+pub use bridge_dev::{request_shutdown, BridgeConfig, BridgeDevice, CellStatus, HciFactory};
 pub use virtio_net::NetDevice;
 pub use virtio_snd::SndDevice;
 

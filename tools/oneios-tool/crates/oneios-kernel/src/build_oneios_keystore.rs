@@ -22,11 +22,14 @@ use crate::gen::{self, Compile, Ctx};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-const REQUIRED: [&str; 7] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
-                             "_native_keyevents_allocate", "_native_aks_encode_state", "__ZN13AppleKeyStore10gMetaClassE"];
-pub const EDITS: [(&str, &str); 4] = [
+pub const REQUIRED: [&str; 8] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_passcode",
+                                 "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", "_native_keyevents_allocate", "_native_aks_encode_state",
+                                 "__ZN13AppleKeyStore10gMetaClassE"];
+pub const EDITS: [(&str, &str); 5] = [
     ("namespace {\n",
-     "extern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
+     "extern \"C\" volatile uint32_t oneios_aks_passcode;\nextern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_passcode(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
+    ("        else switch (selector) {\n",
+     "        else if (oneios_aks_passcode == 1 && (selector == 7 || selector == 8 || selector == 9 || selector == 12 || selector == 13 || selector == 15 || selector == 17 || selector == 26 || selector == 32 || selector == 35 || selector == 40 || selector == 105)) {\n            rc = oneios_keystore_passcode(selector, args);\n        }\n        else switch (selector) {\n"),
     ("        default: break;\n",
      "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 93: rc = oneios_keystore_migration(selector, args); break;\n        default: break;\n"),
     ("void native_aks_call(uint32_t selector, int32_t result);",

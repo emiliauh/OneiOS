@@ -10,10 +10,11 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
 1. **Stage 1 (`phone sim` + `xnuhost` `cell:` line + 464XLAT/IPv6 uplink):** `onecell-parse` (`runtime/bridges/cell/parse/`)
    is wired into `oneios-tool phone sim [status|esim|probe]` (privacy-safe SIM1/SIM2 + active/stored eSIM counts +
    `wifi=cell` verdict; strips all ICCID/IMSI/EID/phone numbers/cell IDs) and into `xnuhost`
-   (`runtime/xnuhost/src/session/bridges.rs`) so `wifi=cell` logs a lasting `cell:` summary & uplink verdict at session
-   start (safe with zygote stopped). `onecell-parse::uplink` and `runtime/bridges/net/oneios-net.sh` also handle
-   464XLAT (`192.0.0.0/24`, MTU 1436, `TCPMSS --clamp-mss-to-pmtu`, `/data/misc/net/rt_tables` fallback) and
-   dual-stack IPv4/IPv6 cellular routes.
+   (`runtime/xnuhost/src/session/bridges.rs`) so `wifi=cell` runs both `ip -4 route get 1.1.1.1` and
+   `ip -6 route get 2606:4700:4700::1111`, parses `Snapshot::parse_session_with_v6`, and logs a lasting `cell:` summary
+   & uplink verdict at session start (safe with zygote stopped). `onecell-parse::uplink` and
+   `runtime/bridges/net/oneios-net.sh` also handle 464XLAT (`192.0.0.0/24`, MTU 1436, `TCPMSS --clamp-mss-to-pmtu`,
+   `/data/misc/net/rt_tables` fallback) and dual-stack IPv4/IPv6 cellular routes.
 2. **Stage 2 (Direct Android Stable AIDL `IRadio*` v2 + v3 host client & `IRadioMessaging`):** `runtime/bridges/cell/`
    (`onecell` + `cellctl`) implements a static AIDL client over `onebridges::hal::{aidl, binder}` for Samsung
    `rild`'s `android.hardware.radio.{modem,sim,network,data,messaging}.IRadio*/slot1` & `/slot2` plus
@@ -29,12 +30,15 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
    shared cache index (`out/dsc-index`): `STTelephonyStateProvider`'s key ObjC readers (`subscriptionInfoForSlot:`,
    `isSIMPresentForSlot:`, `isDualSIMEnabled`, `carrierBundleInfoForSlot:`, `signalStrengthChanged:info:`, etc.) remain
    present in `24B156` (section 2), and `en1` (`DroidVMVirtioEthernet`) integration steps are documented in section 9a.
-4. **Stage 4 (Guest cellular status protocol & driver scaffolding, host-tested):** `drivers/cell/`
+4. **Stage 4 (Guest + host `OB_CH_CELL` cellular status channel, host-tested — not yet iOS-booted):** `drivers/cell/`
    (`oneios_cell_proto.h`, `OneiOSCell.c`, `tests/host.sh`) defines the fixed 52-byte zero-PII `OB_CH_CELL` (`9`)
    protocol (`struct ob_cell_state`), registers `oneios_bridge_listen(ONEIOS_CH_CELL, ...)` with boot-arg gate
    `oneios-cell=0`, and exposes read-only `sysctl kern.oneios_cell_state` and `/dev/oneios-cell` (`0444`) for
-   SpringBoard's `STTelephonyStateProvider` ObjC hook (section 9a; shared `drivers/bridge` and `onebridges` channel
-   wiring kept separate for integration).
+   SpringBoard's `STTelephonyStateProvider` ObjC hook (section 9a). On the host side, `onebridges::devices::bridge_dev::CellStatus`
+   and `xnuhost` (`runtime/xnuhost/src/session/bridges.rs`) advertise `1 << OB_CH_CELL` in `HELLO` only when cellular
+   status is active (`wifi=cell`, leaving default non-cell S24 Ultra sessions unchanged), answer `OB_CELL_QUERY` with the
+   sanitized 52-byte `ObCellState`, and push `OB_CELL_STATE` on state change from the `wifi=cell` startup snapshot and
+   live `RadioClient::on_state_change` updates (strictly zero PII).
 
 **Why cellular and eSIM do not work in iOS on the owner's phone (traced 2026-12-06, read-only, beside a running
 session) [F]:**
@@ -253,10 +257,9 @@ Host & device verification (2026-12-06):
 ## 9a. Stage 4 (`STTelephonyStateProvider` ObjC hook) & Stage 3 (`en1`) integration
 
 **Stage 4 (`STTelephonyStateProvider` ObjC hook over `OB_CH_CELL`):**
-1. Wire `OB_CH_CELL = 9` in shared bridge definitions:
-   - `drivers/bridge/oneios_bridge_proto.h`: add `OB_CH_CELL = 9`, bump `OB_CH_COUNT = 10`.
-   - `drivers/bridge/oneios_bridge.h` / `OneiOSBridge.c` / `drivers/sources.txt`: declare & call `oneios_cell_start()` and compile `bsd cell/OneiOSCell.c`.
-   - `runtime/bridges/proto/bridge.rs` & `runtime/xnuhost/src/session/bridges.rs`: serve `OB_CELL_QUERY` / push `OB_CELL_STATE` (52-byte `ObCellState`) whenever `onecell::RadioClient` updates `RadioSlotState` or `xnuhost` parses `Snapshot::parse_session_with_v6` (`OB_CELL_FLAG_XLAT464`).
+1. Shared bridge wiring (`OB_CH_CELL = 9`, **complete and host-tested**, not yet iOS-booted):
+   - `drivers/bridge/oneios_bridge_proto.h` & `drivers/bridge/OneiOSBridge.c` / `drivers/sources.txt`: `OB_CH_CELL = 9` (`OB_CH_COUNT = 10`), `oneios_cell_start()` called from `OneiOSBridge.c`, and `bsd cell/OneiOSCell.c` compiled in `drivers/sources.txt`.
+   - `runtime/bridges/proto/bridge.rs`, `runtime/bridges/devices/bridge_dev.rs` (`CellStatus`), `runtime/bridges/cell/src/client.rs` (`RadioClient::on_state_change`), and `runtime/xnuhost/src/session/bridges.rs`: advertise `1 << OB_CH_CELL` in `HELLO` when `wifi=cell` is active, answer `OB_CELL_QUERY` with the sanitized 52-byte `ObCellState`, and push `OB_CELL_STATE` on change from `Snapshot::parse_session_with_v6` (`OB_CELL_FLAG_XLAT464`) and live `RadioClient` updates (zero PII).
 2. In iOS 27.2.1 (`24B156`) userland (`SystemStatusServer` / `SpringBoard`, injected into SpringBoard alongside existing userland tweaks):
    - Poll `sysctlbyname("kern.oneios_cell_state", &st, &sz, NULL, 0)` on a `dispatch_source` / observer (or open `/dev/oneios-cell`, checking `st.version == OB_CELL_PROTO_VERSION && st.seq != 0`).
    - Hook `STTelephonyStateProvider`:

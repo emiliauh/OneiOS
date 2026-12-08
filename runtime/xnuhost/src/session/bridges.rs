@@ -463,8 +463,10 @@ pub struct Bridges {
     pub net_up: bool,
     /// wlan0 is the guest's en0 (runtime/bridges/wifi)
     pub wifi_up: bool,
-    /// opt-in AIDL IRadio* v2 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
+    /// opt-in AIDL IRadio* v2/v3 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
     pub cell: Option<onecell::client::RadioClient>,
+    /// Stage 4 OB_CH_CELL sanitized telemetry channel (active only when wifi=cell runs)
+    pub cell_status: Option<Arc<bridge_dev::CellStatus>>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
@@ -548,28 +550,252 @@ fn mobile_instead_of_wifi(ipv4: &[(String, String)]) -> Option<String> {
     mobile(&["rmnet", "ccmni"]).or_else(|| mobile(&["v4-rmnet", "v4-ccmni"]))
 }
 
-/// Builds the lasting `cell:` startup line for `wifi=cell` from `getprop` and `ip -4 route get 1.1.1.1`
-/// (both work when zygote/system_server is stopped in a session).
+/// Builds the lasting `cell:` startup line for `wifi=cell` from `getprop`, `ip -4 route get 1.1.1.1`, and
+/// `ip -6 route get 2606:4700:4700::1111` (all work when zygote/system_server is stopped in a session).
 #[cfg(test)]
-fn cell_startup_line(getprop: &str, route_get: &str) -> String {
-    onecell::Snapshot::parse_session(getprop, route_get).summary()
+fn cell_startup_line(getprop: &str, route_v4: &str, route_v6: &str) -> String {
+    onecell::Snapshot::parse_session_with_v6(getprop, route_v4, route_v6).summary()
 }
 
 /// Logs the phone's cellular / uplink summary at `wifi=cell` startup (never invokes `dumpsys`, since zygote
-/// is stopped in a session) and gives the 0-based slot whose SIM is READY (else has a card), from `gsm.sim.state`.
-fn log_cell_startup() -> Option<usize> {
+/// is stopped in a session) and returns the parsed snapshot for slot selection and Stage 4 `OB_CH_CELL` telemetry.
+fn log_cell_startup() -> onecell::Snapshot {
     let getprop = std::process::Command::new("getprop")
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    let route = std::process::Command::new("ip")
+    let route_v4 = std::process::Command::new("ip")
         .args(["-4", "route", "get", "1.1.1.1"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    let snap = onecell::Snapshot::parse_session(&getprop, &route);
+    let route_v6 = std::process::Command::new("ip")
+        .args(["-6", "route", "get", "2606:4700:4700::1111"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let snap = onecell::Snapshot::parse_session_with_v6(&getprop, &route_v4, &route_v6);
     logi!("{}", snap.summary());
-    snap.data_slot()
+    snap
+}
+
+/// Maps a `gsm.network.type` string to `OB_CELL_RAT_*`.
+fn cell_rat_from_prop(raw: &str) -> u8 {
+    use onebridges::proto::*;
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "NR" | "NR_SA" | "NR_NSA" | "5G" | "5G NR" => OB_CELL_RAT_5G_NR,
+        "LTE_CA" | "LTE-CA" | "LTE+" => OB_CELL_RAT_LTE_CA,
+        "LTE" => OB_CELL_RAT_LTE,
+        "IWLAN" => OB_CELL_RAT_IWLAN,
+        "EDGE" => OB_CELL_RAT_EDGE,
+        "GSM" | "GPRS" => OB_CELL_RAT_GSM,
+        "UMTS" | "HSDPA" | "HSUPA" | "HSPA" | "HSPA+" | "HSPAP" | "TD-SCDMA" | "3G" => OB_CELL_RAT_3G,
+        _ => OB_CELL_RAT_NONE,
+    }
+}
+
+/// Maps an `IRadioNetwork` [`onecell::iradio::RadioTech`] to `OB_CELL_RAT_*`.
+fn cell_rat_from_radio(tech: onecell::iradio::RadioTech) -> u8 {
+    use onebridges::proto::*;
+    use onecell::iradio::RadioTech;
+    match tech {
+        RadioTech::Gsm | RadioTech::Gprs => OB_CELL_RAT_GSM,
+        RadioTech::Edge => OB_CELL_RAT_EDGE,
+        RadioTech::Umts
+        | RadioTech::Hsdpa
+        | RadioTech::Hsupa
+        | RadioTech::Hspa
+        | RadioTech::Hspap
+        | RadioTech::TdScdma => OB_CELL_RAT_3G,
+        RadioTech::Lte => OB_CELL_RAT_LTE,
+        RadioTech::LteCa => OB_CELL_RAT_LTE_CA,
+        RadioTech::Nr => OB_CELL_RAT_5G_NR,
+        RadioTech::Iwlan => OB_CELL_RAT_IWLAN,
+        RadioTech::Unknown | RadioTech::Other(_) => OB_CELL_RAT_NONE,
+    }
+}
+
+/// Builds a strictly sanitized, zero-PII 52-byte [`onebridges::proto::ObCellState`] from a `wifi=cell` startup
+/// [`onecell::Snapshot`].
+fn cell_state_from_snapshot(snap: &onecell::Snapshot) -> onebridges::proto::ObCellState {
+    use onebridges::proto::*;
+    use onecell::props::SimState;
+
+    let slot_count = snap.slot_count().min(2) as u8;
+    let slot_idx = snap.data_slot();
+    let active_slot = slot_idx.map_or(0, |i| (i + 1).min(2) as u8);
+    let mut flags = 0u32;
+    if snap.props.multisim.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("dsds") || m.eq_ignore_ascii_case("dsda"))
+        || slot_count >= 2
+    {
+        flags |= OB_CELL_FLAG_DUAL_SIM;
+    }
+    let sim_state = match slot_idx.and_then(|i| snap.props.sim.get(i)) {
+        Some(SimState::Ready) => {
+            flags |= OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY;
+            OB_CELL_SIM_READY
+        }
+        Some(SimState::Locked(reason)) => {
+            flags |= OB_CELL_FLAG_SIM_PRESENT;
+            if reason.contains("PUK") {
+                OB_CELL_SIM_PUK_LOCKED
+            } else {
+                OB_CELL_SIM_PIN_LOCKED
+            }
+        }
+        Some(SimState::NotReady) => OB_CELL_SIM_NOT_READY,
+        Some(SimState::Error(_)) | Some(SimState::Other(_)) => {
+            flags |= OB_CELL_FLAG_SIM_PRESENT;
+            OB_CELL_SIM_ERROR
+        }
+        Some(SimState::Absent) | None => OB_CELL_SIM_ABSENT,
+    };
+    if let Some(i) = slot_idx {
+        if snap.subs.active.iter().any(|a| a.slot == i as i32 && a.embedded) {
+            flags |= OB_CELL_FLAG_ESIM;
+        }
+    }
+    let data_connected = matches!(snap.cell_uplink(), onecell::CellUplink::MobileData { .. });
+    if data_connected {
+        flags |= OB_CELL_FLAG_DATA_CONNECTED;
+    }
+    if snap.uplink.as_ref().is_some_and(|u| u.xlat464) {
+        flags |= OB_CELL_FLAG_XLAT464;
+    }
+    let radio_on = !snap.props.airplane
+        && snap.registry.radio_power != Some(0)
+        && (data_connected || sim_state != OB_CELL_SIM_ABSENT);
+    if radio_on {
+        flags |= OB_CELL_FLAG_RADIO_ON;
+    }
+    let rat =
+        slot_idx.and_then(|i| snap.props.network_type.get(i)).map_or(OB_CELL_RAT_NONE, |raw| cell_rat_from_prop(raw));
+    let reg_state = if snap.props.airplane {
+        OB_CELL_REG_NOT_REG
+    } else if data_connected || (sim_state == OB_CELL_SIM_READY && rat != OB_CELL_RAT_NONE) {
+        OB_CELL_REG_HOME
+    } else {
+        OB_CELL_REG_NOT_REG
+    };
+    let operator_name = slot_idx
+        .and_then(|i| snap.props.operator_alpha.get(i))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(bridge_dev::encode_cell_operator)
+        .unwrap_or([0u8; OB_CELL_OPERATOR_MAX]);
+
+    let mut st = ObCellState {
+        version: OB_CELL_PROTO_VERSION,
+        flags,
+        active_slot,
+        slot_count,
+        sim_state,
+        reg_state,
+        rat,
+        bars: 0,
+        signal_dbm: OB_CELL_SIGNAL_UNKNOWN,
+        seq: 0,
+        operator_name,
+    };
+    bridge_dev::sanitize_cell_state(&mut st);
+    st
+}
+
+/// Merges live, privacy-safe [`onecell::client::RadioSlotState`] telemetry onto a baseline [`ObCellState`].
+/// Strictly zero PII: never includes ICCID, IMSI, EID, IMEI, phone numbers, or cell tower IDs.
+fn cell_state_merge_radio(
+    base: &onebridges::proto::ObCellState,
+    radio: &onecell::client::RadioSlotState,
+) -> onebridges::proto::ObCellState {
+    use onebridges::proto::*;
+    use onecell::iradio::{AppState, CardState, DataCallActive, RadioState, RegState};
+
+    let mut st = *base;
+    if let Some(slot) = radio.slot {
+        st.active_slot = slot.number();
+        st.slot_count = st.slot_count.max(slot.number());
+    }
+    match radio.radio_state {
+        RadioState::On => st.flags |= OB_CELL_FLAG_RADIO_ON,
+        RadioState::Off => st.flags &= !OB_CELL_FLAG_RADIO_ON,
+        RadioState::Unavailable | RadioState::Unknown(_) => {}
+    }
+    if let Some(card) = &radio.card {
+        st.flags &= !(OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_ESIM);
+        if card.has_eid {
+            st.flags |= OB_CELL_FLAG_ESIM;
+        }
+        st.sim_state = match card.card_state {
+            CardState::Absent => OB_CELL_SIM_ABSENT,
+            CardState::Error | CardState::Restricted => {
+                st.flags |= OB_CELL_FLAG_SIM_PRESENT;
+                OB_CELL_SIM_ERROR
+            }
+            CardState::Present => {
+                st.flags |= OB_CELL_FLAG_SIM_PRESENT;
+                match card.primary_app().map(|a| a.app_state) {
+                    Some(AppState::Ready) => {
+                        st.flags |= OB_CELL_FLAG_SIM_READY;
+                        OB_CELL_SIM_READY
+                    }
+                    Some(AppState::Pin) => OB_CELL_SIM_PIN_LOCKED,
+                    Some(AppState::Puk) => OB_CELL_SIM_PUK_LOCKED,
+                    Some(AppState::Detected | AppState::SubscriptionPerso | AppState::Unknown) | None => {
+                        OB_CELL_SIM_NOT_READY
+                    }
+                }
+            }
+            CardState::Unknown(_) => OB_CELL_SIM_NOT_READY,
+        };
+    }
+    if let Some(reg) = &radio.data_reg {
+        st.flags &= !OB_CELL_FLAG_ROAMING;
+        st.reg_state = match reg.reg_state {
+            RegState::RegHome => OB_CELL_REG_HOME,
+            RegState::NotRegSearching => OB_CELL_REG_SEARCHING,
+            RegState::RegDenied => OB_CELL_REG_DENIED,
+            RegState::RegRoaming => {
+                st.flags |= OB_CELL_FLAG_ROAMING;
+                OB_CELL_REG_ROAMING
+            }
+            RegState::EmergencyOnly => OB_CELL_REG_EMERGENCY,
+            RegState::NotRegNotSearching | RegState::Unknown => OB_CELL_REG_NOT_REG,
+        };
+        let rat = cell_rat_from_radio(reg.rat);
+        if rat != OB_CELL_RAT_NONE || !reg.reg_state.is_registered() {
+            st.rat = rat;
+        }
+    }
+    if let Some(sig) = &radio.signal {
+        st.bars = sig.bars();
+        st.signal_dbm = sig
+            .best_dbm()
+            .and_then(|v| i16::try_from(v).ok())
+            .filter(|v| (-150..=-30).contains(v))
+            .unwrap_or(OB_CELL_SIGNAL_UNKNOWN);
+    }
+    if let Some(op) = &radio.operator {
+        let label = if !op.short_name.is_empty() {
+            Some(op.short_name.as_str())
+        } else if !op.long_name.is_empty() {
+            Some(op.long_name.as_str())
+        } else {
+            None
+        };
+        if let Some(name) = label {
+            st.operator_name = bridge_dev::encode_cell_operator(name);
+        }
+    }
+    if !radio.data_calls.is_empty() {
+        if radio.data_calls.iter().any(|d| d.active == DataCallActive::Active) {
+            st.flags |= OB_CELL_FLAG_DATA_CONNECTED;
+        } else {
+            st.flags &= !OB_CELL_FLAG_DATA_CONNECTED;
+        }
+    }
+    bridge_dev::sanitize_cell_state(&mut st);
+    st
 }
 
 /// A `key=0|1` of xnuhost.conf when given, else the environment variable NAME (`1`: on), else off.
@@ -958,6 +1184,8 @@ impl Bridges {
             None
         };
         let oslog = open_oslog_sink(&config.session);
+        let cell_status = Arc::new(bridge_dev::CellStatus::new(None));
+        self.cell_status = Some(Arc::clone(&cell_status));
         let bridge = BridgeConfig {
             haptic: self.haptic.clone(),
             hci_factory: factory,
@@ -967,6 +1195,7 @@ impl Bridges {
             thermal: self.thermal.clone(),
             keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
             oslog,
+            cell: Some(Arc::clone(&cell_status)),
         };
         let have_bridge = bridge_device(slots, bridge);
         // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
@@ -1096,7 +1325,10 @@ impl Bridges {
                 // The phone's uplink as a made-up, already-joined network with no 802.11 (wifi::cell): iOS's
                 // configd leases an address from the bridge and its frames go to the tap and oneios-net.sh's NAT,
                 // so data works over mobile data when there is no Wi-Fi.
-                let data_slot = log_cell_startup();
+                let snap = log_cell_startup();
+                let data_slot = snap.data_slot();
+                let base_cell = cell_state_from_snapshot(&snap);
+                cell_status.update(base_cell);
                 if env_or_conf(config.cell_iradio, "ONEIOS_CELL_IRADIO") {
                     // The slot whose SIM is READY at the switch (gsm.sim.state; on this dual-SIM phone the active
                     // line, an eSIM often, can be slot 2, and slot 1 was hard-wired), ONEIOS_CELL_SLOT=1|2 over it.
@@ -1108,7 +1340,12 @@ impl Bridges {
                     };
                     match onecell::client::RadioClient::open(None, slot) {
                         Ok(client) => {
+                            let status_cb = Arc::clone(&cell_status);
+                            client.on_state_change(Some(Arc::new(move |radio| {
+                                status_cb.update(cell_state_merge_radio(&base_cell, radio));
+                            })));
                             let st = client.refresh_all(Duration::from_millis(1500));
+                            cell_status.update(cell_state_merge_radio(&base_cell, &st));
                             logi!("{}", st.summary_line());
                             self.cell = Some(client);
                         }
@@ -1368,6 +1605,9 @@ impl Bridges {
         if let Some(cell) = self.cell.take() {
             cell.close(); // detach IRadio* callbacks cleanly before One UI's com.android.phone restarts
         }
+        if let Some(status) = self.cell_status.take() {
+            status.listen(None);
+        }
         if self.net_up {
             net_script(&self.runtime, "down");
         }
@@ -1463,7 +1703,10 @@ mod tests {
 
 #[cfg(test)]
 mod uplink_tests {
-    use super::{cell_startup_line, mobile_instead_of_wifi, parse_ipv4};
+    use super::{
+        cell_startup_line, cell_state_from_snapshot, cell_state_merge_radio, mobile_instead_of_wifi, parse_ipv4,
+    };
+    use onebridges::proto::*;
 
     #[test]
     fn cell_startup_line_summarises_mobile_data_and_nosim() {
@@ -1471,14 +1714,101 @@ mod uplink_tests {
                   [persist.radio.multisim.config]: [dsds]\n[ril.data.intfprefix]: [rmnet_data]\n\
                   [gsm.version.baseband]: [S928BXXS6EZJ1,S928BXXS6EZJ1]\n";
         let route = "1.1.1.1 dev rmnet_data2 table rmnet_data2 src 10.120.7.33 uid 0\n";
-        let line = cell_startup_line(gp, route);
+        let route_v6 = "2606:4700:4700::1111 from :: dev rmnet_data2 table rmnet_data2 src 2607:fb90::1 uid 0\n";
+        let line = cell_startup_line(gp, route, route_v6);
         assert!(line.starts_with("cell: SIM1 ready, NR; SIM2 absent (dsds);"), "{line}");
         assert!(line.contains("wifi=cell: over mobile data (rmnet_data2, SIM1 NR)"), "{line}");
         assert!(line.contains("baseband S928BXXS6EZJ1"), "{line}");
+        assert!(line.contains("(dual-stack)"), "{line}");
+
+        // IPv6-only mobile uplink (no IPv4/464XLAT): reported explicitly instead of silently saying no uplink.
+        let v6_only = cell_startup_line(gp, "RTNETLINK answers: Network is unreachable\n", route_v6);
+        assert!(v6_only.contains("rmnet_data2"), "{v6_only}");
+        assert!(v6_only.contains("IPv6 only"), "{v6_only}");
 
         let nosim = "[gsm.sim.state]: [ABSENT,ABSENT]\n[persist.radio.multisim.config]: [dsds]\n";
-        let none = cell_startup_line(nosim, "RTNETLINK answers: Network is unreachable\n");
+        let none = cell_startup_line(nosim, "RTNETLINK answers: Network is unreachable\n", "");
         assert!(none.contains("wifi=cell: no uplink: no SIM"), "{none}");
+    }
+
+    #[test]
+    fn cell_state_snapshot_and_radio_merge_zero_pii() {
+        let gp = "[gsm.sim.state]: [ABSENT,READY]\n[gsm.network.type]: [Unknown,NR]\n\
+                  [gsm.operator.alpha]: [,Carrier5G]\n[persist.radio.multisim.config]: [dsds]\n\
+                  [ril.data.intfprefix]: [rmnet_data]\n";
+        let route_v4 = "1.1.1.1 dev v4-rmnet_data2 table rmnet_data2 src 192.0.0.4 mtu 1280 uid 0\n";
+        let route_v6 = "2606:4700:4700::1111 from :: dev rmnet_data2 table rmnet_data2 src 2607:fb90::1 uid 0\n";
+        let snap = onecell::Snapshot::parse_session_with_v6(gp, route_v4, route_v6);
+        let base = cell_state_from_snapshot(&snap);
+        assert_eq!(base.version, OB_CELL_PROTO_VERSION);
+        assert_eq!(base.active_slot, 2);
+        assert_eq!(base.slot_count, 2);
+        assert_eq!(base.sim_state, OB_CELL_SIM_READY);
+        assert_eq!(base.reg_state, OB_CELL_REG_HOME);
+        assert_eq!(base.rat, OB_CELL_RAT_5G_NR);
+        assert_eq!(base.bars, 0);
+        assert_eq!(base.signal_dbm, OB_CELL_SIGNAL_UNKNOWN);
+        assert_eq!(&base.operator_name[..9], b"Carrier5G");
+        assert!(base.operator_name[9..].iter().all(|&b| b == 0));
+        assert_ne!(base.flags & OB_CELL_FLAG_SIM_PRESENT, 0);
+        assert_ne!(base.flags & OB_CELL_FLAG_SIM_READY, 0);
+        assert_ne!(base.flags & OB_CELL_FLAG_DATA_CONNECTED, 0);
+        assert_ne!(base.flags & OB_CELL_FLAG_RADIO_ON, 0);
+        assert_ne!(base.flags & OB_CELL_FLAG_DUAL_SIM, 0);
+        assert_ne!(base.flags & OB_CELL_FLAG_XLAT464, 0);
+
+        // Live IRadio* state refines eSIM flag, roaming, signal bars/dBm, RAT, and operator name (never PLMN/PII).
+        use onecell::iradio::*;
+        let radio = onecell::client::RadioSlotState {
+            slot: Some(RadioSlot::Slot2),
+            radio_state: RadioState::On,
+            card: Some(CardStatus {
+                card_state: CardState::Present,
+                gsm_umts_app_index: 0,
+                applications: vec![AppStatus { app_state: AppState::Ready, ..Default::default() }],
+                has_iccid: true,
+                has_eid: true,
+                ..Default::default()
+            }),
+            operator: Some(OperatorInfo {
+                long_name: "Test Carrier Long".into(),
+                short_name: "TestCar".into(),
+                plmn: "310260".into(),
+            }),
+            data_reg: Some(RegStateResult {
+                reg_state: RegState::RegRoaming,
+                rat: RadioTech::LteCa,
+                reason_for_denial: 0,
+                registered_plmn: "310260".into(),
+            }),
+            signal: Some(SignalStrength {
+                nr: NrSignalStrength { ss_rsrp: 90, ..Default::default() },
+                ..Default::default()
+            }),
+            data_calls: vec![SetupDataCallResult { active: DataCallActive::Active, ..Default::default() }],
+            ..Default::default()
+        };
+        let merged = cell_state_merge_radio(&base, &radio);
+        assert_eq!(merged.active_slot, 2);
+        assert_eq!(merged.slot_count, 2);
+        assert_eq!(merged.sim_state, OB_CELL_SIM_READY);
+        assert_eq!(merged.reg_state, OB_CELL_REG_ROAMING);
+        assert_eq!(merged.rat, OB_CELL_RAT_LTE_CA);
+        assert_eq!(merged.bars, 3);
+        assert_eq!(merged.signal_dbm, -90);
+        assert_ne!(merged.flags & OB_CELL_FLAG_ESIM, 0);
+        assert_ne!(merged.flags & OB_CELL_FLAG_ROAMING, 0);
+        assert_ne!(merged.flags & OB_CELL_FLAG_XLAT464, 0);
+        assert_eq!(&merged.operator_name[..7], b"TestCar");
+        assert!(merged.operator_name[7..].iter().all(|&b| b == 0));
+
+        // If short_name and long_name are empty, PLMN digits must NOT leak into operator_name.
+        let plmn_only = onecell::client::RadioSlotState {
+            operator: Some(OperatorInfo { long_name: String::new(), short_name: String::new(), plmn: "310260".into() }),
+            ..Default::default()
+        };
+        let merged_no_plmn = cell_state_merge_radio(&ObCellState::default(), &plmn_only);
+        assert!(merged_no_plmn.operator_name.iter().all(|&b| b == 0));
     }
 
     // The IRadio client's slot: the READY SIM's (an eSIM active in slot 2 was asked on slot 1 before).

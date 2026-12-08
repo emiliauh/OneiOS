@@ -14,6 +14,7 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
+#include <IOKit/network/IOOutputQueue.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSMetaClass.h>

@@ -57,7 +57,7 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
      `UserDataEnabled` toggle handling) so `en1` holds carrier down while `en0` is Wi-Fi-associated (or user toggled
      cellular data off) and comes up automatically when Wi-Fi disconnects and cellular data is allowed. Guest
      `OneiOSEthernet` driver on `/arm-io/ethernet` is pending (`@os-stability`).
-4. **Stage 4 (Guest + host `OB_CH_CELL` + bidirectional toggle + `userland/cellui/`, built & host-tested — not yet iOS-booted):**
+4. **Stage 4 (Guest + host `OB_CH_CELL` + bidirectional toggle + `userland/cellui/`, proved live on SM-S938U Boots 4–7):**
    - `drivers/cell/` (`oneios_cell_proto.h`, `OneiOSCell.c`, `tests/host.sh`): `OB_CH_CELL` (`9`) v2 protocol
      (`84`-byte `struct ob_cell_state`, adding sanitized zero-PII `baseband_version[32]` and `OB_CELL_FLAG_DATA_ENABLED =
      1u << 8` enabled by default, backward-compatible with v1 `52`-byte decode, plus `OB_CELL_SET_DATA = 3` /
@@ -72,11 +72,13 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
      `arm64e` Mach-O `/System/Library/Extensions/liboneios-cellui.dylib` (`com.oneios.cellui`) for `SpringBoard`
      (`STStatusBarOverridesStatusDomainPublisher` + `STTelephony*`) and `Preferences` (About `Carrier`/`Modem Firmware`
      + read-only `Cellular` summary), injected via `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost cell-ui=1` or
-      `(/private/var/oneios/enabled/cellui` or `oneios-cell-ui=1`, kill-switched by `oneios-cell=0`/`oneios-cell-ui=0`).
-      Boot 4 (`R5CXC3LHCEZ`) proved status bar 5G NR / bars / operator + Settings Cellular live; Boot 5 proved
-      `Preferences -> General -> About` opened without crashing and displayed `Modem Firmware: S938USQUDDZJB`, with
-      in-place `"Not Available"` `CARRIER` replacement (`carrier_index`) pending Boot 6.
-5. **Stage 5 (Opt-in SMS + VoLTE/IMS + CallKit voice over `OB_CH_CELL` — Boot 5 exercised; Boot 6 P-CSCF + sandbox + `CTXPCContexts` fixes pending):**
+     `(/private/var/oneios/enabled/cellui` or `oneios-cell-ui=1`, kill-switched by `oneios-cell=0`/`oneios-cell-ui=0`).
+     Boot 4 (`R5CXC3LHCEZ`) proved status bar 5G NR / bars / operator + Settings Cellular live; Boot 5 proved
+     `Preferences -> General -> About` opened without crashing (`Modem Firmware: S938USQUDDZJB`); **Boot 7 (`df44575f`)
+     proved identity-preserving `CELLUI_CARRIER_ACTION_OVERRIDE_VALUE` live with `0` `Preferences` crashes, displaying
+     `Carrier: AT&T` (`PSGAboutDataSource -_carrierVersion: overrode Carrier -> AT&T`) alongside `Modem Firmware:
+     S938USQUDDZJB`**.
+5. **Stage 5 (Opt-in SMS + VoLTE/IMS + CallKit voice over `OB_CH_CELL` — live-verified in SM-S938U Boots 5–7):**
    - `drivers/cell/` (`oneios_cell_proto.h`, `OneiOSCell.c`, `tests/host.sh`): extends `OB_CH_CELL` with `2056`-byte
      `struct ob_cell_ipc_frame` multiplexing `/dev/oneios-cell-sms` (minor `1`, `0666`) and `/dev/oneios-cell-voice`
      (minor `2`, `0666`) for `OB_CELL_SMS_{TX,TX_RESULT,RX,RX_ACK}` (`4..7`) and `OB_CELL_VOICE_{CMD,EVENT,IMS_STATUS}`
@@ -89,20 +91,17 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
      and `0128-hosted-dyld-inject-multi.patch`: opt-in `cell-sms=0|1` & `cell-voice=0|1` switches (`default: false`),
      injecting `/System/Library/Extensions/liboneios-cellsms.dylib` (`imagent`, `MobileSMS`) and
      `/System/Library/Extensions/liboneios-cellvoice.dylib` (`callservicesd`, `MobilePhone`).
-   - **Boot 5 findings & Boot 6 fixes (`R5CXC3LHCEZ`):** Boot 5 proved `IRadioVoice` + `SimAkaClient` + `SmsBridge`
-     active on `slot1`, `rmnet_data1` IMS PDN up (`ims: pdn_up=true ifname=rmnet_data1`), `liboneios-cellsms.dylib`
-     injected into `imagent` (`active role=imagent dt=1 hooks=0x1F`), and `liboneios-cellvoice.dylib` injected into
-     `callservicesd` (`CallKit CXProvider ready`), while revealing three issues fixed for Boot 6:
-     (a) `getDataCallList` returned `rmnet_data1` with an empty `pcscf` array (`volte_capable=false`) even though
-     `dumpsys connectivity` carried `PcscfAddresses` formatted with Android `InetAddress.toString()` leading `'/'` —
-     fixed in `ims/probe.rs` (`parse_pcscf_ip` strips leading `'/'`, `parse_connectivity_pcscf` parses `InterfaceName:` +
-     `PcscfAddresses: [ ... ]`, and `probe_ims_pdn` falls back from `dumpsys connectivity` to `setup_data_call` for `pcscf`
-     without taking ownership of One UI's pre-existing `existing_cids`) and logged via `pcscf_count={}` in `bridges.rs`
-     (zero raw carrier IPs);
-     (b) `imagent` crashed because `getActiveContexts:` expects `CTXPCContexts` rather than `CTXPCServiceSubscriptionInfo`
-     (fixed in `userland/cellsms/`);
-     (c) `Sandbox` returned `EPERM` (`errno=1`) on `/dev/oneios-cell-{sms,voice}` and `kern.oneios_cell_state` inside
-     sandboxed `imagent`/`callservicesd` (fixed via opt-in `0131-hosted-cell-ipc-sandbox.patch`, pending Boot 6).
+   - **Boots 5–7 findings (`R5CXC3LHCEZ`):** Boot 5 proved `IRadioVoice` + `SimAkaClient` + `SmsBridge` active on
+     `slot1`, `rmnet_data1` IMS PDN up (`ims: pdn_up=true ifname=rmnet_data1`), `liboneios-cellsms.dylib` in `imagent`,
+     and `liboneios-cellvoice.dylib` in `callservicesd`. Boot 6 (`1acd68d5`, `2652bd8e`, `46a24447`) proved
+     `0131-hosted-cell-ipc-sandbox.patch` (zero `Sandbox` path/sysctl denials) and `imagent` `CTXPCContexts` (**0**
+     `imagent` crashes, **Messages** rendered cleanly). **Boot 7 (`df44575f`, blocking `read()` replacing `poll()`)
+     proved all remaining Seatbelt kills resolved**: **0** `syscall-unix 230` (`SYS_poll`) denials, **0**
+     `Sandbox.*oneios-cell` denials, **0** `callservicesd` crashes (down from 62), and **0** `imagent` crashes;
+     `MobilePhone` rendered the full iOS 27 Keypad (`callservicesd[133]` & `MobilePhone[483]` `CallKit CXProvider ready` /
+     `did begin`) and `MobileSMS[468]` rendered cleanly (`No Messages`). `ims: pdn_up=true ifname=rmnet_data1
+     pcscf_count=0 volte_capable=false` remains an open follow-up because Android `connectivity` stops before takeover
+     (capturing `rmnet_data1` P-CSCF addresses pre-stop is future work).
 
 **Why cellular and eSIM do not work in iOS on the owner's phone (traced 2026-12-06, read-only, beside a running
 session) [F]:**

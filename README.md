@@ -74,20 +74,39 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 
 [Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) · [Kernel patch series](kernel/patches/oneios-hosted/README.md)
 
-### Host-tested & live SM-S938U HAL work (2026-12-06, not yet iOS-booted)
+### Live SM-S938U bringup & HAL work (Boots 1–8, 2026-12-07..08; S24 Ultra defaults unchanged)
 
-Outside the synced S24 Ultra tracker block above (which reflects live iOS boots only), the following hardware and guest
-subsystems were implemented, host-tested, cross-compiled into the Android `aarch64` runtime stage (`drm2kgsl` enabled),
-and live-probed beside One UI on SM-S938U (Android 17 / One UI 9.0, locked KernelSU root), and await a kernel rebuild
-and full iOS phone boot:
+Outside the synced S24 Ultra tracker block above, the following hardware and guest subsystems were implemented,
+host-tested, and exercised in live iOS 27.2.1 (`24B156`) sessions on a rooted Galaxy S25 Ultra (`SM-S938U`, `pa3q`,
+SM8750, Android 17 / One UI 9.0, `s25u8` kernel, `v0.1.61-s25u.8` runtime) while keeping all S24 Ultra defaults
+untouched:
 
-- **Cellular data + Stage 4-5 status, SMS & VoLTE/IMS ([docs/cellular.md](docs/cellular.md)):** multi-version AIDL `IRadio*` v2 (S24U) + v3 (S25U) + `IRadioMessaging` + `IRadioVoice`, 464XLAT (`192.0.0.0/24`) + IPv6 `wifi=cell` uplink handling (`oneios-net.sh`, `Snapshot::parse_session_with_v6` in `xnuhost`), Stage 4 `OB_CH_CELL = 9` telemetry (`CellStatus`, `drivers/cell/` `/dev/oneios-cell`, `userland/cellui/` proved live on SM-S938U Boot 4), plus opt-in Stage 5 SMS & VoLTE/IMS bridges (`cell-sms=0|1`, `cell-voice=0|1`, `/dev/oneios-cell-{sms,voice}`, `userland/cellsms/`, `userland/cellvoice/`, host-tested).
-- **Sensors v2 FMQ, GNSS v4, demand gating & AAB ([docs/sensors-gnss.md](docs/sensors-gnss.md)):** `ISensors` v1/v2 AIDL FMQ + `sensorctl hal` (40 sensors live on SM-S938U), `onegnss` `IGnss` v1..v4 + `gnssctl probe` live on SM-S938U, opt-in `oneios-motion-demand=1`, and opt-in `oneios_bl_aab=1` V54 curve scaling.
-- **Camera, torch & Android 17 audio ([drivers/camera/README.md](drivers/camera/README.md)):** concurrent Control Center `ONEIOS_CAMERA_TORCH`, `pb_is_in_use()` buffer-reuse fix, `tele3`/`tele5` physical sub-camera enumeration, `ICameraProvider/internal/0` v3 ordinal verification on SM-S938U, and `libaudiobase.so` symbol fallback in `oneios-audio`.
-- **KeyMint v6 + opt-in passcode & ACM ([docs/keystore-tee.md](docs/keystore-tee.md)):** `oneios-keystore-tee probe` live on `IKeystoreService/default` v6 (SM-S938U), `OB_KS_SEAL_MASTER`/`OB_KS_OPEN_MASTER`, and opt-in `aks-passcode=1` / `oneios-aks-passcode=1` (`OneiOSKeyStorePasscode.inc` + `OneiOSCredentialManager.inc`, selectors `31`/`42` wired in `build_oneios_keystore.rs`, host-tested).
-- **App Store / Anisette container fix ([docs/sapd.md](docs/sapd.md), [docs/userland.md](docs/userland.md)):** opt-in `0127-container-map-and-dataprotect.patch` (`oneios-container-fix=1` marking Data `MNTK_SYSTEM|MNTK_SYSTEMDATA`, exposing `MNT_CPROTECT` via statfs/`volattr`, pre-seeding container dirs, and capping `__mac_syscall` `ENOTSUP` logging).
-- **S25 Ultra & display Step 2 ([docs/s25.md](docs/s25.md), [runtime/display/README.md](runtime/display/README.md)):** Wonder 1.6+ AWDL subcmds, silent `EOPNOTSUPP` on `set 293`, and opt-in `display-zero-copy=1` (`OPTION_ZERO_COPY` + `XHDB` `SCM_RIGHTS` dma-buf receipt in `xnuhost` & `oneios-display`, default off with automatic `ahb`/`window` fallback).
-- **Qualcomm OSS/AOSP survey ([docs/ports-2026-12-06-qcom-research.md](docs/ports-2026-12-06-qcom-research.md)):** 19-repo hardware/license/AIDL comparison.
+- **QHD+ 120 Hz Metal + Dynamic Island (`userland/s25u-ui/`, Boot 7 live-verified):** `1440x3120` `@120` Hz takeover,
+  `safeTop=51.0`, `corner=19.0`, single native left-ear clock (`nativeTime=1`), QHD+ `jindoDy=7.5` punch-hole alignment,
+  recursive `SBSystemApertureWindow`/Curtain rounding (`18.3/17.7 pt`), landscape Curtain hiding (`MobileSMS`), and
+  active swipe scrolling (`p50 8.4 ms` frame interval, GPU `1.3–2.6 ms`, `0` fence timeouts, `0` refusals). Wave 3 A/B
+  Boot 8 (`oneios-protect-runs=1 oneios-reusable-keep=1`) ran with `0` panics/`2,426` run flushes/`194,098` retained
+  reusable pages, but increased host page-table/memory pressure (`MemAvailable 1980 MiB < 2048 MiB`, `case 46.2 C`,
+  `p50 10.5–12.6 ms`), so both switches remain opt-in off by default.
+- **Cellular UI, Settings About, SMS & VoLTE/CallKit ([docs/cellular.md](docs/cellular.md), Boot 7 live-verified):**
+  AIDL v2 (S24U) + v3 (S25U), `wifi=cell` / `en1` arbitration, Stage 4 `OB_CH_CELL` status bar (`5G` / bars / `AT&T` +
+  Settings `Carrier: AT&T` & `Modem Firmware: S938USQUDDZJB` with `0` `Preferences` crashes), plus opt-in Stage 5
+  `cell-sms=1` & `cell-voice=1` (`0` `syscall-unix 230` denials, `0` `callservicesd` / `imagent` crashes, real Phone
+  Keypad & Messages rendering; pre-stop `rmnet_data1` P-CSCF discovery remains an open follow-up).
+- **Non-inflated 128 GiB APFS storage (`0130-host-storage-statfs`, Boot 7 live-verified):** `5.7 GB of 138 GB used`
+  (`oneios-host-statfs: apfs_total=131072 MiB apfs_avail=125093 MiB host_avail=133428 MiB reserve=8192 MiB`).
+- **Sensors v2 FMQ, GNSS v4, demand gating, AAB, camera, audio & zero-copy display
+  ([docs/sensors-gnss.md](docs/sensors-gnss.md), [drivers/camera/README.md](drivers/camera/README.md),
+  [runtime/display/README.md](runtime/display/README.md)):** 39 HID sensor services in iOS (`0` orientation timeouts),
+  `audiomxd` deferred init (`ONEIOS_AUDIO_PROBE_PREFILL=1` silent), Wonder 1.6+ AWDL subcmds, and opt-in
+  `display-zero-copy=1` (default off with automatic `ahb`/`window` fallback).
+- **KeyMint v6 + opt-in passcode & container fix ([docs/keystore-tee.md](docs/keystore-tee.md),
+  [docs/sapd.md](docs/sapd.md), [docs/userland.md](docs/userland.md)):** `IKeystoreService/default` v6 live probe,
+  opt-in `0127` (`oneios-container-fix=1`), and opt-in `aks-passcode=1` / `AppleCredentialManager` selectors `31`/`42`
+  loading cleanly (`Passcode not set`, `0` crashes; `Turn Passcode On` stays non-interactive in iOS 27.2.1 `Preferences`
+  as an open follow-up).
+- **Qualcomm OSS/AOSP survey ([docs/ports-2026-12-06-qcom-research.md](docs/ports-2026-12-06-qcom-research.md)):**
+  19-repo hardware/license/AIDL comparison.
 
 ---
 

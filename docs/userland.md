@@ -899,10 +899,13 @@ without touching S24 Ultra (`S24U` defaults and non-matching screen geometries r
   `UIImageView` (`kCAContentsFormatRGBA8Uint`) via `CGBitmapContextCreate` (`#030303` + `CGPathCreateWithRoundedRect`).
 - **Proof & test status:** Logs via `os_log` (`oneios-s25u-ui: ...`). Host C11 geometry/visibility tests
   (`userland/s25u-ui/tests/host.sh`) and macOS `arm64e` iOS dylib build/sign (`host-mac.sh`) pass cleanly. Boots 5 & 6
-  (`1440x3120`) proved `safeAreaInsets` (`safeTop=51.0`), `corner=19.0`, single crisp left-ear clock (`nativeTime=1`), and
-  revealed that native `SBSystemApertureWindow`/Curtain drew the square black rectangle (`125.3 x 36.7 pt`) in portrait
-  and landscape; deep Jindo/Curtain rounding, landscape Curtain hiding, and QHD+ `jindoDy=7.5` are **host-tested only
-  (staged for Boot 7)**.
+  (`1440x3120`) proved `safeAreaInsets` (`safeTop=51.0`), `corner=19.0`, and single crisp left-ear clock (`nativeTime=1`).
+  **Boot 7 (`R5CXC3LHCEZ`, `df44575f`, `v0.1.61-s25u.8`, `s25u8`) live-verified** deep Jindo/Curtain rounding, landscape
+  Curtain hiding, and QHD+ `jindoDy=7.5`: native `_SBSystemApertureMagiciansCurtainView`, `_SBGainMapView`,
+  `SBSystemApertureContainerView`, `_SBSystemApertureGainMapView`, and black `UIView (bgA=1.00)` rounded cleanly from
+  `cr=5.0/4.3` to `18.3/17.7 pt` circular capsule corners (`rect=(177.3,14.0 125.3x36.7)`), `showPill=0
+  nativeAperture=1 jindoDy=7.5` centered the physical S25U punch hole inside the Dynamic Island pill, and rotated
+  `MobileSMS` showed no Curtain black rectangle.
 
 ### 7.6 Cellular UI & Settings About hook (`userland/cellui`)
 
@@ -913,12 +916,14 @@ Boot 5 proved `Preferences -> General -> About` loaded `Modem Firmware: S938USQU
 replacing `arr[plan.carrier_index]` with a new `PSSpecifier *` (`46a24447`) triggered `Preferences`
 `NSInternalInconsistencyException` (`Attempting to perform specifier updates on list controller with inconsistent
 specifiers.`). `inject_about_specifiers` + `cellui_about_plan` (`CELLUI_CARRIER_ACTION_OVERRIDE_VALUE`,
-`cellui_should_override_carrier_text`) now preserve the stock `CARRIER` `PSSpecifier *` identity intact, overriding
+`cellui_should_override_carrier_text`) preserve the stock `CARRIER` `PSSpecifier *` identity intact, overriding
 empty/placeholder `"Not Available"` text in place and in Preferences-only `@try/@catch` hooks (`-[PSSpecifier
-performGetter]`, `-[PSGAboutDataSource valueForSpecifier:]`, `-[PSGAboutDataSource _carrierVersion:]`) (**host-tested,
-staged for Boot 7**).
+performGetter]`, `-[PSGAboutDataSource valueForSpecifier:]`, `-[PSGAboutDataSource _carrierVersion:]`). **Boot 7
+(`R5CXC3LHCEZ`, `df44575f`) live-verified** `About` with **0** `Preferences` crashes and rendered `Carrier: AT&T`
+(`PSGAboutDataSource -_carrierVersion: overrode Carrier -> AT&T`) alongside `Modem Firmware: S938USQUDDZJB` (and
+`137 GB` / `131.72 GB` capacity, `5.7 GB of 138 GB used` in iPhone Storage via `0130` `oneios-host-statfs`).
 
-### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`) & Boot 6 results
+### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`) & Boot 6–7 results
 
 Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{cell-sms,cell-voice}=1`,
 `oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**):
@@ -928,15 +933,18 @@ Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{c
 - `liboneios-cellvoice.dylib` (`userland/cellvoice/`, `ONEIOS_INJECT_CELL_VOICE`): injected into `callservicesd` and
   `MobilePhone`, speaking blocking `read()`/`write()` of `ob_cell_ipc_frame` over `/dev/oneios-cell-voice` (without
   `poll()`) to bridge `CXProvider`/`TUCallCenter`/dial URLs with host `VoiceBridge` (`IRadioVoice` + IMS).
-- **Boot 6 results & Boot 7 fixes (staged for Boot 7):** Boot 6 (`R5CXC3LHCEZ`, `v0.1.61-s25u.8`, `s25u8`) proved
-  `0131-hosted-cell-ipc-sandbox.patch` (zero `Sandbox` path/sysctl denials for `oneios-cell*`), `0130-host-storage-statfs`
-  non-inflated storage (`5.71 GB of 138 GB used` after `phone grow-data 128G`), and `imagent` `CTXPCContexts` (**0**
-  `imagent` crashes, **Messages** rendered cleanly). However, Boot 6 hit `Sandbox: callservicesd(128) deny(1) syscall-unix
-  230` (and `imagent(71) deny(1) syscall-unix 230`), crashing `callservicesd` 62 times because `SYS_poll` (`230`) is
-  blocked by Seatbelt. Both `OneiOSCellVoice.m` and `OneiOSCellSMS.m` now use blocking `read()` directly (`oc_read` waits
-  in kernel `msleep("ocipcrd")`) with zero `poll()` calls (**host-tested, staged for Boot 7**). Also verified from Boot 6
-  logs/captures that `PasscodeAndBiometricsSettingsPref` loaded cleanly with `Passcode not set` and `Turn Passcode On`
-  enabled (Boot 6's `y=1340..1440` taps landed below the top `Turn Passcode On` row).
+- **Boot 6 & Boot 7 results (`R5CXC3LHCEZ`, `v0.1.61-s25u.8`, `s25u8`):** Boot 6 proved `0131-hosted-cell-ipc-sandbox.patch`
+  (zero `Sandbox` path/sysctl denials for `oneios-cell*`), `0130-host-storage-statfs` non-inflated storage, and
+  `imagent` `CTXPCContexts` (**0** `imagent` crashes, **Messages** rendered cleanly), while revealing
+  `Sandbox: callservicesd(128) deny(1) syscall-unix 230` (`SYS_poll`, 62 crashes). Replacing `poll()` with blocking
+  `read()` in `OneiOSCellVoice.m` and `OneiOSCellSMS.m` (`df44575f`) resolved this cleanly in **Boot 7 live verification**:
+  **0** `syscall-unix 230` denials, **0** `Sandbox.*oneios-cell` denials, **0** `callservicesd` crashes, and **0**
+  `imagent` crashes (`ioslog-health.txt`); `MobilePhone` rendered the full iOS 27 Liquid Glass keypad
+  (`callservicesd[133]` + `MobilePhone[483]` `CallKit CXProvider ready` / `CXProvider did begin`) and `MobileSMS[468]`
+  rendered cleanly. In `Settings -> Passcode`, `AppleCredentialManager` and opt-in `aks-passcode=1` started cleanly and
+  `PasscodeAndBiometricsSettingsPref` loaded (`Passcode not set`), while direct taps on `Turn Passcode On` stayed
+  non-interactive/greyed out in iOS 27.2.1 `Preferences` (with `Failed to get status flags for TRM config policy.
+  Error code -5` in `ioslog.txt`, open follow-up).
 
 ## 8. What launchd, backboardd and SpringBoard need
 

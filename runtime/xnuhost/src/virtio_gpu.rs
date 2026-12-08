@@ -2283,6 +2283,7 @@ impl Gpu {
     fn work(&self, scratch: &mut Scratch, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
         let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
         if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
+            self.push_pending(&Pending { head, written: 0, ctx: 0, ring: 0, fence: 0, gen });
             return Some(0);
         }
         scratch.req.clear();

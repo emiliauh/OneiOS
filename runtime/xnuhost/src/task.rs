@@ -618,6 +618,21 @@ mod machine {
         }
     }
 
+    /// A word of a shared page as an atomic (the stub in the task process reads and writes it too).
+    macro_rules! word {
+        ($page:expr, $field:ident) => {
+            // SAFETY: the page is a slot of the trap memfd, mapped for the process's life, aligned; the field is a
+            // u32 the stub also accesses atomically.
+            unsafe { AtomicU32::from_ptr(addr_of_mut!((*$page).$field)) }
+        };
+    }
+    macro_rules! word64 {
+        ($page:expr, $field:ident) => {
+            // SAFETY: as for word!: an aligned u64 of a shared page.
+            unsafe { AtomicU64::from_ptr(addr_of_mut!((*$page).$field)) }
+        };
+    }
+
     fn try_take_map_only<'a>(t: &'a Task, tp: *mut XsTrapPage, ops: *mut XsOp) -> Option<(usize, ReleaseDrain<'a>)> {
         if t.unmaps_out.load(Acquire) || (t.maps_out.load(Acquire) & ORDER_ACTIVE) != 0 {
             return None;
@@ -775,21 +790,6 @@ mod machine {
     }
     fn service_page(slot: u32) -> *mut XsServicePage {
         slot_page(slot) as *mut XsServicePage
-    }
-
-    /// A word of a shared page as an atomic (the stub in the task process reads and writes it too).
-    macro_rules! word {
-        ($page:expr, $field:ident) => {
-            // SAFETY: the page is a slot of the trap memfd, mapped for the process's life, aligned; the field is a
-            // u32 the stub also accesses atomically.
-            unsafe { AtomicU32::from_ptr(addr_of_mut!((*$page).$field)) }
-        };
-    }
-    macro_rules! word64 {
-        ($page:expr, $field:ident) => {
-            // SAFETY: as for word!: an aligned u64 of a shared page.
-            unsafe { AtomicU64::from_ptr(addr_of_mut!((*$page).$field)) }
-        };
     }
 
     fn slot_alloc(t: &mut Tables) -> Option<u32> {

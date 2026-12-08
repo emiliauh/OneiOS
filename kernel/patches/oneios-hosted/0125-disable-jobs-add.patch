@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9640,6 +9640,51 @@ oneios_jobs_telemetry(void)
+@@ -9640,6 +9640,52 @@ oneios_jobs_telemetry(void)
  	}
  	return oneios_jobs_disable_default + n + 1;
  }
@@ -54,7 +54,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static void
  oneios_jobs_disable(void)
  {
-@@ -9655,6 +9700,14 @@ oneios_jobs_disable(void)
+@@ -9655,6 +9701,14 @@ oneios_jobs_disable(void)
  	}
  	vfs_context_t ctx = vfs_context_current();
  	(void)PE_parse_boot_argn("oneios-disable-jobs", labels, sizeof(labels));

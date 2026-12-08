@@ -1062,7 +1062,7 @@ bool AppleCredentialManager::start(IOService *provider)
     if (!oneios_aks_passcode_enabled()) return false;
     if (!IOService::start(provider)) return false;
     setName("AppleCredentialManager");
-    setProperty(kIOUserClientClassKey, "AppleCredentialManagerUserClient");
+    setProperty("IOUserClientClass", "AppleCredentialManagerUserClient");
     setProperty("OneiOSCredentialManager", true);
     return true;
 }

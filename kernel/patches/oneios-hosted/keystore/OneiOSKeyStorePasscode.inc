@@ -7,6 +7,8 @@
 //   uint64_t aksPasscodeNowNs(void)
 //   int aksPasscodeCopyIn(uint64_t uaddr, uint32_t len, uint8_t *out)
 //   void aksPasscodeNotify(void)
+//   void aksPasscodeNotifyFirstUnlock(void)
+//   bool aksPasscodeDtEnabled(void)
 //   bool aksPasscodeTeeActive(void)
 //   IOReturn aksPasscodeTeeSealMaster(const uint8_t *master, uint32_t masterLen,
 //                                     uint8_t *outEnv, uint32_t outCap, uint32_t *outLen)
@@ -38,6 +40,7 @@ constexpr uint32_t kPasscodeMaxBackoffSec = 900;
 
 constexpr IOReturn kAksBadPassword = (IOReturn)0xe007c008;
 constexpr IOReturn kAksNoPermission = (IOReturn)0xe00002e2;
+constexpr IOReturn kAksNotPermitted = kAksNoPermission;
 constexpr IOReturn kAksBusy = (IOReturn)0xe00002d5;
 constexpr IOReturn kAksUnsupportedSel = (IOReturn)0xe00002c7;
 
@@ -49,12 +52,19 @@ constexpr uint32_t kAksSelLockBag = 13;
 constexpr uint32_t kAksSelChangeSecret = 15;
 constexpr uint32_t kAksSelDeviceState = 17;
 constexpr uint32_t kAksSelAssertHold = 26;
+constexpr uint32_t kAksSelGetBagUuid = 31;
 constexpr uint32_t kAksSelLockDeviceNow = 32;
 constexpr uint32_t kAksSelExtendedDeviceState = 35;
 constexpr uint32_t kAksSelGeneration = 40;
+constexpr uint32_t kAksSelVerifyPassword = 42;
 constexpr uint32_t kAksSelChangeSecretEpilogue = 105;
 
 constexpr uint64_t kPasscodeTempBagHandle = 0x51;
+
+const uint8_t kPasscodeBagUuid[16] = {
+    0x4f, 0x6e, 0x65, 0x49, 0x4f, 0x53, 0x4b, 0x53,
+    0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+};
 
 constexpr uint32_t kPasscodeSystemHandle = 0;
 constexpr uint64_t kNsecPerSec = 1000000000ULL;
@@ -85,6 +95,14 @@ void passcodeWipe(void *data, size_t size)
 {
     auto *bytes = static_cast<volatile uint8_t *>(data);
     while (size--) *bytes++ = 0;
+}
+
+int acmResolveSecretStatus(uint8_t *buf, uint32_t *len, uint32_t cap);
+
+bool passcodeResolveSecret(uint8_t *buf, uint32_t *len)
+{
+    if (!buf || !len || *len != 16u) return true;
+    return acmResolveSecretStatus(buf, len, kPasscodeMaxBytes) >= 0;
 }
 
 bool passcodeCtEqual(const uint8_t *a, const uint8_t *b, size_t len)
@@ -416,9 +434,10 @@ bool passcodeReadSecretInput(uint32_t selector, IOExternalMethodArguments *args,
         const uint32_t len = static_cast<uint32_t>(len64);
         if (len && aksPasscodeCopyIn(args->scalarInput[1], len, secret) != 0) return false;
         *secretLen = len;
-        return true;
+        return passcodeResolveSecret(secret, secretLen);
     }
-    return passcodeReadStruct(args, secret, kPasscodeMaxBytes, secretLen);
+    if (!passcodeReadStruct(args, secret, kPasscodeMaxBytes, secretLen)) return false;
+    return passcodeResolveSecret(secret, secretLen);
 }
 
 bool passcodeReadChangeInputs(IOExternalMethodArguments *args,
@@ -436,7 +455,7 @@ bool passcodeReadChangeInputs(IOExternalMethodArguments *args,
         *newLen = static_cast<uint32_t>(nLen);
         if (*oldLen && aksPasscodeCopyIn(args->scalarInput[3], *oldLen, oldSecret) != 0) return false;
         if (*newLen && aksPasscodeCopyIn(args->scalarInput[5], *newLen, newSecret) != 0) return false;
-        return true;
+        return passcodeResolveSecret(oldSecret, oldLen) && passcodeResolveSecret(newSecret, newLen);
     }
 
     uint8_t buf[2 * kPasscodeMaxBytes + 8];
@@ -482,6 +501,9 @@ bool passcodeReadChangeInputs(IOExternalMethodArguments *args,
             }
         }
     }
+    if (ok && (!passcodeResolveSecret(oldSecret, oldLen) || !passcodeResolveSecret(newSecret, newLen))) {
+        ok = false;
+    }
     passcodeWipe(buf, sizeof(buf));
     return ok;
 }
@@ -509,6 +531,67 @@ bool passcodeVerifyLocked(const uint8_t *secret, uint32_t secretLen, uint64_t no
         return false;
     }
     return true;
+}
+
+bool passcodeInBackoff(void)
+{
+    if (!oneios_aks_passcode_enabled() || !gPasscodeLock) return false;
+    const uint64_t nowNs = aksPasscodeNowNs();
+    IOLockLock(gPasscodeLock);
+    const bool busy = gPasscode.has_passcode && passcodeBackoffSecondsLocked(nowNs) > 0;
+    IOLockUnlock(gPasscodeLock);
+    return busy;
+}
+
+IOReturn passcodeCheckKbuf(const uint8_t *pw, uint32_t len, bool unlock)
+{
+    if (!oneios_aks_passcode_enabled()) return kAksNotPermitted;
+    if (!gPasscodeLock) return kIOReturnNotReady;
+    if (len > kPasscodeMaxBytes || (len > 0 && !pw)) return kIOReturnBadArgument;
+
+    const uint64_t nowNs = aksPasscodeNowNs();
+    IOLockLock(gPasscodeLock);
+    if (!gPasscode.has_passcode) {
+        if (len != 0) {
+            IOLockUnlock(gPasscodeLock);
+            return kAksBadPassword;
+        }
+        const bool firstUnlock = unlock && !gPasscode.unlocked_since_boot;
+        if (unlock) {
+            gPasscode.locked = false;
+            gPasscode.unlocked_since_boot = true;
+            ++gPasscode.epoch;
+        }
+        IOLockUnlock(gPasscodeLock);
+        if (firstUnlock) {
+            aksPasscodeNotify();
+            aksPasscodeNotifyFirstUnlock();
+        }
+        return kIOReturnSuccess;
+    }
+
+    IOReturn authErr = kAksBadPassword;
+    if (!passcodeVerifyLocked(pw, len, nowNs, &authErr)) {
+        IOLockUnlock(gPasscodeLock);
+        if (authErr == kAksBadPassword) aksPasscodeNotify();
+        return authErr;
+    }
+
+    const bool wasFailures = gPasscode.failed_attempts != 0 || gPasscode.backoff_until_ns != 0;
+    const bool firstUnlock = unlock && !gPasscode.unlocked_since_boot;
+    const bool wasLocked = unlock && gPasscode.locked;
+    gPasscode.failed_attempts = 0;
+    gPasscode.backoff_until_ns = 0;
+    if (unlock) {
+        gPasscode.locked = false;
+        gPasscode.unlocked_since_boot = true;
+        ++gPasscode.epoch;
+    }
+    IOLockUnlock(gPasscodeLock);
+
+    if (wasLocked || wasFailures || firstUnlock) aksPasscodeNotify();
+    if (firstUnlock) aksPasscodeNotifyFirstUnlock();
+    return kIOReturnSuccess;
 }
 
 IOReturn passcodeHandleLock(uint32_t selector, IOExternalMethodArguments *args)
@@ -550,10 +633,15 @@ IOReturn passcodeHandleUnlock(uint32_t selector, IOExternalMethodArguments *args
     const uint64_t nowNs = aksPasscodeNowNs();
     IOLockLock(gPasscodeLock);
     if (!gPasscode.has_passcode) {
+        const bool firstUnlock = !gPasscode.unlocked_since_boot;
         gPasscode.locked = false;
         gPasscode.unlocked_since_boot = true;
         IOLockUnlock(gPasscodeLock);
         passcodeWipe(secret, sizeof(secret));
+        if (firstUnlock) {
+            aksPasscodeNotify();
+            aksPasscodeNotifyFirstUnlock();
+        }
         return kIOReturnSuccess;
     }
 
@@ -590,6 +678,7 @@ IOReturn passcodeHandleUnlock(uint32_t selector, IOExternalMethodArguments *args
         return kAksBusy;
     }
     if (needTeeOpen) memcpy(gPasscode.master_key, openedMaster, sizeof(gPasscode.master_key));
+    const bool firstUnlock = !gPasscode.unlocked_since_boot;
     gPasscode.failed_attempts = 0;
     gPasscode.backoff_until_ns = 0;
     gPasscode.locked = false;
@@ -599,6 +688,7 @@ IOReturn passcodeHandleUnlock(uint32_t selector, IOExternalMethodArguments *args
 
     passcodeWipe(openedMaster, sizeof(openedMaster));
     aksPasscodeNotify();
+    if (firstUnlock) aksPasscodeNotifyFirstUnlock();
     return kIOReturnSuccess;
 }
 
@@ -686,6 +776,7 @@ IOReturn passcodeHandleChangeSecret(IOExternalMethodArguments *args)
         return kAksBusy;
     }
 
+    const bool firstUnlock = !gPasscode.unlocked_since_boot;
     gPasscode.failed_attempts = 0;
     gPasscode.backoff_until_ns = 0;
     gPasscode.locked = false;
@@ -724,13 +815,61 @@ IOReturn passcodeHandleChangeSecret(IOExternalMethodArguments *args)
         args->scalarOutputCount = 1;
     }
     aksPasscodeNotify();
+    if (firstUnlock) aksPasscodeNotifyFirstUnlock();
     return kIOReturnSuccess;
+}
+
+IOReturn passcodeHandleVerifyPassword(IOExternalMethodArguments *args)
+{
+    if (!args) return kIOReturnBadArgument;
+    args->scalarOutputCount = 0;
+
+    uint8_t buf[kPasscodeMaxBytes + 16];
+    uint32_t len = 0;
+    if (!args->structureInputDescriptor && args->structureInputSize == 0 && args->scalarInputCount >= 4) {
+        if (!args->scalarInput) return kIOReturnBadArgument;
+        // aks_verify_password(_with_acm): scalars [handle, memento, uaddr, len, (with_acm)].
+        const uint64_t uaddr = args->scalarInput[2];
+        const uint64_t len64 = args->scalarInput[3];
+        if (len64 < 8 || len64 > sizeof(buf) || uaddr == 0) return kIOReturnBadArgument;
+        len = static_cast<uint32_t>(len64);
+        if (aksPasscodeCopyIn(uaddr, len, buf) != 0) {
+            passcodeWipe(buf, sizeof(buf));
+            return kIOReturnBadArgument;
+        }
+    } else if (!passcodeReadStruct(args, buf, sizeof(buf), &len) || len < 8) {
+        passcodeWipe(buf, sizeof(buf));
+        return kIOReturnBadArgument;
+    }
+
+    uint32_t cnt = 0, ilen = 0;
+    memcpy(&cnt, buf, 4);
+    memcpy(&ilen, buf + 4, 4);
+    if (cnt < 1 || ilen > len - 8 || ilen > kPasscodeMaxBytes) {
+        passcodeWipe(buf, sizeof(buf));
+        return kIOReturnBadArgument;
+    }
+
+    uint8_t secret[kPasscodeMaxBytes];
+    uint32_t secretLen = ilen;
+    if (secretLen) memcpy(secret, buf + 8, secretLen);
+    passcodeWipe(buf, sizeof(buf));
+
+    if (!passcodeResolveSecret(secret, &secretLen)) {
+        passcodeWipe(secret, sizeof(secret));
+        return kIOReturnBadArgument;
+    }
+    const IOReturn rc = passcodeCheckKbuf(secret, secretLen, false);
+    passcodeWipe(secret, sizeof(secret));
+    return rc;
 }
 
 bool passcodeStart(void)
 {
     uint32_t requested = 0;
-    PE_parse_boot_argn("oneios-aks-passcode", &requested, sizeof(requested));
+    if (!PE_parse_boot_argn("oneios-aks-passcode", &requested, sizeof(requested))) {
+        requested = aksPasscodeDtEnabled() ? 1u : 0u;
+    }
     oneios_aks_passcode = (requested == 1) ? 1u : 0u;
     if (!oneios_aks_passcode_enabled()) return true;
     if (!passcodeCryptoSelfTest()) return false;
@@ -829,8 +968,21 @@ extern "C" IOReturn oneios_keystore_passcode(uint32_t selector, IOExternalMethod
         const bool locked = gPasscode.has_passcode && gPasscode.locked;
         IOLockUnlock(gPasscodeLock);
         args->scalarOutputCount = 0;
-        return locked ? kAksNoPermission : kIOReturnSuccess;
+        return locked ? kAksNotPermitted : kIOReturnSuccess;
     }
+    case kAksSelGetBagUuid: {
+        if (args->scalarInputCount > 2) return kIOReturnBadArgument;
+        args->scalarOutputCount = 0;
+        const IOByteCount outCap = args->structureOutputDescriptor
+            ? args->structureOutputDescriptor->getLength()
+            : args->structureOutputSize;
+        if (outCap == 0) return kIOReturnSuccess;
+        if (outCap < 8) return kIOReturnNoSpace;
+        const uint32_t writeLen = (outCap >= sizeof(kPasscodeBagUuid)) ? static_cast<uint32_t>(sizeof(kPasscodeBagUuid)) : 8u;
+        return passcodeWriteStructOut(args, kPasscodeBagUuid, writeLen);
+    }
+    case kAksSelVerifyPassword:
+        return passcodeHandleVerifyPassword(args);
     default:
         return kAksUnsupportedSel;
     }

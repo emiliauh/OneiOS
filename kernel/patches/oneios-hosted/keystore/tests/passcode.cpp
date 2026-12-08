@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#define ONEIOS_HOST_TEST 1
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -12,6 +13,8 @@ enum {
     kIOReturnUnsupported = (int)0xe00002c7,
     kIOReturnNotReady = (int)0xe00002d8,
     kIOReturnNoSpace = (int)0xe00002db,
+    kIOReturnNoMemory = (int)0xe00002bd,
+    kIOReturnNotPermitted = (int)0xe00002e2,
     kAksError = (int)0xe00002bc,
 };
 
@@ -148,18 +151,26 @@ static void SHA256_Final(uint8_t hash[32], SHA256_CTX *ctx)
 }
 
 static uint32_t gBootArgPasscode = 0;
+static bool gBootArgPasscodePresent = true;
+static bool gDtPasscode = false;
 static uint64_t gNowNs = 1000000000ULL;
 static uint32_t gNotifyCount = 0;
+static uint32_t gFirstUnlockNotifyCount = 0;
 static uint8_t gRandSeq = 1;
 static bool gTeeActive = false;
 static bool gTeeOpenShouldFail = false;
 static unsigned gTeeSealCalls = 0;
 static unsigned gTeeOpenCalls = 0;
 
-static void PE_parse_boot_argn(const char *name, uint32_t *value, size_t)
+static bool PE_parse_boot_argn(const char *name, uint32_t *value, size_t)
 {
-    if (strcmp(name, "oneios-aks-passcode") == 0) *value = gBootArgPasscode;
+    if (strcmp(name, "oneios-aks-passcode") == 0 && gBootArgPasscodePresent) {
+        *value = gBootArgPasscode;
+        return true;
+    }
+    return false;
 }
+static bool aksPasscodeDtEnabled(void) { return gDtPasscode; }
 static void read_random(void *buf, unsigned int bytes)
 {
     auto *p = static_cast<uint8_t *>(buf);
@@ -174,6 +185,7 @@ static int aksPasscodeCopyIn(uint64_t uaddr, uint32_t len, uint8_t *out)
     return 0;
 }
 static void aksPasscodeNotify(void) { ++gNotifyCount; }
+static void aksPasscodeNotifyFirstUnlock(void) { ++gFirstUnlockNotifyCount; }
 static bool aksPasscodeTeeActive(void) { return gTeeActive; }
 static IOReturn aksPasscodeTeeSealMaster(const uint8_t *master, uint32_t masterLen,
                                          uint8_t *outEnv, uint32_t outCap, uint32_t *outLen)
@@ -200,6 +212,7 @@ static IOReturn aksPasscodeTeeOpenMaster(const uint8_t *env, uint32_t envLen,
 }
 
 #include "../OneiOSKeyStorePasscode.inc"
+#include "../OneiOSCredentialManager.inc"
 
 static uint32_t parseDerField(const uint8_t *der, size_t len, const char *key)
 {
@@ -331,6 +344,521 @@ static IOReturn assertHold(void)
     args.scalarInput = &in;
     args.scalarInputCount = 1;
     return oneios_keystore_passcode(kAksSelAssertHold, &args);
+}
+
+static IOReturn acmCallCmd(uint8_t cmd, const uint8_t *payload, uint32_t payloadLen,
+                           uint8_t *out, uint32_t outCap, uint32_t *outLen, bool viaDescriptor)
+{
+    uint8_t req[512] = {};
+    assert(kAcmHdrBytes + payloadLen <= sizeof(req));
+    acmPut32(req, kAcmMagic);
+    req[4] = cmd;
+    IOExternalMethodArguments args;
+    Descriptor inDesc, outDesc;
+    if (viaDescriptor) {
+        inDesc.inData = req;
+        inDesc.inLen = kAcmHdrBytes + payloadLen;
+        args.structureInputDescriptor = &inDesc;
+        if (out && outCap) {
+            outDesc.outData = out;
+            outDesc.outCap = outCap;
+            args.structureOutputDescriptor = &outDesc;
+        }
+    } else {
+        args.structureInput = req;
+        args.structureInputSize = kAcmHdrBytes + payloadLen;
+        args.structureOutput = out;
+        args.structureOutputSize = outCap;
+    }
+    if (payloadLen && payload) memcpy(req + kAcmHdrBytes, payload, payloadLen);
+    const IOReturn rc = acmDispatchExternalMethod(0, &args, nullptr);
+    if (viaDescriptor) {
+        assert(inDesc.prepared == 1 && inDesc.completed == 1);
+        if (out && outCap && rc == kIOReturnSuccess && args.structureOutputDescriptorSize > 0) {
+            assert(outDesc.prepared == 1 && outDesc.completed == 1);
+        }
+        if (outLen) *outLen = args.structureOutputDescriptorSize;
+    } else {
+        if (outLen) *outLen = args.structureOutputSize;
+    }
+    return rc;
+}
+
+static void acmWrapMode2(const uint8_t key13[32], const uint8_t *salt, uint32_t saltLen,
+                         const uint8_t iv[16], const uint8_t *pt, uint32_t ptLen,
+                         uint8_t *outBlob, uint32_t *outLen)
+{
+    static const uint8_t kInfo[] = "acm_transport";
+    uint8_t derived[32];
+    assert(acmHkdfSha256(key13, 32, salt, saltLen, kInfo, sizeof(kInfo) - 1, derived, sizeof(derived)));
+    outBlob[0] = 2;
+    memcpy(outBlob + 1, iv, 16);
+    assert(acmGcmEncrypt(derived, iv, 16, nullptr, 0, pt, ptLen, outBlob + 17, outBlob + 17 + ptLen));
+    *outLen = 33 + ptLen;
+}
+
+static IOReturn verifyPasswordUserPacked(const uint8_t *item, uint32_t itemLen, uint64_t withAcm)
+{
+    uint8_t packed[kPasscodeMaxBytes + 16] = {};
+    assert(8 + itemLen <= sizeof(packed));
+    acmPut32(packed, 1u);
+    acmPut32(packed + 4, itemLen);
+    if (itemLen) memcpy(packed + 8, item, itemLen);
+    uint64_t in[5] = {
+        0, 0,
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(packed)),
+        8 + itemLen,
+        withAcm,
+    };
+    IOExternalMethodArguments args;
+    args.scalarInput = in;
+    args.scalarInputCount = 5;
+    return oneios_keystore_passcode(kAksSelVerifyPassword, &args);
+}
+
+static IOReturn changeSecret11(const uint8_t *oldBuf, uint32_t oldLen,
+                               const uint8_t *newBuf, uint32_t newLen, uint64_t *outHandle)
+{
+    uint64_t in[11] = {
+        0, 0, 0,
+        oldBuf ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(oldBuf)) : 0, oldLen,
+        newBuf ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(newBuf)) : 0, newLen,
+        0, 0, 0, 0,
+    };
+    uint64_t out = 0;
+    IOExternalMethodArguments args;
+    args.scalarInput = in;
+    args.scalarInputCount = 11;
+    args.scalarOutput = &out;
+    args.scalarOutputCount = 1;
+    const IOReturn rc = oneios_keystore_passcode(kAksSelChangeSecret, &args);
+    if (outHandle) *outHandle = out;
+    return rc;
+}
+
+static void testCryptoVectors(void)
+{
+    // RFC 5869 HKDF-SHA256 Test Case 2 (80B IKM, 80B salt, 80B info -> 82B OKM).
+    uint8_t ikm2[80], salt2[80], info2[80], okm2[82];
+    for (unsigned i = 0; i < 80; ++i) {
+        ikm2[i] = static_cast<uint8_t>(i);
+        salt2[i] = static_cast<uint8_t>(0x60 + i);
+        info2[i] = static_cast<uint8_t>(0xb0 + i);
+    }
+    static const uint8_t kExpectOkm2[82] = {
+        0xb1,0x1e,0x39,0x8d,0xc8,0x03,0x27,0xa1,0xc8,0xe7,0xf7,0x8c,0x59,0x6a,0x49,0x34,
+        0x4f,0x01,0x2e,0xda,0x2d,0x4e,0xfa,0xd8,0xa0,0x50,0xcc,0x4c,0x19,0xaf,0xa9,0x7c,
+        0x59,0x04,0x5a,0x99,0xca,0xc7,0x82,0x72,0x71,0xcb,0x41,0xc6,0x5e,0x59,0x0e,0x09,
+        0xda,0x32,0x75,0x60,0x0c,0x2f,0x09,0xb8,0x36,0x77,0x93,0xa9,0xac,0xa3,0xdb,0x71,
+        0xcc,0x30,0xc5,0x81,0x79,0xec,0x3e,0x87,0xc1,0x4c,0x01,0xd5,0xc1,0xf3,0x43,0x4f,
+        0x1d,0x87,
+    };
+    assert(acmHkdfSha256(ikm2, sizeof(ikm2), salt2, sizeof(salt2), info2, sizeof(info2), okm2, sizeof(okm2)));
+    assert(memcmp(okm2, kExpectOkm2, sizeof(kExpectOkm2)) == 0);
+
+    // RFC 5869 HKDF-SHA256 Test Case 3 (zero-length salt & info).
+    uint8_t ikm3[22], okm3[42];
+    memset(ikm3, 0x0b, sizeof(ikm3));
+    static const uint8_t kExpectOkm3[42] = {
+        0x8d,0xa4,0xe7,0x75,0xa5,0x63,0xc1,0x8f,0x71,0x5f,0x80,0x2a,0x06,0x3c,0x5a,0x31,
+        0xb8,0xa1,0x1f,0x5c,0x5e,0xe1,0x87,0x9e,0xc3,0x45,0x4e,0x5f,0x3c,0x73,0x8d,0x2d,
+        0x9d,0x20,0x13,0x95,0xfa,0xa4,0xb6,0x1a,0x96,0xc8,
+    };
+    assert(acmHkdfSha256(ikm3, sizeof(ikm3), nullptr, 0, nullptr, 0, okm3, sizeof(okm3)));
+    assert(memcmp(okm3, kExpectOkm3, sizeof(kExpectOkm3)) == 0);
+
+    // NIST SP 800-38D AES-256-GCM Test Case 13 (0-byte PT, 0-byte AAD).
+    static const uint8_t kZKey[32] = {}, kZIv[12] = {};
+    static const uint8_t kExpectTag13[16] = {
+        0x53,0x0f,0x8a,0xfb,0xc7,0x45,0x36,0xb9,0xa9,0x63,0xb4,0xf1,0xc4,0xcb,0x73,0x8b,
+    };
+    uint8_t tag13[16];
+    assert(acmGcmEncrypt(kZKey, kZIv, sizeof(kZIv), nullptr, 0, nullptr, 0, nullptr, tag13));
+    assert(memcmp(tag13, kExpectTag13, sizeof(tag13)) == 0);
+    assert(acmGcmDecrypt(kZKey, kZIv, sizeof(kZIv), nullptr, 0, nullptr, 0, tag13, nullptr));
+
+    // NIST SP 800-38D AES-256-GCM Test Case 16 (60B PT, 20B AAD, 12B IV).
+    static const uint8_t kKey16[32] = {
+        0xfe,0xff,0xe9,0x92,0x86,0x65,0x73,0x1c,0x6d,0x6a,0x8f,0x94,0x67,0x30,0x83,0x08,
+        0xfe,0xff,0xe9,0x92,0x86,0x65,0x73,0x1c,0x6d,0x6a,0x8f,0x94,0x67,0x30,0x83,0x08,
+    };
+    static const uint8_t kIv16[12] = {0xca,0xfe,0xba,0xbe,0xfa,0xce,0xdb,0xad,0xde,0xca,0xf8,0x88};
+    static const uint8_t kAad16[20] = {
+        0xfe,0xed,0xfa,0xce,0xde,0xad,0xbe,0xef,0xfe,0xed,0xfa,0xce,0xde,0xad,0xbe,0xef,
+        0xab,0xad,0xda,0xd2,
+    };
+    static const uint8_t kPt16[60] = {
+        0xd9,0x31,0x32,0x25,0xf8,0x84,0x06,0xe5,0xa5,0x59,0x09,0xc5,0xaf,0xf5,0x26,0x9a,
+        0x86,0xa7,0xa9,0x53,0x15,0x34,0xf7,0xda,0x2e,0x4c,0x30,0x3d,0x8a,0x31,0x8a,0x72,
+        0x1c,0x3c,0x0c,0x95,0x95,0x68,0x09,0x53,0x2f,0xcf,0x0e,0x24,0x49,0xa6,0xb5,0x25,
+        0xb1,0x6a,0xed,0xf5,0xaa,0x0d,0xe6,0x57,0xba,0x63,0x7b,0x39,
+    };
+    static const uint8_t kExpectCt16[60] = {
+        0x52,0x2d,0xc1,0xf0,0x99,0x56,0x7d,0x07,0xf4,0x7f,0x37,0xa3,0x2a,0x84,0x42,0x7d,
+        0x64,0x3a,0x8c,0xdc,0xbf,0xe5,0xc0,0xc9,0x75,0x98,0xa2,0xbd,0x25,0x55,0xd1,0xaa,
+        0x8c,0xb0,0x8e,0x48,0x59,0x0d,0xbb,0x3d,0xa7,0xb0,0x8b,0x10,0x56,0x82,0x88,0x38,
+        0xc5,0xf6,0x1e,0x63,0x93,0xba,0x7a,0x0a,0xbc,0xc9,0xf6,0x62,
+    };
+    static const uint8_t kExpectTag16[16] = {
+        0x76,0xfc,0x6e,0xce,0x0f,0x4e,0x17,0x68,0xcd,0xdf,0x88,0x53,0xbb,0x2d,0x55,0x1b,
+    };
+    uint8_t ct16[60], pt16[60], tag16[16];
+    assert(acmGcmEncrypt(kKey16, kIv16, sizeof(kIv16), kAad16, sizeof(kAad16), kPt16, sizeof(kPt16), ct16, tag16));
+    assert(memcmp(ct16, kExpectCt16, sizeof(ct16)) == 0);
+    assert(memcmp(tag16, kExpectTag16, sizeof(tag16)) == 0);
+    assert(acmGcmDecrypt(kKey16, kIv16, sizeof(kIv16), kAad16, sizeof(kAad16), ct16, sizeof(ct16), tag16, pt16));
+    assert(memcmp(pt16, kPt16, sizeof(pt16)) == 0);
+    ct16[10] ^= 0x80;
+    assert(!acmGcmDecrypt(kKey16, kIv16, sizeof(kIv16), kAad16, sizeof(kAad16), ct16, sizeof(ct16), tag16, pt16));
+}
+
+static void testAcmAndAks27(void)
+{
+    testCryptoVectors();
+
+    // 1. Verify DT /chosen/xnuhost/aks-passcode=1 gate & boot-arg override (=0 wins).
+    gBootArgPasscodePresent = false;
+    gDtPasscode = true;
+    assert(passcodeStart() && oneios_aks_passcode_enabled());
+    assert(acmInitState());
+
+    gBootArgPasscodePresent = true;
+    gBootArgPasscode = 0;
+    gDtPasscode = true;
+    assert(passcodeStart() && !oneios_aks_passcode_enabled());
+    // Off-gate ACM must reject BEFORE touching caller descriptors/args, and sel 31/42 return unsupported.
+    assert(acmDispatchExternalMethod(0, nullptr, nullptr) == kIOReturnNotPermitted);
+    {
+        Descriptor badIn;
+        IOExternalMethodArguments args;
+        args.structureInputDescriptor = &badIn;
+        assert(acmDispatchExternalMethod(0, &args, nullptr) == kIOReturnNotPermitted);
+        assert(badIn.prepared == 0);
+        uint8_t probe[16] = {1};
+        uint32_t probeLen = 16;
+        assert(!oneios_acm_resolve_secret(probe, &probeLen, sizeof(probe)));
+        assert(probeLen == 16);
+        assert(oneios_keystore_passcode(kAksSelGetBagUuid, &args) == kIOReturnUnsupported);
+        assert(oneios_keystore_passcode(kAksSelVerifyPassword, &args) == kIOReturnUnsupported);
+    }
+
+    // Re-enable via DT without boot-arg for iOS 27 ACM + AKS flow.
+    gBootArgPasscodePresent = false;
+    gDtPasscode = true;
+    assert(passcodeStart() && oneios_aks_passcode_enabled());
+    assert(acmInitState());
+    gNotifyCount = 0;
+    gFirstUnlockNotifyCount = 0;
+
+    // 2. Simulated persistent gClassKey-derived item before any passcode is set.
+    uint8_t class1RootKey[32];
+    for (unsigned i = 0; i < 32; ++i) class1RootKey[i] = static_cast<uint8_t>(0x31u + i);
+    const uint8_t itemPlain[16] = {'k','e','y','c','h','a','i','n','-','i','t','e','m','0','0','1'};
+    const uint8_t itemIv[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+    uint8_t itemCt[16], itemTag[16], itemOut[16];
+    assert(acmGcmEncrypt(class1RootKey, itemIv, sizeof(itemIv), nullptr, 0, itemPlain, sizeof(itemPlain), itemCt, itemTag));
+
+    // 3. ACM user client selectors 1, 2, 3 and DRCS ContextCreate / Create2 / ExternalForm / Env / SEPControl.
+    uint64_t selOut = 99;
+    IOExternalMethodArguments selArgs;
+    selArgs.scalarOutput = &selOut;
+    selArgs.scalarOutputCount = 1;
+    assert(acmDispatchExternalMethod(1, &selArgs, nullptr) == kIOReturnSuccess && selOut == 0);
+    selOut = 99;
+    assert(acmDispatchExternalMethod(2, &selArgs, nullptr) == kIOReturnSuccess && selOut == 0);
+    assert(acmDispatchExternalMethod(3, &selArgs, nullptr) == kIOReturnUnsupported);
+
+    uint8_t ctx1[17] = {}, ctx2[17] = {}, out[600] = {};
+    uint32_t olen = 0;
+    assert(acmCallCmd(kAcmCmdContextCreate2, nullptr, 0, out, sizeof(out), &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctx1, sizeof(ctx1), &olen, true) == kIOReturnSuccess);
+    assert(olen == 17 && (ctx1[0] & 1) == 1);
+    assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctx2, sizeof(ctx2), &olen, false) == kIOReturnSuccess);
+    assert(olen == 17 && memcmp(ctx1, ctx2, 16) != 0);
+
+    assert(acmCallCmd(kAcmCmdContextGetExternalForm, ctx1, 16, out, 0, &olen, true) == kIOReturnSuccess);
+    uint8_t badId[16] = {0x99, 0x88};
+    assert(acmCallCmd(kAcmCmdContextGetExternalForm, badId, 16, out, 0, &olen, false) == kAcmNotFound);
+    assert(acmCallCmd(kAcmCmdContextCreateWithExternalForm, ctx1, 16, out, 5, &olen, false) == kIOReturnSuccess && olen == 5);
+    assert(acmCallCmd(kAcmCmdContextCreateWithExternalForm2, ctx2, 16, out, 9, &olen, true) == kIOReturnSuccess && olen == 9);
+    assert(acmCallCmd(kAcmCmdContextCreateWithExternalForm2, badId, 16, out, 9, &olen, false) == kAcmErr);
+
+    // Env var 0x45 (context pool) and unknown var -> -7.
+    uint8_t varReq[4];
+    acmPut32(varReq, 0x45u);
+    assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 26, &olen, false) == kIOReturnSuccess && olen == 26);
+    assert(out[0] == kAcmCtxMax && out[2] == 16 && out[6] == 2);
+    acmPut32(varReq, 0x2bu);
+    assert(acmCallCmd(kAcmCmdGetEnvironmentVariable, varReq, 4, out, 26, &olen, false) == kAcmNotFound);
+
+    // SEPControl ratchet query {1, 2, 0} -> 4 + 512 zero bytes.
+    uint8_t sepReq[36] = {};
+    memcpy(sepReq, ctx1, 16);
+    acmPut32(sepReq + 20, 12u);
+    acmPut32(sepReq + 24, 1u);
+    acmPut32(sepReq + 28, 2u);
+    assert(acmCallCmd(kAcmCmdSEPControl, sepReq, sizeof(sepReq), out, 516, &olen, true) == kIOReturnSuccess && olen == 516);
+    assert(acmLe32(out) == 512u);
+
+    // Accepted no-ops & unsupported property cmds.
+    assert(strcmp(acmCmdName(kAcmCmdContextCreate), "ContextCreate") == 0);
+    assert(strcmp(acmCmdName(kAcmCmdContextCreate2), "ContextCreate2") == 0);
+    assert(strcmp(acmCmdName(kAcmCmdSEPControl), "SEPControl") == 0);
+    assert(acmCallCmd(kAcmCmdKernelControl, ctx1, 16, out, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdSetEnvironmentVariable, varReq, 4, out, 0, &olen, false) == kIOReturnSuccess);
+    assert(acmCallCmd(kAcmCmdContextGetInfo, ctx1, 16, out, 64, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdContextCredentialGetProperty, ctx1, 16, out, 64, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdGlobalContextCredentialGetProperty, ctx1, 16, out, 64, &olen, false) == kAcmErr);
+    assert(acmCallCmd(kAcmCmdGetAclAuthMethod, ctx1, 16, out, 64, &olen, false) == kAcmErr);
+
+    // 4. Key-13 transport seed + mode-2 wrap under ctx1, delete ctx1 (retaining ID in gGone), store key-7 on ctx2!
+    uint8_t getReq[25] = {};
+    memcpy(getReq, ctx1, 16);
+    acmPut32(getReq + 16, 13u);
+    getReq[20] = 1; // size query
+    assert(acmCallCmd(kAcmCmdContextGetData, getReq, 21, out, 4, &olen, false) == kIOReturnSuccess && olen == 4 && acmLe32(out) == 32u);
+    getReq[20] = 0;
+    uint8_t key13[32];
+    assert(acmCallCmd(kAcmCmdContextGetData, getReq, 21, key13, 32, &olen, true) == kIOReturnSuccess && olen == 32);
+
+    const uint8_t ivMode2[16] = {10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25};
+    uint8_t wrappedPw[128] = {};
+    uint32_t wrappedPwLen = 0;
+    acmWrapMode2(key13, ctx1, 16, ivMode2, reinterpret_cast<const uint8_t *>("1234"), 4, wrappedPw, &wrappedPwLen);
+    assert(wrappedPwLen == 37 && wrappedPw[0] == 2);
+
+    // Delete ctx1 before storing its wrapped blob on ctx2 -> tests gAcmGone[16] ring!
+    assert(acmCallCmd(kAcmCmdContextDelete, ctx1, 16, out, 0, &olen, false) == kIOReturnSuccess);
+    uint8_t setReq[256] = {};
+    memcpy(setReq, ctx2, 16);
+    acmPut32(setReq + 16, 7u);
+    acmPut32(setReq + 20, wrappedPwLen);
+    memcpy(setReq + 24, wrappedPw, wrappedPwLen);
+    assert(acmCallCmd(kAcmCmdContextSetData, setReq, 24 + wrappedPwLen, out, 0, &olen, true) == kIOReturnSuccess);
+
+    // Key-7 reads: short payload (profiled) gets plaintext "1234"; long payload (coreauthd) gets wrapped blob.
+    memcpy(getReq, ctx2, 16);
+    acmPut32(getReq + 16, 7u);
+    getReq[20] = 1;
+    assert(acmCallCmd(kAcmCmdContextGetData, getReq, 21, out, 4, &olen, false) == kIOReturnSuccess && olen == 4 && acmLe32(out) == 4u);
+    getReq[20] = 0;
+    assert(acmCallCmd(kAcmCmdContextGetData, getReq, 21, out, 64, &olen, true) == kIOReturnSuccess && olen == 4 && memcmp(out, "1234", 4) == 0);
+    uint8_t longGet[34] = {};
+    memcpy(longGet, ctx2, 16);
+    acmPut32(longGet + 16, 7u);
+    assert(acmCallCmd(kAcmCmdContextGetData, longGet, sizeof(longGet), out, 64, &olen, false) == kIOReturnSuccess &&
+           olen == wrappedPwLen && memcmp(out, wrappedPw, wrappedPwLen) == 0);
+
+    // Key-9 (DTO config 20 bytes) stored & retrieved intact.
+    {
+        uint8_t dto[20];
+        for (unsigned i = 0; i < sizeof(dto); ++i) dto[i] = static_cast<uint8_t>(0xa0 + i);
+        acmPut32(setReq + 16, 9u);
+        acmPut32(setReq + 20, sizeof(dto));
+        memcpy(setReq + 24, dto, sizeof(dto));
+        assert(acmCallCmd(kAcmCmdContextSetData, setReq, 24 + sizeof(dto), out, 0, &olen, false) == kIOReturnSuccess);
+        acmPut32(getReq + 16, 9u);
+        getReq[20] = 1;
+        assert(acmCallCmd(kAcmCmdContextGetData, getReq, 21, out, 4, &olen, false) == kIOReturnSuccess && acmLe32(out) == 20u);
+        getReq[20] = 0;
+        assert(acmCallCmd(kAcmCmdContextGetData, getReq, 21, out, 32, &olen, false) == kIOReturnSuccess &&
+               olen == 20 && memcmp(out, dto, 20) == 0);
+    }
+
+    // Tampered mode-2 key-7 blob fails GCM tag check and is rejected by oneios_acm_resolve_secret / sel 15.
+    {
+        uint8_t ctxBad[17] = {};
+        assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctxBad, sizeof(ctxBad), &olen, false) == kIOReturnSuccess);
+        uint8_t badBlob[128] = {};
+        memcpy(badBlob, wrappedPw, wrappedPwLen);
+        badBlob[wrappedPwLen - 1] ^= 0x40;
+        uint8_t setBad[24 + 128] = {};
+        memcpy(setBad, ctxBad, 16);
+        acmPut32(setBad + 16, 7u);
+        acmPut32(setBad + 20, wrappedPwLen);
+        memcpy(setBad + 24, badBlob, wrappedPwLen);
+        assert(acmCallCmd(kAcmCmdContextSetData, setBad, 24 + wrappedPwLen, out, 0, &olen, false) == kIOReturnSuccess);
+        uint8_t tmpId[16];
+        memcpy(tmpId, ctxBad, 16);
+        uint32_t tmpLen = 16;
+        assert(!oneios_acm_resolve_secret(tmpId, &tmpLen, sizeof(tmpId)));
+        uint64_t tmpBag = 99;
+        assert(changeSecret11(nullptr, 0, ctxBad, 16, &tmpBag) == kIOReturnBadArgument);
+        assert(acmCallCmd(kAcmCmdContextDelete, ctxBad, 16, out, 0, &olen, false) == kIOReturnSuccess);
+    }
+
+    // 5. AKS sel 15 (11-scalar aks_change_secret_se) setting passcode via ACM context handles (old=empty ctx3, new=ctx2).
+    uint8_t ctxEmpty[17] = {};
+    assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctxEmpty, sizeof(ctxEmpty), &olen, false) == kIOReturnSuccess);
+    uint64_t tempBag = 0;
+    assert(changeSecret11(ctxEmpty, 16, ctx2, 16, &tempBag) == kIOReturnSuccess && tempBag == kPasscodeTempBagHandle);
+    assert(queryLockState() == kKeybagStateUnlockedSinceBoot);
+    checkDeviceState(kAksSelExtendedDeviceState, 0x4, 0, 0, 0);
+
+    // Selector 31 (aks_get_bag_uuid / aks_save_bag) returns stable 16B UUID via inline and descriptor output.
+    {
+        uint64_t hIn = 0;
+        uint8_t uuid1[16] = {}, uuid2[32] = {};
+        IOExternalMethodArguments stArgs;
+        stArgs.scalarInput = &hIn;
+        stArgs.scalarInputCount = 1;
+        stArgs.structureOutput = uuid1;
+        stArgs.structureOutputSize = sizeof(uuid1);
+        assert(oneios_keystore_passcode(kAksSelGetBagUuid, &stArgs) == kIOReturnSuccess);
+        assert(stArgs.structureOutputSize == 16);
+
+        Descriptor uuidDesc;
+        uuidDesc.outData = uuid2;
+        uuidDesc.outCap = sizeof(uuid2);
+        IOExternalMethodArguments dArgs;
+        dArgs.scalarInput = &hIn;
+        dArgs.scalarInputCount = 1;
+        dArgs.structureOutputDescriptor = &uuidDesc;
+        assert(oneios_keystore_passcode(kAksSelGetBagUuid, &dArgs) == kIOReturnSuccess);
+        assert(uuidDesc.prepared == 1 && uuidDesc.completed == 1 && dArgs.structureOutputDescriptorSize == 16);
+        assert(memcmp(uuid1, uuid2, 16) == 0);
+
+        uint8_t tiny[4] = {}, mid[8] = {};
+        IOExternalMethodArguments tArgs;
+        tArgs.scalarInput = &hIn;
+        tArgs.scalarInputCount = 1;
+        tArgs.structureOutput = tiny;
+        tArgs.structureOutputSize = sizeof(tiny);
+        assert(oneios_keystore_passcode(kAksSelGetBagUuid, &tArgs) == kIOReturnNoSpace);
+        tArgs.structureOutput = mid;
+        tArgs.structureOutputSize = sizeof(mid);
+        assert(oneios_keystore_passcode(kAksSelGetBagUuid, &tArgs) == kIOReturnSuccess && tArgs.structureOutputSize == 8);
+        assert(memcmp(mid, uuid1, 8) == 0);
+        tArgs.structureOutput = nullptr;
+        tArgs.structureOutputSize = 0;
+        assert(oneios_keystore_passcode(kAksSelGetBagUuid, &tArgs) == kIOReturnSuccess);
+    }
+
+    // 6. Lock + sel 26 assert_hold -> kIOReturnNotPermitted; gClassKey item Class C/D vs Class A/B gating.
+    assert(lockBag() == kIOReturnSuccess);
+    assert(assertHold() == kIOReturnNotPermitted);
+    assert(keystorePasscodeUnwrapLocked(1));
+    assert(!keystorePasscodeUnwrapLocked(3));
+    // Verify pre-passcode gClassKey item still unwraps when unlocked (and Class 1 key itself never changed).
+    assert(acmGcmDecrypt(class1RootKey, itemIv, sizeof(itemIv), nullptr, 0, itemCt, sizeof(itemCt), itemTag, itemOut));
+    assert(memcmp(itemOut, itemPlain, sizeof(itemPlain)) == 0);
+
+    // 7. ACM AddCredential + VerifyPolicy + sel 42 aks_verify_password(_with_acm).
+    {
+        uint8_t addCred[16 + 32 + 128] = {};
+        memcpy(addCred, ctxEmpty, 16);
+        acmPut32(addCred + 16, kAcmCredPasscodeValidated);
+        assert(acmCallCmd(kAcmCmdAddCredential, addCred, sizeof(addCred), out, 0, &olen, false) == kAcmErr);
+        acmPut32(addCred + 16, kAcmCredBiometryMatched);
+        assert(acmCallCmd(kAcmCmdAddCredential, addCred, sizeof(addCred), out, 0, &olen, false) == kAcmErr);
+
+        // Wrong passphrase via AddCredential: command succeeds, VerifyPolicy says NOT satisfied (0).
+        acmPut32(addCred + 16, kAcmCredPassphraseEntered);
+        acmPut32(addCred + 16 + 0x1c, 4u);
+        memcpy(addCred + 48, "9999", 4);
+        assert(acmCallCmd(kAcmCmdAddCredential, addCred, 48 + 4, out, 0, &olen, false) == kIOReturnSuccess);
+        checkDeviceState(kAksSelDeviceState, 0x5, 1, 0, 1);
+
+        uint8_t polReq[64] = {};
+        memcpy(polReq, ctxEmpty, 16);
+        memcpy(polReq + 16, "DeviceOwnerAuthentication", 26);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, out, 532, &olen, true) == kIOReturnSuccess && olen == 532);
+        assert(acmLe32(out) == 0u && acmLe32(out + 4) == 1u && acmLe32(out + 16) == 512u);
+
+        // Right passphrase via AddCredential: VerifyPolicy says satisfied (1).
+        memcpy(addCred + 48, "1234", 4);
+        assert(acmCallCmd(kAcmCmdAddCredential, addCred, 48 + 4, out, 0, &olen, true) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, out, 532, &olen, false) == kIOReturnSuccess && olen == 532);
+        assert(acmLe32(out) == 1u && acmLe32(out + 8) == 1u);
+
+        // BiometricRatchetAuthentication on global zero context is satisfied.
+        uint8_t ratchetPol[64] = {};
+        memcpy(ratchetPol + 16, "BiometricRatchetAuthentication", 31);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, ratchetPol, 16 + 31, out, 532, &olen, false) == kIOReturnSuccess && acmLe32(out) == 1u);
+
+        // RemoveCredentialsByType clears satisfaction.
+        assert(acmCallCmd(kAcmCmdRemoveCredentialsByType, ctxEmpty, 16, out, 0, &olen, false) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, out, 532, &olen, false) == kIOReturnSuccess && acmLe32(out) == 0u);
+
+        // AddCredential also accepts mode-2 wrapped passphrase, expires after kAcmTtlSec, and clears via RemoveCredentialsByValue.
+        acmPut32(addCred + 16 + 0x1c, wrappedPwLen);
+        memcpy(addCred + 48, wrappedPw, wrappedPwLen);
+        assert(acmCallCmd(kAcmCmdAddCredential, addCred, 48 + wrappedPwLen, out, 0, &olen, true) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, out, 532, &olen, false) == kIOReturnSuccess && acmLe32(out) == 1u);
+        gNowNs += (kAcmTtlSec + 1) * kNsecPerSec;
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, out, 532, &olen, false) == kIOReturnSuccess && acmLe32(out) == 0u);
+        assert(acmCallCmd(kAcmCmdAddCredential, addCred, 48 + wrappedPwLen, out, 0, &olen, false) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, out, 532, &olen, false) == kIOReturnSuccess && acmLe32(out) == 1u);
+        assert(acmCallCmd(kAcmCmdRemoveCredentialsByValue, ctxEmpty, 16, out, 0, &olen, false) == kIOReturnSuccess);
+        assert(acmCallCmd(kAcmCmdVerifyPolicy, polReq, 16 + 26, out, 532, &olen, false) == kIOReturnSuccess && acmLe32(out) == 0u);
+    }
+
+    // sel 42 verifies literal passcode, 16-byte ACM handle, Descriptor packed input, and backoff enforcement.
+    assert(verifyPasswordUserPacked(reinterpret_cast<const uint8_t *>("1234"), 4, 0) == kIOReturnSuccess);
+    assert(gPasscode.locked);
+    assert(verifyPasswordUserPacked(ctx2, 16, 1) == kIOReturnSuccess);
+    assert(gPasscode.locked);
+    {
+        uint8_t packedDesc[12] = {};
+        acmPut32(packedDesc, 1u);
+        acmPut32(packedDesc + 4, 4u);
+        memcpy(packedDesc + 8, "1234", 4);
+        Descriptor pDesc;
+        pDesc.inData = packedDesc;
+        pDesc.inLen = sizeof(packedDesc);
+        IOExternalMethodArguments pArgs;
+        pArgs.structureInputDescriptor = &pDesc;
+        assert(oneios_keystore_passcode(kAksSelVerifyPassword, &pArgs) == kIOReturnSuccess);
+        assert(pDesc.prepared == 1 && pDesc.completed == 1);
+    }
+    for (int i = 0; i < 4; ++i) assert(verifyPasswordUserPacked(reinterpret_cast<const uint8_t *>("bad1"), 4, 0) == kAksBadPassword);
+    assert(verifyPasswordUserPacked(reinterpret_cast<const uint8_t *>("bad1"), 4, 0) == kAksBadPassword); // 5 -> 60s backoff
+    assert(verifyPasswordUserPacked(reinterpret_cast<const uint8_t *>("1234"), 4, 0) == kAksBusy);
+    gNowNs += 60ULL * kNsecPerSec;
+
+    // 8. BFU -> AFU transition: Class C gated before first unlock, lifted on unlock + 0xe3ffd00f notification.
+    IOLockLock(gPasscodeLock);
+    gPasscode.unlocked_since_boot = false;
+    gPasscode.locked = true;
+    IOLockUnlock(gPasscodeLock);
+    assert(keystorePasscodeUnwrapLocked(3));
+    const uint32_t beforeStatus = gNotifyCount;
+    const uint32_t beforeFirst = gFirstUnlockNotifyCount;
+    assert(unlockBagStruct("1234") == kIOReturnSuccess);
+    assert(gNotifyCount > beforeStatus && gFirstUnlockNotifyCount == beforeFirst + 1);
+    assert(!keystorePasscodeUnwrapLocked(3) && !keystorePasscodeUnwrapLocked(1));
+
+    // 9. Change passcode to a long 128B secret wrapped in mode 2 (exceeding 64B buffer limit), then remove.
+    uint8_t longPw[128];
+    for (unsigned i = 0; i < sizeof(longPw); ++i) longPw[i] = static_cast<uint8_t>('A' + (i % 26));
+    uint8_t ctxLong[17] = {};
+    assert(acmCallCmd(kAcmCmdContextCreate, nullptr, 0, ctxLong, sizeof(ctxLong), &olen, false) == kIOReturnSuccess);
+    uint8_t wrappedLong[200] = {};
+    uint32_t wrappedLongLen = 0;
+    acmWrapMode2(key13, ctxLong, 16, ivMode2, longPw, sizeof(longPw), wrappedLong, &wrappedLongLen);
+    assert(wrappedLongLen == 33 + 128);
+    uint8_t setLong[24 + 200] = {};
+    memcpy(setLong, ctxLong, 16);
+    acmPut32(setLong + 16, 7u);
+    acmPut32(setLong + 20, wrappedLongLen);
+    memcpy(setLong + 24, wrappedLong, wrappedLongLen);
+    assert(acmCallCmd(kAcmCmdContextSetData, setLong, 24 + wrappedLongLen, out, 0, &olen, false) == kIOReturnSuccess);
+    assert(changeSecret11(ctx2, 16, ctxLong, 16, &tempBag) == kIOReturnSuccess && tempBag == kPasscodeTempBagHandle);
+    assert(verifyPasswordUserPacked(ctxLong, 16, 1) == kIOReturnSuccess);
+
+    // Remove passcode via ctxLong -> empty ctxEmpty, verify no-passcode state + gClassKey item still intact.
+    assert(changeSecret11(ctxLong, 16, ctxEmpty, 16, &tempBag) == kIOReturnSuccess && tempBag == kPasscodeTempBagHandle);
+    checkDeviceState(kAksSelExtendedDeviceState, 0x6, 3, 0, 0);
+    assert(assertHold() == kIOReturnSuccess);
+    assert(acmGcmDecrypt(class1RootKey, itemIv, sizeof(itemIv), nullptr, 0, itemCt, sizeof(itemCt), itemTag, itemOut));
+    assert(memcmp(itemOut, itemPlain, sizeof(itemPlain)) == 0);
+
+    // 10. Literal 16-byte passcode that is NOT an ACM context ID stays usable as a literal passcode.
+    const char lit16[17] = "0123456789abcdef";
+    assert(changeSecretStruct("", lit16) == kIOReturnSuccess);
+    assert(lockBag() == kIOReturnSuccess);
+    assert(unlockBagStruct(lit16) == kIOReturnSuccess);
+    assert(changeSecretStruct(lit16, "") == kIOReturnSuccess);
 }
 
 int main()
@@ -503,5 +1031,6 @@ int main()
     assert(unlockBagStruct("alpha") == kIOReturnSuccess);
     checkDeviceState(kAksSelDeviceState, 0x4, 0, 0, 0);
 
+    testAcmAndAks27();
     return 0;
 }

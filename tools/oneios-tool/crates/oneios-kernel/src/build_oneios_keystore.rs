@@ -22,14 +22,16 @@ use crate::gen::{self, Compile, Ctx};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-pub const REQUIRED: [&str; 8] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_passcode",
-                                 "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", "_native_keyevents_allocate", "_native_aks_encode_state",
-                                 "__ZN13AppleKeyStore10gMetaClassE"];
+pub const REQUIRED: [&str; 11] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_passcode",
+                                  "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", "__GLOBAL__sub_I_OneiOSKeyStore.cpp",
+                                  "_native_keyevents_allocate", "_native_aks_encode_state",
+                                  "__ZN13AppleKeyStore10gMetaClassE", "__ZN22AppleCredentialManager10gMetaClassE",
+                                  "__ZN32AppleCredentialManagerUserClient10gMetaClassE"];
 pub const EDITS: [(&str, &str); 5] = [
     ("namespace {\n",
      "extern \"C\" volatile uint32_t oneios_aks_passcode;\nextern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_passcode(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
     ("        else switch (selector) {\n",
-     "        else if (oneios_aks_passcode == 1 && (selector == 7 || selector == 8 || selector == 9 || selector == 12 || selector == 13 || selector == 15 || selector == 17 || selector == 26 || selector == 32 || selector == 35 || selector == 40 || selector == 105)) {\n            rc = oneios_keystore_passcode(selector, args);\n        }\n        else switch (selector) {\n"),
+     "        else if (oneios_aks_passcode == 1 && (selector == 7 || selector == 8 || selector == 9 || selector == 12 || selector == 13 || selector == 15 || selector == 17 || selector == 26 || selector == 31 || selector == 32 || selector == 35 || selector == 40 || selector == 42 || selector == 105)) {\n            rc = oneios_keystore_passcode(selector, args);\n        }\n        else switch (selector) {\n"),
     ("        default: break;\n",
      "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 93: rc = oneios_keystore_migration(selector, args); break;\n        default: break;\n"),
     ("void native_aks_call(uint32_t selector, int32_t result);",
@@ -53,10 +55,15 @@ pub fn main() -> Result<()> {
     for source in [here.join("OneiOSKeyStore.cpp"), staged_component(&component, &out)?] {
         objects.push(compile.object(&record, &source, &out.join(gen::stem(&source) + ".o"), &[])?);
     }
-    // The component's static initializer registers its two classes: it must run inside the board's module load, not
-    // with the kernel's own initializers. Out of __mod_init_func, and global so OneiOSKeyStore.cpp can call it.
+    // The static initializers register AppleKeyStore and opt-in AppleCredentialManager: they must run inside
+    // oneios_keystore_start's module loads, not with the kernel's own initializers. Out of __mod_init_func, and global.
+    let objcopy = gen::which("llvm-objcopy", "objcopy");
+    let ks_late = out.join("OneiOSKeyStore.late.o");
+    gen::late_object(&objcopy, &out.join("OneiOSKeyStore.o"), &ks_late, &["__DATA,__mod_init_func"],
+                     "__GLOBAL__sub_I_OneiOSKeyStore.cpp")?;
+    objects[0] = ks_late;
     let late = out.join("NativeKeyStoreEvents.late.o");
-    gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &out.join("NativeKeyStoreEvents.o"), &late, &["__DATA,__mod_init_func"],
+    gen::late_object(&objcopy, &out.join("NativeKeyStoreEvents.o"), &late, &["__DATA,__mod_init_func"],
                      "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp")?;
     objects[1] = late;
     let archive = out.join("liboneioskeystore.a");

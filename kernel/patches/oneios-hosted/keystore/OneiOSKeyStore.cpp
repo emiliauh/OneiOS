@@ -20,6 +20,7 @@
 //     class than the one it was wrapped with fails, as on a phone.
 // The collection's own AppleSEPKeyStore kext (the real class of this name) is left out of kernel.kc
 // (kernel/prelink/roots.py): with it in, this class could not register.
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -42,6 +43,7 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void oneios_late_init_keystore(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
+extern "C" void oneios_late_init_acm(void) __asm__("__GLOBAL__sub_I_OneiOSKeyStore.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" void proc_selfname(char *buf, int size);
 extern "C" void read_random(void *buffer, unsigned int numbytes);
@@ -205,6 +207,27 @@ void aksPasscodeNotify(void)
     if (gKeyStoreService) gKeyStoreService->messageClients(0xe3ffd00du);
 }
 
+void aksPasscodeNotifyFirstUnlock(void)
+{
+    if (gKeyStoreService) gKeyStoreService->messageClients(0xe3ffd00fu);
+}
+
+bool aksPasscodeDtEnabled(void)
+{
+    IORegistryEntry *entry = IORegistryEntry::fromPath("/chosen/xnuhost", gIODTPlane);
+    if (!entry) return false;
+    uint32_t value = 0;
+    if (OSData *data = OSDynamicCast(OSData, entry->getProperty("aks-passcode"))) {
+        if (data->getLength() == sizeof(value)) {
+            memcpy(&value, data->getBytesNoCopy(), sizeof(value));
+        }
+    } else if (OSNumber *num = OSDynamicCast(OSNumber, entry->getProperty("aks-passcode"))) {
+        value = num->unsigned32BitValue();
+    }
+    entry->release();
+    return value == 1;
+}
+
 bool aksPasscodeTeeActive(void)
 {
 #if XNU_HOSTED
@@ -238,6 +261,7 @@ IOReturn aksPasscodeTeeOpenMaster(const uint8_t *env, uint32_t envLen,
 } // namespace
 
 #include "OneiOSKeyStorePasscode.inc"
+#include "OneiOSCredentialManager.inc"
 
 IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args)
 {
@@ -428,6 +452,9 @@ void oneios_keystore_start(void)
         oneios_keystore_stage = 0x83;
         IOLog("oneios-keystore: unable to initialize the requested passcode state\n");
         return;
+    }
+    if (oneios_aks_passcode_enabled() && !oneios_acm_start()) {
+        IOLog("oneios-keystore: unable to start AppleCredentialManager\n");
     }
     IOService *resources = IOService::getResourceService();
     IOService *service = native_keyevents_allocate();

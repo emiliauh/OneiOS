@@ -1926,7 +1926,7 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
 
   | `display-format` | hello `format` | Bytes a pixel | What the numbers are |
   |---|---|---|---|
-  | `bgrx` (default) | 1 | 4 | B,G,R,X, 8 bits, sRGB-encoded, sRGB primaries: iOS's `BGRA` framebuffer (QuartzCore composites this display in sRGB, so Display P3's colours are clipped in the guest) |
+  | `bgrx` (default) | 1 | 4 | B,G,R,X, 8 bits, sRGB-encoded, sRGB primaries: iOS's `BGRA` framebuffer (QuartzCore composites this display in sRGB, so Display P3's colours are clipped in the guest; opt-in `ONEIOS_BGRX_OPAQUE=1` in Boot 11 `virtio_gpu.rs` + `xhd/mod.rs` forces alpha byte 3 to `0xff` when copying `FMT_BGRX` into `BUFFER_BGRA_8888`, leaving `FMT_BGRA` and S24U defaults unchanged) |
   | `rgba16f` | 2 | 8 | R,G,B,A IEEE half floats, linear light, sRGB primaries, extended range (below 0 and above 1: colours outside sRGB, EDR): iOS's `RGhA` framebuffer, Android's `RGBA_FP16` with the dataspace `SCRGB_LINEAR` |
 
   With `rgba16f` xnuhost adds `oneios-display-wide=1` to the kernel's boot arguments (unless they have it), and the
@@ -1957,7 +1957,7 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
 
   The log says which: `display: the mode is the configured one ...`, `display: the display helper reports the panel at
   1440x3120, 120 Hz`, `display: the built-in panel's largest DRM mode is ...`, or `... were not read (...): 1440x3120 at
-  120 Hz assumed` (with `(panel-fallback=)` or `(the S24 Ultra's; panel-fallback= sets another phone's)` after it), then `display: shm, guest frame 1440x3120 at 120 Hz, @3x (480x1040 points)`. The stride of the frame
+  120 Hz assumed` (with `(panel-fallback=)` or `(the S24 Ultra's; panel-fallback= sets another phone's)` after it), then `display: shm, guest frame 1440x3120 at 120 Hz, @3x (480x1040 points)` (or `1320x2860 at 120 Hz, @3x (440x953 points)`, verified live on SM-S938U Boot 10 `v0.1.61-s25u.10`, `0fb0e529`: `1154.5 s`, `0` panics, `0` task deaths, `5888/5888 MiB` locked; Boot 11 also adds opt-in `oneios-display-rotation=1`, `oneios-pdp=1`, and `oneios-baseband=1` guest boot-args, host-tested only). The stride of the frame
   is the width times 4 (5760 bytes; 8 with `display-format=rgba16f`); the `stride` in the helper's `first frame posted` line is the layer buffer's, in
   pixels, and is whatever gralloc aligned the width to. Tested on the PC against a stand-in helper
   (the C `tests/test_display_mode.c`, now `src/display/tests.rs`); not yet run on the phone.

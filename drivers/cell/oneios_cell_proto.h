@@ -21,6 +21,9 @@
  *   guest -> host  OB_CELL_SET_DATA_SLOT (13): struct ob_cell_set_data_slot (8 bytes; active SIM data slot 1|2).
  *   guest -> host  OB_CELL_SET_ROAMING (14): struct ob_cell_set_roaming (8 bytes; data roaming toggle 0|1).
  *   host -> guest  OB_CELL_RF_STATE (15): struct ob_cell_rf_state (64 bytes; live non-identifying RF telemetry).
+ *   host -> guest  OB_CELL_PDP_CONFIG (16): struct ob_cell_pdp_config (56 bytes; PDP IP/MTU/DNS config).
+ *   guest -> host  OB_CELL_QMUX_TX (17): struct ob_cell_qmux_hdr (4 bytes) + raw QMUX/AT bytes.
+ *   host -> guest  OB_CELL_QMUX_RX (18): struct ob_cell_qmux_hdr (4 bytes) + raw QMUX/AT bytes.
  *
  * Privacy invariant: status channel (OB_CELL_STATE / OB_CELL_MANAGER_STATE / OB_CELL_RF_STATE) NEVER carries
  * ICCID, IMSI, EID, IMEI, phone numbers, cell tower IDs (CI/NCI/PCI/TAC/LAC), or exact locations.
@@ -60,7 +63,15 @@ enum {
 	OB_CELL_SET_DATA_SLOT    = 13,      /* guest -> host: struct ob_cell_set_data_slot */
 	OB_CELL_SET_ROAMING      = 14,      /* guest -> host: struct ob_cell_set_roaming */
 	OB_CELL_RF_STATE         = 15,      /* host -> guest: struct ob_cell_rf_state */
+	OB_CELL_PDP_CONFIG       = 16,      /* host -> guest: struct ob_cell_pdp_config */
+	OB_CELL_QMUX_TX          = 17,      /* guest -> host: struct ob_cell_qmux_hdr + raw QMUX/AT bytes */
+	OB_CELL_QMUX_RX          = 18,      /* host -> guest: struct ob_cell_qmux_hdr + raw QMUX/AT bytes */
 };
+
+#define OB_CELL_PDP_CFG_VERSION          1u
+#define OB_CELL_PDP_FLAG_LINK_UP         (1u << 0)
+#define OB_CELL_PDP_FLAG_IPV4            (1u << 1)
+#define OB_CELL_PDP_FLAG_IPV6            (1u << 2)
 
 #define OB_CELL_RF_PROTO_VERSION         1u
 #define OB_CELL_RF_INT16_UNAVAIL         ((int16_t)-32768)
@@ -114,6 +125,11 @@ enum {
 #define OB_CELL_SMS_ACK_CAUSE_MEM_FULL   0xD3u
 #define OB_CELL_SMS_ACK_CAUSE_UNSPEC     0xFFu
 #define OB_CELL_IPC_MAX_PAYLOAD          2048u
+#define OB_CELL_QMUX_CH_QMUX1            1u
+#define OB_CELL_QMUX_CH_QMUX2            2u
+#define OB_CELL_QMUX_CH_AT               3u
+#define OB_CELL_QMUX_HDR_SIZE            4u
+#define OB_CELL_QMUX_MAX_PAYLOAD         (OB_CELL_IPC_MAX_PAYLOAD - OB_CELL_QMUX_HDR_SIZE)
 
 enum {
 	OB_CELL_FLAG_SIM_PRESENT    = 1u << 0,
@@ -556,6 +572,27 @@ struct ob_cell_rf_state {
 	uint32_t reserved[2];                          /* MBZ */
 }; /* 64 bytes */
 
+/* ---- PDP Network Config + Virtual Baseband QMUX/AT Transport (OB_CELL_PDP_CONFIG = 16, QMUX_{TX,RX} = 17..18) ---- */
+
+struct ob_cell_pdp_config {
+	uint32_t version;          /* 1 */
+	uint32_t seq;              /* monotonic */
+	uint32_t flags;            /* OB_CELL_PDP_FLAG_* */
+	uint16_t mtu;              /* 576..1500 */
+	uint8_t  prefix_len;       /* e.g. 24 */
+	uint8_t  ipv6_prefix_len;  /* 0 or 64 */
+	uint32_t ipv4_be;          /* IPv4 address in network byte order */
+	uint32_t gw_ipv4_be;       /* Gateway IPv4 in network byte order */
+	uint32_t dns_be[2];        /* DNSv4 servers in network byte order */
+	uint8_t  ipv6[16];         /* Optional IPv6 address */
+	uint32_t reserved[2];      /* 0 */
+}; /* 56 bytes */
+
+struct ob_cell_qmux_hdr {
+	uint8_t channel;           /* OB_CELL_QMUX_CH_* */
+	uint8_t reserved[3];       /* 0 */
+}; /* 4 bytes */
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ob_cell_sms_tx) == 1676, "ob_cell_sms_tx wire layout");
 _Static_assert(offsetof(struct ob_cell_sms_tx, addr_len) == 4, "ob_cell_sms_tx addr_len offset");
@@ -622,6 +659,13 @@ _Static_assert(offsetof(struct ob_cell_rf_state, mcc) == 44, "ob_cell_rf_state m
 _Static_assert(offsetof(struct ob_cell_rf_state, mnc) == 48, "ob_cell_rf_state mnc offset");
 _Static_assert(offsetof(struct ob_cell_rf_state, seq) == 52, "ob_cell_rf_state seq offset");
 _Static_assert(offsetof(struct ob_cell_rf_state, reserved) == 56, "ob_cell_rf_state reserved offset");
+_Static_assert(sizeof(struct ob_cell_pdp_config) == 56u, "ob_cell_pdp_config wire layout");
+_Static_assert(offsetof(struct ob_cell_pdp_config, mtu) == 12u, "ob_cell_pdp_config mtu offset");
+_Static_assert(offsetof(struct ob_cell_pdp_config, ipv4_be) == 16u, "ob_cell_pdp_config ipv4_be offset");
+_Static_assert(offsetof(struct ob_cell_pdp_config, dns_be) == 24u, "ob_cell_pdp_config dns_be offset");
+_Static_assert(offsetof(struct ob_cell_pdp_config, ipv6) == 32u, "ob_cell_pdp_config ipv6 offset");
+_Static_assert(offsetof(struct ob_cell_pdp_config, reserved) == 48u, "ob_cell_pdp_config reserved offset");
+_Static_assert(sizeof(struct ob_cell_qmux_hdr) == OB_CELL_QMUX_HDR_SIZE, "ob_cell_qmux_hdr wire layout");
 #endif
 
 static inline uint32_t
@@ -640,6 +684,7 @@ ob_cell_ipc_expected_len(uint32_t msg_type)
 	case OB_CELL_SET_DATA_SLOT:    return (uint32_t)sizeof(struct ob_cell_set_data_slot);
 	case OB_CELL_SET_ROAMING:      return (uint32_t)sizeof(struct ob_cell_set_roaming);
 	case OB_CELL_RF_STATE:         return (uint32_t)sizeof(struct ob_cell_rf_state);
+	case OB_CELL_PDP_CONFIG:       return (uint32_t)sizeof(struct ob_cell_pdp_config);
 	default:                       return 0u;
 	}
 }
@@ -898,6 +943,88 @@ ob_cell_rf_states_equal(const struct ob_cell_rf_state *a, const struct ob_cell_r
 	       a->wcdma_rscp == b->wcdma_rscp &&
 	       ob_cell_cstr_equal(a->mcc, b->mcc, sizeof(a->mcc)) &&
 	       ob_cell_cstr_equal(a->mnc, b->mnc, sizeof(a->mnc));
+}
+
+static inline void
+ob_cell_pdp_config_init(struct ob_cell_pdp_config *cfg)
+{
+	if (!cfg) {
+		return;
+	}
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->version = OB_CELL_PDP_CFG_VERSION;
+	cfg->mtu = 1430u;
+}
+
+static inline void
+ob_cell_pdp_config_sanitize(struct ob_cell_pdp_config *cfg)
+{
+	if (!cfg) {
+		return;
+	}
+	cfg->version = OB_CELL_PDP_CFG_VERSION;
+	cfg->flags &= (OB_CELL_PDP_FLAG_LINK_UP | OB_CELL_PDP_FLAG_IPV4 | OB_CELL_PDP_FLAG_IPV6);
+	if (cfg->mtu == 0u) {
+		cfg->mtu = 1430u;
+	} else if (cfg->mtu < 576u) {
+		cfg->mtu = 576u;
+	} else if (cfg->mtu > 1500u) {
+		cfg->mtu = 1500u;
+	}
+	if (cfg->prefix_len > 32u) {
+		cfg->prefix_len = 32u;
+	}
+	if (cfg->ipv6_prefix_len > 128u) {
+		cfg->ipv6_prefix_len = 64u;
+	}
+	cfg->reserved[0] = 0u;
+	cfg->reserved[1] = 0u;
+}
+
+static inline bool
+ob_cell_pdp_config_from_payload(const void *payload, uint32_t length, struct ob_cell_pdp_config *out)
+{
+	size_t copy_len;
+
+	if (!payload || !out || length < offsetof(struct ob_cell_pdp_config, reserved)) {
+		return false;
+	}
+	ob_cell_pdp_config_init(out);
+	copy_len = (length < (uint32_t)sizeof(*out)) ? (size_t)length : sizeof(*out);
+	memcpy(out, payload, copy_len);
+	if (out->version != OB_CELL_PDP_CFG_VERSION) {
+		return false;
+	}
+	ob_cell_pdp_config_sanitize(out);
+	return true;
+}
+
+static inline bool
+ob_cell_pdp_configs_equal(const struct ob_cell_pdp_config *a, const struct ob_cell_pdp_config *b)
+{
+	if (!a || !b) {
+		return false;
+	}
+	if (a->version != b->version || a->flags != b->flags || a->mtu != b->mtu ||
+	    a->prefix_len != b->prefix_len || a->ipv6_prefix_len != b->ipv6_prefix_len ||
+	    a->ipv4_be != b->ipv4_be || a->gw_ipv4_be != b->gw_ipv4_be ||
+	    a->dns_be[0] != b->dns_be[0] || a->dns_be[1] != b->dns_be[1]) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(a->ipv6); i++) {
+		if (a->ipv6[i] != b->ipv6[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline bool
+ob_cell_qmux_channel_valid(uint8_t channel)
+{
+	return channel == OB_CELL_QMUX_CH_QMUX1 ||
+	       channel == OB_CELL_QMUX_CH_QMUX2 ||
+	       channel == OB_CELL_QMUX_CH_AT;
 }
 
 #endif

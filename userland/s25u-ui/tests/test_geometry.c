@@ -65,6 +65,7 @@ static void test_process_roles(void) {
     assert(s25u_ui_process_role("backboardd") == S25U_ROLE_NONE);
     assert(s25u_ui_process_role("mediaserverd") == S25U_ROLE_NONE);
     assert(s25u_ui_process_role("SpringBoard") == S25U_ROLE_SPRINGBOARD);
+    assert(s25u_ui_process_role("InputUI") == S25U_ROLE_INPUTUI);
     assert(s25u_ui_process_role("Preferences") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("WidgetRenderer_Default") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("MobileSafari") == S25U_ROLE_UI_APP);
@@ -351,6 +352,52 @@ static void test_jindo_dy_and_fallback_clock_collision(void) {
     // Landscape or NULL layout never returns a fallback clock rect.
     assert(!s25u_ui_fallback_clock_rect(&land, 0.0, &r));
     assert(!s25u_ui_fallback_clock_rect(NULL, 0.0, &r));
+
+    // Measured idle pill dy: 440x953 targets 9.8 pt (14.0 -> 4.2 pt), QHD+ 10.5 pt, FHD+ 8.0 pt.
+    s25u_ui_layout_t pm = s25u_ui_compute_layout(440.0, 2860.0 / 3.0, 3.0, "oneios-s25u-ui=1");
+    assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &pm, ""), 4.2));
+    assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &qhd, ""), 3.5));
+    assert(approx(s25u_ui_jindo_dy_for_pill(11.0, 34.0, &fhd, ""), 3.0));
+    // Landscape or already-high pill (e.g. 8.0 pt) clamps to 0.0 (never slams into top bezel).
+    assert(approx(s25u_ui_jindo_dy_for_pill(8.0, 36.6667, &pm, ""), 0.0));
+    assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &land, ""), 0.0));
+    // Explicit bootarg override `oneios-s25u-jindo-dy=` honored in portrait, 0.0 in landscape.
+    assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &pm, "oneios-s25u-jindo-dy=6.25"), 6.25));
+    assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &land, "oneios-s25u-jindo-dy=6.25"), 0.0));
+    // Upper clamp prevents pill top from going above 4.0 pt.
+    assert(approx(s25u_ui_jindo_dy_for_pill(12.0, 36.6667, &fhd, ""), 4.0));
+    assert(approx(s25u_ui_jindo_dy_for_pill(7.0, 36.6667, &fhd, ""), 0.0));
+}
+
+static void test_dock_item_clamping(void) {
+    s25u_ui_layout_t pm_land = s25u_ui_compute_layout(2860.0 / 3.0, 440.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t pm_port = s25u_ui_compute_layout(440.0, 2860.0 / 3.0, 3.0, "oneios-s25u-ui=1");
+    assert(pm_land.valid && !pm_land.show_island);
+    assert(approx(pm_land.safe_area.left, 42.0));
+    assert(approx(pm_land.safe_area.right, 42.0));
+    assert(approx(pm_land.safe_area.bottom, 21.0));
+
+    // Left emoji/globe dock button tucked inside left cutout/corner gets clamped inside {left:42, bottom:21}.
+    s25u_rect_t left_emoji = { 8.0, 20.0, 44.0, 44.0 };
+    s25u_rect_t clamped_l = s25u_ui_clamp_dock_item_frame(left_emoji, 953.3333, 75.0, &pm_land);
+    assert(approx(clamped_l.x, 42.0));
+    assert(approx(clamped_l.y, 10.0));
+    assert(approx(clamped_l.w, 44.0) && approx(clamped_l.h, 44.0));
+
+    // Right dictation dock button clamped inside {right:42, bottom:21}.
+    s25u_rect_t right_mic = { 901.0, 12.0, 44.0, 44.0 };
+    s25u_rect_t clamped_r = s25u_ui_clamp_dock_item_frame(right_mic, 953.3333, 75.0, &pm_land);
+    assert(approx(clamped_r.x, 953.3333 - 42.0 - 44.0));
+    assert(approx(clamped_r.y, 10.0));
+
+    // Already-safe center dock item remains untouched.
+    s25u_rect_t center_btn = { 450.0, 5.0, 44.0, 44.0 };
+    s25u_rect_t clamped_c = s25u_ui_clamp_dock_item_frame(center_btn, 953.3333, 75.0, &pm_land);
+    assert(approx(clamped_c.x, 450.0) && approx(clamped_c.y, 5.0));
+
+    // Portrait layout does not alter dock items.
+    s25u_rect_t port_kept = s25u_ui_clamp_dock_item_frame(left_emoji, 440.0, 75.0, &pm_port);
+    assert(approx(port_kept.x, 8.0) && approx(port_kept.y, 20.0));
 }
 
 static void test_island_rect_and_corner_radius(void) {
@@ -429,6 +476,7 @@ int main(void) {
     test_strip_ampm();
     test_overlay_visibility();
     test_jindo_dy_and_fallback_clock_collision();
+    test_dock_item_clamping();
     test_island_rect_and_corner_radius();
     printf("s25u-ui geometry tests: all checks passed\n");
     return 0;

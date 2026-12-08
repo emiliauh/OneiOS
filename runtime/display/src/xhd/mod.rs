@@ -11,6 +11,8 @@
 use crate::pixels;
 use crate::sys::{Errno, Result};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 pub mod buffers;
 pub mod child;
@@ -155,10 +157,31 @@ fn buffer_bpp(buffer: i32) -> Option<usize> {
     }
 }
 
+/// Opt-in BGRX -> BGRA_8888 alpha fill (`0xff`), off by default so S24 Ultra is unchanged.
+static OPAQUE_BGRX: AtomicBool = AtomicBool::new(false);
+static OPAQUE_BGRX_INIT: Once = Once::new();
+
+/// Sets whether `FORMAT_BGRX` into `BUFFER_BGRA_8888` forces alpha byte 3 to `0xff`.
+pub fn set_opaque_bgrx(on: bool) {
+    OPAQUE_BGRX_INIT.call_once(|| {});
+    OPAQUE_BGRX.store(on, Ordering::Release);
+}
+
+/// Returns whether `FORMAT_BGRX` into `BUFFER_BGRA_8888` forces alpha byte 3 to `0xff`.
+pub fn opaque_bgrx() -> bool {
+    OPAQUE_BGRX_INIT.call_once(|| {
+        if std::env::var_os("ONEIOS_BGRX_OPAQUE").is_some_and(|v| v == "1") {
+            OPAQUE_BGRX.store(true, Ordering::Release);
+        }
+    });
+    OPAQUE_BGRX.load(Ordering::Acquire)
+}
+
 /// Copy rectangle r of a frame in `format` (FORMAT_*) into a buffer of the same size laid out as `buffer`
 /// (BUFFER_*; dst_stride in bytes). A frame into a buffer of its own layout is copied as it is (B,G,R,X into B,G,R,A,
-/// half floats into RGBA_FP16); B,G,R,X into R,G,B,X swaps (alpha 0xff); half floats into an 8-bit buffer are encoded
-/// to sRGB and clamped (what is outside sRGB is lost); 8-bit into RGBA_FP16 is decoded to linear.
+/// or with alpha forced to 0xff when `opaque_bgrx()` is set; half floats into RGBA_FP16); B,G,R,X into R,G,B,X swaps
+/// (alpha 0xff); half floats into an 8-bit buffer are encoded to sRGB and clamped (what is outside sRGB is lost);
+/// 8-bit into RGBA_FP16 is decoded to linear.
 /// EINVAL for a format or buffer it does not know.
 pub fn copy(
     dst: &mut [u8],
@@ -169,6 +192,20 @@ pub fn copy(
     format: u32,
     r: Rect,
 ) -> Result<()> {
+    copy_with_opaque(dst, dst_stride, buffer, src, src_stride, format, r, opaque_bgrx())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_with_opaque(
+    dst: &mut [u8],
+    dst_stride: usize,
+    buffer: i32,
+    src: &[u8],
+    src_stride: usize,
+    format: u32,
+    r: Rect,
+    opaque: bool,
+) -> Result<()> {
     let (input, output) = match (pixels::bpp(format) as usize, buffer_bpp(buffer)) {
         (0, _) | (_, None) => return Err(Errno(libc::EINVAL)),
         (i, Some(o)) => (i, o),
@@ -178,13 +215,27 @@ pub fn copy(
         let s = &src[row * src_stride + r.x as usize * input..][..w * input];
         let d = &mut dst[row * dst_stride + r.x as usize * output..][..w * output];
         match (format, buffer) {
-            (FORMAT_RGBA16F, BUFFER_RGBA_FP16) | (FORMAT_BGRX, BUFFER_BGRA_8888) => d.copy_from_slice(s),
+            (FORMAT_RGBA16F, BUFFER_RGBA_FP16) => d.copy_from_slice(s),
+            (FORMAT_BGRX, BUFFER_BGRA_8888) => {
+                if opaque {
+                    copy_bgrx_opaque(d, s);
+                } else {
+                    d.copy_from_slice(s);
+                }
+            }
             (FORMAT_RGBA16F, _) => pixels::rgba16f_to_8(d, s, buffer == BUFFER_RGBX_8888),
             (_, BUFFER_RGBA_FP16) => pixels::bgrx8_to_rgba16f(d, s),
             _ => swap_bgrx(d, s),
         }
     }
     Ok(())
+}
+
+/// B,G,R,X pixels into B,G,R,A ones, alpha 0xff (without swapping R and B).
+pub fn copy_bgrx_opaque(to: &mut [u8], from: &[u8]) {
+    for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+        d.copy_from_slice(&[s[0], s[1], s[2], 0xff]);
+    }
 }
 
 /// B,G,R,X pixels into R,G,B,X ones, alpha 0xff.
@@ -222,3 +273,29 @@ pub const HOLD_POLL_MS: i32 = 250;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod opaque_bgrx_tests {
+    use super::*;
+
+    #[test]
+    fn copy_bgrx_to_bgra8888_respects_opaque_flag() {
+        if std::env::var_os("ONEIOS_BGRX_OPAQUE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            assert!(!opaque_bgrx());
+        }
+        let src = [10u8, 20, 30, 0x00, 40, 50, 60, 0x42];
+        let rect = Rect::whole(2, 1);
+
+        let mut preserved = [0u8; 8];
+        copy_with_opaque(&mut preserved, 8, BUFFER_BGRA_8888, &src, 8, FORMAT_BGRX, rect, false).unwrap();
+        assert_eq!(preserved, src);
+
+        let mut opaque = [0u8; 8];
+        copy_with_opaque(&mut opaque, 8, BUFFER_BGRA_8888, &src, 8, FORMAT_BGRX, rect, true).unwrap();
+        assert_eq!(opaque, [10, 20, 30, 0xff, 40, 50, 60, 0xff]);
+
+        let mut direct = [0u8; 8];
+        copy_bgrx_opaque(&mut direct, &src);
+        assert_eq!(direct, [10, 20, 30, 0xff, 40, 50, 60, 0xff]);
+    }
+}

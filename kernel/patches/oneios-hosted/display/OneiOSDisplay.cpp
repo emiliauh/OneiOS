@@ -211,6 +211,12 @@ void native_legacy_display_late_probe(void)
                 display->setProperty("DisplayPipePlaneBaseAlignment", align);
                 align->release();
             }
+            uint32_t rotation = 0;
+            PE_parse_boot_argn("oneios-display-rotation", &rotation, sizeof rotation);
+            if (rotation != 0) {
+                display->setProperty("IOMFBSupportsRotation", kOSBooleanTrue);
+                IOLog("oneios-display: IOMFBSupportsRotation=true (oneios-display-rotation=1)\n");
+            }
         }
         oneios_display_properties(display);
     }

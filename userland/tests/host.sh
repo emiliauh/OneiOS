@@ -50,6 +50,8 @@ for name in oneios-init oneios-bootstat oneios-seed oneios-thermal; do
   # shellcheck disable=SC2086
   $CC $FLAGS "$HELPERS/$name.c" -o "$B/$name" || { echo "FAIL   cc $name.c"; exit 1; }
 done
+$CC -x c -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -DONEIOS_HOST_TEST -O2 -Wall -Wextra -Werror \
+  "$HELPERS/oneios-pdpd.m" -o "$B/oneios-pdpd" || { echo "FAIL   cc oneios-pdpd.m"; exit 1; }
 
 # wait_for SECONDS COMMAND...: until COMMAND succeeds (every 0.05 s)
 wait_for() {
@@ -453,9 +455,16 @@ test_seed_damaged() {
   eq "seed: an archive of zeros is refused" "$UC" 1
 }
 
+test_pdpd() {
+  out=$("$B/oneios-pdpd" 2>&1)
+  rc=$?
+  eq "pdpd: host tests exit 0" "$rc" 0
+  has "pdpd: all checks passed" "$out" "oneios-pdpd host tests: all checks passed"
+}
+
 for t in test_run_once_or_kept_alive test_long_running_stopped_and_hup test_bootstrap_port test_ignored_service_files \
          test_missing_program test_service_addon_layout test_service_addon_bootstraps_missing_manager \
-         test_service_addon_preserves_existing_manager_and_binaries test_bootstat test_thermal test_seed_unpacks \
+         test_service_addon_preserves_existing_manager_and_binaries test_bootstat test_thermal test_pdpd test_seed_unpacks \
          test_seed_xattrs test_seed_refuses test_seed_damaged; do
   echo "== $t"
   $t

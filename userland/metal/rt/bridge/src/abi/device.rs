@@ -611,6 +611,14 @@ fn format_has(d: &NmbDevice, format: ash::vk::Format, feature: ash::vk::FormatFe
     p.optimal_tiling_features.contains(feature)
 }
 
+fn rt_webgpu_caps() -> bool {
+    std::env::var_os("ONEIOS_RT_WEBGPU_CAPS").is_some_and(|v| v == "1")
+        || std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().contains("WebGPU")))
+            .unwrap_or(false)
+}
+
 fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String> {
     let l = &d.limits;
     let none = || format!("the device has no answer for {selector}");
@@ -649,8 +657,20 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
         "supports32BitFloatFiltering" => format_has(d, Format::R32G32B32A32_SFLOAT, F::SAMPLED_IMAGE_FILTER_LINEAR) as u64,
         // A Memoryless texture is a Private one here (super::Options::storage_mode).
         "supportsMemorylessRenderTargets" => 1,
-        // The old runtime answered false on the Adreno 750.
-        "supportsSamplerReductionMode" => 0,
+        // The old runtime answered false on the Adreno 750; keep 0 by default so S24U is unchanged,
+        // and expose Vulkan's `samplerFilterMinmax` only when `ONEIOS_RT_WEBGPU_CAPS=1` (or a WebGPU binary) opts in.
+        "supportsSamplerReductionMode" => {
+            if rt_webgpu_caps() {
+                u64::from(
+                    d.device
+                        .properties()
+                        .description
+                        .has(metal2vulkan::device::VkFeature::SamplerFilterMinmax),
+                )
+            } else {
+                0
+            }
+        }
         // Two-plane 8-bit and 10-bit YCbCr/RGB formats (4:2:0, 4:2:2, 4:4:4, unpacked and packed,
         // Converted, sRGB and raw Codes) are converted on the GPU via `Buffer::new_ycbcr_texture`
         // (rt patch 0011). PQ, XR and 12-bit variants stay 0 so CoreAnimation sticks to 8/10-bit SDR.

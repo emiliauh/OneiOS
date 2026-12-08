@@ -109,6 +109,9 @@ s25u_process_role_t s25u_ui_process_role(const char *progname) {
     if (strcmp(progname, "SpringBoard") == 0) {
         return S25U_ROLE_SPRINGBOARD;
     }
+    if (strcmp(progname, "InputUI") == 0) {
+        return S25U_ROLE_INPUTUI;
+    }
     if (strcmp(progname, "Preferences") == 0 ||
         strcmp(progname, "WidgetRenderer_Default") == 0 ||
         strcmp(progname, "MobileSafari") == 0 ||
@@ -156,10 +159,10 @@ bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *he
     return true;
 }
 
-bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out) {
+static bool parse_jindo_dy_token(const char *bootargs, const char *key, double *dy_out) {
     const char *val = NULL;
     size_t len = 0;
-    if (!find_bootarg_token(bootargs, "oneios-s25u-ui-jindo-dy", &val, &len) || len == 0 || len >= 64) {
+    if (!find_bootarg_token(bootargs, key, &val, &len) || len == 0 || len >= 64) {
         return false;
     }
     char buf[64];
@@ -180,6 +183,10 @@ bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out) {
     return true;
 }
 
+bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out) {
+    return parse_jindo_dy_token(bootargs, "oneios-s25u-ui-jindo-dy", dy_out);
+}
+
 double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs) {
     if (!isfinite(screen_w) || !isfinite(screen_h) || screen_w <= 0.0 || screen_h <= 0.0 || screen_w > screen_h) {
         return 0.0;
@@ -189,6 +196,74 @@ double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *b
         return ov;
     }
     return (screen_w >= 420.0) ? 5.5 : 6.0;
+}
+
+double s25u_ui_jindo_dy_for_pill(double pill_y,
+                                 double pill_h,
+                                 const s25u_ui_layout_t *layout,
+                                 const char *bootargs) {
+    if (!layout || !layout->valid || !layout->show_island) {
+        return 0.0;
+    }
+    if (!isfinite(pill_y) || !isfinite(pill_h) || pill_y <= 0.0 || pill_h <= 0.0) {
+        return 0.0;
+    }
+    double ov = 0.0;
+    if (parse_jindo_dy_token(bootargs, "oneios-s25u-jindo-dy", &ov) ||
+        parse_jindo_dy_token(bootargs, "oneios-s25u-ui-jindo-dy", &ov)) {
+        return ov;
+    }
+    double short_pt = fmin(layout->screen_w, layout->screen_h);
+    double target_y = 8.0;
+    if (short_pt >= 460.0) {
+        target_y = 10.5;
+    } else if (short_pt >= 420.0) {
+        target_y = 9.8;
+    }
+    double dy = pill_y - target_y;
+    double max_dy = fmax(0.0, pill_y - 4.0);
+    if (dy < 0.0) {
+        dy = 0.0;
+    }
+    if (dy > max_dy) {
+        dy = max_dy;
+    }
+    return dy;
+}
+
+s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,
+                                          double container_w,
+                                          double container_h,
+                                          const s25u_ui_layout_t *layout) {
+    if (!layout || !layout->valid || layout->show_island) {
+        return item;
+    }
+    if (!isfinite(item.x) || !isfinite(item.y) || !isfinite(item.w) || !isfinite(item.h) ||
+        !isfinite(container_w) || !isfinite(container_h) ||
+        container_w <= 0.0 || container_h <= 0.0 || item.w <= 0.0 || item.h <= 0.0) {
+        return item;
+    }
+    double left_inset = fmax(0.0, layout->safe_area.left);
+    double right_inset = fmax(0.0, layout->safe_area.right);
+    double bottom_inset = fmax(0.0, layout->safe_area.bottom);
+
+    double min_x = left_inset;
+    double max_x = container_w - right_inset - item.w;
+    if (max_x >= min_x) {
+        if (item.x < min_x) {
+            item.x = min_x;
+        } else if (item.x > max_x) {
+            item.x = max_x;
+        }
+    }
+    double max_y = fmax(0.0, container_h - bottom_inset - item.h);
+    if (item.y > max_y) {
+        item.y = max_y;
+    }
+    if (item.y < 0.0) {
+        item.y = 0.0;
+    }
+    return item;
 }
 
 bool s25u_ui_is_island_rect(double x, double y, double w, double h, double screen_w, double screen_h) {

@@ -19,6 +19,7 @@ const CORE: &[&str] = &[
     "oneios-mg",
     "oneios-thermal",
     "oneios-oslog",
+    "oneios-pdpd",
 ];
 const HOST: &[&str] = &[
     "oneios-init",
@@ -166,7 +167,7 @@ fn compile_core(root: &Path, out: &Path, jobs: usize) -> Result<()> {
         command
             .current_dir(root)
             .args(["-target", &target, "-O2", "-Wall", "-Wextra", "-Werror"]);
-        let source = if name == "oneios-oslog" {
+        let source = if matches!(name, "oneios-oslog" | "oneios-pdpd") {
             root.join("userland/helpers").join(format!("{name}.m"))
         } else {
             root.join("userland/helpers").join(format!("{name}.c"))
@@ -181,6 +182,16 @@ fn compile_core(root: &Path, out: &Path, jobs: usize) -> Result<()> {
             }
             "oneios-oslog" => {
                 command.args(["-fobjc-arc", "-framework", "Foundation"]);
+            }
+            "oneios-pdpd" => {
+                command.args([
+                    "-fobjc-arc",
+                    "-Wl,-no_warn_inits",
+                    "-framework",
+                    "CoreFoundation",
+                    "-framework",
+                    "Foundation",
+                ]);
             }
             _ => {}
         }

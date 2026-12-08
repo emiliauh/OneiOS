@@ -5,8 +5,8 @@ phone and iOS 27 have, what of it is feasible on the hosted design, in what orde
 read on the phone or in a file with the command given; **[I]** inference; **[U]** unknown until a phone session;
 **[E]** an effort estimate (a guess, in working days of one agent with phone access).
 
-**Status (2026-12-07).** iOS still has no Apple baseband node in the device tree, so CommCenter runs as
-`CommCenter-noncellular` ([userland.md](userland.md) section 4). What is now built and verified across S24 Ultra (`SM-S928B`, AIDL v2) and S25 Ultra (`SM-S938U`, `pa3q`, Android 17 / One UI 9.0, AIDL v3):
+**Status (2026-12-08).** By default iOS still has no Apple baseband node in the device tree, so CommCenter runs as
+`CommCenter-noncellular` ([userland.md](userland.md) section 4), with an opt-in Phase 2 `cell-baseband=1` (`oneios-baseband=1`) virtual `AppleBaseband` + `qmux1` path implemented for Boot 11. What is verified on live phone sessions through **Boot 10 (`v0.1.61-s25u.10`, `0fb0e529`)** vs **Boot 11 implemented / host-tested only (pending Boot 11 phone verification)** across S24 Ultra (`SM-S928B`, AIDL v2) and S25 Ultra (`SM-S938U`, `pa3q`, Android 17 / One UI 9.0, AIDL v3):
 1. **Stage 1 (`phone sim` + `xnuhost` `cell:` line + 464XLAT/CLAT NAT + Option 26 MTU + bound `DnsRelay`):** `onecell-parse` (`runtime/bridges/cell/parse/`)
    is wired into `oneios-tool phone sim [status|esim|probe]` (privacy-safe SIM1/SIM2 + active/stored eSIM counts +
    `wifi=cell` verdict; strips all ICCID/IMSI/EID/phone numbers/cell IDs) and into `xnuhost`
@@ -102,6 +102,37 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
      `did begin`) and `MobileSMS[468]` rendered cleanly (`No Messages`). `ims: pdn_up=true ifname=rmnet_data1
      pcscf_count=0 volte_capable=false` remains an open follow-up because Android `connectivity` stops before takeover
      (capturing `rmnet_data1` P-CSCF addresses pre-stop is future work).
+   - **Boot 10 findings (`v0.1.61-s25u.10`, `0fb0e529`, `1154.5 s`):** `Settings -> Cellular` UI + `Preferences` About
+     (`0` crashes), Stage 3 `en1` arbitration active beside `en0`, and `FTMInternal` `liboneios-cellui.dylib` injection
+     all ran live, while exposing a `rild` `SIGSEGV` tombstone at `SemRadioNetwork::setResponseFunctions+476`
+     (`libril_sem.so` null dereference triggered by `setResponseFunctions(null, null)` on session close), which left
+     `android.hardware.radio.*/slot1` unregistered at Boot 10 startup.
+6. **Boot 11 cellular & baseband work (implemented / host-tested only, pending Boot 11 phone verification):**
+   - **`rild` `SIGSEGV` fix (`runtime/bridges/cell/src/{client,iradio_voice}.rs`):** `RadioClient::close`,
+     `VoiceClient::close`, and `SimAkaClient::close` release binder handles directly without calling
+     `setResponseFunctions(null, null)`, letting Samsung `rild` clean up callbacks safely via `AIBinder_linkToDeath`.
+   - **Phase 1 `pdp_ip0` (`IFT_CELLULAR`, `oneios-pdp=1`):** `drivers/net/oneios_pdp.{c,h}` attaches `pdp_ip0`
+     (`IFNET_FAMILY_CELLULAR`, `IFT_CELLULAR`, `IFEF_EXPENSIVE | IFEF_NOAUTOIPV6LL | IFEF_NOACKPRI`, `IFNET_INIT_LEGACY`)
+     while `OneiOSEthernet.cpp` defers `en1` when `oneios-pdp=1`; `drivers/net/oneios_eth_virtio.{c,h}` and
+     `runtime/bridges/net/net.rs` (`pdp_raw_ip`) frame raw IPv4/IPv6 packets; `OB_CELL_PDP_CONFIG` (`16`, `56` B) /
+     `kern.oneios_cell_pdp` (`drivers/cell/OneiOSCell.c`, `0131` Sandbox allowlist) feeds guest root daemon
+     `userland/helpers/oneios-pdpd.m` (staged via `0121`, managing `pdp_ip0` IPv4/MTU/routes/`SCDynamicStore` with
+     `en0` ranked above `pdp_ip0`).
+   - **Read-only Snapdragon X80 `AF_QIPCRTR` RF sidecar (`runtime/bridges/cell/src/qrtr_rf.rs`):** strictly read-only
+     `QMI_NAS` (`service 3`) queries (`GET_SIG_INFO` `0x004f`, `GET_RF_BAND_INFO` `0x0031`, `GET_LTE_CPHY_CA_INFO` `0x00ac`)
+     populating non-identifying `CellRfSnapshot` / `OB_CELL_RF_STATE` (`15`, zero tower IDs/PII).
+   - **Opt-in Phase 2 `cell-baseband=1` (`oneios-baseband=1` + `/baseband`):** `drivers/baseband/OneiOSBaseband.cpp`
+     exposes virtual `AppleBaseband` (`mav25`), `AppleBasebandPCIMAVControl` (`shouldBoot=0`), and MHI channels
+     (`qmux1`, `qmux2`, `at`), bridged over `OB_CELL_QMUX_TX`/`OB_CELL_QMUX_RX` (`17`/`18`) to stateful Rust responder
+     `runtime/bridges/cell/src/qmi_emu.rs` (`CTL`, `WDS`, `DMS`, `NAS`, `WMS`, `VOICE`, `UIM`, `IMSA`, Apple BSP `0xe2`,
+     holding registered `NAS` `GET_SYS_INFO` >= 500 ms post-BSP `0xb00c` and omitting invalid TLV `0x26`).
+   - **VoLTE `Via: port_s` & SLAAC IPv6 / signal fixes:** TS 24.229 §5.1.1.2.2 protected 2nd `REGISTER` uses `Via: ...:{port_s}`
+     (`runtime/bridges/cell/src/ims/sip.rs`), `read_prestop_pcscf_cache` preserves the snapshot across `REGISTER` retries
+     (`ims/probe.rs`), and `iradio.rs` / `client.rs` add SLAAC/global-unicast IPv6 parsing, NR CSI-RSRP fallback
+     (`-156..-30` dBm), and an all-invalid signal indication guard while registered.
+   - **`FTMInternal` `UIWindowScene` dashboard (`userland/cellui/`):** `OneiOSCellUI.m` + `cellui_map.h` present a
+     `UIWindowScene`-bound Snapdragon X80 dashboard (`cellui_ftm_format_sections`, `pdp_ip0`/`en1` uplink label) and guard
+     `ABMWrapper` main-thread blocking calls.
 
 **Why cellular and eSIM do not work in iOS on the owner's phone (traced 2026-12-06, read-only, beside a running
 session) [F]:**
@@ -228,7 +259,7 @@ since netd keeps running and nothing tells it otherwise), or deactivates it. Thi
 
 | Option | What | Verdict |
 |---|---|---|
-| (a) `pdp_ip0` through CommCenter | an Apple-style cellular interface | **No**: needs the cellular CommCenter and so the Apple baseband stack of section 2 [I: months, no reference] |
+| (a) `pdp_ip0` (`oneios-pdp=1` Phase 1 / `cell-baseband=1` Phase 2) | an `IFT_CELLULAR` cellular interface (`oneios_pdp.c` + `oneios-pdpd`, or opt-in `AppleBaseband` + `qmux1` for CommCenter) | **Boot 11 opt-in (implemented / host-tested only, pending phone verification):** default `0` keeps `en1` Ethernet & S24U unchanged; `oneios-pdp=1` attaches `pdp_ip0` directly (`IFEF_EXPENSIVE`) and `oneios-baseband=1` + `/baseband` provides virtual `AppleBaseband` + `qmi_emu.rs` |
 | (b) `wifi=cell` (exists) | iOS's en0 is a made-up joined open network "OneiOS uplink"; its frames go to a tap; `oneios-net.sh` NATs the tap to the phone's default network, rmnet included | **First.** Built, host-tested, never run on the phone. Cost: in that mode iOS has no real Wi-Fi (the Wi-Fi bridge does not run), and iOS believes it is on Wi-Fi (no cellular icon, no data-saving logic) |
 | (c) a second plain Ethernet `en1` | a second virtio-net device without the 802.11 subclass (UniXNU's `DroidVMVirtioEthernet`), backed by the same tap + NAT, beside real Wi-Fi on `en0` | **Stage 3.** `configd` brings up an Ethernet service with DHCP from the bridge; because iOS prefers Ethernet over Wi-Fi [I], the host bridge must hold `en1`'s link down while `en0` is joined (section 9a) |
 
@@ -324,7 +355,9 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `onecell-parse::Snapshot` | all four (or `parse_session` / `parse_session_with_v6` with `getprop` + route alone) | `summary()` (one `cell:` line with 464XLAT/MTU/dual-stack tags), `detail_lines()`, `cell_uplink()` verdict |
 | `onecell::apn` | Pure-Rust carrier-agnostic APN & IMS loader | Probes `cell-apn` / `ONEIOS_CELL_APN` -> `/data/user_de/0/com.android.providers.telephony/shared_prefs/` -> `/data_mirror/data_de/null/0/com.android.providers.telephony/shared_prefs/` -> `getprop ril.attach.apn{slot}` -> empty fallback; matches `imsi_prefix.starts_with(rec_numeric)` (soft tie-breaker on registered PLMN, never rejects roaming/MVNO home numeric like AT&T `310280` on `310410`), adds `resolve_ims_profile_from_dir()`, redacts credentials, never logs MCC/MNC |
 | `onecell::iradio` | Frozen AOSP v2 & v3 AIDL codecs for `IRadio{Modem,Sim,Network,Data,Messaging,Config}` | Verified S24U v2 & S25U v3 hashes (`classify_service_version`), `DataProfileInfo` v3 `infrastructureBitmap` (default `INFRASTRUCTURE_CELLULAR = 1`), `getImsiForApp` + immediate raw-IMSI volatile zeroize after extracting `<=6` digits (`AppStatus.aid` redacted in `Debug`), `IRadioConfig{Response,Indication}`, `setDataAllowed`, `setDataProfile`, `setInitialAttachApn`, `setPreferredDataModem`, `CardStatus` (`has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity`), `SignalStrength`, `SetupDataCallResult` (IPv4 + IPv6 + Dormant/Active), `setupDataCall`, `deactivateDataCall`, `IRadioMessaging` |
-| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client registers domain handles + `IRadioConfigResponse` (`setResponseFunctions`) before calling `setPreferredDataModem` (bounded wait), populates `rild` `GetImsi()` via `getImsiForApp`, runs `prepare_data_call`, waits on `Condvar`, and cleans up owned CIDs + detaches (`setResponseFunctions(null, null)`) on close |
+| `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only v2/v3 probe safe beside One UI; active session client registers domain handles + `IRadioConfigResponse` (`setResponseFunctions`) before calling `setPreferredDataModem` (bounded wait), populates `rild` `GetImsi()` via `getImsiForApp`, guards transient all-invalid signal indications while registered, runs `prepare_data_call`, waits on `Condvar`, and cleans up owned CIDs + releases binder handles on close (without `setResponseFunctions(null, null)`, avoiding Samsung `rild` `SemRadioNetwork::setResponseFunctions+476` `SIGSEGV`) |
+| `onecell::qrtr_rf` | Strictly read-only `AF_QIPCRTR` (`QMI_NAS`) RF sidecar | Queries non-identifying `GET_SIG_INFO` (`0x004f`), `GET_RF_BAND_INFO` (`0x0031`), `GET_LTE_CPHY_CA_INFO` (`0x00ac`) for Snapdragon X80 `OB_CELL_RF_STATE` (zero PII, Boot 11 host-tested) |
+| `onecell::qmi_emu` | Opt-in Phase 2 stateful QMUX/QMI responder | Translates host `QmiModemContext` into QMUX responses (`CTL`, `WDS`, `DMS`, `NAS`, `WMS`, `VOICE`, `UIM`, `IMSA`, Apple BSP `0xe2`) over `OB_CELL_QMUX_{TX,RX}` for virtual `AppleBaseband` `qmux1` (Boot 11 host-tested) |
 | `runtime/bridges/net/oneios-net.sh` | Host NAT & tap script | Resolves named netd tables (`rmnet_data7` / `v4-rmnet_data*` -> `<base>` table `1037`), configures `oneios0` MTU (`1436` / `1280` on 464XLAT/CLAT, restored to `1500` on `wlan0`/`down`), adds `-t mangle` `TCPMSS --clamp-mss-to-pmtu`, emits `uplink:` / `mtu:` / `gateway:` (`gateway: none` on `192.0.0.*` and `rmnet*`/`ccmni*`/`v4-*`), clears `rp_filter` on `oneios0` |
 | `onebridges::net` | Host tap backend, DHCP & `DnsRelay` | Advertises DHCP Option 26 (`Interface MTU`) when `< 1500`, scales UDP DNS truncation cap to tap MTU (`1408` bytes at MTU `1436`), retries/keeps `SO_BINDTODEVICE` on `DnsRelay` (paired with `ip rule` `uidrange 0-0` `11000`/`11050` in `bridges.rs`) with transient unbound fallback that resets gen for rebind, prefers carrier IPv4 DNS from `SetupDataCallResult` |
 | `cellctl` | `cellctl probe \| snapshot \| apn \| imsi-check \| status` | `probe` is read-only beside One UI (classifies v2 vs v3); `snapshot` prints privacy-safe dual-stack `cell:` details; `apn` checks `/data` + `/data_mirror` + `ril.attach.apn{slot}` + IMS profile; `imsi-check` verifies `/data_mirror/...` + `getImsiForApp` prefix lookup (digit count + APN source only, zero PII; refuses while `com.android.phone` runs unless `--force`); `status` same guard |

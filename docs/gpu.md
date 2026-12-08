@@ -1239,6 +1239,25 @@ Diagnosed from S25 Ultra Boot 3 (`out/session-logs/2026-12-07-s25u-boot3/xnuhost
    - `display-zero-copy=0` (uses `display-present=ahb` AES tile diffing + unchanged-frame skip instead of `XHDB`'s unconditional `9.64 MiB/frame` CPU copy, `1.61-2.75 ms` in Boot 3), `gpu-level=hold` + `gpu-anim-hold-ms=1200`, `ram-session-reserve=2048M`, `ram-tasks-awake=150`, `task-trim-idle=30` (clears Boot 3's `75 s` memory shortage below `1792 MiB`), `artwork-subtype=2868`, `host-storage-statfs=1`, `ONEIOS_BRIGHT_MAX=2550`, and `ONEIOS_AUDIO_PROBE_PREFILL=1` (`galaxy-s24-ultra` row left unchanged).
    - **Boot 4 phone lines to confirm:** zero `dwv: method 3 ... 0xFFFFFFFFE00002C2` / `vkCreateDevice failed` lines, `display:` skip/diff behavior under `display-zero-copy=0`, zero `memory: the host is short of memory` lines, and `audio: speaker latency ... oneios-audio-latency=` succeeding with prefill.
 
+### 2.9 S25 Ultra Boot 10 live results (`v0.1.61-s25u.10`, `0fb0e529`) & Boot 11 opaque `BGRX` / WebGPU fixes (2026-12-08)
+
+- **Boot 10 phone-booted (`v0.1.61-s25u.10`, `0fb0e529`, `1320x2860 @3x 120Hz`):** ran `1154.5 s` with `0` kernel panics,
+  `0` task deaths, and `5888/5888 MiB` locked RAM; WebGL2 Aquarium sustained `28 fps` and `frame: 10 s:` GPU
+  `(submission -> retired)` `p50/p95` measured `1.3/3.1 ms` (`117.4/s` active UI scroll at `1.0/3.1 ms`).
+- **Boot 11 implemented / host-tested only (pending Boot 11 phone verification):**
+  1. **Opt-in opaque `BGRX` scanout (`ONEIOS_BGRX_OPAQUE=1`):** `runtime/xnuhost/src/virtio_gpu.rs` (`opaque_bgrx()`,
+     `convert_with_opaque`) and `runtime/display/src/xhd/mod.rs` (`copy_bgrx_opaque`) force alpha byte `3` to `0xff` when
+     converting `FMT_BGRX` into `BUFFER_BGRA_8888`, leaving `FMT_BGRA` and S24 Ultra default `0` unchanged.
+  2. **WebGPU `requestAdapter()` fixes (`userland/metal/rt/bridge/src/abi/device.rs`,
+     `tools/oneios-tool/crates/oneios-ios/src/metal.rs`):** `FamilyCallerWebGPU` / `rt_webgpu_caps()` (active when
+     `ONEIOS_RT_WEBGPU_CAPS=1` or running in a `WebGPU` executable) answers `Apple4`/`Apple5`/`Common3`/`Metal3` and
+     exposes Vulkan `samplerFilterMinmax` for `supportsSamplerReductionMode` while keeping `0` by default on S24 Ultra;
+     `-[NBDeviceMethods supportsFeatureSet:]` propagates `__builtin_return_address(0)` to `familyForAddress`; and
+     `ONEIOS_WEBGPU_TRACE=1` logs the first 32 unanswered WebGPU selector probes in `answerMissing`.
+  3. **Rotated over-buffer copies (`0036-rotated-over-buffer-textures.patch`):** extends `TurnedCopyCommands` /
+     `Device::enable_copy_rotation` (`VK_STRUCTURE_TYPE` `1_000_999_001`) with `ONEIOS_ROT_SWAP` /
+     `/private/var/ngpu/debug/rot-swap` quarter-turn tuning.
+
 ## 3. Tests on the PC
 
 `cd runtime && cargo test -p xnuhost -p drm2kgsl-sys` (also part of `runtime/host-tests.sh` and `runtime/build.sh
@@ -2494,7 +2513,10 @@ out/bin/ipsw dyld disass $C --vaddr 0x184541f10          # adrp/add x0 = 0x1e902
 `debug_values[21]` is read by `CA::WindowServer::Display::edr_headroom` (0x18441f638, which that function calls):
 `0x18441f660 ldr s0, [0x1e7025000 + 0x14]`. **RenderBox, WebGPU, ANGLE:** the frontend tells each a GPU
 family by the caller's image path (`dladdr`), no address: all three images are in this cache under the paths the
-code tests. The frontend's `quartzCoreCallers` diagnostic still holds offsets of the iOS 17 QuartzCore, as upstream
+code tests; in Boot 11 (implemented / host-tested only), `FamilyCallerWebGPU` / `rt_webgpu_caps()`
+(`ONEIOS_RT_WEBGPU_CAPS=1` or `WebGPU` executable) also exposes `supportsSamplerReductionMode` (`SamplerFilterMinmax`)
+and routes `-[NBDeviceMethods supportsFeatureSet:]` caller addresses so `WebGPU` `requestAdapter()` succeeds without
+altering S24 Ultra defaults. The frontend's `quartzCoreCallers` diagnostic still holds offsets of the iOS 17 QuartzCore, as upstream
 has it on the iPad; it only reads inside QuartzCore's image.
 
 **Verified** (2026-11-11, SDK 26.5 headers, iOS 27 stubs): the bundle builds; `scripts/ios/macho-check.py` passes for

@@ -58,6 +58,7 @@ static struct {
 	bool interrupt;
 	bool has_status;
 	bool link_up;
+	bool raw_ip;
 	uint8_t mac[6];
 	oev_attach_fn on_attach;
 	oev_input_fn on_input;
@@ -237,7 +238,10 @@ oev_rx_poll(void)
 		uint32_t written = ring[(oev.rx_used % OEV_SLOTS) * 2 + 1];
 		if (id < OEV_SLOTS) {
 			uint32_t payload = 0;
-			if (oev_valid_frame_len(written, &payload) && oev.on_input != NULL) {
+			bool raw_ip = __atomic_load_n(&oev.raw_ip, __ATOMIC_ACQUIRE);
+			bool len_ok = raw_ip ? oev_valid_raw_ip_len(written, &payload)
+			                     : oev_valid_frame_len(written, &payload);
+			if (len_ok && oev.on_input != NULL) {
 				oneios_eth_counts[1]++;
 				oev.on_input(oev.rx_data[id] + OEV_HDR_BYTES, payload);
 			}
@@ -353,10 +357,20 @@ oev_dt_matches(DTEntry node, const char *want)
 	return false;
 }
 
+void
+oneios_eth_virtio_set_raw_ip(bool raw_ip)
+{
+	__atomic_store_n(&oev.raw_ip, raw_ip, __ATOMIC_RELEASE);
+}
+
 int
 oneios_eth_virtio_tx(const void *frame, unsigned length)
 {
-	if (!oev.up || frame == NULL || length < OEV_FRAME_MIN || length > OEV_FRAME_MAX) {
+	bool raw_ip = __atomic_load_n(&oev.raw_ip, __ATOMIC_ACQUIRE);
+	unsigned min_len = raw_ip ? OEV_RAW_IP_MIN : OEV_FRAME_MIN;
+	unsigned max_len = raw_ip ? OEV_RAW_IP_MAX : OEV_FRAME_MAX;
+
+	if (!oev.up || frame == NULL || length < min_len || length > max_len) {
 		oneios_eth_counts[2]++;
 		return -1;
 	}

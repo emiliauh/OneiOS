@@ -7,11 +7,11 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
 
 ## Purpose
 
-- **Zero-bootarg gate & S24 Ultra safety:** Active only inside `SpringBoard` and selected UIKit processes (`Preferences`,
-  `WidgetRenderer_Default`, `MobileSafari`, `Camera`, `MobileSMS`, `Maps`, `MobilePhone`) when enabled via `/chosen/xnuhost` `s25u-ui` (`u32 == 1` via
-  `0124`/loader), `DYLD_INSERT_LIBRARIES` containing `liboneios-s25u-ui.dylib`, `ONEIOS_S25U_UI=1`, or `kern.bootargs`
-  `oneios-s25u-ui=1` (and always disabled by `oneios-s25u-ui=0`). Unrecognized screen geometries (`390x844`, `430x932`,
-  S24 Ultra without opt-in) remain untouched.
+- **Zero-bootarg gate & S24 Ultra safety:** Active only inside `SpringBoard`, `InputUI` (keyboard host), and selected
+  UIKit processes (`Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`, `MobileSMS`, `Maps`, `MobilePhone`)
+  when enabled via `/chosen/xnuhost` `s25u-ui` (`u32 == 1` via `0124`/`0128`/loader), `DYLD_INSERT_LIBRARIES` containing
+  `liboneios-s25u-ui.dylib`, `ONEIOS_S25U_UI=1`, or `kern.bootargs` `oneios-s25u-ui=1` (and always disabled by
+  `oneios-s25u-ui=0`). Unrecognized screen geometries (`390x844`, `430x932`, S24 Ultra without opt-in) remain untouched.
   - **Dynamic Island DT auto-detect & kill switch (`s25u_ui_island_enabled`):** Reads `IODeviceTree:/product`
     `island-notch-location` (`dt_has_island`), overridable via `oneios-s25u-ui-island=0|1`. When
     `island-notch-location=off` (property omitted from `/product`) or `oneios-s25u-ui-island=0`, no fallback black pill
@@ -32,23 +32,29 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
   - Multi-scene aware: `activeMainWindowScene` iterates `connectedScenes`, skipping `SystemAperture`/`systemAperture`
     scenes and preferring the scene owning `SBStatusBarWindow`, while `installOrUpdate` inspects windows across all
     `connectedScenes` (`SBStatusBarWindow`, `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`).
-  - Covers the top physical punch hole under Apple's native Dynamic Island in **both portrait and landscape**: whenever
-    `jindo_dy` is positive (`5.5 pt` at `1320x2860`/`440x953` or QHD+ `width >= 420 pt`; `6.0 pt` at FHD+ `< 420 pt`;
-    overridable via `oneios-s25u-ui-jindo-dy=<0..12>`), `apply_aperture_windows_state` translates portrait-coordinate
-    `SBSystemApertureWindow`s (`win.bounds.size.width <= win.bounds.size.height`) upward by `-jindo_dy` and hooks
-    `-[SBSystemApertureWindow setTransform:]`, `-[SBSystemApertureWindow setAlpha:]` (with `g_applying_aperture_alpha`
-    re-entrancy guard + `g_desired_aperture_alpha`), and `-[SBSystemApertureWindow layoutSubviews]` (all installed
-    strictly on concrete `SBSystemApertureWindow`, never `UIWindow`).
-  - Rounds native Jindo / SystemAperture rectangles and keeps BOTH `Jindo Super High Level Window`
-    (`is_system_aperture_curtain_window == YES`) **and** `Jindo Window` (`isCurtain == NO`) visible (`w.alpha = 1.0`) in
-    both portrait and landscape whenever `g_island_enabled` is true (hiding only when `!g_island_enabled`).
-    `scan_system_aperture_window` walks up to depth `12` (`budget = 2048`) across visible `UIView`s, `CALayer`
-    sublayers, `layer.mask`, and `CAShapeLayer` paths, matching centered pill bounds via `s25u_ui_is_island_rect`,
-    applying `s25u_ui_pill_corner_radius` (`kCACornerCurveCircular` + `masksToBounds`/`clipsToBounds` or rounded-rect
-    `CGPath`), detecting `isExpanded` via `s25u_ui_is_idle_aperture_size` (`w <= 132.0 && h <= 42.0`) **only** on
-    `SBSystemApertureContainerView` or opaque (`bgA > 0.01`) island nodes (ignoring transparent `bgA = 0.00` wrapper
-    views such as `145.3 x 52.0 pt`), reporting `nativeApertureActive` accurately, and emitting a one-time capped
-    (`<= 16`) `aperture-node` `os_log` summary per unique `(curtain, cls, width, height)`.
+  - Covers the top physical punch hole under Apple's native Dynamic Island in **both portrait and landscape**: in portrait,
+    `s25u_ui_jindo_dy_for_pill` measures the live idle Dynamic Island pill `pill_y` and targets `y = 9.8 pt` at `440 pt`
+    (`1320x2860`), `10.5 pt` at QHD+ (`>= 460 pt`), and `8.0 pt` at FHD+ (`< 420 pt`, clamped to `[0, pill_y - 4]`,
+    overridable via `oneios-s25u-jindo-dy=<0..12>` or `oneios-s25u-ui-jindo-dy=<0..12>`, and `0.0` in landscape);
+    `apply_aperture_windows_state` translates portrait-coordinate `SBSystemApertureWindow`s (`win.bounds.size.width <=
+    win.bounds.size.height`) upward by `-jindo_dy` and hooks `-[SBSystemApertureWindow setTransform:]`,
+    `-[SBSystemApertureWindow setAlpha:]` (with `g_applying_aperture_alpha` re-entrancy guard +
+    `g_desired_aperture_alpha`), and `-[SBSystemApertureWindow layoutSubviews]` (all installed strictly on concrete
+    `SBSystemApertureWindow`, never `UIWindow`).
+  - **Zero cyan corners & Dynamic Island subview masking (Boot 11 implemented / host-tested, pending phone verification):**
+    `install_aperture_subview_hooks_once` hooks `layoutSubviews` on concrete `SBSystemApertureContainerView`,
+    `_SBAdaptiveKeyLineBackdropView`, `_SBSystemApertureMagiciansCurtainView`, `_UILumaTrackingBackdropView`, and
+    `_SBSystemApertureContentBorderView` (keeping both `Jindo Super High Level Window` and `Jindo Window` visible at
+    `alpha = 1.0` when `g_island_enabled` is true). Gain-map overlays (`_SBGainMapView`, `_SBSystemApertureGainMapView`)
+    are hidden (`hidden = YES`, `alpha = 0.0`, `layer.hidden = YES`), `_SBAdaptiveKeyLineBackdropView` is hidden in
+    landscape, and `_SBAdaptiveKeyLineBackdropView` / `_UILumaTrackingBackdropView` receive persistent circular
+    `CAShapeLayer` capsule masks (`apply_capsule_mask_to_layer`) alongside `kCACornerCurveCircular` rounding so square
+    cyan backdrop corners never bleed around the capsule.
+  - **`InputUI` landscape keyboard dock clamping (Boot 11 implemented / host-tested, pending phone verification):**
+    `S25U_ROLE_INPUTUI` (injected into `InputUI` via `0128`) hooks `UIKeyboardDockView`'s `safeAreaInsets` and
+    `layoutSubviews` (`s25u_ui_clamp_dock_item_frame`) and applies unconditional horizontal/bottom safe insets on
+    `InputUI` / `UIRemoteKeyboardWindow` windows in landscape so bottom-left Emoji/Globe and bottom-right Dictation icons
+    clear the rounded corners instead of clipping.
   - Suppresses duplication and clock overlap (`s25u_ui_clock_fallback_enabled`, `s25u_ui_overlay_visibility`,
     `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Dynamic Island is disabled (`!enable_island`) or
     Apple's native `SBSystemAperture` Dynamic Island pill is active (`!native_aperture`); disables the fallback left-ear
@@ -75,7 +81,13 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
   - `oneios-s25u-ui-island=0|1`, `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-ui-jindo-dy=<0..12>`, and
     `oneios-s25u-ui-clock=1` allow runtime tuning.
 
-## Build & Test
+## Build, Test & Verification Status
+
+- **Boot 10 phone-booted (`v0.1.61-s25u.10`, `0fb0e529`):** verified `1320x2860 @3x 120Hz` (`440x953.3 pt`),
+  `safeTop=50.0`, `corner=17.5`, `jindoDy=5.5`, `nativeAperture=1`, `nativeTime=1`.
+- **Boot 11 implemented / host-tested only (pending Boot 11 phone verification):** `s25u_ui_jindo_dy_for_pill`,
+  gain-map hiding + `CAShapeLayer` capsule masks for zero cyan corners, and `InputUI` landscape Emoji/Dictation dock
+  clamping.
 
 Host C geometry tests (runs under CI `*/tests/host.sh`) + macOS `arm64e` dylib compile & sign:
 

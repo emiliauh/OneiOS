@@ -143,14 +143,18 @@ type CellListener = Arc<dyn Fn(&ObCellState) + Send + Sync>;
 type CellDataToggleFn = Arc<dyn Fn(bool) + Send + Sync>;
 type CellIpcCallback = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
 
+pub type CellQmuxTxFn = Arc<dyn Fn(u8, &[u8]) + Send + Sync>;
+
 struct CellStatusInner {
     state: Option<ObCellState>,
     manager_state: Option<[u8; OB_CELL_MANAGER_STATE_SIZE]>,
     rf_state: Option<[u8; OB_CELL_RF_STATE_SIZE]>,
+    pdp_config: Option<[u8; OB_CELL_PDP_CONFIG_SIZE]>,
     listener: Option<CellListener>,
     on_set_data: Option<CellDataToggleFn>,
     ipc_handler: Option<CellIpcCallback>,
     ipc_sender: Option<CellIpcCallback>,
+    qmux_tx_handler: Option<CellQmuxTxFn>,
     data_enabled: Option<bool>,
 }
 
@@ -186,7 +190,7 @@ pub fn sanitize_cell_state(st: &mut ObCellState) {
     if st.bars > 4 {
         st.bars = 4;
     }
-    if st.signal_dbm != OB_CELL_SIGNAL_UNKNOWN && !(-150..=-30).contains(&st.signal_dbm) {
+    if st.signal_dbm != OB_CELL_SIGNAL_UNKNOWN && !(-156..=-30).contains(&st.signal_dbm) {
         st.signal_dbm = OB_CELL_SIGNAL_UNKNOWN;
     }
     let mut i = 0usize;
@@ -285,10 +289,12 @@ impl CellStatus {
                 state,
                 manager_state: None,
                 rf_state: None,
+                pdp_config: None,
                 listener: None,
                 on_set_data: None,
                 ipc_handler: None,
                 ipc_sender: None,
+                qmux_tx_handler: None,
                 data_enabled: None,
             }),
         }
@@ -408,10 +414,22 @@ impl CellStatus {
         true
     }
 
-    /// Dispatches an incoming guest -> host SMS/voice/SIM-manager IPC frame outside the lock.
+    /// Dispatches an incoming guest -> host SMS/voice/SIM-manager/QMUX IPC frame outside the lock.
     pub fn handle_guest_ipc(&self, msg_type: u16, payload: &[u8]) {
         if !is_cell_guest_ipc_kind(msg_type) || payload.len() > OB_CELL_IPC_MAX_PAYLOAD {
             return;
+        }
+        if msg_type == OB_CELL_QMUX_TX {
+            let qmux_cb = self.inner.lock().unwrap_or_else(PoisonError::into_inner).qmux_tx_handler.clone();
+            if let Some(cb) = qmux_cb {
+                if payload.len() >= OB_CELL_QMUX_HDR_SIZE
+                    && payload.len() <= OB_CELL_QMUX_HDR_SIZE + OB_CELL_QMUX_MAX_PAYLOAD
+                {
+                    let hdr = ObCellQmuxHdr::read_from(&payload[..OB_CELL_QMUX_HDR_SIZE]);
+                    cb(hdr.channel, &payload[OB_CELL_QMUX_HDR_SIZE..]);
+                }
+                return;
+            }
         }
         let handler = self.inner.lock().unwrap_or_else(PoisonError::into_inner).ipc_handler.clone();
         if let Some(h) = handler {
@@ -457,6 +475,43 @@ impl CellStatus {
     /// Returns the latest cached `OB_CELL_RF_STATE` wire snapshot, if any.
     pub fn rf_state(&self) -> Option<[u8; OB_CELL_RF_STATE_SIZE]> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).rf_state
+    }
+
+    /// Caches the 56-byte `OB_CELL_PDP_CONFIG` snapshot and pushes it to the guest when fields other than `seq` change.
+    pub fn update_pdp_config(&self, cfg: [u8; OB_CELL_PDP_CONFIG_SIZE]) -> bool {
+        let sender = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.pdp_config.as_ref().is_some_and(|cur| cur[..4] == cfg[..4] && cur[8..] == cfg[8..]) {
+                return false;
+            }
+            inner.pdp_config = Some(cfg);
+            inner.ipc_sender.clone()
+        };
+        if let Some(tx) = sender {
+            tx(OB_CELL_PDP_CONFIG, &cfg);
+        }
+        true
+    }
+
+    /// Returns the latest cached `OB_CELL_PDP_CONFIG` wire snapshot, if any.
+    pub fn pdp_config(&self) -> Option<[u8; OB_CELL_PDP_CONFIG_SIZE]> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).pdp_config
+    }
+
+    /// Registers (or clears) the callback invoked on guest -> host `OB_CELL_QMUX_TX` frames outside the lock.
+    pub fn on_qmux_tx(&self, cb: Option<CellQmuxTxFn>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).qmux_tx_handler = cb;
+    }
+
+    /// Sends a host -> guest QMUX/AT payload (`OB_CELL_QMUX_RX`) tagged with `channel`.
+    pub fn send_qmux(&self, channel: u8, payload: &[u8]) -> bool {
+        if payload.len() > OB_CELL_QMUX_MAX_PAYLOAD {
+            return false;
+        }
+        let mut frame = Vec::with_capacity(OB_CELL_QMUX_HDR_SIZE + payload.len());
+        frame.extend_from_slice(&ObCellQmuxHdr { channel, reserved: [0; 3] }.to_bytes());
+        frame.extend_from_slice(payload);
+        self.send_ipc(OB_CELL_QMUX_RX, &frame)
     }
 }
 
@@ -1142,6 +1197,9 @@ impl BridgeDevice {
                         if let Some(rf) = cell.rf_state() {
                             to_guest(dev, OB_CH_CELL, OB_CELL_RF_STATE, &rf);
                         }
+                        if let Some(pdp) = cell.pdp_config() {
+                            to_guest(dev, OB_CH_CELL, OB_CELL_PDP_CONFIG, &pdp);
+                        }
                     }
                 }
             }
@@ -1720,5 +1778,102 @@ mod gnss_bridge_tests {
         dev.lock().reset(&dev);
         assert!(!bio.push(OB_BIO_STATE, &[1u8; 20]));
         assert_eq!(*rx_events.lock().unwrap(), vec![(OB_BIO_QUERY, vec![]), (OB_BIO_AUTH_CANCEL, vec![])]);
+    }
+
+    #[test]
+    fn cell_pdp_config_and_qmux_dispatch() {
+        install();
+        let mut init = ObCellState { version: OB_CELL_PROTO_VERSION, signal_dbm: -156, ..ObCellState::default() };
+        sanitize_cell_state(&mut init);
+        assert_eq!(init.signal_dbm, -156);
+        let mut too_low = ObCellState { version: OB_CELL_PROTO_VERSION, signal_dbm: -157, ..ObCellState::default() };
+        sanitize_cell_state(&mut too_low);
+        assert_eq!(too_low.signal_dbm, OB_CELL_SIGNAL_UNKNOWN);
+
+        type PdpPushLog = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
+        type QmuxRxLog = Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
+        let cell = Arc::new(CellStatus::new(Some(init)));
+        let pushed: PdpPushLog = Arc::new(Mutex::new(Vec::new()));
+        let pushed_cb = Arc::clone(&pushed);
+        cell.set_ipc_sender(Some(Arc::new(move |kind, payload| {
+            pushed_cb.lock().unwrap().push((kind, payload.to_vec()));
+        })));
+
+        let mut pdp = ObCellPdpConfig {
+            version: OB_CELL_PDP_CFG_VERSION,
+            seq: 1,
+            flags: OB_CELL_PDP_FLAG_LINK_UP | OB_CELL_PDP_FLAG_IPV4,
+            mtu: 1436,
+            prefix_len: 24,
+            ipv6_prefix_len: 0,
+            ipv4_be: u32::from_le_bytes([192, 168, 77, 2]),
+            gw_ipv4_be: u32::from_le_bytes([192, 168, 77, 1]),
+            dns_be: [u32::from_le_bytes([8, 8, 8, 8]), u32::from_le_bytes([1, 1, 1, 1])],
+            ipv6: [0; 16],
+            reserved: [0; 2],
+        };
+        let mut pdp_wire = [0u8; OB_CELL_PDP_CONFIG_SIZE];
+        pdp.write_to(&mut pdp_wire);
+        assert!(cell.update_pdp_config(pdp_wire));
+
+        // Bumping seq alone without changing fields does not emit a duplicate PDP config frame.
+        pdp.seq = 2;
+        pdp.write_to(&mut pdp_wire);
+        assert!(!cell.update_pdp_config(pdp_wire));
+
+        // Changing MTU emits a new PDP config frame.
+        pdp.mtu = 1400;
+        pdp.write_to(&mut pdp_wire);
+        assert!(cell.update_pdp_config(pdp_wire));
+        assert_eq!(pushed.lock().unwrap().len(), 2);
+        assert_eq!(pushed.lock().unwrap()[0].0, OB_CELL_PDP_CONFIG);
+        assert_eq!(pushed.lock().unwrap()[1].0, OB_CELL_PDP_CONFIG);
+
+        // OB_CELL_QMUX_TX dispatches channel + payload to on_qmux_tx outside the lock, and send_qmux prepends
+        // ObCellQmuxHdr on OB_CELL_QMUX_RX over the virtio RX ring + OB_CELL_QUERY replays OB_CELL_PDP_CONFIG.
+        let qmux_rx_events: QmuxRxLog = Arc::new(Mutex::new(Vec::new()));
+        let qmux_cb = Arc::clone(&qmux_rx_events);
+        cell.on_qmux_tx(Some(Arc::new(move |ch, payload| {
+            qmux_cb.lock().unwrap().push((ch, payload.to_vec()));
+        })));
+
+        let reg = virtio::Registry::new();
+        let dev =
+            create_in(&reg, 0, 54, BridgeConfig { cell: Some(Arc::clone(&cell)), ..BridgeConfig::default() }, false)
+                .unwrap();
+        let ram = GuestRam::new(BUF + 0x20000);
+        let mut drv = Driver::up(dev, 0, 2, QN, ram.pa(0)).unwrap();
+        for slot in 1..=5 {
+            drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
+        }
+
+        let q = frame(OB_CH_CELL, OB_CELL_QUERY, &[]);
+        ram.write(BUF, &q);
+        drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), q.len() as u32, false)]);
+        assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObCellState::SIZE) as u32));
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_PDP_CONFIG_SIZE) as u32));
+        let h_pdp = ObHeader::read_from(&ram.read(BUF + 2 * 0x2000, ObHeader::SIZE));
+        assert_eq!((h_pdp.channel, h_pdp.kind), (OB_CH_CELL, OB_CELL_PDP_CONFIG));
+        assert_eq!(
+            ObCellPdpConfig::read_from(&ram.read(BUF + 2 * 0x2000 + ObHeader::SIZE, OB_CELL_PDP_CONFIG_SIZE)),
+            pdp
+        );
+
+        let mut tx_payload = ObCellQmuxHdr { channel: OB_CELL_QMUX_CH_QMUX1, reserved: [0; 3] }.to_bytes();
+        tx_payload.extend_from_slice(&[0x01, 0x0f, 0x00, 0x80, 0x00]);
+        let qmux_tx = frame(OB_CH_CELL, OB_CELL_QMUX_TX, &tx_payload);
+        ram.write(BUF, &qmux_tx);
+        drv.post(OB_QUEUE_TX, &[(ram.pa(BUF), qmux_tx.len() as u32, false)]);
+        assert_eq!(drv.reap(OB_QUEUE_TX), Some((0, 0)));
+        assert_eq!(*qmux_rx_events.lock().unwrap(), vec![(OB_CELL_QMUX_CH_QMUX1, vec![0x01, 0x0f, 0x00, 0x80, 0x00])]);
+
+        assert!(cell.send_qmux(OB_CELL_QMUX_CH_QMUX1, &[0x01, 0x10, 0x00]));
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_QMUX_HDR_SIZE + 3) as u32));
+        let h_qmux = ObHeader::read_from(&ram.read(BUF + 3 * 0x2000, ObHeader::SIZE));
+        assert_eq!((h_qmux.channel, h_qmux.kind), (OB_CH_CELL, OB_CELL_QMUX_RX));
+        let rx_hdr = ObCellQmuxHdr::read_from(&ram.read(BUF + 3 * 0x2000 + ObHeader::SIZE, OB_CELL_QMUX_HDR_SIZE));
+        assert_eq!(rx_hdr.channel, OB_CELL_QMUX_CH_QMUX1);
+        assert_eq!(ram.read(BUF + 3 * 0x2000 + ObHeader::SIZE + OB_CELL_QMUX_HDR_SIZE, 3), vec![0x01, 0x10, 0x00]);
     }
 }

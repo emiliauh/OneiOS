@@ -808,6 +808,7 @@ impl Session {
         }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
+        crate::virtio_gpu::set_opaque_bgrx(config.display_bgrx_opaque);
         let gpu_dev = virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
         self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
@@ -970,6 +971,8 @@ impl Session {
         machine.aks_passcode = config.aks_passcode;
         machine.cell_sms = config.cell_sms;
         machine.cell_voice = config.cell_voice;
+        machine.cell_pdp = config.cell_pdp;
+        machine.cell_baseband = config.cell_baseband;
         machine.gnss = config.gnss;
         machine.bio = config.bio;
         machine.disable_jobs_add = config.disable_jobs_add.clone();

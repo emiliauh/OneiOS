@@ -285,10 +285,19 @@ the App Store app itself; the bridge starts. What still breaks the store browse,
    `0124` + `OB_CH_OSLOG` mounted `services.d`, `enabled`, `bin`, and `sapd` (`stage 5, status 0`), `sapd-ios` signed
    live (`501-byte` Mescal signatures), Weather forecasts, App Store Today/catalog, and Apple Music catalog browse
    all succeeded on S24 Ultra (`24B156`).
-3. **Storefront / Apple ID Anisette provisioning (`-43004`, section 4c below)**: unauthenticated catalog browse
-   works with `sapd`, whereas authenticated account flows still hit `ADIProvisioningEnd failed. Error: -43004`
-   (`AKAnisetteError -8004`) beside missing Sandbox system container mappings (`containermanagerd_system` `bsd 381
-   ENOTSUP`, remediated by opt-in `0127`).
+3. **Storefront / Apple ID Anisette provisioning (`-43004`, section 4c below) & Boot 10 Stage 3/root-daemon Anisette audit (`v0.1.61-s25u.10`, `0fb0e529`):**
+   unauthenticated catalog browse works with `sapd`, whereas authenticated account flows still hit `ADIProvisioningEnd failed. Error: -43004`
+   (`AKAnisetteError -8004`). In Boot 10, `0127-container-map-and-dataprotect.patch` ran cleanly on `/private/var`
+   (`oneios-container: dirs ok=11/11 ...`, `MNTK_SYSTEM|MNTK_SYSTEMDATA (f_flags_ext=0x1 cp_vis=0x80)`), `fairplayd.H2`
+   opened `com_apple_driver_FairPlayIOKitUserClient` and entered `liboneios-fairplay.dylib` fast-fail MIG fallback after
+   914 ms, and `akd[162]` loaded `liboneios-anisette.dylib` (hooking `AKADIProxy` and `AKNativeAnisetteService` against
+   `192.168.77.1:16969`, hitting `NSURLErrorDomain code=-1009` without an external Anisette host/network and falling back
+   to stock `akd` `-43004` / `-8004`), while `containermanagerd_system[101]` still logged `__mac_syscall("Sandbox", 4) -> ENOTSUP`
+   because `Sandbox.kext` loads with 0 stubs.
+4. **Boot 10 Passcode & Biometrics (`v0.1.61-s25u.10`, `0fb0e529`):** `Settings -> Passcode` keypad and
+   `oneios-acm: AppleCredentialManager started (opt-in passcode active)` ran live alongside `ONEIOS BIO`
+   (`/dev/oneios-bio`) + `biometrickitd[109]` (`liboneios-bio.dylib` hooking `BiometricKitXPCServerPearl` &
+   `BiometricKitXPCExportedObject`).
 
 **How the tooling installs it.** Local materials only, on by default in this branch with explicit opt-outs:
 
@@ -905,7 +914,13 @@ without touching S24 Ultra (`S24U` defaults and non-matching screen geometries r
   `SBSystemApertureContainerView`, `_SBSystemApertureGainMapView`, and black `UIView (bgA=1.00)` rounded cleanly from
   `cr=5.0/4.3` to `18.3/17.7 pt` circular capsule corners (`rect=(177.3,14.0 125.3x36.7)`), `showPill=0
   nativeAperture=1 jindoDy=7.5` centered the physical S25U punch hole inside the Dynamic Island pill, and rotated
-  `MobileSMS` showed no Curtain black rectangle.
+  `MobileSMS` showed no Curtain black rectangle. **Boot 10 (`v0.1.61-s25u.10`, `0fb0e529`) live-verified**
+  `1320x2860 @3x 120Hz` (`440x953.3 pt`, `safeTop=50.0`, `corner=17.5`, `jindoDy=5.5`, `nativeAperture=1`, `nativeTime=1`).
+  **Boot 11 implemented / host-tested only (pending Boot 11 phone verification):** `s25u_ui_jindo_dy_for_pill`
+  (targeting `y = 9.8/10.5/8.0 pt` from measured `pill_y`), zero cyan corners (`_SBGainMapView` /
+  `_SBSystemApertureGainMapView` hidden and `CAShapeLayer` capsule masks on `_SBAdaptiveKeyLineBackdropView` /
+  `_UILumaTrackingBackdropView` via concrete `layoutSubviews` hooks), and `InputUI` (`S25U_ROLE_INPUTUI`, `0128`)
+  landscape `UIKeyboardDockView` Emoji/Dictation icon clamping (`s25u_ui_clamp_dock_item_frame`).
 
 ### 7.6 Cellular UI & Settings About hook (`userland/cellui`)
 
@@ -921,9 +936,13 @@ empty/placeholder `"Not Available"` text in place and in Preferences-only `@try/
 performGetter]`, `-[PSGAboutDataSource valueForSpecifier:]`, `-[PSGAboutDataSource _carrierVersion:]`). **Boot 7
 (`R5CXC3LHCEZ`, `df44575f`) live-verified** `About` with **0** `Preferences` crashes and rendered `Carrier: AT&T`
 (`PSGAboutDataSource -_carrierVersion: overrode Carrier -> AT&T`) alongside `Modem Firmware: S938USQUDDZJB` (and
-`137 GB` / `131.72 GB` capacity, `5.7 GB of 138 GB used` in iPhone Storage via `0130` `oneios-host-statfs`).
+`137 GB` / `131.72 GB` capacity, `5.7 GB of 138 GB used` in iPhone Storage via `0130` `oneios-host-statfs`). **Boot 10
+(`v0.1.61-s25u.10`, `0fb0e529`) live-verified** `Settings -> Cellular` UI and `FTMInternal` `liboneios-cellui.dylib`
+injection. **Boot 11 (`FTMInternal` `UIWindowScene` dashboard, implemented / host-tested only):** presents a
+`UIWindowScene`-bound Snapdragon X80 dashboard (`cellui_ftm_format_sections`, `pdp_ip0` vs `en1` uplink label from
+`kern.oneios_cell_pdp`) and guards `ABMWrapper` main-thread blocking calls.
 
-### 7.7 Opt-in SMS & VoLTE/CallKit dylibs (`userland/cellsms`, `userland/cellvoice`) & Boot 6–7 results
+### 7.7 Opt-in SMS, VoLTE/CallKit, and `pdp_ip0` helpers (`userland/cellsms`, `userland/cellvoice`, `userland/helpers/oneios-pdpd.m`) & Boot 6–11 status
 
 Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{cell-sms,cell-voice}=1`,
 `oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**):
@@ -945,6 +964,14 @@ Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{c
   `PasscodeAndBiometricsSettingsPref` loaded (`Passcode not set`), while direct taps on `Turn Passcode On` stayed
   non-interactive/greyed out in iOS 27.2.1 `Preferences` (with `Failed to get status flags for TRM config policy.
   Error code -5` in `ioslog.txt`, open follow-up).
+- **Boot 10 (`v0.1.61-s25u.10`, `0fb0e529`, `1154.5 s`):** `Settings -> Cellular` UI, `Settings -> Passcode` keypad,
+  `ONEIOS BIO` (`/dev/oneios-bio`) + `biometrickitd` (`liboneios-bio.dylib`), `fairplayd.H2`, and `akd`
+  (`liboneios-anisette.dylib`) ran live with `0` panics and `0` task deaths.
+- **Boot 11 `oneios-pdpd` (`userland/helpers/oneios-pdpd.m`, built by `oneios-tool build helpers core`, implemented / host-tested only):**
+  Phase 1 guest root daemon (`com.oneios.pdpd`, staged via `0121` into `/private/var/oneios/bin/oneios-pdpd`, sysctl-gated
+  via `0131`) polling `kern.oneios_cell_pdp` (`500 ms` `usleep`, zero `poll()`) to configure `pdp_ip0` IPv4, MTU, routes,
+  and `SCDynamicStore` while keeping `en0` above `pdp_ip0` in `Setup:/Network/Global/IPv4` `ServiceOrder`. Stays idle when
+  `pdp_ip0` is absent or `oneios-baseband=1` (`CommCenter` owns `pdp_ip0`).
 
 ## 8. What launchd, backboardd and SpringBoard need
 

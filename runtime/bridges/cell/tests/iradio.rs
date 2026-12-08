@@ -149,6 +149,20 @@ fn signal_strength_round_trip_and_bars() {
     assert_eq!(lte_only.best_dbm(), Some(-100));
     assert_eq!(lte_only.bars(), 2);
 
+    // NR CSI-RSRP fallback (-92 dBm -> 3 bars) when SS-RSRP is unavailable, and extended -156..=-30 dBm range.
+    let nr_csi = SignalStrength {
+        nr: NrSignalStrength { csi_rsrp: -92, ..Default::default() },
+        lte: LteSignalStrength { rsrp: 110, ..Default::default() },
+        ..Default::default()
+    };
+    assert_eq!(nr_csi.best_dbm(), Some(-92));
+    assert_eq!(nr_csi.bars(), 3);
+
+    let nr_strong =
+        SignalStrength { nr: NrSignalStrength { ss_rsrp: -35, ..Default::default() }, ..Default::default() };
+    assert_eq!(nr_strong.best_dbm(), Some(-35));
+    assert_eq!(nr_strong.bars(), 4);
+
     // No signal -> 0 bars.
     let none = SignalStrength::default();
     assert_eq!(none.best_dbm(), None);
@@ -206,21 +220,16 @@ fn data_call_setup_result_and_request_parcels() {
 }
 
 #[test]
-fn set_response_functions_binds_and_detaches_cleanly() {
+fn set_response_functions_binds_non_null_callbacks_only() {
+    // Clients bind non-null response/indication callbacks on open; on close() they release binder
+    // handles directly so Samsung rild cleans up via AIBinder_linkToDeath without null-dereferencing
+    // setResponseFunctions(null, null).
     let bind = encode_set_response_functions(RADIO_SIM, Some(OBJ_SIM_RESP), Some(OBJ_SIM_IND));
+    assert_eq!(bind.object_offsets().len(), 2);
     let mut r = bind.reader();
     assert!(r.token(RADIO_SIM));
     assert_eq!(r.binder(), Object::Local(OBJ_SIM_RESP));
     assert_eq!(r.binder(), Object::Local(OBJ_SIM_IND));
-    assert!(!r.is_bad());
-
-    // Shutdown detach: two null binders, zero kernel offsets.
-    let detach = encode_set_response_functions(RADIO_SIM, None, None);
-    assert!(detach.object_offsets().is_empty());
-    let mut r = detach.reader();
-    assert!(r.token(RADIO_SIM));
-    assert_eq!(r.binder(), Object::Null);
-    assert_eq!(r.binder(), Object::Null);
     assert!(!r.is_bad());
 }
 
@@ -560,14 +569,13 @@ fn messaging_wire_parcels_privacy_and_dispatcher() {
     assert_eq!(MSG_RESP_SEND_SMS, 15);
     assert_eq!(MSG_IND_NEW_SMS, 4);
 
-    // setResponseFunctions binds and detaches cleanly on IRadioMessaging.
+    // setResponseFunctions binds non-null callbacks on IRadioMessaging (close releases handle directly).
     let bind = encode_set_response_functions(RADIO_MESSAGING, Some(OBJ_MSG_RESP), Some(OBJ_MSG_IND));
+    assert_eq!(bind.object_offsets().len(), 2);
     let mut r = bind.reader();
     assert!(r.token(RADIO_MESSAGING));
     assert_eq!(r.binder(), Object::Local(OBJ_MSG_RESP));
     assert_eq!(r.binder(), Object::Local(OBJ_MSG_IND));
-    let detach = encode_set_response_functions(RADIO_MESSAGING, None, None);
-    assert!(detach.object_offsets().is_empty());
 
     // sendSms parcel encoding + redacted Debug.
     let msg = GsmSmsMessage { smsc_pdu: "07915155551234F0".into(), pdu: "01000B915155559876F0000005C8329BFD06".into() };

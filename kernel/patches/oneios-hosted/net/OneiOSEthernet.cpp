@@ -27,6 +27,7 @@
 #include <sys/proc.h>
 #include <sys/sockio.h>
 #include "oneios_eth_virtio.h"
+#include "oneios_pdp.h"
 
 extern "C" {
 void oneios_eth_set_registered(bool ready);
@@ -332,6 +333,13 @@ void oneios_eth_set_registered(bool ready) {
 }
 
 void oneios_eth_start(void) {
+    uint32_t pdp = 0;
+    PE_parse_boot_argn("oneios-pdp", &pdp, sizeof pdp);
+    if (pdp != 0) {
+        IOLog("ONEIOS ETH: deferred to pdp_ip0 (oneios-pdp=1)\n");
+        oneios_pdp_start();
+        return;
+    }
     uint32_t enabled = 1;
     PE_parse_boot_argn("oneios-eth", &enabled, sizeof enabled);
     if (!enabled) {

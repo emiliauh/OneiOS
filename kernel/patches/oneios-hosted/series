@@ -694,12 +694,12 @@
 # kernel/tests/host.sh (0120's grant line, XNU_HOSTED gate and 16-character names).
 0120-root-domain-grant.patch
 # sapd existing-Data migration (2026-12-04/06): an NGPUADD2 addon may carry oneios/services.d/NAME.conf,
-# oneios/enabled/NAME, oneios/sapd/** and the signed arm64e helpers oneios/bin/oneios-init and oneios/bin/oneios-oslog
-# (oneios-tool image sapd-patch --addon, or ios addon --service-tree). The tool requires the bin helpers to be mode
+# oneios/enabled/NAME, oneios/sapd/** and the signed arm64e helpers oneios/bin/oneios-init, oneios/bin/oneios-oslog,
+# and oneios/bin/oneios-pdpd (oneios-tool image sapd-patch --addon, or ios addon --service-tree). The tool requires the bin helpers to be mode
 # 0755 and signed arm64e Mach-Os, and emits their CDHashes with the addon trust. The installer validates every service
 # path and mode before any write and never traverses an existing symlink below its two OneiOS roots. 0121 then shows
 # only services.d, enabled, sapd and bin from /private/var/ngpu/oneios over their counterparts in /private/var/oneios
-# as read-only unions: an old Data store gains oneios-init, oneios-oslog, and sapd without replacing data.seed or
+# as read-only unions: an old Data store gains oneios-init, oneios-oslog, oneios-pdpd, and sapd without replacing data.seed or
 # writing Apple's OS/launchd cache, while other seed binaries stay visible beside the addon helpers. Present addons
 # mount by default; oneios-service-addon=0 is the explicit opt-out. Invalid paths or any failed service write: no
 # service mounts. Metal/camera counting and mounts (0090) are independent; merged addons keep them. oneios-init's
@@ -732,7 +732,7 @@
 # /chosen/xnuhost container-fix=1) + bounded __mac_syscall ENOTSUP diagnostics (filters cfprefsd Sandbox op 4)
 0127-container-map-and-dataprotect.patch
 # 0128: Opt-in multi-dylib DYLD_INSERT_LIBRARIES injection (Stage 4 liboneios-cell{ui,sms,voice}.dylib + S25U UI
-# liboneios-s25u-ui.dylib + GNSS liboneios-gnss.dylib for locationd) with DT/marker gating & missing-dylib guard.
+# liboneios-s25u-ui.dylib incl. InputUI + GNSS liboneios-gnss.dylib + BIO + Anisette) with DT/marker gating & missing-dylib guard.
 0128-hosted-dyld-inject-multi.patch
 # 0129: Skip duplicate bindfs mounts in oneios_cryptex_views only when both f_mntonname and f_mntfromname match
 # (so UniXNU's bare /private/preboot bindfs mount never skips /private/var/oneios/preboot AppCryptex/jetsam).
@@ -742,8 +742,8 @@
 # VIRTIO_BLK_F_DISCARD hole-punching and VIRTIO_BLK_T_HOST_STATS queries. Clamps f_bfree/f_bavail to
 # safe_blocks (host_avail - reserve) without ever inflating real APFS container capacity (f_blocks).
 0130-host-storage-statfs.patch
-# 0131: Opt-in Sandbox allowlist for Stage 4 cellular IPC & GNSS IPC (oneios-cell-sms=1 / DT cell-sms=1 for
-# imagent/MobileSMS on /dev/oneios-cell-sms; oneios-cell-voice=1 / DT cell-voice=1 for
-# callservicesd/MobilePhone on /dev/oneios-cell-voice; read-only sysctl kern.oneios_cell_state for those
-# four processes; oneios-gnss=1 / DT gnss=1 for locationd on /dev/oneios-gnss; default 0 leaves S24U unchanged).
+# 0131: Opt-in Sandbox allowlist for Stage 4/5 cellular IPC, pdp_ip0, biometrics & GNSS IPC (oneios-cell-sms=1 / DT
+# cell-sms=1 for imagent/MobileSMS on /dev/oneios-cell-sms; oneios-cell-voice=1 / DT cell-voice=1 for
+# callservicesd/MobilePhone on /dev/oneios-cell-voice; read-only sysctl kern.oneios_cell_state / kern.oneios_cell_pdp
+# for UI procs + oneios-pdpd; bio/gnss for biometrickitd/locationd; default 0 leaves S24U unchanged).
 0131-hosted-cell-ipc-sandbox.patch

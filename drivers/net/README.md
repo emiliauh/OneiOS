@@ -18,8 +18,15 @@ side: `runtime/bridges/wifi` (station + `awdl.rs` Wonder 1.5 bridge) and `runtim
 `/arm-io/net` (`droidvm,net`; the transport reads its interrupt from the node's `droidvm,intid`).
 
 `oneios_eth_virtio.{c,h}` (wired in `drivers/sources.txt`, unit-tested by `drivers/tests/test_eth_virtio.c`): Stage 3
-guest VirtIO-MMIO Ethernet transport for cellular data (`en1`) over `/arm-io/ethernet` (`oneios,ethernet`), paired
-with `OneiOSEthernet.cpp` in `liboneiosnet.a` and `runtime/bridges/devices/virtio_net.rs`. Exposes `VIRTIO_NET_F_MAC`
-(`OEV_F_MAC`), `VIRTIO_NET_F_STATUS` (`OEV_F_STATUS`), `VIRTIO_NET_F_VERSION_1`, and `VIRTIO_INT_CONFIG` (`OEV_ISR_CONFIG`)
-dynamic carrier notifications (`oneios-eth=0` opts out; absent `/arm-io/ethernet` stays inert). The design and what
-was tested: `docs/hardware.md` sections 3 and 4a.
+guest VirtIO-MMIO Ethernet transport over `/arm-io/ethernet` (`oneios,ethernet`), paired with `runtime/bridges/devices/virtio_net.rs`.
+Exposes `VIRTIO_NET_F_MAC` (`OEV_F_MAC`), `VIRTIO_NET_F_STATUS` (`OEV_F_STATUS`), `VIRTIO_NET_F_VERSION_1`, and
+`VIRTIO_INT_CONFIG` (`OEV_ISR_CONFIG`) dynamic carrier notifications (`oneios-eth=0` opts out; absent `/arm-io/ethernet`
+stays inert), plus raw-IP packet framing (`oneios_eth_virtio_set_raw_ip`, `OEV_RAW_IP_MIN = 20` .. `OEV_RAW_IP_MAX`) when
+Phase 1 `pdp_ip0` is active.
+
+`oneios_pdp.{c,h}` (Boot 11 implemented / host-tested only, pending phone verification; wired in `drivers/sources.txt`):
+opt-in Phase 1 true cellular interface `pdp_ip0` (`IFT_CELLULAR`, `IFNET_FAMILY_CELLULAR`, `IFEF_EXPENSIVE |
+IFEF_NOAUTOIPV6LL | IFEF_NOACKPRI`, `IFNET_INIT_LEGACY` so XNU attaches Skywalk compat netif + `fsw_cellular`). Gated
+strictly by boot-arg `oneios-pdp=1` (default `0` leaves `OneiOSEthernet.cpp` `en1` and S24 Ultra untouched), driven by
+`OB_CELL_PDP_CONFIG` (`kern.oneios_cell_pdp`) and guest root daemon `userland/helpers/oneios-pdpd.m`. The design and
+what was tested: `docs/cellular.md` and `docs/hardware.md` sections 3 and 4a.

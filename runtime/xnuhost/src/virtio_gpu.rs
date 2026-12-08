@@ -94,6 +94,26 @@ static BLOB_ENTRIES: AtomicU32 = AtomicU32::new(MAX_BLOB_ENTRIES);
 pub fn set_blob_entries(n: u32) {
     BLOB_ENTRIES.store(n.min(MAX_BLOB_ENTRIES), Ordering::Relaxed);
 }
+
+/// Opt-in BGRX scanout alpha fill (`0xff`), off by default so S24 Ultra is unchanged.
+static OPAQUE_BGRX: AtomicBool = AtomicBool::new(false);
+static OPAQUE_BGRX_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Sets whether `FMT_BGRX` scanout copies force alpha byte 3 to `0xff`.
+pub fn set_opaque_bgrx(on: bool) {
+    OPAQUE_BGRX_INIT.call_once(|| {});
+    OPAQUE_BGRX.store(on, Ordering::Release);
+}
+
+/// Returns whether `FMT_BGRX` scanout copies force alpha byte 3 to `0xff`.
+pub fn opaque_bgrx() -> bool {
+    OPAQUE_BGRX_INIT.call_once(|| {
+        if std::env::var_os("ONEIOS_BGRX_OPAQUE").is_some_and(|v| v == "1") {
+            OPAQUE_BGRX.store(true, Ordering::Release);
+        }
+    });
+    OPAQUE_BGRX.load(Ordering::Acquire)
+}
 /// The live blobs at most (C: an open-addressed table of 1 << 15 slots, three quarters full at most).
 const MAX_BLOBS: usize = (1 << 15) / 4 * 3;
 const WORKER_IOV: usize = 256;
@@ -203,9 +223,22 @@ fn segments_read(entries: &[Entry], mut offset: u64, out: &mut [u8]) -> bool {
 
 /// Byte order of a format's pixel in guest memory -> B,G,R,X.
 fn convert(to: &mut [u8], from: &[u8], format: u32, pixels: usize) {
+    convert_with_opaque(to, from, format, pixels, opaque_bgrx());
+}
+
+fn convert_with_opaque(to: &mut [u8], from: &[u8], format: u32, pixels: usize, opaque: bool) {
     let (to, from) = (&mut to[..pixels * 4], &from[..pixels * 4]);
     match format {
-        FMT_BGRA | FMT_BGRX => to.copy_from_slice(from),
+        FMT_BGRA => to.copy_from_slice(from),
+        FMT_BGRX => {
+            if opaque {
+                for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+                    t.copy_from_slice(&[f[0], f[1], f[2], 0xff]);
+                }
+            } else {
+                to.copy_from_slice(from);
+            }
+        }
         FMT_RGBA | FMT_RGBX => {
             for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
                 t.copy_from_slice(&[f[2], f[1], f[0], f[3]]);
@@ -840,7 +873,7 @@ pub(crate) fn blob_rows_bgrx(
         return true;
     }
     let clipped = Rect { x: rect.x, y: rect.y, w, h };
-    if h >= PARALLEL_MIN_HEIGHT && w as u64 * h as u64 >= PARALLEL_MIN_PIXELS {
+    if !opaque_bgrx() && h >= PARALLEL_MIN_HEIGHT && w as u64 * h as u64 >= PARALLEL_MIN_PIXELS {
         if let Some(ok) = blob_rows_bgrx_parallel(&scan, entries, &clipped, dst) {
             return ok;
         }
@@ -1196,7 +1229,7 @@ impl Gpu {
     /// notifies the board.
     fn flush_copy_unlocked(&self, entries: &[Entry], scan: &Scan, rect: &Rect, row: &mut Vec<u8>) -> u32 {
         let Some(d) = self.board.frame() else { return RESP_OK_NODATA };
-        let same = scan.format == FMT_BGRX || scan.format == FMT_BGRA;
+        let same = scan.format == FMT_BGRA || (scan.format == FMT_BGRX && !opaque_bgrx());
         // SAFETY: callers hold `frame_io` (only one flush writer at a time).
         let px = unsafe { d.bytes_mut() };
         row.resize(rect.w as usize * 4 + 4, 0);
@@ -1350,7 +1383,7 @@ impl Gpu {
         // bytes, copied segment by segment, a pixel split between two segments too (no carry, no conversion call per
         // segment; YMGPwcca/OneiOS 8be9ec18). Every other pair goes through convert_to.
         let raw = (scan.format == FMT_RGBA16F && dformat == RGBA16F)
-            || ((scan.format == FMT_BGRX || scan.format == FMT_BGRA) && dformat == BGRX8);
+            || ((scan.format == FMT_BGRA || (scan.format == FMT_BGRX && !opaque_bgrx())) && dformat == BGRX8);
         if raw {
             let Some(start_byte) = (rect.y as usize).checked_mul(d.stride as usize) else {
                 return RESP_ERR_INVALID_PARAMETER;
@@ -3139,5 +3172,28 @@ mod blob_import_tests {
         assert!(!core.busy_blobs.contains(&61));
         drop(core);
         shutdown(&dev);
+    }
+}
+
+#[cfg(test)]
+mod opaque_bgrx_tests {
+    use super::*;
+
+    #[test]
+    fn convert_bgrx_respects_opaque_flag_and_leaves_bgra_unchanged() {
+        if std::env::var_os("ONEIOS_BGRX_OPAQUE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            assert!(!opaque_bgrx());
+        }
+        let src = [1u8, 2, 3, 0x00, 4, 5, 6, 0x7f];
+        let mut out = [0u8; 8];
+
+        convert_with_opaque(&mut out, &src, FMT_BGRX, 2, false);
+        assert_eq!(out, src);
+
+        convert_with_opaque(&mut out, &src, FMT_BGRX, 2, true);
+        assert_eq!(out, [1, 2, 3, 0xff, 4, 5, 6, 0xff]);
+
+        convert_with_opaque(&mut out, &src, FMT_BGRA, 2, true);
+        assert_eq!(out, src);
     }
 }

@@ -1368,7 +1368,8 @@ impl VoiceDispatcher {
     }
 }
 
-/// Active AIDL `IRadioVoice/slot{1,2}` client. Detaches `setResponseFunctions(null, null)` on `Drop`.
+/// Active AIDL `IRadioVoice/slot{1,2}` client. Releases its binder handle on `Drop` so `rild` cleans up via
+/// `AIBinder_linkToDeath` (without calling `setResponseFunctions(null, null)`).
 pub struct VoiceClient {
     slot: RadioSlot,
     conn: Arc<Connection>,
@@ -1506,12 +1507,14 @@ impl VoiceClient {
             return;
         }
         self.dispatcher.on_state_change(None);
-        let h = self.handle.swap(-1, Ordering::AcqRel);
-        if h >= 0 {
-            let clear = encode_set_response_functions(RADIO_VOICE, None, None);
-            let _ = self.conn.oneway(h as u32, VOICE_SET_RESPONSE_FUNCTIONS, &clear);
-            self.conn.release(h as u32);
-        }
+        release_handle_on_close(&self.handle, |h| self.conn.release(h));
+    }
+}
+
+fn release_handle_on_close(handle: &AtomicI32, mut release: impl FnMut(u32)) {
+    let h = handle.swap(-1, Ordering::AcqRel);
+    if h >= 0 {
+        release(h as u32);
     }
 }
 
@@ -1720,7 +1723,8 @@ impl SimExtDispatcher {
 }
 
 /// Dedicated `IRadioSim/slot{1,2}` AIDL client for ISIM EF reading and AKAv1 SIM authentication.
-/// Detaches `setResponseFunctions(null, null)` on `Drop`.
+/// Releases its binder handle directly on `Drop` so `rild` cleans up via `AIBinder_linkToDeath`
+/// (without calling `setResponseFunctions(null, null)`).
 pub struct SimAkaClient {
     slot: RadioSlot,
     conn: Arc<Connection>,
@@ -1868,12 +1872,7 @@ impl SimAkaClient {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let h = self.handle.swap(-1, Ordering::AcqRel);
-        if h >= 0 {
-            let clear = encode_set_response_functions(RADIO_SIM, None, None);
-            let _ = self.conn.oneway(h as u32, SIM_SET_RESPONSE_FUNCTIONS, &clear);
-            self.conn.release(h as u32);
-        }
+        release_handle_on_close(&self.handle, |h| self.conn.release(h));
     }
 }
 
@@ -2075,5 +2074,19 @@ mod tests {
         assert_eq!(raw_r.i32(), 0, "pin2 must be non-null empty string (len=0)");
         let _pin2_nul = raw_r.i32();
         assert_eq!(raw_r.i32(), 0, "aid must be non-null empty string (len=0)");
+    }
+
+    #[test]
+    fn close_releases_handle_once_without_null_set_response_functions() {
+        let handle = AtomicI32::new(7);
+        let mut released = Vec::new();
+        release_handle_on_close(&handle, |h| released.push(h));
+        assert_eq!(released, vec![7]);
+        assert_eq!(handle.load(Ordering::Acquire), -1);
+
+        // Repeat close must be a no-op.
+        released.clear();
+        release_handle_on_close(&handle, |h| released.push(h));
+        assert!(released.is_empty());
     }
 }

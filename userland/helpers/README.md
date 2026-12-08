@@ -14,6 +14,8 @@ branch went.
 | `oneios-bootstat.c` | Prints `ONEIOS-GUEST stage=...` on the console as backboardd and SpringBoard come up, then lock and screen changes | the same |
 | `oneios-seed.c` | First start: unpacks the image set's `data.seed` (pax tar) into the new, empty Data volume as root: owners, modes, links, extended attributes; marks the volume with the seed's SHA-256. Refuses paths that leave the volume | the same |
 | `oneios-mg.c` | Asks MobileGestalt for the identity and checks it against `identity.expect` (iPhone, 1440x3120, the image's scale) | none: needs CoreFoundation |
+| `oneios-oslog.m` | Streams live iOS `os_log` entries over `/dev/oneios-oslog` (`OB_CH_OSLOG`) into `session/ioslog.log` | none: needs ObjC Foundation |
+| `oneios-pdpd.m` | Phase 1 root daemon configuring `pdp_ip0` IPv4/MTU/routes/`SCDynamicStore` from `kern.oneios_cell_pdp` (keeps `en0` above `pdp_ip0` in `ServiceOrder`) | `tests/host.sh` (`cc -x c -std=c11 -DONEIOS_HOST_TEST`) |
 
 `oneios-tool image tweaks apply --helpers DIR` (roottweak's, ported) installs every signed Mach-O of DIR in `/private/var/oneios/bin` and lists its
 CDHash in `owner-trust.json`. The guest runs a binary only if the kernel's owner trust cache has that hash.

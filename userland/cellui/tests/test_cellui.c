@@ -565,6 +565,100 @@ test_ftminternal_rf_telemetry_and_redirect_helpers(void)
 	assert(cellui_rf_bars(&rf, &st) == 2L);
 }
 
+static void
+test_pdp_interface_and_ftm_dashboard_formatting(void)
+{
+	struct ob_cell_pdp_config raw_pdp, pdp;
+	memset(&raw_pdp, 0, sizeof(raw_pdp));
+	raw_pdp.version = OB_CELL_PDP_CFG_VERSION;
+	raw_pdp.seq = 5u;
+	raw_pdp.flags = OB_CELL_PDP_FLAG_LINK_UP | OB_CELL_PDP_FLAG_IPV4;
+	raw_pdp.mtu = 1436u;
+	raw_pdp.prefix_len = 27u;
+	/* 192.0.0.8 in network byte order */
+	uint8_t ip_bytes[4] = { 192u, 0u, 0u, 8u };
+	memcpy(&raw_pdp.ipv4_be, ip_bytes, 4u);
+
+	assert(!cellui_decode_pdp_config((const uint8_t *)&raw_pdp, 47u, &pdp));
+	assert(cellui_decode_pdp_config((const uint8_t *)&raw_pdp, 48u, &pdp));
+	assert(strcmp(cellui_pdp_interface_name(&pdp), "pdp_ip0") == 0);
+
+	pdp.flags &= ~OB_CELL_PDP_FLAG_LINK_UP;
+	assert(strcmp(cellui_pdp_interface_name(&pdp), "en1") == 0);
+	assert(strcmp(cellui_pdp_interface_name(NULL), "en1") == 0);
+	pdp.flags |= OB_CELL_PDP_FLAG_LINK_UP;
+
+	struct ob_cell_rf_state rf;
+	ob_cell_rf_state_init(&rf);
+	rf.valid = 1u;
+	rf.rat = OB_CELL_RAT_5G_NR;
+	rf.flags = OB_CELL_RF_FLAG_NR_SA | OB_CELL_RF_FLAG_IMS_REGISTERED;
+	rf.band = 77u;
+	rf.dl_bandwidth_khz = 100000u;
+	rf.arfcn = 656736u;
+	rf.nr_ss_rsrp = -84;
+	rf.nr_ss_rsrq = -9;
+	rf.nr_ss_sinr = 21;
+	memcpy(rf.mcc, "310", 4);
+	memcpy(rf.mnc, "410", 4);
+
+	struct ob_cell_state st;
+	ob_cell_state_init(&st);
+	st.flags = OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY |
+	           OB_CELL_FLAG_ESIM | OB_CELL_FLAG_DATA_CONNECTED | OB_CELL_FLAG_XLAT464;
+	st.active_slot = 2u;
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	st.rat = OB_CELL_RAT_5G_NR;
+	st.bars = 0u; /* force RF RSRP fallback */
+	snprintf(st.operator_name, sizeof(st.operator_name), "Carrier5G");
+	snprintf(st.baseband_version, sizeof(st.baseband_version), "S938USQUDDZJB");
+
+	char sig_buf[48];
+	cellui_signal_display_with_rf(&st, &rf, sig_buf, sizeof(sig_buf));
+	assert(strcmp(sig_buf, "4/4 (-84 dBm)") == 0);
+
+	struct ob_cell_manager_state mgr;
+	cellui_manager_fallback_from_state(&st, &mgr);
+	mgr.ims_reg_state = 1u;
+
+	struct cellui_ftm_dashboard dash;
+	cellui_ftm_format_sections(&rf, &st, &mgr, &pdp, &dash);
+	assert(strstr(dash.header, "5G SA n77") != NULL);
+	assert(dash.count == 8u);
+	assert(strcmp(dash.rows[0].title, "Operator") == 0);
+	assert(strstr(dash.rows[0].value, "Carrier5G (PLMN 310-410)") != NULL);
+	assert(strcmp(dash.rows[1].title, "Deployment") == 0);
+	assert(strcmp(dash.rows[1].value, "5G SA") == 0);
+	assert(strcmp(dash.rows[2].title, "Band / BW / ARFCN") == 0);
+	assert(strstr(dash.rows[2].value, "n77") != NULL &&
+	       strstr(dash.rows[2].value, "100 MHz") != NULL &&
+	       strstr(dash.rows[2].value, "656736") != NULL);
+	assert(strcmp(dash.rows[3].title, "RSRP / RSRQ / SINR") == 0);
+	assert(strstr(dash.rows[3].value, "-84 dBm") != NULL &&
+	       strstr(dash.rows[3].value, "-9 dB") != NULL &&
+	       strstr(dash.rows[3].value, "21 dB") != NULL);
+	assert(strcmp(dash.rows[4].title, "Data Link") == 0);
+	assert(strstr(dash.rows[4].value, "pdp_ip0") != NULL &&
+	       strstr(dash.rows[4].value, "192.0.0.8/27") != NULL &&
+	       strstr(dash.rows[4].value, "MTU 1436") != NULL);
+	assert(strcmp(dash.rows[5].title, "VoLTE / IMS") == 0);
+	assert(strcmp(dash.rows[5].value, "VoLTE / IMS Registered") == 0);
+	assert(strcmp(dash.rows[6].title, "SIM / Slot") == 0);
+	assert(strcmp(dash.rows[6].value, "Slot 2 (eSIM, Ready)") == 0);
+	assert(strcmp(dash.rows[7].title, "Baseband") == 0);
+	assert(strcmp(dash.rows[7].value, "S938USQUDDZJB") == 0);
+
+	/* Fallback formatting when rf.valid == 0 and pdp link is down. */
+	ob_cell_rf_state_init(&rf);
+	pdp.flags = 0u;
+	cellui_ftm_format_sections(&rf, &st, &mgr, &pdp, &dash);
+	assert(strstr(dash.header, "Awaiting RF Telemetry") != NULL);
+	assert(strstr(dash.rows[2].value, "Unavailable") != NULL);
+	assert(strstr(dash.rows[3].value, "Unavailable") != NULL);
+	assert(strstr(dash.rows[4].value, "en1") != NULL);
+}
+
 int
 main(void)
 {
@@ -578,6 +672,7 @@ main(void)
 	test_about_carrier_inplace_override();
 	test_manager_sim_and_apn_helpers();
 	test_ftminternal_rf_telemetry_and_redirect_helpers();
+	test_pdp_interface_and_ftm_dashboard_formatting();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

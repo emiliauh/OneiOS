@@ -897,3 +897,29 @@ fn mkkernel_wraps_an_elf() {
     let s7 = &sectors[7 * 512..8 * 512];
     assert!(&s7[..8] == b"ONEIOSTD" && s7[8..12] == 7u32.to_le_bytes() && s7[12..].iter().all(|b| *b == 7 ^ 0x5a));
 }
+
+#[test]
+fn machine_cell_pdp_and_baseband_dt_flags() {
+    let def_tree = Machine::default().tree().unwrap();
+    assert!(def_tree.find("chosen/xnuhost/pdp").is_none());
+    assert!(def_tree.find("baseband").is_none());
+    assert!(def_tree.find("product/baseband-chipset").is_none());
+
+    let pdp_machine = Machine { cell_pdp: true, ..Machine::default() };
+    let pdp_tree = pdp_machine.tree().unwrap();
+    assert_eq!(
+        pdp_tree.find("chosen").unwrap().child("xnuhost").unwrap().get("pdp").unwrap().value,
+        1u32.to_le_bytes()
+    );
+    assert!(pdp_tree.find("baseband").is_none());
+    assert!(pdp_tree.find("product").unwrap().get("baseband-chipset").is_none());
+
+    let bb_machine = Machine { cell_baseband: true, imei: Some("353912345678901".into()), ..Machine::default() };
+    let bb_tree = bb_machine.tree().unwrap();
+    let bb = bb_tree.find("baseband").unwrap();
+    assert_eq!(bb.get("compatible").unwrap().value, b"baseband,n41\0");
+    assert_eq!(bb.get("device_type").unwrap().value, b"baseband\0");
+    assert_eq!(bb.get("name").unwrap().value, b"baseband\0");
+    assert!(bb.get("device-imei").is_some());
+    assert_eq!(bb_tree.find("product").unwrap().get("baseband-chipset").unwrap().value, b"mav25\0");
+}

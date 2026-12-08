@@ -269,6 +269,8 @@ pub struct Machine {
     pub aks_passcode: bool,
     pub cell_sms: bool,
     pub cell_voice: bool,
+    pub cell_pdp: bool,
+    pub cell_baseband: bool,
     pub gnss: bool,
     pub bio: bool,
     pub disable_jobs_add: Option<String>,
@@ -381,6 +383,8 @@ impl Default for Machine {
             aks_passcode: false,
             cell_sms: false,
             cell_voice: false,
+            cell_pdp: false,
+            cell_baseband: false,
             gnss: false,
             bio: false,
             disable_jobs_add: None,
@@ -916,8 +920,17 @@ impl Machine {
         };
         self.product(root.add("product"), id_product, cameras);
         // xnuhost's identity-imei=: /baseband device-imei only (the node an iPhone keeps its IMEI in).
-        if let Some(p) = self.imei.as_deref().and_then(imei_property) {
-            root.add("baseband").put("device-imei", p);
+        // Opt-in cell-baseband=1 adds /baseband metadata (never emitted by default).
+        if self.imei.is_some() || self.cell_baseband {
+            let bb = root.add("baseband");
+            if let Some(p) = self.imei.as_deref().and_then(imei_property) {
+                bb.put("device-imei", p);
+            }
+            if self.cell_baseband {
+                bb.put_str("compatible", "baseband,n41");
+                bb.put_str("device_type", "baseband");
+                bb.put_str("name", "baseband");
+            }
         }
         self.arm_io(root.add("arm-io"), cameras)?;
         Ok(root)
@@ -1031,6 +1044,9 @@ impl Machine {
             }
             if self.cell_voice {
                 host.put_u32("cell-voice", 1);
+            }
+            if self.cell_pdp {
+                host.put_u32("pdp", 1);
             }
             if self.gnss {
                 host.put_u32("gnss", 1);
@@ -1254,6 +1270,9 @@ impl Machine {
             if self.unique_model.is_some() || product.get("unique-model").is_none() {
                 product.put_str("unique-model", self.unique_model.as_deref().unwrap_or(CAMERA_MODEL));
             }
+        }
+        if self.cell_baseband {
+            product.put_str("baseband-chipset", "mav25");
         }
     }
 

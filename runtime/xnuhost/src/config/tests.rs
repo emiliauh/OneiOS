@@ -3729,3 +3729,70 @@ fn cell_apn_key_validation_and_precedence() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cell_pdp_baseband_and_display_switches_defaults_and_overrides() {
+    let def = Config::default();
+    assert!(!def.cell_pdp);
+    assert!(!def.cell_baseband);
+    assert!(!def.display_bgrx_opaque);
+    assert!(!def.display_rotation);
+
+    for k in ["cell-pdp", "cell-baseband", "display-bgrx-opaque", "display-rotation"] {
+        assert!(device_key(k), "{k} must be a device_key");
+        assert!(Config::new().set(k, "1").is_ok(), "{k}=1 must parse");
+        assert!(Config::new().set(k, "0").is_ok(), "{k}=0 must parse");
+        assert!(Config::new().set(k, "2").is_err(), "{k}=2 must be rejected");
+        let mut img = Config::new();
+        img.set(k, "0").unwrap();
+        let mut cli = Config::new();
+        cli.set(k, "1").unwrap();
+        assert!(cli.given_above(&img, &HwSettings::default(), k, "1"), "{k} given_above");
+    }
+
+    let dir = testdir("pdp-baseband-display-switches");
+    let img = image_set(&dir, "image");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image: img, meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+
+    // S24 Ultra keeps all 4 defaults off and adds no new boot-args.
+    let props_s24 = host_props(&dir, "s24u", "SM-S928B", "SM8650");
+    let s24 = rig.finish(Some(&props_s24), None, None).unwrap();
+    assert!(!s24.cell_pdp);
+    assert!(!s24.cell_baseband);
+    assert!(!s24.display_bgrx_opaque);
+    assert!(!s24.display_rotation);
+    assert!(!boot_arg_named(&s24.boot_args, "oneios-pdp"));
+    assert!(!boot_arg_named(&s24.boot_args, "oneios-baseband"));
+    assert!(!boot_arg_named(&s24.boot_args, "oneios-display-rotation"));
+
+    // Opt-in switches append matching boot-args, while explicit boot-args overrides win per key.
+    let s24_opt = rig
+        .finish(Some(&props_s24), None, Some("cell-pdp=1 cell-baseband=1 display-bgrx-opaque=1 display-rotation=1"))
+        .unwrap();
+    assert!(s24_opt.cell_pdp && s24_opt.cell_baseband && s24_opt.display_bgrx_opaque && s24_opt.display_rotation);
+    assert!(words(&s24_opt.boot_args).any(|w| w == "oneios-pdp=1"));
+    assert!(words(&s24_opt.boot_args).any(|w| w == "oneios-baseband=1"));
+    assert!(words(&s24_opt.boot_args).any(|w| w == "oneios-display-rotation=1"));
+
+    let s24_override =
+        rig.finish(Some(&props_s24), None, Some("cell-pdp=1 boot-args=debug=0x14e oneios-pdp=0")).unwrap();
+    assert!(words(&s24_override.boot_args).any(|w| w == "oneios-pdp=0"));
+    assert!(!words(&s24_override.boot_args).any(|w| w == "oneios-pdp=1"));
+
+    // S25 Ultra defaults cell-pdp and display-bgrx-opaque on, while keeping cell-baseband and display-rotation opt-in.
+    let props_s25 = host_props(&dir, "s25u", "SM-S938B", "SM8750");
+    let s25 = rig.finish(Some(&props_s25), None, None).unwrap();
+    assert!(s25.cell_pdp);
+    assert!(s25.display_bgrx_opaque);
+    assert!(!s25.cell_baseband);
+    assert!(!s25.display_rotation);
+    assert!(words(&s25.boot_args).any(|w| w == "oneios-pdp=1"));
+    assert!(!boot_arg_named(&s25.boot_args, "oneios-baseband"));
+    assert!(!boot_arg_named(&s25.boot_args, "oneios-display-rotation"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

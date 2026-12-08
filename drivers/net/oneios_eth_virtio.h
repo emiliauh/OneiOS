@@ -19,7 +19,9 @@ enum {
 	OEV_HDR_BYTES = 12u,
 	OEV_FRAME_MIN = 14u,
 	OEV_FRAME_MAX = 1514u,
+	OEV_RAW_IP_MIN = 20u,
 	OEV_BUF_BYTES = 2048u,
+	OEV_RAW_IP_MAX = OEV_BUF_BYTES - OEV_HDR_BYTES,
 	OEV_VIRTIO_MAGIC = 0x74726976u,
 	OEV_VIRTIO_VERSION = 2u,
 	OEV_VIRTIO_DEVICE_ID = 1u,
@@ -76,11 +78,23 @@ oev_valid_frame_len(uint32_t total_written, uint32_t *payload_len)
 	return true;
 }
 
+static inline bool
+oev_valid_raw_ip_len(uint32_t total_written, uint32_t *payload_len)
+{
+	if (total_written < OEV_HDR_BYTES + OEV_RAW_IP_MIN ||
+	    total_written > OEV_BUF_BYTES) {
+		return false;
+	}
+	*payload_len = total_written - OEV_HDR_BYTES;
+	return true;
+}
+
 typedef int (*oev_attach_fn)(const uint8_t mac[6], bool link_up);
 typedef void (*oev_input_fn)(const void *frame, unsigned length);
 typedef void (*oev_link_fn)(bool link_up);
 
 bool oneios_eth_virtio_present(void);
+void oneios_eth_virtio_set_raw_ip(bool raw_ip);
 void oneios_eth_virtio_start(oev_attach_fn attach_cb, oev_input_fn input_cb, oev_link_fn link_cb);
 int oneios_eth_virtio_tx(const void *frame, unsigned length);
 

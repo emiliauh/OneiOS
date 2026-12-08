@@ -328,7 +328,7 @@ case_s24u_default_inert_even_with_dylibs(void)
 	g_has_anisette_dylib = 1;
 	const char *const targets[] = {
 		"SpringBoard", "Preferences", "FTMInternal", "imagent", "MobileSMS",
-		"callservicesd", "MobilePhone", "Maps", "locationd", "fairplayd.H2", "biometrickitd", "akd",
+		"callservicesd", "MobilePhone", "Maps", "InputUI", "locationd", "fairplayd.H2", "biometrickitd", "akd",
 	};
 	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
 		g_leaf = targets[i];
@@ -641,6 +641,16 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib") == 0);
 	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=1") != NULL);
 
+	/* InputUI gets liboneios-s25u-ui.dylib + ONEIOS_S25U_UI=1. */
+	init_imgp(&imgp, NULL);
+	g_leaf = "InputUI";
+	mask = oneios_extra_inject_mask(&imgp);
+	CHECK(mask == ONEIOS_INJECT_S25U_UI);
+	CHECK(oneios_dyld_inject_env_apply(&imgp, 8, 0, mask) == 0);
+	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
+	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib") == 0);
+	CHECK(find_env(&imgp, "ONEIOS_S25U_UI=1") != NULL);
+
 	/* MobileSMS gets both s25u-ui and cellsms colon-concatenated. */
 	init_imgp(&imgp, NULL);
 	g_leaf = "MobileSMS";
@@ -659,11 +669,13 @@ case_expanded_cellui_and_s25u_ui_targets(void)
 	CHECK(strcmp(find_env(&imgp, "DYLD_INSERT_LIBRARIES="),
 	    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-s25u-ui.dylib:/System/Library/Extensions/liboneios-cellvoice.dylib") == 0);
 
-	/* oneios-cell=0 disables FTMInternal cellui while leaving Maps s25u-ui active. */
+	/* oneios-cell=0 disables FTMInternal cellui while leaving Maps and InputUI s25u-ui active. */
 	oneios_cell_arg = 0;
 	g_leaf = "FTMInternal";
 	CHECK(oneios_extra_inject_mask(&imgp) == 0);
 	g_leaf = "Maps";
+	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
+	g_leaf = "InputUI";
 	CHECK(oneios_extra_inject_mask(&imgp) == ONEIOS_INJECT_S25U_UI);
 }
 

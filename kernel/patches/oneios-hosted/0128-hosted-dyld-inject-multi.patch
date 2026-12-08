@@ -126,7 +126,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	"SpringBoard", "Preferences", "FTMInternal",
 +};
 +static const char * const oneios_s25u_ui_targets[] = {
-+	"SpringBoard", "Preferences", "WidgetRenderer_Default", "MobileSafari", "Camera", "MobileSMS", "Maps", "MobilePhone",
++	"SpringBoard", "Preferences", "WidgetRenderer_Default", "MobileSafari", "Camera", "MobileSMS", "Maps", "MobilePhone", "InputUI",
 +};
 +static const char * const oneios_cellsms_targets[] = {
 +	"imagent", "MobileSMS",

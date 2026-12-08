@@ -37,6 +37,9 @@ typedef void (*SetAlphaIMP)(id, SEL, CGFloat);
 typedef void (*LayoutSubviewsIMP)(id, SEL);
 
 static SafeAreaIMP g_orig_window_safe_area = NULL;
+static SafeAreaIMP g_orig_kbd_dock_safe_area = NULL;
+static LayoutSubviewsIMP g_orig_kbd_dock_layout_subviews = NULL;
+static BOOL g_inputui_hooks_installed = NO;
 static CornerRadiusIMP g_orig_screen_corner_radius = NULL;
 static SetTransformIMP g_orig_aperture_set_transform = NULL;
 static SetAlphaIMP g_orig_aperture_set_alpha = NULL;
@@ -50,22 +53,31 @@ static CGFloat g_desired_aperture_alpha = 1.0;
 static BOOL g_applying_aperture_transform = NO;
 static BOOL g_applying_aperture_alpha = NO;
 static BOOL g_in_aperture_layout_subviews = NO;
+static BOOL g_in_dock_layout_subviews = NO;
 
 static const char kOneiOSLastRoundedRectKey = 0;
 static const char kOneiOSLastRoundedPathKey = 0;
 static const char kOneiOSHidApertureKey = 0;
+static const char kOneiOSHidKeyLineKey = 0;
+static const char kOneiOSBackdropMaskKey = 0;
+static const char kOneiOSBackdropMaskBoundsKey = 0;
+static const char kOneiOSBackdropMaskRadiusKey = 0;
 
 static UIInterfaceOrientation safe_objc_interface_orientation(id obj, const char *sel_name);
 static BOOL detect_foreground_landscape(UIWindowScene *scene, CGRect bounds, UIWindow *overlayWin);
 static BOOL is_system_aperture_window(UIWindow *w);
 static BOOL is_system_aperture_curtain_window(UIWindow *w);
+static void install_aperture_subview_hooks_once(void);
 static void scan_system_aperture_window(UIWindow *win,
                                         CGRect screenBounds,
                                         BOOL isCurtain,
                                         BOOL applyRounding,
                                         BOOL ignoreRootAlpha,
                                         BOOL *foundPillOut,
-                                        BOOL *expandedOut);
+                                        BOOL *expandedOut,
+                                        BOOL *foundIdlePillOut,
+                                        double *idlePillYOut,
+                                        double *idlePillHOut);
 static BOOL aperture_window_has_expanded_node(UIWindow *win, CGRect screenBounds);
 static BOOL any_aperture_window_expanded(CGRect screenBounds);
 
@@ -169,18 +181,28 @@ static UIEdgeInsets hook_window_safe_area_insets(id self_obj, SEL _cmd) {
         return orig;
     }
 
-    // Apply only to full-screen root/app windows so popovers/modals/sheets keep their own margins.
+    // Apply to full-screen root/app windows (and full-width keyboard windows in InputUI /
+    // UIRemoteKeyboardWindow) so popovers/modals/sheets keep their own margins.
     CGRect wf = win.frame;
+    NSString *winCls = NSStringFromClass([win class]);
+    BOOL isKbdRoleOrWin = (g_role == S25U_ROLE_INPUTUI) ||
+                          (winCls && [winCls containsString:@"UIRemoteKeyboardWindow"]);
     BOOL sameOrient = fabs(wf.size.width - layout.screen_w) <= 2.0 &&
                       fabs(wf.size.height - layout.screen_h) <= 2.0;
     BOOL swappedOrient = fabs(wf.size.width - layout.screen_h) <= 2.0 &&
                          fabs(wf.size.height - layout.screen_w) <= 2.0;
-    if (!sameOrient && !swappedOrient) {
+    BOOL isFullWidthKbd = isKbdRoleOrWin && wf.size.height >= 120.0 &&
+                          (fabs(wf.size.width - layout.screen_w) <= 2.0 ||
+                           fabs(wf.size.width - layout.screen_h) <= 2.0);
+    if (!sameOrient && !swappedOrient && !isFullWidthKbd) {
         return orig;
     }
-    if (swappedOrient) {
+    BOOL needSwappedLayout = swappedOrient ||
+        (isFullWidthKbd && !sameOrient && fabs(wf.size.width - layout.screen_h) <= 2.0);
+    if (needSwappedLayout) {
         double screenScale = (screen && screen.scale > 0.0) ? screen.scale : 3.0;
-        s25u_ui_layout_t winLayout = s25u_ui_compute_layout(wf.size.width, wf.size.height, screenScale, g_bootargs);
+        s25u_ui_layout_t winLayout = s25u_ui_compute_layout(
+            layout.screen_h, layout.screen_w, screenScale, g_bootargs);
         if (!winLayout.valid) {
             return orig;
         }
@@ -197,17 +219,179 @@ static UIEdgeInsets hook_window_safe_area_insets(id self_obj, SEL _cmd) {
         }
     } else {
         // Landscape: keep horizontal edges clear of bezel camera cutout when present.
-        if (adjusted.left > 0.0 && adjusted.left < layout.safe_area.left) {
-            adjusted.left = layout.safe_area.left;
-        }
-        if (adjusted.right > 0.0 && adjusted.right < layout.safe_area.right) {
-            adjusted.right = layout.safe_area.right;
-        }
-        if (adjusted.bottom > 0.0 && adjusted.bottom < layout.safe_area.bottom) {
-            adjusted.bottom = layout.safe_area.bottom;
+        // Keyboard windows in InputUI/UIRemoteKeyboardWindow receive unconditional safe insets
+        // (even from 0.0) so bottom-left Emoji/Globe and bottom-right Dictation clear the corners.
+        if (isKbdRoleOrWin) {
+            if (adjusted.left < layout.safe_area.left) {
+                adjusted.left = layout.safe_area.left;
+            }
+            if (adjusted.right < layout.safe_area.right) {
+                adjusted.right = layout.safe_area.right;
+            }
+            if (adjusted.bottom < layout.safe_area.bottom) {
+                adjusted.bottom = layout.safe_area.bottom;
+            }
+        } else {
+            if (adjusted.left > 0.0 && adjusted.left < layout.safe_area.left) {
+                adjusted.left = layout.safe_area.left;
+            }
+            if (adjusted.right > 0.0 && adjusted.right < layout.safe_area.right) {
+                adjusted.right = layout.safe_area.right;
+            }
+            if (adjusted.bottom > 0.0 && adjusted.bottom < layout.safe_area.bottom) {
+                adjusted.bottom = layout.safe_area.bottom;
+            }
         }
     }
     return adjusted;
+}
+
+static s25u_ui_layout_t resolve_view_layout(UIView *view) {
+    UIWindow *win = view ? view.window : nil;
+    UIScreen *screen = (win && win.windowScene) ? win.windowScene.screen : nil;
+    s25u_ui_layout_t layout = current_screen_layout(screen);
+    if (!layout.valid) {
+        return layout;
+    }
+    double screenScale = (screen && screen.scale > 0.0) ? screen.scale : layout.scale;
+    if (win && win.bounds.size.width > win.bounds.size.height && layout.show_island) {
+        s25u_ui_layout_t land = s25u_ui_compute_layout(
+            layout.screen_h, layout.screen_w, screenScale, g_bootargs);
+        if (land.valid) {
+            return land;
+        }
+    } else if (view && view.bounds.size.width > 520.0 && layout.show_island) {
+        s25u_ui_layout_t land = s25u_ui_compute_layout(
+            layout.screen_h, layout.screen_w, screenScale, g_bootargs);
+        if (land.valid) {
+            return land;
+        }
+    }
+    return layout;
+}
+
+static double dock_uncovered_bottom_inset(UIView *dockView, const s25u_ui_layout_t *layout) {
+    if (!dockView || !layout || !layout->valid || layout->show_island) {
+        return 0.0;
+    }
+    UIWindow *win = dockView.window;
+    if (!win || CGRectIsEmpty(win.bounds)) {
+        return layout->safe_area.bottom;
+    }
+    CGRect inWin = [dockView convertRect:dockView.bounds toView:win];
+    double distBottom = fmax(0.0, (double)win.bounds.size.height - (double)CGRectGetMaxY(inWin));
+    return fmax(0.0, layout->safe_area.bottom - distBottom);
+}
+
+static UIEdgeInsets hook_kbd_dock_safe_area(id self_obj, SEL _cmd) {
+    UIEdgeInsets orig = g_orig_kbd_dock_safe_area ? g_orig_kbd_dock_safe_area(self_obj, _cmd) : UIEdgeInsetsZero;
+    if (g_role != S25U_ROLE_INPUTUI || ![self_obj isKindOfClass:[UIView class]]) {
+        return orig;
+    }
+    UIView *dockView = (UIView *)self_obj;
+    s25u_ui_layout_t layout = resolve_view_layout(dockView);
+    if (!layout.valid || layout.show_island) {
+        return orig;
+    }
+    UIEdgeInsets adjusted = orig;
+    if (adjusted.left < layout.safe_area.left) {
+        adjusted.left = layout.safe_area.left;
+    }
+    if (adjusted.right < layout.safe_area.right) {
+        adjusted.right = layout.safe_area.right;
+    }
+    double effBottom = dock_uncovered_bottom_inset(dockView, &layout);
+    if (adjusted.bottom < effBottom) {
+        adjusted.bottom = effBottom;
+    }
+    return adjusted;
+}
+
+static void hook_kbd_dock_layout_subviews(id self_obj, SEL _cmd) {
+    if (g_orig_kbd_dock_layout_subviews) {
+        g_orig_kbd_dock_layout_subviews(self_obj, _cmd);
+    }
+    if (g_role != S25U_ROLE_INPUTUI || g_in_dock_layout_subviews || ![self_obj isKindOfClass:[UIView class]]) {
+        return;
+    }
+    UIView *dockView = (UIView *)self_obj;
+    s25u_ui_layout_t layout = resolve_view_layout(dockView);
+    if (!layout.valid || layout.show_island) {
+        return;
+    }
+    CGRect bounds = dockView.bounds;
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return;
+    }
+    s25u_ui_layout_t dockLayout = layout;
+    dockLayout.safe_area.bottom = dock_uncovered_bottom_inset(dockView, &layout);
+
+    g_in_dock_layout_subviews = YES;
+    static BOOL s_logged_dock = NO;
+    for (UIView *sub in dockView.subviews) {
+        if (sub.hidden || sub.alpha < 0.01) {
+            continue;
+        }
+        CGRect f = sub.frame;
+        if (f.size.width > 0.0 && f.size.width <= 72.0 &&
+            f.size.height > 0.0 && f.size.height <= 72.0) {
+            s25u_rect_t item = { f.origin.x, f.origin.y, f.size.width, f.size.height };
+            s25u_rect_t clamped = s25u_ui_clamp_dock_item_frame(
+                item, bounds.size.width, bounds.size.height, &dockLayout);
+            BOOL changed = fabs(clamped.x - f.origin.x) > 0.25 ||
+                           fabs(clamped.y - f.origin.y) > 0.25;
+            if (changed) {
+                sub.frame = CGRectMake(clamped.x, clamped.y, clamped.w, clamped.h);
+            }
+            if (!s_logged_dock) {
+                s_logged_dock = YES;
+                os_log(OS_LOG_DEFAULT,
+                       "oneios-s25u-ui: kbd-dock clamped=%d item=(%.1f,%.1f %.1fx%.1f)->(%.1f,%.1f) container=%.0fx%.0f safe=(L%.1f,R%.1f,B%.1f)",
+                       changed ? 1 : 0,
+                       (double)f.origin.x, (double)f.origin.y,
+                       (double)f.size.width, (double)f.size.height,
+                       clamped.x, clamped.y,
+                       (double)bounds.size.width, (double)bounds.size.height,
+                       dockLayout.safe_area.left, dockLayout.safe_area.right, dockLayout.safe_area.bottom);
+            }
+        }
+    }
+    g_in_dock_layout_subviews = NO;
+}
+
+static void install_inputui_hooks_once(void) {
+    if (g_role != S25U_ROLE_INPUTUI || g_inputui_hooks_installed) {
+        return;
+    }
+    Class dock_cls = objc_getClass("UIKeyboardDockView");
+    if (!dock_cls || dock_cls == [UIView class] || ![dock_cls isSubclassOfClass:[UIView class]]) {
+        return;
+    }
+    SEL sa_sel = @selector(safeAreaInsets);
+    Method sa_m = class_getInstanceMethod(dock_cls, sa_sel);
+    const char *sa_enc = sa_m ? method_getTypeEncoding(sa_m) : NULL;
+    if (sa_m && sa_enc && strncmp(sa_enc, "{UIEdgeInsets", 13) == 0) {
+        IMP sa_orig = method_getImplementation(sa_m);
+        if (sa_orig && sa_orig != (IMP)hook_kbd_dock_safe_area) {
+            g_orig_kbd_dock_safe_area = (SafeAreaIMP)sa_orig;
+            if (!class_addMethod(dock_cls, sa_sel, (IMP)hook_kbd_dock_safe_area, sa_enc)) {
+                method_setImplementation(sa_m, (IMP)hook_kbd_dock_safe_area);
+            }
+        }
+    }
+    SEL ls_sel = @selector(layoutSubviews);
+    Method ls_m = class_getInstanceMethod(dock_cls, ls_sel);
+    const char *ls_enc = ls_m ? method_getTypeEncoding(ls_m) : NULL;
+    if (ls_m && ls_enc && ls_enc[0] == 'v') {
+        IMP ls_orig = method_getImplementation(ls_m);
+        if (ls_orig && ls_orig != (IMP)hook_kbd_dock_layout_subviews) {
+            g_orig_kbd_dock_layout_subviews = (LayoutSubviewsIMP)ls_orig;
+            if (!class_addMethod(dock_cls, ls_sel, (IMP)hook_kbd_dock_layout_subviews, ls_enc)) {
+                method_setImplementation(ls_m, (IMP)hook_kbd_dock_layout_subviews);
+            }
+        }
+    }
+    g_inputui_hooks_installed = YES;
 }
 
 static CGFloat hook_screen_display_corner_radius(id self_obj, SEL _cmd) {
@@ -239,7 +423,7 @@ static BOOL is_pure_translation(CGAffineTransform t) {
 }
 
 static BOOL should_apply_aperture_portrait_shift(UIWindow *win) {
-    if (!g_island_enabled || !win || g_aperture_portrait_dy <= 0.0) {
+    if (!g_island_enabled || !win || g_aperture_landscape || g_aperture_portrait_dy <= 0.0) {
         return NO;
     }
     // Shift only while the window's coordinate space keeps the short edge (physical camera bezel) at y = 0.
@@ -373,12 +557,14 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
 
     g_aperture_landscape = isLandscape;
     g_aperture_expanded = isExpanded;
-    g_aperture_portrait_dy = portraitLayout.jindo_dy;
+    install_aperture_subview_hooks_once();
+
     BOOL shouldHide = !g_island_enabled;
     g_desired_aperture_alpha = shouldHide ? 0.0 : 1.0;
 
     BOOL isCurtain = is_system_aperture_curtain_window(win);
     if (shouldHide) {
+        g_aperture_portrait_dy = 0.0;
         set_aperture_window_alpha(win, 0.0, YES);
         if (!CGAffineTransformEqualToTransform(win.transform, CGAffineTransformIdentity)) {
             g_applying_aperture_transform = YES;
@@ -388,6 +574,22 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
     } else {
         if ([objc_getAssociatedObject(win, &kOneiOSHidApertureKey) boolValue]) {
             set_aperture_window_alpha(win, 1.0, NO);
+        }
+        BOOL foundIdlePill = NO;
+        double idlePillY = 0.0;
+        double idlePillH = 0.0;
+        if (win.alpha >= 0.05) {
+            scan_system_aperture_window(
+                win, portraitBounds, isCurtain, YES, NO, NULL, NULL,
+                &foundIdlePill, &idlePillY, &idlePillH);
+        }
+        if (isLandscape) {
+            g_aperture_portrait_dy = 0.0;
+        } else if (foundIdlePill) {
+            g_aperture_portrait_dy = s25u_ui_jindo_dy_for_pill(
+                idlePillY, idlePillH, &portraitLayout, g_bootargs);
+        } else {
+            g_aperture_portrait_dy = portraitLayout.jindo_dy;
         }
         if (should_apply_aperture_portrait_shift(win)) {
             CGAffineTransform desired = CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy);
@@ -402,9 +604,6 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
             g_applying_aperture_transform = YES;
             win.transform = CGAffineTransformIdentity;
             g_applying_aperture_transform = NO;
-        }
-        if (win.alpha >= 0.05) {
-            scan_system_aperture_window(win, portraitBounds, isCurtain, YES, NO, NULL, NULL);
         }
     }
 
@@ -497,6 +696,9 @@ static void install_uikit_hooks_once(void) {
     }
     if (g_role == S25U_ROLE_SPRINGBOARD) {
         install_aperture_window_hook_once(Nil);
+        install_aperture_subview_hooks_once();
+    } else if (g_role == S25U_ROLE_INPUTUI) {
+        install_inputui_hooks_once();
     }
     g_hooks_installed = YES;
 }
@@ -804,6 +1006,210 @@ static BOOL is_expanded_aperture_node(UIView *view, CALayer *layer, CGRect rect,
     return !s25u_ui_is_idle_aperture_size((double)rect.size.width, (double)rect.size.height);
 }
 
+static BOOL is_gain_map_class_name(NSString *clsName) {
+    if (!clsName) {
+        return NO;
+    }
+    return [clsName isEqualToString:@"_SBGainMapView"] ||
+           [clsName isEqualToString:@"_SBSystemApertureGainMapView"] ||
+           [clsName containsString:@"GainMapView"];
+}
+
+static BOOL is_keyline_backdrop_class_name(NSString *clsName) {
+    return clsName && [clsName isEqualToString:@"_SBAdaptiveKeyLineBackdropView"];
+}
+
+static BOOL is_luma_backdrop_class_name(NSString *clsName) {
+    return clsName && [clsName isEqualToString:@"_UILumaTrackingBackdropView"];
+}
+
+static BOOL is_aperture_capsule_class_name(NSString *clsName) {
+    if (!clsName) {
+        return NO;
+    }
+    return [clsName hasPrefix:@"SBSystemAperture"] ||
+           [clsName hasPrefix:@"_SB"] ||
+           [clsName hasPrefix:@"_UILumaTrackingBackdrop"];
+}
+
+static void apply_capsule_mask_to_layer(CALayer *layer, CGRect bounds, CGFloat targetR) {
+    if (!layer || CGRectIsEmpty(bounds) || bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return;
+    }
+    CGFloat r = targetR;
+    if (2.0 * r > bounds.size.width) {
+        r = bounds.size.width * (CGFloat)0.5;
+    }
+    if (2.0 * r > bounds.size.height) {
+        r = bounds.size.height * (CGFloat)0.5;
+    }
+    CAShapeLayer *mask = objc_getAssociatedObject(layer, &kOneiOSBackdropMaskKey);
+    if (![mask isKindOfClass:[CAShapeLayer class]]) {
+        mask = [CAShapeLayer layer];
+        mask.fillColor = [UIColor whiteColor].CGColor;
+        objc_setAssociatedObject(layer, &kOneiOSBackdropMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSValue *prevBoundsVal = objc_getAssociatedObject(layer, &kOneiOSBackdropMaskBoundsKey);
+    NSNumber *prevRVal = objc_getAssociatedObject(layer, &kOneiOSBackdropMaskRadiusKey);
+    BOOL boundsMatch = NO;
+    if ([prevBoundsVal isKindOfClass:[NSValue class]]) {
+        CGRect pb = [prevBoundsVal CGRectValue];
+        boundsMatch = fabs(pb.origin.x - bounds.origin.x) <= 0.1 &&
+                      fabs(pb.origin.y - bounds.origin.y) <= 0.1 &&
+                      fabs(pb.size.width - bounds.size.width) <= 0.1 &&
+                      fabs(pb.size.height - bounds.size.height) <= 0.1;
+    }
+    BOOL rMatch = [prevRVal isKindOfClass:[NSNumber class]] && fabs([prevRVal doubleValue] - (double)r) <= 0.1;
+    if (!boundsMatch || !rMatch || mask.path == NULL) {
+        CGPathRef p = CGPathCreateWithRoundedRect(bounds, r, r, NULL);
+        if (p) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            mask.frame = bounds;
+            mask.path = p;
+            [CATransaction commit];
+            CGPathRelease(p);
+            objc_setAssociatedObject(layer, &kOneiOSBackdropMaskBoundsKey,
+                                     [NSValue valueWithCGRect:bounds],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(layer, &kOneiOSBackdropMaskRadiusKey,
+                                     @(r),
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } else if (!CGRectEqualToRect(mask.frame, bounds)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        mask.frame = bounds;
+        [CATransaction commit];
+    }
+    if (layer.mask != mask) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.mask = mask;
+        [CATransaction commit];
+    }
+}
+
+static void enforce_aperture_subview_capsule(UIView *view, BOOL attachMask, BOOL isKeyLine) {
+    if (!view) {
+        return;
+    }
+    if (isKeyLine) {
+        if (g_aperture_landscape) {
+            view.hidden = YES;
+            view.alpha = 0.0;
+            objc_setAssociatedObject(view, &kOneiOSHidKeyLineKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        if ([objc_getAssociatedObject(view, &kOneiOSHidKeyLineKey) boolValue]) {
+            view.hidden = NO;
+            view.alpha = 1.0;
+            objc_setAssociatedObject(view, &kOneiOSHidKeyLineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    CGRect b = view.bounds;
+    if (b.size.width < 30.0 || b.size.height < 20.0 || b.size.width > 440.0 || b.size.height > 220.0) {
+        return;
+    }
+    CGFloat targetR = (CGFloat)s25u_ui_pill_corner_radius((double)b.size.width, (double)b.size.height);
+    if (fabs(view.layer.cornerRadius - targetR) > 0.25 ||
+        !view.layer.masksToBounds ||
+        view.layer.cornerCurve != kCACornerCurveCircular ||
+        !view.clipsToBounds) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        view.clipsToBounds = YES;
+        view.layer.cornerRadius = targetR;
+        view.layer.cornerCurve = kCACornerCurveCircular;
+        view.layer.masksToBounds = YES;
+        [CATransaction commit];
+    }
+    if (attachMask) {
+        apply_capsule_mask_to_layer(view.layer, b, targetR);
+    }
+}
+
+typedef struct {
+    const char *name;
+    BOOL attachMask;
+    BOOL isKeyLine;
+    BOOL installed;
+    LayoutSubviewsIMP orig;
+} s25u_subview_hook_t;
+
+static s25u_subview_hook_t g_aperture_subview_hooks[5] = {
+    { "SBSystemApertureContainerView",        NO,  NO,  NO, NULL },
+    { "_SBAdaptiveKeyLineBackdropView",       YES, YES, NO, NULL },
+    { "_SBSystemApertureMagiciansCurtainView", NO, NO,  NO, NULL },
+    { "_UILumaTrackingBackdropView",          YES, NO,  NO, NULL },
+    { "_SBSystemApertureContentBorderView",   NO,  NO,  NO, NULL },
+};
+
+static void handle_aperture_subview_layout(size_t idx, id self_obj, SEL _cmd) {
+    if (g_aperture_subview_hooks[idx].orig) {
+        g_aperture_subview_hooks[idx].orig(self_obj, _cmd);
+    }
+    if (![self_obj isKindOfClass:[UIView class]]) {
+        return;
+    }
+    UIView *view = (UIView *)self_obj;
+    if (idx == 0) {
+        for (UIView *sub in view.subviews) {
+            NSString *subCls = NSStringFromClass([sub class]);
+            if (is_gain_map_class_name(subCls)) {
+                sub.hidden = YES;
+                sub.alpha = 0.0;
+                sub.layer.hidden = YES;
+            }
+        }
+    }
+    enforce_aperture_subview_capsule(
+        view, g_aperture_subview_hooks[idx].attachMask, g_aperture_subview_hooks[idx].isKeyLine);
+}
+
+static void hook_ap_subview_0(id self_obj, SEL _cmd) { handle_aperture_subview_layout(0, self_obj, _cmd); }
+static void hook_ap_subview_1(id self_obj, SEL _cmd) { handle_aperture_subview_layout(1, self_obj, _cmd); }
+static void hook_ap_subview_2(id self_obj, SEL _cmd) { handle_aperture_subview_layout(2, self_obj, _cmd); }
+static void hook_ap_subview_3(id self_obj, SEL _cmd) { handle_aperture_subview_layout(3, self_obj, _cmd); }
+static void hook_ap_subview_4(id self_obj, SEL _cmd) { handle_aperture_subview_layout(4, self_obj, _cmd); }
+
+static void install_aperture_subview_hooks_once(void) {
+    if (g_role != S25U_ROLE_SPRINGBOARD) {
+        return;
+    }
+    static const IMP hook_imps[5] = {
+        (IMP)hook_ap_subview_0,
+        (IMP)hook_ap_subview_1,
+        (IMP)hook_ap_subview_2,
+        (IMP)hook_ap_subview_3,
+        (IMP)hook_ap_subview_4,
+    };
+    Class uiViewCls = [UIView class];
+    SEL lsSel = @selector(layoutSubviews);
+    for (size_t i = 0; i < 5; i++) {
+        if (g_aperture_subview_hooks[i].installed) {
+            continue;
+        }
+        Class cls = objc_getClass(g_aperture_subview_hooks[i].name);
+        if (!cls || cls == uiViewCls || ![cls isSubclassOfClass:uiViewCls]) {
+            continue;
+        }
+        Method m = class_getInstanceMethod(cls, lsSel);
+        const char *enc = m ? method_getTypeEncoding(m) : NULL;
+        if (!m || !enc || enc[0] != 'v') {
+            continue;
+        }
+        IMP orig = method_getImplementation(m);
+        if (orig && orig != hook_imps[i]) {
+            g_aperture_subview_hooks[i].orig = (LayoutSubviewsIMP)orig;
+            if (!class_addMethod(cls, lsSel, hook_imps[i], enc)) {
+                method_setImplementation(m, hook_imps[i]);
+            }
+        }
+        g_aperture_subview_hooks[i].installed = YES;
+    }
+}
+
 static void scan_system_aperture_layer(CALayer *layer,
                                        CALayer *ownerLayer,
                                        UIWindow *win,
@@ -815,11 +1221,14 @@ static void scan_system_aperture_layer(CALayer *layer,
                                        NSUInteger *budget,
                                        NSMutableSet<NSValue *> *visited,
                                        BOOL *foundPillOut,
-                                       BOOL *expandedOut) {
+                                       BOOL *expandedOut,
+                                       BOOL *foundIdlePillOut,
+                                       double *idlePillYOut,
+                                       double *idlePillHOut) {
     if (!layer || !win || !budget || *budget == 0 || depth > 12) {
         return;
     }
-    if (!applyRounding && !foundPillOut && expandedOut && *expandedOut) {
+    if (!applyRounding && !foundPillOut && !foundIdlePillOut && expandedOut && *expandedOut) {
         return;
     }
     NSValue *visitKey = [NSValue valueWithPointer:(__bridge const void *)layer];
@@ -833,6 +1242,26 @@ static void scan_system_aperture_layer(CALayer *layer,
         UIView *candidateView = (UIView *)layer.delegate;
         if (candidateView.layer == layer) {
             view = candidateView;
+        }
+    }
+    NSString *viewClsName = view ? NSStringFromClass([view class]) : nil;
+    if (view && is_gain_map_class_name(viewClsName)) {
+        view.hidden = YES;
+        view.alpha = 0.0;
+        layer.hidden = YES;
+        return;
+    }
+    if (view && is_keyline_backdrop_class_name(viewClsName)) {
+        if (g_aperture_landscape) {
+            view.hidden = YES;
+            view.alpha = 0.0;
+            objc_setAssociatedObject(view, &kOneiOSHidKeyLineKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        if ([objc_getAssociatedObject(view, &kOneiOSHidKeyLineKey) boolValue]) {
+            view.hidden = NO;
+            view.alpha = 1.0;
+            objc_setAssociatedObject(view, &kOneiOSHidKeyLineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
     BOOL checkAlpha = !(ignoreRootAlpha && depth == 0);
@@ -922,8 +1351,24 @@ static void scan_system_aperture_layer(CALayer *layer,
                                (double)rect.size.width, (double)rect.size.height,
                                (double)coordBounds.size.width, (double)coordBounds.size.height)) {
         if (foundPillOut &&
-            ((bgAlpha > 0.01) || (layer.contents != nil) || (layer.cornerRadius > 0.0))) {
+            ((bgAlpha > 0.01) || (layer.contents != nil) || (layer.cornerRadius > 0.0) ||
+             (viewClsName && is_aperture_capsule_class_name(viewClsName)))) {
             *foundPillOut = YES;
+        }
+        if (foundIdlePillOut &&
+            s25u_ui_is_idle_aperture_size((double)rect.size.width, (double)rect.size.height)) {
+            BOOL isContainer = viewClsName && [viewClsName isEqualToString:@"SBSystemApertureContainerView"];
+            if (isContainer ||
+                (!*foundIdlePillOut &&
+                 (bgAlpha > 0.01 || layer.contents != nil || isCurtain || layer.cornerRadius > 0.0))) {
+                *foundIdlePillOut = YES;
+                if (idlePillYOut) {
+                    *idlePillYOut = (double)rect.origin.y;
+                }
+                if (idlePillHOut) {
+                    *idlePillHOut = (double)rect.size.height;
+                }
+            }
         }
         if (expandedOut && !*expandedOut &&
             is_expanded_aperture_node(view, layer, rect, coordBounds)) {
@@ -932,13 +1377,18 @@ static void scan_system_aperture_layer(CALayer *layer,
         if (applyRounding) {
             CGFloat targetR = (CGFloat)s25u_ui_pill_corner_radius((double)rect.size.width,
                                                                    (double)rect.size.height);
+            BOOL forceCapsule = isCurtain || (viewClsName && is_aperture_capsule_class_name(viewClsName));
             BOOL hasVisibleContent =
                 (bgAlpha > 0.01) ||
                 (layer.contents != nil) ||
-                isCurtain ||
+                forceCapsule ||
                 (layer.cornerRadius > 0.0) ||
                 (layer.sublayers.count > 0);
-            if (hasVisibleContent && (layer.cornerRadius < targetR - 0.5 || !layer.masksToBounds)) {
+            if (hasVisibleContent &&
+                (fabs(layer.cornerRadius - targetR) > 0.25 ||
+                 !layer.masksToBounds ||
+                 layer.cornerCurve != kCACornerCurveCircular ||
+                 (view && !view.clipsToBounds))) {
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 layer.cornerRadius = targetR;
@@ -948,6 +1398,10 @@ static void scan_system_aperture_layer(CALayer *layer,
                     view.clipsToBounds = YES;
                 }
                 [CATransaction commit];
+            }
+            if (view && (is_keyline_backdrop_class_name(viewClsName) ||
+                         is_luma_backdrop_class_name(viewClsName))) {
+                apply_capsule_mask_to_layer(layer, layer.bounds, targetR);
             }
             log_aperture_node_once(isCurtain, view ? [view class] : [layer class],
                                    rect, oldCR, layer.cornerRadius,
@@ -966,31 +1420,44 @@ static void scan_system_aperture_layer(CALayer *layer,
     if (layer.mask && *budget > 0) {
         scan_system_aperture_layer(layer.mask, layer, win, coordBounds, isCurtain,
                                    applyRounding, ignoreRootAlpha,
-                                   depth + 1, budget, visited, foundPillOut, expandedOut);
+                                   depth + 1, budget, visited,
+                                   foundPillOut, expandedOut,
+                                   foundIdlePillOut, idlePillYOut, idlePillHOut);
     }
 
     NSArray<CALayer *> *sublayers = [layer.sublayers copy];
     for (CALayer *sub in sublayers) {
-        if (*budget == 0 || (!applyRounding && !foundPillOut && expandedOut && *expandedOut)) {
+        if (*budget == 0 || (!applyRounding && !foundPillOut && !foundIdlePillOut && expandedOut && *expandedOut)) {
             break;
         }
         scan_system_aperture_layer(sub, nil, win, coordBounds, isCurtain,
                                    applyRounding, ignoreRootAlpha,
-                                   depth + 1, budget, visited, foundPillOut, expandedOut);
+                                   depth + 1, budget, visited,
+                                   foundPillOut, expandedOut,
+                                   foundIdlePillOut, idlePillYOut, idlePillHOut);
     }
 
     if (view) {
         NSArray<UIView *> *subviews = [view.subviews copy];
         for (UIView *subView in subviews) {
-            if (*budget == 0 || (!applyRounding && !foundPillOut && expandedOut && *expandedOut)) {
+            if (*budget == 0 || (!applyRounding && !foundPillOut && !foundIdlePillOut && expandedOut && *expandedOut)) {
                 break;
+            }
+            NSString *subCls = NSStringFromClass([subView class]);
+            if (is_gain_map_class_name(subCls)) {
+                subView.hidden = YES;
+                subView.alpha = 0.0;
+                subView.layer.hidden = YES;
+                continue;
             }
             if (subView.hidden || subView.alpha < 0.05) {
                 continue;
             }
             scan_system_aperture_layer(subView.layer, nil, win, coordBounds, isCurtain,
                                        applyRounding, ignoreRootAlpha,
-                                       depth + 1, budget, visited, foundPillOut, expandedOut);
+                                       depth + 1, budget, visited,
+                                       foundPillOut, expandedOut,
+                                       foundIdlePillOut, idlePillYOut, idlePillHOut);
         }
     }
 }
@@ -1001,7 +1468,10 @@ static void scan_system_aperture_window(UIWindow *win,
                                         BOOL applyRounding,
                                         BOOL ignoreRootAlpha,
                                         BOOL *foundPillOut,
-                                        BOOL *expandedOut) {
+                                        BOOL *expandedOut,
+                                        BOOL *foundIdlePillOut,
+                                        double *idlePillYOut,
+                                        double *idlePillHOut) {
     if (!win || win.hidden || (!ignoreRootAlpha && win.alpha < 0.05)) {
         return;
     }
@@ -1012,7 +1482,9 @@ static void scan_system_aperture_window(UIWindow *win,
         : screenBounds;
     scan_system_aperture_layer(win.layer, nil, win, coordBounds, isCurtain,
                                applyRounding, ignoreRootAlpha,
-                               0, &budget, visited, foundPillOut, expandedOut);
+                               0, &budget, visited,
+                               foundPillOut, expandedOut,
+                               foundIdlePillOut, idlePillYOut, idlePillHOut);
 }
 
 static BOOL aperture_window_has_expanded_node(UIWindow *win, CGRect screenBounds) {
@@ -1021,7 +1493,7 @@ static BOOL aperture_window_has_expanded_node(UIWindow *win, CGRect screenBounds
     }
     BOOL expanded = NO;
     scan_system_aperture_window(win, screenBounds, is_system_aperture_curtain_window(win),
-                                NO, YES, NULL, &expanded);
+                                NO, YES, NULL, &expanded, NULL, NULL, NULL);
     return expanded;
 }
 
@@ -1041,7 +1513,7 @@ static BOOL any_aperture_window_expanded(CGRect screenBounds) {
     return NO;
 }
 
-static void apply_aperture_windows_state(double shiftPt,
+static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
                                          BOOL isLandscape,
                                          CGRect screenBounds,
                                          BOOL *nativeApertureOut,
@@ -1050,13 +1522,21 @@ static void apply_aperture_windows_state(double shiftPt,
     BOOL isExpanded = g_island_enabled ? any_aperture_window_expanded(screenBounds) : NO;
     g_aperture_landscape = isLandscape;
     g_aperture_expanded = isExpanded;
-    g_aperture_portrait_dy = (g_island_enabled && shiftPt > 0.0) ? shiftPt : 0.0;
+    install_aperture_subview_hooks_once();
+
+    double fallbackDy = (portraitLayout && portraitLayout->valid) ? portraitLayout->jindo_dy : 0.0;
+    g_aperture_portrait_dy = (g_island_enabled && !isLandscape && fallbackDy > 0.0) ? fallbackDy : 0.0;
     BOOL shouldHide = !g_island_enabled;
     g_desired_aperture_alpha = shouldHide ? 0.0 : 1.0;
 
     if (expandedApertureOut) {
         *expandedApertureOut = isExpanded;
     }
+
+    NSMutableArray<UIWindow *> *activeApertureWindows = [NSMutableArray array];
+    BOOL foundIdlePill = NO;
+    double idlePillY = 0.0;
+    double idlePillH = 0.0;
 
     NSSet<UIScene *> *scenes = [[UIApplication sharedApplication] connectedScenes];
     for (UIScene *s in scenes) {
@@ -1085,6 +1565,44 @@ static void apply_aperture_windows_state(double shiftPt,
                 set_aperture_window_alpha(w, 1.0, NO);
             }
 
+            if (!w.hidden && w.alpha >= 0.05) {
+                [activeApertureWindows addObject:w];
+                BOOL winFound = NO;
+                BOOL winExpanded = NO;
+                BOOL winIdle = NO;
+                double winIdleY = 0.0;
+                double winIdleH = 0.0;
+                scan_system_aperture_window(
+                    w, screenBounds, isCurtain, YES, NO, &winFound, &winExpanded,
+                    &winIdle, &winIdleY, &winIdleH);
+                if (winIdle && (!foundIdlePill || !isCurtain)) {
+                    foundIdlePill = YES;
+                    idlePillY = winIdleY;
+                    idlePillH = winIdleH;
+                }
+                if (winFound) {
+                    if (nativeApertureOut) {
+                        *nativeApertureOut = YES;
+                    }
+                    if (apertureLevelOut && w.windowLevel > *apertureLevelOut) {
+                        *apertureLevelOut = w.windowLevel;
+                    }
+                }
+                if (winExpanded && expandedApertureOut) {
+                    *expandedApertureOut = YES;
+                }
+            }
+        }
+    }
+
+    if (!shouldHide) {
+        if (isLandscape) {
+            g_aperture_portrait_dy = 0.0;
+        } else if (foundIdlePill && portraitLayout && portraitLayout->valid) {
+            g_aperture_portrait_dy = s25u_ui_jindo_dy_for_pill(
+                idlePillY, idlePillH, portraitLayout, g_bootargs);
+        }
+        for (UIWindow *w in activeApertureWindows) {
             if (should_apply_aperture_portrait_shift(w)) {
                 CGAffineTransform desired =
                     CGAffineTransformMakeTranslation(0.0, -g_aperture_portrait_dy);
@@ -1099,23 +1617,6 @@ static void apply_aperture_windows_state(double shiftPt,
                 g_applying_aperture_transform = YES;
                 w.transform = CGAffineTransformIdentity;
                 g_applying_aperture_transform = NO;
-            }
-
-            if (!w.hidden && w.alpha >= 0.05) {
-                BOOL winFound = NO;
-                BOOL winExpanded = NO;
-                scan_system_aperture_window(w, screenBounds, isCurtain, YES, NO, &winFound, &winExpanded);
-                if (winFound) {
-                    if (nativeApertureOut) {
-                        *nativeApertureOut = YES;
-                    }
-                    if (apertureLevelOut && w.windowLevel > *apertureLevelOut) {
-                        *apertureLevelOut = w.windowLevel;
-                    }
-                }
-                if (winExpanded && expandedApertureOut) {
-                    *expandedApertureOut = YES;
-                }
             }
         }
     }
@@ -1376,8 +1877,8 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
     BOOL foregroundLandscape = detect_foreground_landscape(scene, bounds, self.window);
 
     if (!layout.valid || !layout.show_island) {
-        double shiftPt = layout.valid ? layout.jindo_dy : 0.0;
-        apply_aperture_windows_state(shiftPt, foregroundLandscape, portraitBounds, NULL, NULL, NULL);
+        apply_aperture_windows_state(
+            layout.valid ? &layout : NULL, foregroundLandscape, portraitBounds, NULL, NULL, NULL);
         self.pillView.hidden = YES;
         self.leftClockLabel.hidden = YES;
         self.window.hidden = YES;
@@ -1394,7 +1895,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
     double leftEarOccupiedMaxX = 0.0;
     UIColor *sampledInk = nil;
 
-    apply_aperture_windows_state(layout.jindo_dy, foregroundLandscape, portraitBounds,
+    apply_aperture_windows_state(&layout, foregroundLandscape, portraitBounds,
                                  &nativeApertureActive, &apertureLevel, &expandedAperture);
 
     for (UIScene *s in allScenes) {
@@ -1421,7 +1922,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
                 BOOL winFound = NO;
                 BOOL winExpanded = NO;
                 scan_system_aperture_window(w, portraitBounds, is_system_aperture_curtain_window(w),
-                                            NO, NO, &winFound, &winExpanded);
+                                            NO, NO, &winFound, &winExpanded, NULL, NULL, NULL);
                 if (winFound) {
                     nativeApertureActive = YES;
                     if (w.windowLevel > apertureLevel) {
@@ -1537,6 +2038,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
     BOOL bShowPill = showPill ? YES : NO;
     BOOL bShowClock = showClock ? YES : NO;
     BOOL bIsland = g_island_enabled ? YES : NO;
+    double loggedDy = g_aperture_portrait_dy;
     if (!s_last_log_state.initialized ||
         s_last_log_state.isLandscape != foregroundLandscape ||
         s_last_log_state.showPill != bShowPill ||
@@ -1546,7 +2048,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
         s_last_log_state.nativeClock != nativeClockFound ||
         s_last_log_state.coverSheet != coverSheetVisible ||
         s_last_log_state.islandEnabled != bIsland ||
-        fabs(s_last_log_state.jindoDy - layout.jindo_dy) > 1e-4) {
+        fabs(s_last_log_state.jindoDy - loggedDy) > 1e-4) {
         s_last_log_state.initialized = YES;
         s_last_log_state.isLandscape = foregroundLandscape;
         s_last_log_state.showPill = bShowPill;
@@ -1556,7 +2058,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
         s_last_log_state.nativeClock = nativeClockFound;
         s_last_log_state.coverSheet = coverSheetVisible;
         s_last_log_state.islandEnabled = bIsland;
-        s_last_log_state.jindoDy = layout.jindo_dy;
+        s_last_log_state.jindoDy = loggedDy;
         os_log(OS_LOG_DEFAULT,
                "oneios-s25u-ui: bounds=%.0fx%.0f@%.0fx landscape=%d showPill=%d showClock=%d nativeAperture=%d expanded=%d island=%d nativeTime=%d coverSheet=%d statusHidden=%d jindoDy=%.1f pill=(%.1f,%.1f %.1fx%.1f) safeTop=%.1f corner=%.1f",
                bounds.size.width, bounds.size.height, scale,
@@ -1565,7 +2067,7 @@ static UIImage *create_island_pill_image(double pillW, double pillH, double rend
                nativeApertureActive ? 1 : 0, expandedAperture ? 1 : 0,
                g_island_enabled ? 1 : 0, nativeClockFound ? 1 : 0,
                coverSheetVisible ? 1 : 0, statusBarHidden ? 1 : 0,
-               layout.jindo_dy,
+               loggedDy,
                layout.island_pill.x, layout.island_pill.y,
                layout.island_pill.w, layout.island_pill.h,
                layout.safe_area.top, layout.corner_radius);
@@ -1628,11 +2130,29 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
                             object:nil
                              queue:mq
                         usingBlock:^(__unused NSNotification *note) {
+                            install_aperture_subview_hooks_once();
                             OneiOSS25UIslandOverlay *overlay = [OneiOSS25UIslandOverlay sharedOverlay];
                             [overlay scheduleRefresh];
                             if (!overlay.minuteTimer) {
                                 [overlay armMinuteTimer];
                             }
+                        }];
+        }
+    } else if (g_role == S25U_ROLE_INPUTUI) {
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        NSOperationQueue *mq = [NSOperationQueue mainQueue];
+        NSArray<NSNotificationName> *names = @[
+            NSBundleDidLoadNotification,
+            UISceneDidActivateNotification,
+            UIWindowDidBecomeVisibleNotification,
+            UIApplicationDidBecomeActiveNotification,
+        ];
+        for (NSNotificationName name in names) {
+            [nc addObserverForName:name
+                            object:nil
+                             queue:mq
+                        usingBlock:^(__unused NSNotification *note) {
+                            install_inputui_hooks_once();
                         }];
         }
     }

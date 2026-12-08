@@ -141,6 +141,18 @@ fn cell_proto_matches_the_c_header() {
         ("OB_CELL_SET_DATA_SLOT", OB_CELL_SET_DATA_SLOT.into()),
         ("OB_CELL_SET_ROAMING", OB_CELL_SET_ROAMING.into()),
         ("OB_CELL_RF_STATE", OB_CELL_RF_STATE.into()),
+        ("OB_CELL_PDP_CONFIG", OB_CELL_PDP_CONFIG.into()),
+        ("OB_CELL_QMUX_TX", OB_CELL_QMUX_TX.into()),
+        ("OB_CELL_QMUX_RX", OB_CELL_QMUX_RX.into()),
+        ("OB_CELL_PDP_CFG_VERSION", OB_CELL_PDP_CFG_VERSION.into()),
+        ("OB_CELL_PDP_FLAG_LINK_UP", OB_CELL_PDP_FLAG_LINK_UP.into()),
+        ("OB_CELL_PDP_FLAG_IPV4", OB_CELL_PDP_FLAG_IPV4.into()),
+        ("OB_CELL_PDP_FLAG_IPV6", OB_CELL_PDP_FLAG_IPV6.into()),
+        ("OB_CELL_QMUX_CH_QMUX1", OB_CELL_QMUX_CH_QMUX1.into()),
+        ("OB_CELL_QMUX_CH_QMUX2", OB_CELL_QMUX_CH_QMUX2.into()),
+        ("OB_CELL_QMUX_CH_AT", OB_CELL_QMUX_CH_AT.into()),
+        ("OB_CELL_QMUX_HDR_SIZE", OB_CELL_QMUX_HDR_SIZE as i64),
+        ("OB_CELL_QMUX_MAX_PAYLOAD", OB_CELL_QMUX_MAX_PAYLOAD as i64),
         ("OB_CELL_RF_PROTO_VERSION", OB_CELL_RF_PROTO_VERSION.into()),
         ("OB_CELL_RF_PDP_NONE", OB_CELL_RF_PDP_NONE.into()),
         ("OB_CELL_RF_PDP_IPV4", OB_CELL_RF_PDP_IPV4.into()),
@@ -214,6 +226,9 @@ fn cell_proto_matches_the_c_header() {
     assert_eq!(ObCellVoiceEvent::SIZE, 80);
     assert_eq!(ObCellVoiceImsStatus::SIZE, 80);
     assert_eq!(ObCellIpcFrame::SIZE, 2056);
+    assert_eq!(ObCellPdpConfig::SIZE, 56);
+    assert_eq!(ObCellQmuxHdr::SIZE, 4);
+    assert_eq!(OB_CELL_QMUX_MAX_PAYLOAD, 2044);
     #[rustfmt::skip]
     check_struct::<ObCellStateV1>(&h, "ob_cell_state_v1", &[
         "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
@@ -260,4 +275,34 @@ fn cell_proto_matches_the_c_header() {
     check_struct::<ObCellIpcFrame>(&h, "ob_cell_ipc_frame", &[
         "msg_type", "payload_len", "payload",
     ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellPdpConfig>(&h, "ob_cell_pdp_config", &[
+        "version", "seq", "flags", "mtu", "prefix_len", "ipv6_prefix_len",
+        "ipv4_be", "gw_ipv4_be", "dns_be", "ipv6", "reserved",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellQmuxHdr>(&h, "ob_cell_qmux_hdr", &[
+        "channel", "reserved",
+    ]);
+    let pdp = ObCellPdpConfig {
+        version: OB_CELL_PDP_CFG_VERSION,
+        seq: 7,
+        flags: OB_CELL_PDP_FLAG_LINK_UP | OB_CELL_PDP_FLAG_IPV4 | OB_CELL_PDP_FLAG_IPV6,
+        mtu: 1430,
+        prefix_len: 24,
+        ipv6_prefix_len: 64,
+        ipv4_be: u32::from_le_bytes([10, 0, 0, 2]),
+        gw_ipv4_be: u32::from_le_bytes([10, 0, 0, 1]),
+        dns_be: [u32::from_le_bytes([8, 8, 8, 8]), u32::from_le_bytes([1, 1, 1, 1])],
+        ipv6: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+        reserved: [0, 0],
+    };
+    let pdp_bytes = pdp.to_bytes();
+    assert_eq!(pdp_bytes.len(), OB_CELL_PDP_CONFIG_SIZE);
+    assert_eq!(ObCellPdpConfig::parse(&pdp_bytes), Some(pdp));
+    let qmux = ObCellQmuxHdr { channel: OB_CELL_QMUX_CH_QMUX1, reserved: [0; 3] };
+    assert_eq!(ObCellQmuxHdr::parse(&qmux.to_bytes()), Some(qmux));
+    assert!(is_cell_guest_ipc_kind(OB_CELL_QMUX_TX));
+    assert!(is_cell_host_ipc_kind(OB_CELL_PDP_CONFIG));
+    assert!(is_cell_host_ipc_kind(OB_CELL_QMUX_RX));
 }

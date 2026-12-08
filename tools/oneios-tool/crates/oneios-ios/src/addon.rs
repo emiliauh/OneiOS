@@ -23,6 +23,7 @@ pub type AddonFile = (String, u32, Vec<u8>);
 /// The executables a service addon may place under `oneios/bin/`.
 pub const SERVICE_MANAGER: &str = "oneios/bin/oneios-init";
 pub const SERVICE_OSLOG: &str = "oneios/bin/oneios-oslog";
+pub const SERVICE_PDPD: &str = "oneios/bin/oneios-pdpd";
 
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
@@ -63,7 +64,7 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
         if mode != 0o644 || size != 0 {
             bail!("{name}: an enabled marker must be empty mode 0644");
         }
-    } else if relative == "bin/oneios-init" || relative == "bin/oneios-oslog" {
+    } else if relative == "bin/oneios-init" || relative == "bin/oneios-oslog" || relative == "bin/oneios-pdpd" {
         if mode != 0o755 || size == 0 {
             bail!("{name}: a service binary under oneios/bin/ must be non-empty mode 0755");
         }
@@ -75,7 +76,7 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
             bail!("{name}: sapd payload mode must be 0644 or 0755");
         }
     } else {
-        bail!("{name}: only oneios/services.d, oneios/enabled, oneios/sapd, oneios/bin/oneios-init and oneios/bin/oneios-oslog are service addon paths");
+        bail!("{name}: only oneios/services.d, oneios/enabled, oneios/sapd, oneios/bin/oneios-init, oneios/bin/oneios-oslog and oneios/bin/oneios-pdpd are service addon paths");
     }
     Ok(())
 }
@@ -85,7 +86,7 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
 /// for owner trust.
 pub fn validate_service_data(name: &str, mode: u32, data: &[u8]) -> Result<()> {
     validate_service_file(name, mode, data.len() as u64)?;
-    if name == SERVICE_MANAGER || name == SERVICE_OSLOG {
+    if name == SERVICE_MANAGER || name == SERVICE_OSLOG || name == SERVICE_PDPD {
         let slices = oneios_tweaks::macho::describe(data)
             .map_err(|e| anyhow!("{name}: not a signed arm64e Mach-O: {e}"))?;
         if slices.is_empty() || slices.iter().any(|slice| slice.arch != "arm64e") {
@@ -481,6 +482,9 @@ mod tests {
         validate_service_file(SERVICE_OSLOG, 0o755, 1).unwrap();
         assert!(validate_service_file(SERVICE_OSLOG, 0o644, 1).is_err());
         assert!(validate_service_file(SERVICE_OSLOG, 0o755, 0).is_err());
+        validate_service_file(SERVICE_PDPD, 0o755, 1).unwrap();
+        assert!(validate_service_file(SERVICE_PDPD, 0o644, 1).is_err());
+        assert!(validate_service_file(SERVICE_PDPD, 0o755, 0).is_err());
     }
 
     #[test]

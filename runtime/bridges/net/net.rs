@@ -50,6 +50,9 @@ pub struct NetConfig {
     pub dns_relay: bool,
     /// interface MTU advertised to the guest in DHCP Option 26 when < 1500 (0: follow tap MTU)
     pub mtu: u16,
+    /// strip/prepend 14-byte Ethernet headers around raw IPv4/IPv6 packets for point-to-point `pdp_ip0` links
+    /// (`IFF_NOARP | IFF_POINTOPOINT`): default false (`en0`/`en1` remain Ethernet II)
+    pub pdp_raw_ip: bool,
 }
 
 impl Default for NetConfig {
@@ -65,6 +68,7 @@ impl Default for NetConfig {
             dhcp: true,
             dns_relay: false,
             mtu: 0,
+            pdp_raw_ip: false,
         }
     }
 }
@@ -461,7 +465,49 @@ impl std::fmt::Debug for Net {
 /// Seconds between two `net:` lines (a line only when something moved).
 const COUNTS_PERIOD_S: u64 = 60;
 
-fn receiver(fd: Arc<OwnedFd>, wake: OwnedFd, running: Arc<AtomicBool>, rx: RxFn, counts: Arc<Counts>) {
+fn encapsulate_raw_ip(guest_mac: [u8; 6], pkt: &[u8]) -> Result<Vec<u8>, i32> {
+    if pkt.len() > FRAME_MAX - 14 {
+        return Err(libc::EINVAL);
+    }
+    let ethertype: u16 = if pkt.len() >= 20 && (pkt[0] >> 4) == 4 {
+        0x0800
+    } else if pkt.len() >= 40 && (pkt[0] >> 4) == 6 {
+        0x86dd
+    } else {
+        return Err(libc::EINVAL);
+    };
+    let mut eth = Vec::with_capacity(14 + pkt.len());
+    eth.extend_from_slice(&HOST_MAC);
+    eth.extend_from_slice(&guest_mac);
+    eth.extend_from_slice(&ethertype.to_be_bytes());
+    eth.extend_from_slice(pkt);
+    Ok(eth)
+}
+
+fn deliver_rx_frame(pdp_raw_ip: bool, rx: &RxFn, frame: &[u8]) -> Option<bool> {
+    if !pdp_raw_ip {
+        return Some(rx(frame));
+    }
+    if frame.len() < 14 {
+        return None;
+    }
+    let ethertype = be::u16(frame, 12);
+    if ethertype == 0x0800 || ethertype == 0x86dd {
+        Some(rx(&frame[14..]))
+    } else {
+        // Drop ARP (0x0806) and non-IP Ethernet chatter cleanly on IFF_NOARP | IFF_POINTOPOINT links.
+        None
+    }
+}
+
+fn receiver(
+    fd: Arc<OwnedFd>,
+    wake: OwnedFd,
+    running: Arc<AtomicBool>,
+    rx: RxFn,
+    counts: Arc<Counts>,
+    pdp_raw_ip: bool,
+) {
     let mut frame = [0u8; FRAME_MAX + 64];
     let mut fds = [
         libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -495,10 +541,14 @@ fn receiver(fd: Arc<OwnedFd>, wake: OwnedFd, running: Arc<AtomicBool>, rx: RxFn,
         if got > 0 {
             counts.from_tap.fetch_add(1, Ordering::Relaxed);
             counts.back_frame(&mut frame[..got as usize]);
-            if rx(&frame[..got as usize]) {
-                counts.to_guest.fetch_add(1, Ordering::Relaxed);
-            } else {
-                counts.guest_dropped.fetch_add(1, Ordering::Relaxed);
+            match deliver_rx_frame(pdp_raw_ip, &rx, &frame[..got as usize]) {
+                Some(true) => {
+                    counts.to_guest.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(false) => {
+                    counts.guest_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
             }
         } else if got == 0 || !matches!(errno(), libc::EINTR | libc::EAGAIN) {
             break;
@@ -865,14 +915,25 @@ impl Net {
         let fd = Arc::new(fd);
         let running = Arc::new(AtomicBool::new(true));
         let counts = Arc::new(Counts::default());
+        let pdp_raw_ip = c.pdp_raw_ip;
         let thread = {
             let (fd, running, rx, counts) =
                 (Arc::clone(&fd), Arc::clone(&running), Arc::clone(&rx), Arc::clone(&counts));
             std::thread::Builder::new()
                 .name("net-rx".into())
-                .spawn(move || receiver(fd, wake_rx, running, rx, counts))?
+                .spawn(move || receiver(fd, wake_rx, running, rx, counts, pdp_raw_ip))?
         };
-        let relay = if c.dns_relay { DnsRelay::open(c, Arc::clone(&rx), Arc::clone(&counts)) } else { None };
+        let relay = if c.dns_relay {
+            let relay_rx: RxFn = if pdp_raw_ip {
+                let inner = Arc::clone(&rx);
+                Arc::new(move |eth: &[u8]| deliver_rx_frame(true, &inner, eth).unwrap_or(false))
+            } else {
+                Arc::clone(&rx)
+            };
+            DnsRelay::open(c, relay_rx, Arc::clone(&counts))
+        } else {
+            None
+        };
         Ok(Net { config: c.clone(), fd, rx, running, wake: wake_tx, thread: Some(thread), counts, relay })
     }
 
@@ -920,14 +981,10 @@ impl Net {
     }
 }
 
-impl NetBackend for Net {
-    /// A frame from the guest. DHCP requests are answered here when the config says dhcp.
-    fn send(&self, frame: &[u8]) -> Result<(), i32> {
-        if frame.len() < 14 || frame.len() > FRAME_MAX {
-            return Err(libc::EINVAL);
-        }
+impl Net {
+    fn send_eth(&self, frame: &[u8]) -> Result<(), i32> {
         self.counts.guest_frame(frame);
-        if self.config.dhcp {
+        if self.config.dhcp && !self.config.pdp_raw_ip {
             if let Some(reply) = dhcp_reply(&self.config, frame) {
                 self.counts.dhcp_answered.fetch_add(1, Ordering::Relaxed);
                 if (self.rx)(&reply) {
@@ -950,6 +1007,21 @@ impl NetBackend for Net {
         }
         self.counts.to_tap.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+impl NetBackend for Net {
+    /// A frame from the guest. DHCP requests are answered here when the config says dhcp.
+    /// When `pdp_raw_ip` is enabled, raw IPv4/IPv6 packets from `pdp_ip0` are wrapped in an Ethernet header.
+    fn send(&self, frame: &[u8]) -> Result<(), i32> {
+        if self.config.pdp_raw_ip {
+            let eth = encapsulate_raw_ip(self.config.guest_mac, frame)?;
+            return self.send_eth(&eth);
+        }
+        if frame.len() < 14 || frame.len() > FRAME_MAX {
+            return Err(libc::EINVAL);
+        }
+        self.send_eth(frame)
     }
 }
 
@@ -1052,5 +1124,79 @@ mod counts_tests {
         assert!(!srvs.contains(&[192, 168, 77, 1]));
         set_dns_uplink(None);
         set_dns_servers(&[]);
+    }
+
+    #[test]
+    fn pdp_raw_ip_encapsulates_tx_and_decapsulates_rx_and_drops_arp() {
+        let def = NetConfig::default();
+        assert!(!def.pdp_raw_ip);
+
+        let guest_mac = [0x02, 0xd7, 0x00, 0x00, 0x00, 0x02];
+        let (mine, wire) = xh_core::fd::socket_pair(libc::SOCK_DGRAM | libc::SOCK_CLOEXEC).unwrap();
+        let (tx, got) = std::sync::mpsc::channel::<Vec<u8>>();
+        let tx = std::sync::Mutex::new(tx);
+        let cfg = NetConfig { guest_mac, pdp_raw_ip: true, ..NetConfig::default() };
+        let net = Net::open_fd(&cfg, mine, Arc::new(move |pkt: &[u8]| tx.lock().unwrap().send(pkt.to_vec()).is_ok()))
+            .unwrap();
+
+        // 1. Raw IPv4 TX -> encapsulated with 14-byte Ethernet header (ethertype 0x0800).
+        let mut ip4 = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 8, 8, 8, 8];
+        ip4.extend_from_slice(&[0u8; 8]);
+        assert_eq!(net.send(&ip4), Ok(()));
+        let mut wire_buf = [0u8; 2048];
+        // SAFETY: `wire_buf` is valid for its full length.
+        let n = unsafe { libc::recv(wire.as_raw_fd(), wire_buf.as_mut_ptr().cast(), wire_buf.len(), 0) };
+        assert_eq!(n as usize, 14 + ip4.len());
+        assert_eq!(&wire_buf[..6], &HOST_MAC);
+        assert_eq!(&wire_buf[6..12], &guest_mac);
+        assert_eq!(&wire_buf[12..14], &0x0800u16.to_be_bytes());
+        assert_eq!(&wire_buf[14..14 + ip4.len()], ip4.as_slice());
+
+        // 2. Raw IPv6 TX -> encapsulated with 14-byte Ethernet header (ethertype 0x86dd).
+        let mut ip6 = vec![0u8; 48];
+        ip6[0] = 0x60;
+        ip6[6] = 17;
+        assert_eq!(net.send(&ip6), Ok(()));
+        // SAFETY: `wire_buf` is valid for its full length.
+        let n = unsafe { libc::recv(wire.as_raw_fd(), wire_buf.as_mut_ptr().cast(), wire_buf.len(), 0) };
+        assert_eq!(n as usize, 14 + ip6.len());
+        assert_eq!(&wire_buf[12..14], &0x86ddu16.to_be_bytes());
+        assert_eq!(&wire_buf[14..14 + ip6.len()], ip6.as_slice());
+
+        // Invalid / truncated / oversized raw packets rejected with EINVAL.
+        assert_eq!(net.send(&[0x45u8; 19]), Err(libc::EINVAL));
+        assert_eq!(net.send(&[0x60u8; 39]), Err(libc::EINVAL));
+        assert_eq!(net.send(&[0x45u8; FRAME_MAX]), Err(libc::EINVAL));
+
+        // 3. Host -> guest RX: ARP dropped cleanly; IPv4 & IPv6 forwarded without 14-byte Ethernet header.
+        let arp = frame(guest_mac, HOST_MAC, 0x0806);
+        // SAFETY: `arp` is valid for its length.
+        assert_eq!(unsafe { libc::send(wire.as_raw_fd(), arp.as_ptr().cast(), arp.len(), 0) }, arp.len() as isize);
+
+        let mut rx_ip4_eth = Vec::with_capacity(14 + ip4.len());
+        rx_ip4_eth.extend_from_slice(&guest_mac);
+        rx_ip4_eth.extend_from_slice(&HOST_MAC);
+        rx_ip4_eth.extend_from_slice(&0x0800u16.to_be_bytes());
+        rx_ip4_eth.extend_from_slice(&ip4);
+        // SAFETY: `rx_ip4_eth` is valid for its length.
+        let sent4 = unsafe { libc::send(wire.as_raw_fd(), rx_ip4_eth.as_ptr().cast(), rx_ip4_eth.len(), 0) };
+        assert_eq!(sent4, rx_ip4_eth.len() as isize);
+
+        let mut rx_ip6_eth = Vec::with_capacity(14 + ip6.len());
+        rx_ip6_eth.extend_from_slice(&guest_mac);
+        rx_ip6_eth.extend_from_slice(&HOST_MAC);
+        rx_ip6_eth.extend_from_slice(&0x86ddu16.to_be_bytes());
+        rx_ip6_eth.extend_from_slice(&ip6);
+        // SAFETY: `rx_ip6_eth` is valid for its length.
+        let sent6 = unsafe { libc::send(wire.as_raw_fd(), rx_ip6_eth.as_ptr().cast(), rx_ip6_eth.len(), 0) };
+        assert_eq!(sent6, rx_ip6_eth.len() as isize);
+
+        let got1 = got.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(got1, ip4);
+        let got2 = got.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(got2, ip6);
+        assert!(got.try_recv().is_err());
+
+        drop(net);
     }
 }

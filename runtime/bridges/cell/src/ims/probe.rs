@@ -399,12 +399,12 @@ pub fn parse_prestop_pcscf_cache(content: &str, target_ifname: Option<&str>, now
     entries.into_iter().find(|(iface, _)| iface.starts_with("rmnet_data")).map(|(_, ips)| ips).unwrap_or_default()
 }
 
-/// Reads and unlinks a pre-stop P-CSCF cache file so stale snapshots are never reused across later boots.
+/// Reads a pre-stop P-CSCF cache file without unlinking it so IMS `REGISTER` retries within the same session
+/// can still read it; staleness is enforced via `PRESTOP_PCSCF_MAX_AGE_SECS` and session teardown cleans it up.
 pub fn read_prestop_pcscf_cache(path: &Path, target_ifname: Option<&str>) -> Vec<IpAddr> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let _ = std::fs::remove_file(path);
     let now_epoch = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     parse_prestop_pcscf_cache(&content, target_ifname, now_epoch)
 }
@@ -677,7 +677,7 @@ NetworkAgentInfo{network{102} lp{{InterfaceName: rmnet_data1 PcscfAddresses: [ /
     }
 
     #[test]
-    fn default_profile_and_prestop_pcscf_cache_matching_expiry_and_unlink() {
+    fn default_profile_and_prestop_pcscf_cache_matching_expiry_and_retry_retention() {
         let def = ims_default_profile("ims");
         assert_eq!(def.profile_id, 2);
         assert_eq!(def.infrastructure_bitmap, 3);
@@ -699,12 +699,15 @@ NetworkAgentInfo{network{102} lp{{InterfaceName: rmnet_data1 PcscfAddresses: [ /
         let stale = format!("epoch={}\nrmnet_data1 2001:1890:1f8:3015::b\n", now - 301);
         assert!(parse_prestop_pcscf_cache(&stale, Some("rmnet_data1"), now).is_empty());
 
-        // File read unlinks pre-stop snapshot after reading
+        // File read preserves pre-stop snapshot so IMS REGISTER retries can still read it.
         let tmp = std::env::temp_dir().join(format!("oneios-prestop-test-{}.cache", std::process::id()));
         let cur_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         std::fs::write(&tmp, format!("epoch={cur_now}\nrmnet_data1 10.99.88.77\n")).unwrap();
         let read_back = read_prestop_pcscf_cache(&tmp, Some("rmnet_data1"));
         assert_eq!(read_back, vec!["10.99.88.77".parse::<IpAddr>().unwrap()]);
-        assert!(!tmp.exists(), "pre-stop cache file should be unlinked after reading");
+        assert!(tmp.exists(), "pre-stop cache file must be retained for REGISTER retries");
+        let retry_read = read_prestop_pcscf_cache(&tmp, Some("rmnet_data1"));
+        assert_eq!(retry_read, read_back);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

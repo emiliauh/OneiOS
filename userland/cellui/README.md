@@ -26,14 +26,21 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
      `WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` (falling back to `NAME`/`MODEL_NUMBER`, or end only if none
      exist) ahead of late-loading bottom sections.
 
+3. **Field Test (`FTMInternal`, Boot 10 injected; Boot 11 `UIWindowScene` dashboard implemented/host-tested, pending phone
+   verification):** hooks `CTServerConnectionCopyCellInfo` and presents a `UIWindowScene`-bound (`initWithWindowScene:`,
+   `UISceneDidActivateNotification` / `UIWindowDidBecomeVisibleNotification`) Snapdragon X80 dashboard
+   (`cellui_ftm_format_sections`: Operator, Deployment, RF band/bandwidth, Signal via `cellui_signal_display_with_rf`,
+   Data uplink interface `pdp_ip0` vs `en1` via `cellui_pdp_interface_name` reading `kern.oneios_cell_pdp`, VoLTE/IMS)
+   while guarding `ABMWrapper` main-thread blocking selectors (`start`, `checkin`, `connect`, `waitForService`).
+
 ## Safety & Zero-PII Guarantees
 
-- **Zero PII:** uses only `struct ob_cell_state` (`flags`, `active_slot`, `slot_count`, `sim_state`, `reg_state`, `rat`,
-  `bars`, `signal_dbm`, `seq`, `operator_name`, `baseband_version`). Never accesses ICCID, IMSI, EID, IMEI, MSISDN,
-  PLMN, or cell tower IDs.
-- **Process & kill-switch gating:** immediately returns on any process other than `SpringBoard` or `Preferences`, when
-  `kern.bootargs` contains `oneios-cell=0` or `oneios-cell-ui=0`, or when `kern.oneios_cell_state` returns `ENOENT`
-  (leaving Galaxy S24 Ultra defaults untouched).
+- **Zero PII:** uses only `struct ob_cell_state`, `struct ob_cell_rf_state` (MCC/MNC, band, ARFCN, bandwidth, RSRP/RSRQ/SINR,
+  CA/NR flags; zero cell IDs), `struct ob_cell_manager_state`, and `struct ob_cell_pdp_config`. Never accesses ICCID,
+  IMSI, EID, IMEI, MSISDN, or cell tower IDs.
+- **Process & kill-switch gating:** immediately returns on any process other than `SpringBoard`, `Preferences`, or
+  `FTMInternal`, when `kern.bootargs` contains `oneios-cell=0` or `oneios-cell-ui=0`, or when `kern.oneios_cell_state`
+  returns `ENOENT` (leaving Galaxy S24 Ultra defaults untouched).
 - **Defensive ObjC runtime usage:** all private UI/SystemStatus classes and selectors are resolved via
   `NSClassFromString`, `respondsToSelector:`, and `@try/@catch` guards.
 

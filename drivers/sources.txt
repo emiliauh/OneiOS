@@ -23,6 +23,8 @@ mach   camera/oneios_camera.c
 bsd    camera/oneios_camera_dev.c
 iokit  camera/OneiOSCameraService.cpp
 bsd    cell/OneiOSCell.c
+iokit  baseband/OneiOSBaseband.cpp
 bsd    gnss/OneiOSGnss.c
 bsd    biometric/OneiOSBio.c
 mach   net/oneios_eth_virtio.c
+bsd    net/oneios_pdp.c

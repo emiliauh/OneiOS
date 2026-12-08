@@ -8,7 +8,8 @@
 //!   `IRadio*Response` & `IRadio*Indication` callbacks on the binder looper, handles `*_ACK_EXP` wakelock
 //!   acknowledgements, queries SIM/eUICC, operator, registration, signal strength and data calls, supports
 //!   `setupDataCall` / `deactivateDataCall`, `sendSms` / `acknowledgeLastIncomingGsmSms` / `newSms`, and cleanly
-//!   detaches (`setResponseFunctions(null, null)`) on drop so One UI's `com.android.phone` recovers cleanly at return.
+//!   releases its binder handles on drop so Samsung `rild` cleans up via `AIBinder_linkToDeath` (without calling
+//!   `setResponseFunctions(null, null)`).
 
 use crate::iradio::*;
 use crate::iradio_voice::{
@@ -714,7 +715,15 @@ impl RadioDispatcher {
             match code {
                 NET_IND_CURRENT_SIGNAL_STRENGTH => {
                     let sig = SignalStrength::decode(r)?;
-                    self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.signal = Some(sig);
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Ignore transient all-invalid signal indications while data registration remains active so a
+                    // good signal bar reading is not wiped to 0/4 bars.
+                    let keep_existing = sig.best_dbm().is_none()
+                        && g.state.signal.as_ref().is_some_and(|cur| cur.best_dbm().is_some())
+                        && g.state.data_reg.as_ref().is_some_and(|reg| reg.reg_state.is_registered());
+                    if !keep_existing {
+                        g.state.signal = Some(sig);
+                    }
                 }
                 NET_IND_NETWORK_STATE_CHANGED => {
                     self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.network_state_changes += 1;
@@ -1004,6 +1013,7 @@ pub struct RadioClient {
     serial: AtomicI32,
     owned_cids: Mutex<BTreeSet<i32>>,
     closed: AtomicBool,
+    signal_err_logged: AtomicBool,
 }
 
 impl RadioClient {
@@ -1094,6 +1104,7 @@ impl RadioClient {
             serial: AtomicI32::new(1),
             owned_cids: Mutex::new(BTreeSet::new()),
             closed: AtomicBool::new(false),
+            signal_err_logged: AtomicBool::new(false),
         })
     }
 
@@ -1476,14 +1487,21 @@ impl RadioClient {
         let _ = self.get_icc_card_status(timeout);
         let _ = self.get_operator(timeout);
         let _ = self.get_data_registration_state(timeout);
-        let _ = self.get_signal_strength(timeout);
+        if let Err(e) = self.get_signal_strength(timeout) {
+            if !self.signal_err_logged.swap(true, Ordering::AcqRel) {
+                onebridges::log::log(
+                    onebridges::log::Level::Info,
+                    &format!("cell: iradio SIM{}: get_signal_strength warning: {e}", self.slot.number()),
+                );
+            }
+        }
         let _ = self.get_data_call_list(timeout);
         self.state()
     }
 
-    /// Cleanly deactivates any session-created data calls, detaches all `IRadio*` callbacks with
-    /// `setResponseFunctions(null, null)`, and releases all binder handles so One UI's `com.android.phone`
-    /// recovers cleanly at session return.
+    /// Cleanly deactivates any session-created data calls and releases all binder handles so Samsung `rild`
+    /// cleans up callbacks via `AIBinder_linkToDeath` (never calling `setResponseFunctions(null, null)`, which
+    /// null-dereferences in `libril_sem.so`) and One UI's `com.android.phone` recovers cleanly at session return.
     pub fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -1501,22 +1519,18 @@ impl RadioClient {
         }
         self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).clear();
 
-        // 2. Detach callbacks on every bound domain and release remote handles.
+        // 2. Release remote handles directly without calling setResponseFunctions(null, null).
         let mut h = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-        for (domain, slot_handle) in [
-            (RadioDomain::Modem, h.modem.take()),
-            (RadioDomain::Sim, h.sim.take()),
-            (RadioDomain::Network, h.network.take()),
-            (RadioDomain::Data, h.data.take()),
-            (RadioDomain::Messaging, h.messaging.take()),
-            (RadioDomain::Config, h.config.take()),
-        ] {
-            if let Some(handle) = slot_handle {
-                let clear = encode_set_response_functions(domain.descriptor(), None, None);
-                let _ = self.conn.oneway(handle, domain.set_response_code(), &clear);
-                self.conn.release(handle);
-            }
-        }
+        release_handles_on_close(&mut h, |handle| self.conn.release(handle));
+    }
+}
+
+fn release_handles_on_close(h: &mut Handles, mut release: impl FnMut(u32)) {
+    for handle in [h.modem.take(), h.sim.take(), h.network.take(), h.data.take(), h.messaging.take(), h.config.take()]
+        .into_iter()
+        .flatten()
+    {
+        release(handle);
     }
 }
 
@@ -1677,5 +1691,91 @@ mod tests {
         assert_eq!(&wire.mnc, b"410\0");
         let dbg = format!("{st:?}");
         assert!(!dbg.contains("99887766") && !dbg.contains("512") && !dbg.contains("33221"));
+    }
+
+    #[test]
+    fn release_handles_on_close_clears_without_null_callbacks() {
+        let mut h = Handles {
+            modem: Some(11),
+            sim: Some(12),
+            network: Some(13),
+            data: None,
+            messaging: Some(14),
+            config: Some(15),
+        };
+        let mut released = Vec::new();
+        release_handles_on_close(&mut h, |handle| released.push(handle));
+        assert_eq!(released, vec![11, 12, 13, 14, 15]);
+        assert!(!h.any_bound());
+
+        // Idempotent on repeat close.
+        released.clear();
+        release_handles_on_close(&mut h, |handle| released.push(handle));
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn net_ind_signal_strength_ignores_all_invalid_while_registered() {
+        let disp = RadioDispatcher::new_with_version(RadioSlot::Slot1, RADIO_AIDL_VERSION_V3);
+        let obj_net_resp = slot_obj(RadioSlot::Slot1, OBJ_NET_RESP);
+        let obj_net_ind = slot_obj(RadioSlot::Slot1, OBJ_NET_IND);
+
+        // Register data on 5G NR and record a valid signal (-88 dBm).
+        let reg = RegStateResult {
+            reg_state: RegState::RegHome,
+            rat: RadioTech::Nr,
+            reason_for_denial: 0,
+            registered_plmn: "310260".into(),
+        };
+        let mut p = Parcel::with_token(RADIO_NETWORK_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 1, error: 0 }.encode(&mut p);
+        reg.encode(&mut p);
+        disp.dispatch(obj_net_resp, NET_RESP_GET_DATA_REG_STATE, &mut p.reader()).unwrap();
+        let _ = disp.wait_reply(1, Duration::from_millis(50)).unwrap();
+
+        let valid_sig =
+            SignalStrength { nr: NrSignalStrength { ss_rsrp: -88, ..Default::default() }, ..Default::default() };
+        let mut p = Parcel::with_token(RADIO_NETWORK_INDICATION);
+        p.put_i32(RadioIndicationType::Unsolicited as i32);
+        valid_sig.encode(&mut p);
+        disp.dispatch(obj_net_ind, NET_IND_CURRENT_SIGNAL_STRENGTH, &mut p.reader()).unwrap();
+        assert_eq!(disp.snapshot().signal.unwrap().best_dbm(), Some(-88));
+
+        // All-invalid indication while registered must NOT wipe the existing valid signal.
+        let invalid_sig = SignalStrength::default();
+        assert_eq!(invalid_sig.best_dbm(), None);
+        let mut p = Parcel::with_token(RADIO_NETWORK_INDICATION);
+        p.put_i32(RadioIndicationType::Unsolicited as i32);
+        invalid_sig.encode(&mut p);
+        disp.dispatch(obj_net_ind, NET_IND_CURRENT_SIGNAL_STRENGTH, &mut p.reader()).unwrap();
+        assert_eq!(disp.snapshot().signal.unwrap().best_dbm(), Some(-88));
+
+        // A newer valid indication (e.g. CSI-RSRP -94 dBm) updates normally.
+        let csi_sig =
+            SignalStrength { nr: NrSignalStrength { csi_rsrp: -94, ..Default::default() }, ..Default::default() };
+        let mut p = Parcel::with_token(RADIO_NETWORK_INDICATION);
+        p.put_i32(RadioIndicationType::Unsolicited as i32);
+        csi_sig.encode(&mut p);
+        disp.dispatch(obj_net_ind, NET_IND_CURRENT_SIGNAL_STRENGTH, &mut p.reader()).unwrap();
+        assert_eq!(disp.snapshot().signal.unwrap().best_dbm(), Some(-94));
+
+        // Once unregistered, an all-invalid indication clears signal cleanly.
+        let unreg = RegStateResult {
+            reg_state: RegState::NotRegNotSearching,
+            rat: RadioTech::Unknown,
+            reason_for_denial: 0,
+            registered_plmn: String::new(),
+        };
+        let mut p = Parcel::with_token(RADIO_NETWORK_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 2, error: 0 }.encode(&mut p);
+        unreg.encode(&mut p);
+        disp.dispatch(obj_net_resp, NET_RESP_GET_DATA_REG_STATE, &mut p.reader()).unwrap();
+        let _ = disp.wait_reply(2, Duration::from_millis(50)).unwrap();
+
+        let mut p = Parcel::with_token(RADIO_NETWORK_INDICATION);
+        p.put_i32(RadioIndicationType::Unsolicited as i32);
+        invalid_sig.encode(&mut p);
+        disp.dispatch(obj_net_ind, NET_IND_CURRENT_SIGNAL_STRENGTH, &mut p.reader()).unwrap();
+        assert_eq!(disp.snapshot().signal.unwrap().best_dbm(), None);
     }
 }

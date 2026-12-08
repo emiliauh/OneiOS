@@ -276,6 +276,21 @@ pub const OB_CELL_SET_APN: u16 = 12;
 pub const OB_CELL_SET_DATA_SLOT: u16 = 13;
 pub const OB_CELL_SET_ROAMING: u16 = 14;
 pub const OB_CELL_RF_STATE: u16 = 15;
+pub const OB_CELL_PDP_CONFIG: u16 = 16;
+pub const OB_CELL_QMUX_TX: u16 = 17;
+pub const OB_CELL_QMUX_RX: u16 = 18;
+
+pub const OB_CELL_PDP_CFG_VERSION: u32 = 1;
+pub const OB_CELL_PDP_FLAG_LINK_UP: u32 = 1 << 0;
+pub const OB_CELL_PDP_FLAG_IPV4: u32 = 1 << 1;
+pub const OB_CELL_PDP_FLAG_IPV6: u32 = 1 << 2;
+
+pub const OB_CELL_QMUX_CH_QMUX1: u8 = 1;
+pub const OB_CELL_QMUX_CH_QMUX2: u8 = 2;
+pub const OB_CELL_QMUX_CH_AT: u8 = 3;
+pub const OB_CELL_QMUX_HDR_SIZE: usize = 4;
+pub const OB_CELL_QMUX_MAX_PAYLOAD: usize = OB_CELL_IPC_MAX_PAYLOAD - OB_CELL_QMUX_HDR_SIZE;
+pub const OB_CELL_PDP_CONFIG_SIZE: usize = 56;
 
 pub const OB_CELL_RF_PROTO_VERSION: u8 = 1;
 pub const OB_CELL_RF_STATE_SIZE: usize = 64;
@@ -532,7 +547,87 @@ wire_struct! {
     }
 }
 
-/// Returns whether `kind` is a guest -> host SMS/voice/SIM-manager IPC message routed through
+/// Host -> guest PDP network configuration (`ob_cell_pdp_config`, 56 bytes little-endian).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObCellPdpConfig {
+    pub version: u32,
+    pub seq: u32,
+    pub flags: u32,
+    pub mtu: u16,
+    pub prefix_len: u8,
+    pub ipv6_prefix_len: u8,
+    pub ipv4_be: u32,
+    pub gw_ipv4_be: u32,
+    pub dns_be: [u32; 2],
+    pub ipv6: [u8; 16],
+    pub reserved: [u32; 2],
+}
+
+impl Wire for ObCellPdpConfig {
+    const SIZE: usize = OB_CELL_PDP_CONFIG_SIZE;
+
+    fn layout() -> Vec<(&'static str, usize, usize)> {
+        vec![
+            ("version", 0, 4),
+            ("seq", 4, 4),
+            ("flags", 8, 4),
+            ("mtu", 12, 2),
+            ("prefix_len", 14, 1),
+            ("ipv6_prefix_len", 15, 1),
+            ("ipv4_be", 16, 4),
+            ("gw_ipv4_be", 20, 4),
+            ("dns_be", 24, 8),
+            ("ipv6", 32, 16),
+            ("reserved", 48, 8),
+        ]
+    }
+
+    fn write_to(&self, out: &mut [u8]) {
+        assert!(out.len() >= Self::SIZE);
+        out[0..4].copy_from_slice(&self.version.to_le_bytes());
+        out[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[12..14].copy_from_slice(&self.mtu.to_le_bytes());
+        out[14] = self.prefix_len;
+        out[15] = self.ipv6_prefix_len;
+        out[16..20].copy_from_slice(&self.ipv4_be.to_le_bytes());
+        out[20..24].copy_from_slice(&self.gw_ipv4_be.to_le_bytes());
+        out[24..28].copy_from_slice(&self.dns_be[0].to_le_bytes());
+        out[28..32].copy_from_slice(&self.dns_be[1].to_le_bytes());
+        out[32..48].copy_from_slice(&self.ipv6);
+        out[48..52].copy_from_slice(&self.reserved[0].to_le_bytes());
+        out[52..56].copy_from_slice(&self.reserved[1].to_le_bytes());
+    }
+
+    fn read_from(bytes: &[u8]) -> Self {
+        assert!(bytes.len() >= Self::SIZE);
+        let g2 = |off: usize| -> [u8; 2] { bytes[off..off + 2].try_into().expect("2 bytes") };
+        let g4 = |off: usize| -> [u8; 4] { bytes[off..off + 4].try_into().expect("4 bytes") };
+        Self {
+            version: u32::from_le_bytes(g4(0)),
+            seq: u32::from_le_bytes(g4(4)),
+            flags: u32::from_le_bytes(g4(8)),
+            mtu: u16::from_le_bytes(g2(12)),
+            prefix_len: bytes[14],
+            ipv6_prefix_len: bytes[15],
+            ipv4_be: u32::from_le_bytes(g4(16)),
+            gw_ipv4_be: u32::from_le_bytes(g4(20)),
+            dns_be: [u32::from_le_bytes(g4(24)), u32::from_le_bytes(g4(28))],
+            ipv6: bytes[32..48].try_into().expect("16 bytes"),
+            reserved: [u32::from_le_bytes(g4(48)), u32::from_le_bytes(g4(52))],
+        }
+    }
+}
+
+wire_struct! {
+    /// Header prefix for `OB_CELL_QMUX_TX` / `OB_CELL_QMUX_RX` (`ob_cell_qmux_hdr`, 4 bytes).
+    pub struct ObCellQmuxHdr {
+        pub channel: u8,
+        pub reserved: [u8; 3],
+    }
+}
+
+/// Returns whether `kind` is a guest -> host SMS/voice/SIM-manager/QMUX IPC message routed through
 /// `CellStatus::set_ipc_handler`.
 pub const fn is_cell_guest_ipc_kind(kind: u16) -> bool {
     matches!(
@@ -543,10 +638,11 @@ pub const fn is_cell_guest_ipc_kind(kind: u16) -> bool {
             | OB_CELL_SET_APN
             | OB_CELL_SET_DATA_SLOT
             | OB_CELL_SET_ROAMING
+            | OB_CELL_QMUX_TX
     )
 }
 
-/// Returns whether `kind` is a host -> guest SMS/voice/SIM-manager/RF IPC message emitted through
+/// Returns whether `kind` is a host -> guest SMS/voice/SIM-manager/RF/PDP/QMUX IPC message emitted through
 /// `CellStatus::send_ipc`.
 pub const fn is_cell_host_ipc_kind(kind: u16) -> bool {
     matches!(
@@ -557,6 +653,8 @@ pub const fn is_cell_host_ipc_kind(kind: u16) -> bool {
             | OB_CELL_VOICE_IMS_STATUS
             | OB_CELL_MANAGER_STATE
             | OB_CELL_RF_STATE
+            | OB_CELL_PDP_CONFIG
+            | OB_CELL_QMUX_RX
     )
 }
 

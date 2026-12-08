@@ -74,37 +74,39 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 
 [Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) · [Kernel patch series](kernel/patches/oneios-hosted/README.md)
 
-### Live SM-S938U bringup & HAL work (Boots 1–8, 2026-12-07..08; S24 Ultra defaults unchanged)
+### Live SM-S938U bringup & HAL work (Boots 1–10 live, Boot 11 host-tested; S24 Ultra defaults unchanged)
 
 Outside the synced S24 Ultra tracker block above, the following hardware and guest subsystems were implemented,
 host-tested, and exercised in live iOS 27.2.1 (`24B156`) sessions on a rooted Galaxy S25 Ultra (`SM-S938U`, `pa3q`,
-SM8750, Android 17 / One UI 9.0, `s25u8` kernel, `v0.1.61-s25u.8` runtime) while keeping all S24 Ultra defaults
-untouched:
+SM8750, Android 17 / One UI 9.0) while keeping all S24 Ultra defaults untouched:
 
-- **QHD+ 120 Hz Metal + Dynamic Island (`userland/s25u-ui/`, Boot 7 live-verified):** `1440x3120` `@120` Hz takeover,
-  `safeTop=51.0`, `corner=19.0`, single native left-ear clock (`nativeTime=1`), QHD+ `jindoDy=7.5` punch-hole alignment,
-  recursive `SBSystemApertureWindow`/Curtain rounding (`18.3/17.7 pt`), landscape Curtain hiding (`MobileSMS`), and
-  active swipe scrolling (`p50 8.4 ms` frame interval, GPU `1.3–2.6 ms`, `0` fence timeouts, `0` refusals). Wave 3 A/B
-  Boot 8 (`oneios-protect-runs=1 oneios-reusable-keep=1`) ran with `0` panics/`2,426` run flushes/`194,098` retained
-  reusable pages, but increased host page-table/memory pressure (`MemAvailable 1980 MiB < 2048 MiB`, `case 46.2 C`,
-  `p50 10.5–12.6 ms`), so both switches remain opt-in off by default.
-- **Cellular UI, Settings About, SMS & VoLTE/CallKit ([docs/cellular.md](docs/cellular.md), Boot 7 live-verified):**
-  AIDL v2 (S24U) + v3 (S25U), `wifi=cell` / `en1` arbitration, Stage 4 `OB_CH_CELL` status bar (`5G` / bars / `AT&T` +
-  Settings `Carrier: AT&T` & `Modem Firmware: S938USQUDDZJB` with `0` `Preferences` crashes), plus opt-in Stage 5
-  `cell-sms=1` & `cell-voice=1` (`0` `syscall-unix 230` denials, `0` `callservicesd` / `imagent` crashes, real Phone
-  Keypad & Messages rendering; pre-stop `rmnet_data1` P-CSCF discovery remains an open follow-up).
-- **Non-inflated 128 GiB APFS storage (`0130-host-storage-statfs`, Boot 7 live-verified):** `5.7 GB of 138 GB used`
-  (`oneios-host-statfs: apfs_total=131072 MiB apfs_avail=125093 MiB host_avail=133428 MiB reserve=8192 MiB`).
-- **Sensors v2 FMQ, GNSS v4, demand gating, AAB, camera, audio & zero-copy display
-  ([docs/sensors-gnss.md](docs/sensors-gnss.md), [drivers/camera/README.md](drivers/camera/README.md),
-  [runtime/display/README.md](runtime/display/README.md)):** 39 HID sensor services in iOS (`0` orientation timeouts),
-  `audiomxd` deferred init (`ONEIOS_AUDIO_PROBE_PREFILL=1` silent), Wonder 1.6+ AWDL subcmds, and opt-in
-  `display-zero-copy=1` (default off with automatic `ahb`/`window` fallback).
-- **KeyMint v6 + opt-in passcode & container fix ([docs/keystore-tee.md](docs/keystore-tee.md),
-  [docs/sapd.md](docs/sapd.md), [docs/userland.md](docs/userland.md)):** `IKeystoreService/default` v6 live probe,
-  opt-in `0127` (`oneios-container-fix=1`), and opt-in `aks-passcode=1` / `AppleCredentialManager` selectors `31`/`42`
-  loading cleanly (`Passcode not set`, `0` crashes; `Turn Passcode On` stays non-interactive in iOS 27.2.1 `Preferences`
-  as an open follow-up).
+- **Boot 10 stability, 120 Hz Metal, WebGL2 & Dynamic Island (`v0.1.61-s25u.10`, `0fb0e529`, live-verified):**
+  Ran `1154.5 s` with `0` kernel panics, `0` task deaths, and `5888/5888 MiB` locked RAM at `1320x2860 @3x 120Hz`
+  (`440x953 pt`, `safeTop=50.0`, `corner=17.5`, `jindoDy=5.5`, `nativeTime=1`), sustaining `28 fps` WebGL2 Aquarium and
+  `1.3/3.1 ms` GPU `p50/p95` (`submission -> retired`; `117.4/s` active UI scroll at `1.0/3.1 ms`).
+- **Cellular UI, Passcode, Biometrics, FairPlay/Anisette & Container Fix (`Boot 10` live + `Boot 11` pending):**
+  Boot 10 proved `Settings -> Cellular` UI, `Settings -> Passcode` keypad (`oneios-acm: AppleCredentialManager started`),
+  `ONEIOS BIO` (`/dev/oneios-bio`) + `biometrickitd` (`liboneios-bio.dylib`), `0127` container/statfs fix,
+  `fairplayd.H2` (`liboneios-fairplay.dylib`), and `akd` (`liboneios-anisette.dylib`, falling back to `-43004`/`-8004`
+  without an external Anisette host), while exposing a `rild` `SIGSEGV` tombstone at
+  `SemRadioNetwork::setResponseFunctions+476` from `setResponseFunctions(null, null)` on teardown (leaving `IRadio*/slot1`
+  absent in Boot 10).
+- **Boot 11 implemented / host-tested only (pending Boot 11 phone verification):**
+  - **Cellular & modem (`docs/cellular.md`):** `rild` `SIGSEGV` fix (binder handle drop via `AIBinder_linkToDeath` instead
+    of `setResponseFunctions(null, null)`), Phase 1 `pdp_ip0` (`IFT_CELLULAR` / `oneios-pdp=1` + `oneios-pdpd`),
+    read-only X80 `AF_QIPCRTR` (`QMI_NAS`) RF telemetry sidecar (`qrtr_rf.rs`), opt-in Phase 2 `cell-baseband=1`
+    (`oneios-baseband=1` + `/baseband` `AppleBaseband` + `qmux1` / `qmi_emu.rs`), VoLTE `Via: port_s` + SLAAC IPv6 /
+    P-CSCF retry fixes, and `FTMInternal` `UIWindowScene` dashboard (`userland/cellui/`).
+  - **UI & Graphics (`docs/gpu.md`, `userland/s25u-ui/`):** Dynamic Island pill-measured alignment + zero cyan corners
+    (`_SBGainMapView` hidden + `CAShapeLayer` capsule masks), `InputUI` landscape Emoji/Dictation dock clamping,
+    opt-in opaque `BGRX` scanout (`ONEIOS_BGRX_OPAQUE=1`), and WebGPU `requestAdapter()` fixes (`FamilyCallerWebGPU` /
+    `ONEIOS_RT_WEBGPU_CAPS=1`).
+- **QHD+ 120 Hz Metal, Wave 3 A/B, Cellular Stage 4/5, Storage & Sensors (Boots 7–8 live-verified, `v0.1.61-s25u.8`):**
+  `1440x3120 @120` Hz (`safeTop=51.0`, `corner=19.0`, `jindoDy=7.5`, `p50 8.4 ms`), Stage 4 `OB_CH_CELL` (`5G` / bars /
+  `Carrier: AT&T` + `Modem Firmware: S938USQUDDZJB`), opt-in Stage 5 `cell-sms=1` & `cell-voice=1` (`0` Seatbelt `poll()`
+  denials), `0130` 128 GiB APFS (`5.7 GB of 138 GB used`), and 39 HID sensor services (`0` orientation timeouts). Wave 3
+  A/B Boot 8 (`oneios-protect-runs=1 oneios-reusable-keep=1`) raised memory pressure (`MemAvailable 1980 MiB < 2048 MiB`),
+  so both remain opt-in off by default.
 - **Qualcomm OSS/AOSP survey ([docs/ports-2026-12-06-qcom-research.md](docs/ports-2026-12-06-qcom-research.md)):**
   19-repo hardware/license/AIDL comparison.
 

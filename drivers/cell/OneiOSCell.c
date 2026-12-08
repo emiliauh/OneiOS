@@ -94,15 +94,28 @@ static struct {
 	bool have_state;
 	bool have_mgr_state;
 	bool have_rf_state;
+	bool have_pdp_config;
 	void *node;
 	void *sms_node;
 	void *voice_node;
 	struct ob_cell_state state;
 	struct ob_cell_manager_state mgr_state;
 	struct ob_cell_rf_state rf_state;
+	struct ob_cell_pdp_config pdp_config;
+	void (*pdp_config_cb)(const struct ob_cell_pdp_config *cfg);
+	void (*qmux_rx_cb)(uint8_t ch, const uint8_t *buf, uint32_t len);
 	struct oc_ipc_ring sms_ring;
 	struct oc_ipc_ring voice_ring;
 } oc;
+
+typedef void (*oneios_pdp_config_fn)(const struct ob_cell_pdp_config *cfg);
+typedef void (*oneios_cell_qmux_rx_fn)(uint8_t ch, const uint8_t *buf, uint32_t len);
+
+#ifndef ONEIOS_CELL_TEST_PARAM_H
+extern void oneios_baseband_start(void);
+#else
+static inline void oneios_baseband_start(void) {}
+#endif
 
 /* Enqueues one validated frame into `ring` (must hold `oc_lock`). Drops oldest on overflow. */
 static void
@@ -171,6 +184,67 @@ oneios_cell_copy_rf_state(struct ob_cell_rf_state *out)
 	*out = oc.rf_state;
 	lck_mtx_unlock(&oc_lock);
 	return true;
+}
+
+bool
+oneios_cell_copy_pdp_config(struct ob_cell_pdp_config *out)
+{
+	if (!oc.ready || !out) {
+		return false;
+	}
+	lck_mtx_lock(&oc_lock);
+	*out = oc.pdp_config;
+	lck_mtx_unlock(&oc_lock);
+	return true;
+}
+
+void
+oneios_pdp_register_config_cb(oneios_pdp_config_fn cb)
+{
+	struct ob_cell_pdp_config snap;
+	bool replay = false;
+
+	lck_mtx_lock(&oc_lock);
+	oc.pdp_config_cb = cb;
+	if (cb != NULL && oc.ready && oc.have_pdp_config) {
+		snap = oc.pdp_config;
+		replay = true;
+	}
+	lck_mtx_unlock(&oc_lock);
+
+	if (replay) {
+		cb(&snap);
+	}
+}
+
+void
+oneios_cell_register_qmux_rx(oneios_cell_qmux_rx_fn cb)
+{
+	lck_mtx_lock(&oc_lock);
+	oc.qmux_rx_cb = cb;
+	lck_mtx_unlock(&oc_lock);
+}
+
+int
+oneios_cell_send_qmux(uint8_t ch, const uint8_t *data, uint32_t len)
+{
+	uint8_t frame[OB_CELL_IPC_MAX_PAYLOAD];
+
+	if (!oc.ready) {
+		return ENXIO;
+	}
+	if (!ob_cell_qmux_channel_valid(ch) || !data || len == 0u || len > OB_CELL_QMUX_MAX_PAYLOAD) {
+		return EINVAL;
+	}
+	frame[0] = ch;
+	frame[1] = 0u;
+	frame[2] = 0u;
+	frame[3] = 0u;
+	memcpy(frame + OB_CELL_QMUX_HDR_SIZE, data, len);
+	if (oneios_bridge_send(ONEIOS_CH_CELL, OB_CELL_QMUX_TX, frame, OB_CELL_QMUX_HDR_SIZE + len) != 0) {
+		return EIO;
+	}
+	return 0;
 }
 
 /* Bridge channel callback for ONEIOS_CH_CELL (called on OneiOSBridge worker thread or host tests). */
@@ -244,6 +318,52 @@ oneios_cell_rx(void *context __unused, uint16_t type, const uint8_t *payload, ui
 		oc.have_rf_state = true;
 		wakeup(&oc.rf_state);
 		lck_mtx_unlock(&oc_lock);
+		return;
+	}
+	if (type == OB_CELL_PDP_CONFIG) {
+		struct ob_cell_pdp_config next_pdp;
+		oneios_pdp_config_fn cb = NULL;
+		if (!ob_cell_pdp_config_from_payload(payload, length, &next_pdp)) {
+			return;
+		}
+		lck_mtx_lock(&oc_lock);
+		if (oc.have_pdp_config && ob_cell_pdp_configs_equal(&oc.pdp_config, &next_pdp)) {
+			lck_mtx_unlock(&oc_lock);
+			return;
+		}
+		next_pdp.seq = oc.pdp_config.seq + 1u;
+		oc.pdp_config = next_pdp;
+		oc.have_pdp_config = true;
+		cb = oc.pdp_config_cb;
+		wakeup(&oc.pdp_config);
+		lck_mtx_unlock(&oc_lock);
+
+		printf("ONEIOS CELL: pdp link=%u ipv4=%u ipv6=%u mtu=%u (seq=%u)\n",
+		    (next_pdp.flags & OB_CELL_PDP_FLAG_LINK_UP) != 0u ? 1u : 0u,
+		    (next_pdp.flags & OB_CELL_PDP_FLAG_IPV4) != 0u ? 1u : 0u,
+		    (next_pdp.flags & OB_CELL_PDP_FLAG_IPV6) != 0u ? 1u : 0u,
+		    (unsigned)next_pdp.mtu, next_pdp.seq);
+		if (cb != NULL) {
+			cb(&next_pdp);
+		}
+		return;
+	}
+	if (type == OB_CELL_QMUX_RX) {
+		struct ob_cell_qmux_hdr hdr;
+		oneios_cell_qmux_rx_fn cb = NULL;
+		if (!payload || length < OB_CELL_QMUX_HDR_SIZE || length > OB_CELL_IPC_MAX_PAYLOAD) {
+			return;
+		}
+		memcpy(&hdr, payload, sizeof(hdr));
+		if (!ob_cell_qmux_channel_valid(hdr.channel)) {
+			return;
+		}
+		lck_mtx_lock(&oc_lock);
+		cb = oc.qmux_rx_cb;
+		lck_mtx_unlock(&oc_lock);
+		if (cb != NULL) {
+			cb(hdr.channel, payload + OB_CELL_QMUX_HDR_SIZE, length - OB_CELL_QMUX_HDR_SIZE);
+		}
 		return;
 	}
 	if (type != OB_CELL_STATE) {
@@ -551,6 +671,23 @@ oc_sysctl_rf_state SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, oneios_cell_rf_state, CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY,
     NULL, 0, oc_sysctl_rf_state, "S,ob_cell_rf_state", "OneiOS cellular RF telemetry (zero PII)");
+
+static int
+oc_sysctl_pdp SYSCTL_HANDLER_ARGS
+{
+	struct ob_cell_pdp_config snap;
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	if (!oc.ready || !oneios_cell_copy_pdp_config(&snap)) {
+		return ENOENT;
+	}
+	return SYSCTL_OUT(req, &snap, sizeof(snap));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, oneios_cell_pdp, CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY,
+    NULL, 0, oc_sysctl_pdp, "S,ob_cell_pdp_config", "OneiOS cellular PDP network configuration");
 
 static int
 oc_sysctl_data_slot SYSCTL_HANDLER_ARGS
@@ -970,9 +1107,11 @@ oneios_cell_start(void)
 	ob_cell_state_init(&oc.state);
 	ob_cell_manager_state_init(&oc.mgr_state);
 	ob_cell_rf_state_init(&oc.rf_state);
+	ob_cell_pdp_config_init(&oc.pdp_config);
 	oc.have_state = false;
 	oc.have_mgr_state = false;
 	oc.have_rf_state = false;
+	oc.have_pdp_config = false;
 	memset(&oc.sms_ring, 0, sizeof(oc.sms_ring));
 	memset(&oc.voice_ring, 0, sizeof(oc.voice_ring));
 	oc.ready = true;
@@ -996,5 +1135,6 @@ oneios_cell_start(void)
 	}
 	oneios_bridge_listen(ONEIOS_CH_CELL, oneios_cell_rx, NULL);
 	(void)oneios_bridge_send(ONEIOS_CH_CELL, OB_CELL_QUERY, NULL, 0);
+	oneios_baseband_start();
 	printf("ONEIOS CELL: on: Stage 4 status + sms/voice IPC ready (/dev/oneios-cell{,-sms,-voice}, kern.oneios_cell_state)\n");
 }

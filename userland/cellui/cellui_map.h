@@ -26,6 +26,27 @@
 #define OB_CELL_IOC_SET_DATA 0x80044301u
 #endif
 
+/* Fallback PDP config ABI until drivers/cell/oneios_cell_proto.h defines OB_CELL_PDP_CFG_VERSION. */
+#ifndef OB_CELL_PDP_CFG_VERSION
+#define OB_CELL_PDP_CFG_VERSION   1u
+#define OB_CELL_PDP_FLAG_LINK_UP  (1u << 0)
+#define OB_CELL_PDP_FLAG_IPV4     (1u << 1)
+#define OB_CELL_PDP_FLAG_IPV6     (1u << 2)
+struct ob_cell_pdp_config {
+	uint32_t version;
+	uint32_t seq;
+	uint32_t flags;
+	uint16_t mtu;
+	uint8_t  prefix_len;
+	uint8_t  ipv6_prefix_len;
+	uint32_t ipv4_be;
+	uint32_t gw_ipv4_be;
+	uint32_t dns_be[2];
+	uint8_t  ipv6[16];
+	uint32_t reserved[2];
+};
+#endif
+
 enum {
 	CELLUI_PROCESS_IGNORE      = 0,
 	CELLUI_PROCESS_SPRINGBOARD = 1,
@@ -953,6 +974,238 @@ cellui_ftm_redirect_bundle_id(const char *bundle_id)
 		return "com.apple.FTMInternal";
 	}
 	return bundle_id;
+}
+
+static inline bool
+cellui_decode_pdp_config(const uint8_t *buf, size_t len, struct ob_cell_pdp_config *out)
+{
+	if (!buf || !out || len < 48u) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	size_t copy_len = (len < sizeof(*out)) ? len : sizeof(*out);
+	memcpy(out, buf, copy_len);
+	return out->version == OB_CELL_PDP_CFG_VERSION;
+}
+
+static inline const char *
+cellui_pdp_interface_name(const struct ob_cell_pdp_config *pdp)
+{
+	if (pdp && pdp->version == OB_CELL_PDP_CFG_VERSION &&
+	    (pdp->flags & OB_CELL_PDP_FLAG_LINK_UP) != 0u) {
+		return "pdp_ip0";
+	}
+	return "en1";
+}
+
+static inline void
+cellui_signal_display_with_rf(const struct ob_cell_state *st,
+                              const struct ob_cell_rf_state *rf,
+                              char *out,
+                              size_t out_cap)
+{
+	if (!out || out_cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (!st) {
+		snprintf(out, out_cap, "0/4 bars");
+		return;
+	}
+	long bars = cellui_effective_bars(st);
+	if (bars == 0L && rf && cellui_is_registered(st)) {
+		bars = cellui_rf_bars(rf, st);
+	}
+	int16_t dbm = st->signal_dbm;
+	if (dbm == OB_CELL_SIGNAL_UNKNOWN && rf) {
+		dbm = cellui_rf_primary_rsrp(rf);
+	}
+	if (dbm != OB_CELL_SIGNAL_UNKNOWN && cellui_is_registered(st)) {
+		snprintf(out, out_cap, "%ld/4 (%d dBm)", bars, (int)dbm);
+	} else {
+		snprintf(out, out_cap, "%ld/4 bars", bars);
+	}
+}
+
+#define CELLUI_FTM_MAX_ROWS 12u
+
+struct cellui_ftm_row {
+	char title[32];
+	char value[96];
+};
+
+struct cellui_ftm_dashboard {
+	char header[96];
+	size_t count;
+	struct cellui_ftm_row rows[CELLUI_FTM_MAX_ROWS];
+};
+
+static inline void
+cellui_ftm_add_row(struct cellui_ftm_dashboard *dash, const char *title, const char *value)
+{
+	if (!dash || dash->count >= CELLUI_FTM_MAX_ROWS) {
+		return;
+	}
+	struct cellui_ftm_row *r = &dash->rows[dash->count++];
+	snprintf(r->title, sizeof(r->title), "%s", title ? title : "");
+	snprintf(r->value, sizeof(r->value), "%s", value ? value : "");
+}
+
+/* Formats zero-PII Snapdragon X80 Field Test dashboard rows with clean fallbacks when RF is absent. */
+static inline void
+cellui_ftm_format_sections(const struct ob_cell_rf_state *rf,
+                           const struct ob_cell_state *st,
+                           const struct ob_cell_manager_state *mgr,
+                           const struct ob_cell_pdp_config *pdp,
+                           struct cellui_ftm_dashboard *out)
+{
+	if (!out) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	bool has_rf = (rf != NULL && rf->valid != 0u);
+
+	char band[16];
+	cellui_rf_band_label(rf, band, sizeof(band));
+	if (has_rf) {
+		if (rf->band > 0u) {
+			snprintf(out->header, sizeof(out->header), "Snapdragon X80 • %s %s",
+			         cellui_rf_deployment_label(rf), band);
+		} else {
+			snprintf(out->header, sizeof(out->header), "Snapdragon X80 • %s",
+			         cellui_rf_deployment_label(rf));
+		}
+	} else {
+		snprintf(out->header, sizeof(out->header), "Snapdragon X80 • Awaiting RF Telemetry");
+	}
+
+	/* 1. Operator */
+	char carrier[OB_CELL_OPERATOR_MAX + 16];
+	cellui_carrier_display(st, carrier, sizeof(carrier));
+	char op_val[96];
+	const char *op_text = (carrier[0] != '\0') ? carrier : "No Service";
+	if (has_rf && rf->mcc[0] != '\0' && rf->mnc[0] != '\0') {
+		snprintf(op_val, sizeof(op_val), "%s (PLMN %s-%s)", op_text, rf->mcc, rf->mnc);
+	} else {
+		snprintf(op_val, sizeof(op_val), "%s", op_text);
+	}
+	cellui_ftm_add_row(out, "Operator", op_val);
+
+	/* 2. Deployment */
+	char dep_val[96];
+	if (has_rf) {
+		if ((rf->flags & OB_CELL_RF_FLAG_CA_ACTIVE) != 0u && rf->ca_count > 1u) {
+			snprintf(dep_val, sizeof(dep_val), "%s (CA %uCC)",
+			         cellui_rf_deployment_label(rf), (unsigned)rf->ca_count);
+		} else {
+			snprintf(dep_val, sizeof(dep_val), "%s", cellui_rf_deployment_label(rf));
+		}
+	} else if (st && cellui_is_registered(st)) {
+		snprintf(dep_val, sizeof(dep_val), "%s (RF telemetry pending)", ob_cell_rat_name(st->rat));
+	} else {
+		snprintf(dep_val, sizeof(dep_val), "Waiting for RF telemetry");
+	}
+	cellui_ftm_add_row(out, "Deployment", dep_val);
+
+	/* 3. Band / BW / ARFCN */
+	char rf_val[96];
+	if (has_rf) {
+		uint32_t bw_mhz = cellui_rf_bandwidth_mhz(rf);
+		const char *arfcn_lbl = cellui_rf_is_nr(rf)
+		    ? "NR-ARFCN"
+		    : ((rf->rat == OB_CELL_RAT_LTE || rf->rat == OB_CELL_RAT_LTE_CA) ? "EARFCN" : "ARFCN");
+		if (bw_mhz > 0u && rf->arfcn > 0u) {
+			snprintf(rf_val, sizeof(rf_val), "%s • %u MHz • %s %u",
+			         band, (unsigned)bw_mhz, arfcn_lbl, (unsigned)rf->arfcn);
+		} else if (bw_mhz > 0u) {
+			snprintf(rf_val, sizeof(rf_val), "%s • %u MHz", band, (unsigned)bw_mhz);
+		} else if (rf->arfcn > 0u) {
+			snprintf(rf_val, sizeof(rf_val), "%s • %s %u", band, arfcn_lbl, (unsigned)rf->arfcn);
+		} else {
+			snprintf(rf_val, sizeof(rf_val), "%s", band);
+		}
+	} else {
+		snprintf(rf_val, sizeof(rf_val), "Unavailable (awaiting modem RF)");
+	}
+	cellui_ftm_add_row(out, "Band / BW / ARFCN", rf_val);
+
+	/* 4. RSRP / RSRQ / SINR */
+	char sig_val[96];
+	if (has_rf) {
+		int16_t rsrp = cellui_rf_primary_rsrp(rf);
+		int16_t rsrq = cellui_rf_primary_rsrq(rf);
+		int16_t sinr = cellui_rf_primary_snr(rf);
+		long bars = cellui_rf_bars(rf, st);
+		char b_rsrp[20], b_rsrq[20], b_sinr[20];
+		if (rsrp != OB_CELL_RF_INT16_UNAVAIL) {
+			snprintf(b_rsrp, sizeof(b_rsrp), "%d dBm", (int)rsrp);
+		} else {
+			snprintf(b_rsrp, sizeof(b_rsrp), "--");
+		}
+		if (rsrq != OB_CELL_RF_INT16_UNAVAIL) {
+			snprintf(b_rsrq, sizeof(b_rsrq), "%d dB", (int)rsrq);
+		} else {
+			snprintf(b_rsrq, sizeof(b_rsrq), "--");
+		}
+		if (sinr != OB_CELL_RF_INT16_UNAVAIL) {
+			snprintf(b_sinr, sizeof(b_sinr), "%d dB", (int)sinr);
+		} else {
+			snprintf(b_sinr, sizeof(b_sinr), "--");
+		}
+		snprintf(sig_val, sizeof(sig_val), "%s / %s / %s (%ld/4)",
+		         b_rsrp, b_rsrq, b_sinr, bars);
+	} else if (st && st->signal_dbm != OB_CELL_SIGNAL_UNKNOWN) {
+		snprintf(sig_val, sizeof(sig_val), "%d dBm (%ld/4 bars, RF pending)",
+		         (int)st->signal_dbm, cellui_effective_bars(st));
+	} else {
+		snprintf(sig_val, sizeof(sig_val), "Unavailable (0/4 bars)");
+	}
+	cellui_ftm_add_row(out, "RSRP / RSRQ / SINR", sig_val);
+
+	/* 5. Data Link / Interface / IPv4 / MTU */
+	const char *ifname = cellui_pdp_interface_name(pdp);
+	bool pdp_up = (strcmp(ifname, "pdp_ip0") == 0);
+	const char *link_str = pdp_up
+	    ? ((st && (st->flags & OB_CELL_FLAG_XLAT464) != 0u) ? "Connected (464XLAT)" : "Connected")
+	    : cellui_data_link_display(st);
+	char data_val[96];
+	if (pdp_up && (pdp->flags & OB_CELL_PDP_FLAG_IPV4) != 0u && pdp->ipv4_be != 0u) {
+		const uint8_t *b = (const uint8_t *)&pdp->ipv4_be;
+		if (pdp->prefix_len >= 1u && pdp->prefix_len <= 32u && pdp->mtu > 0u) {
+			snprintf(data_val, sizeof(data_val), "%s | %s | %u.%u.%u.%u/%u | MTU %u",
+			         link_str, ifname,
+			         (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)b[3],
+			         (unsigned)pdp->prefix_len, (unsigned)pdp->mtu);
+		} else if (pdp->mtu > 0u) {
+			snprintf(data_val, sizeof(data_val), "%s | %s | %u.%u.%u.%u | MTU %u",
+			         link_str, ifname,
+			         (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)b[3],
+			         (unsigned)pdp->mtu);
+		} else {
+			snprintf(data_val, sizeof(data_val), "%s | %s | %u.%u.%u.%u",
+			         link_str, ifname,
+			         (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)b[3]);
+		}
+	} else {
+		snprintf(data_val, sizeof(data_val), "%s | %s", link_str, ifname);
+	}
+	cellui_ftm_add_row(out, "Data Link", data_val);
+
+	/* 6. VoLTE / IMS */
+	const char *ims_val = (has_rf && (rf->flags & OB_CELL_RF_FLAG_IMS_REGISTERED) != 0u)
+	    ? "VoLTE / IMS Registered"
+	    : cellui_ims_status_display(mgr);
+	cellui_ftm_add_row(out, "VoLTE / IMS", ims_val);
+
+	/* 7. SIM / Slot */
+	char sim_val[64];
+	cellui_sim_display(st, sim_val, sizeof(sim_val));
+	cellui_ftm_add_row(out, "SIM / Slot", sim_val);
+
+	/* 8. Baseband */
+	char fw_val[OB_CELL_BASEBAND_MAX + 16];
+	cellui_modem_firmware_display(st, fw_val, sizeof(fw_val));
+	cellui_ftm_add_row(out, "Baseband", fw_val[0] != '\0' ? fw_val : "Unavailable");
 }
 
 #endif

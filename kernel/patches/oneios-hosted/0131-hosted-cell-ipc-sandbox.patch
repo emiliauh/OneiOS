@@ -4,8 +4,9 @@
 # - callservicesd/MobilePhone for /dev/oneios-cell-voice
 # - locationd for /dev/oneios-gnss
 # - biometrickitd only for /dev/oneios-bio
-# - read-only sysctls: kern.oneios_cell_state (SMS/voice/UI procs), kern.oneios_cell_manager &
+# - read-only sysctls: kern.oneios_cell_state (SMS/voice/UI procs + oneios-pdpd), kern.oneios_cell_manager &
 #   kern.oneios_cell_rf_state (UI procs: SpringBoard, Preferences, FTMInternal),
+#   kern.oneios_cell_pdp (SpringBoard, Preferences, FTMInternal, oneios-pdpd),
 #   kern.oneios_bio_mode & kern.oneios_bio_state (biometrickitd, SpringBoard, Preferences, coreauthd)
 # - write sysctls: kern.oneios_cell_data_enabled / kern.oneios_cell_data, kern.oneios_cell_data_slot,
 #   kern.oneios_cell_roaming, kern.oneios_cell_apn (Preferences and SpringBoard only)
@@ -14,7 +15,7 @@
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -848,6 +848,218 @@
+@@ -848,6 +848,245 @@
  #define HOSTED_MAC_WRAP(m, v, e) (e)
  #endif /* XNU_HOSTED */
  
@@ -30,6 +31,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	ONEIOS_CELL_IPC_GNSS_BIT  = 1u << 2,
 +	ONEIOS_CELL_IPC_BIO_BIT   = 1u << 3,
 +	ONEIOS_CELL_IPC_UI_BIT    = 1u << 4,
++	ONEIOS_CELL_IPC_PDP_BIT   = 1u << 5,
 +};
 +
 +struct proc;
@@ -55,6 +57,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		uint32_t sms = 0;
 +		uint32_t voice = 0;
 +		uint32_t ui = 0;
++		uint32_t pdp = 0;
 +		if (!PE_parse_boot_argn("oneios-cell-sms", &sms, sizeof(sms))) {
 +			sms = oneios_dt_xnuhost_flag("cell-sms") ? 1u : 0u;
 +		}
@@ -63,6 +66,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		}
 +		if (!PE_parse_boot_argn("oneios-cell-ui", &ui, sizeof(ui))) {
 +			ui = oneios_dt_xnuhost_flag("cell-ui") ? 1u : 0u;
++		}
++		if (!PE_parse_boot_argn("oneios-pdp", &pdp, sizeof(pdp))) {
++			pdp = oneios_dt_xnuhost_flag("pdp") ? 1u : 0u;
 +		}
 +		mask = 0;
 +		if (sms == 1u) {
@@ -73,6 +79,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		}
 +		if (ui == 1u) {
 +			mask |= (int)ONEIOS_CELL_IPC_UI_BIT;
++		}
++		if (pdp != 0u) {
++			mask |= (int)ONEIOS_CELL_IPC_PDP_BIT;
 +		}
 +	}
 +	uint32_t gnss = 0;
@@ -203,7 +212,8 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		     strcmp(pname, "Preferences") == 0 || strcmp(pname, "coreauthd") == 0)) ? 1 : 0;
 +	}
 +	if (strcmp(namestring, "kern.oneios_cell_state") == 0) {
-+		if ((mask & (ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT | ONEIOS_CELL_IPC_UI_BIT)) == 0) {
++		if ((mask & (ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT |
++		    ONEIOS_CELL_IPC_UI_BIT | ONEIOS_CELL_IPC_PDP_BIT)) == 0) {
 +			return 0;
 +		}
 +		struct proc *p = current_proc();
@@ -211,8 +221,12 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +			return 0;
 +		}
 +		const char *pname = proc_best_name(p);
-+		return oneios_cell_ipc_proc_allowed(pname, mask,
-+		    ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT | ONEIOS_CELL_IPC_UI_BIT) ? 1 : 0;
++		if (oneios_cell_ipc_proc_allowed(pname, mask,
++		    ONEIOS_CELL_IPC_SMS_BIT | ONEIOS_CELL_IPC_VOICE_BIT | ONEIOS_CELL_IPC_UI_BIT)) {
++			return 1;
++		}
++		return ((mask & (ONEIOS_CELL_IPC_UI_BIT | ONEIOS_CELL_IPC_PDP_BIT)) != 0 &&
++		    pname != NULL && strcmp(pname, "oneios-pdpd") == 0) ? 1 : 0;
 +	}
 +	if (strcmp(namestring, "kern.oneios_cell_manager") == 0 ||
 +	    strcmp(namestring, "kern.oneios_cell_rf_state") == 0) {
@@ -226,6 +240,20 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		const char *pname = proc_best_name(p);
 +		return oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_UI_BIT) ? 1 : 0;
 +	}
++	if (strcmp(namestring, "kern.oneios_cell_pdp") == 0) {
++		if ((mask & (ONEIOS_CELL_IPC_UI_BIT | ONEIOS_CELL_IPC_PDP_BIT)) == 0) {
++			return 0;
++		}
++		struct proc *p = current_proc();
++		if (p == NULL) {
++			return 0;
++		}
++		const char *pname = proc_best_name(p);
++		if (oneios_cell_ipc_proc_allowed(pname, mask, ONEIOS_CELL_IPC_UI_BIT)) {
++			return 1;
++		}
++		return (pname != NULL && strcmp(pname, "oneios-pdpd") == 0) ? 1 : 0;
++	}
 +	return 0;
 +}
 +#endif /* XNU_HOSTED */
@@ -233,7 +261,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  void
  mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp, off_t offset,
      struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl, u_int *csflags,
-@@ -1766,6 +1978,12 @@
+@@ -1766,6 +2005,12 @@
  	if ((acc_mode & FWRITE) == 0 && droidvm_owner_debug_vnode_read()) {
  		return 0;
  	}

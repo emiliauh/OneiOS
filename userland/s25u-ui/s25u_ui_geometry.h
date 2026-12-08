@@ -30,6 +30,7 @@ typedef enum s25u_process_role {
     S25U_ROLE_NONE = 0,
     S25U_ROLE_SPRINGBOARD = 1,
     S25U_ROLE_UI_APP = 2,
+    S25U_ROLE_INPUTUI = 3,
 } s25u_process_role_t;
 
 typedef struct s25u_ui_layout {
@@ -90,6 +91,24 @@ bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out);
 // (QHD+ 480 pt and Pro Max DPI 440 pt) or 6.0 pt for width < 420 pt (FHD+ 360 pt),
 // overridable via `oneios-s25u-ui-jindo-dy=<0..12>`.
 double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs);
+
+// Computes the upward vertical shift in UIKit points (>= 0.0, applied as -dy) for a measured
+// idle Dynamic Island pill at `pill_y` (height `pill_h`). Honors explicit
+// `oneios-s25u-jindo-dy=<0..12>` (or `oneios-s25u-ui-jindo-dy=<0..12>`). Otherwise targets
+// top y = 9.8 pt on 440 pt Pro Max DPI, 10.5 pt on QHD+, and 8.0 pt on FHD+, clamped to
+// [0.0, max(0.0, pill_y - 4.0)] (and 0.0 in landscape).
+double s25u_ui_jindo_dy_for_pill(double pill_y,
+                                 double pill_h,
+                                 const s25u_ui_layout_t *layout,
+                                 const char *bootargs);
+
+// Clamps a keyboard dock item frame (`item` in `container_w x container_h`) inside
+// `{left: layout->safe_area.left, right: layout->safe_area.right, bottom: layout->safe_area.bottom}`
+// when `layout` is valid landscape (`!layout->show_island`). Unchanged in portrait.
+s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,
+                                          double container_w,
+                                          double container_h,
+                                          const s25u_ui_layout_t *layout);
 
 // Returns true iff all inputs are finite, screen_w >= 300 && screen_h >= 300,
 // 30 <= w <= 440, 20 <= h <= 220, -20 <= y <= 100, and horizontal center (x + w * 0.5)

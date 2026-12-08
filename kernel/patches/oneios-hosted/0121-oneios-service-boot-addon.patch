@@ -61,7 +61,7 @@
 +		const char *leaf = relative + sizeof("enabled/") - 1;
 +		return oneios_service_leaf(leaf, strlen(leaf)) && mode == 0644 && size == 0;
 +	}
-+	if (!strcmp(relative, "bin/oneios-init") || !strcmp(relative, "bin/oneios-oslog")) {
++	if (!strcmp(relative, "bin/oneios-init") || !strcmp(relative, "bin/oneios-oslog") || !strcmp(relative, "bin/oneios-pdpd")) {
 +		return mode == 0755 && size != 0;
 +	}
 +
@@ -201,7 +201,7 @@
 +				if (!oneios_service_enabled_name[0]) {
 +					strlcpy(oneios_service_enabled_name, name + 15, sizeof(oneios_service_enabled_name));
 +				}
-+			} else if (!strcmp(name, "oneios/bin/oneios-init") || !strcmp(name, "oneios/bin/oneios-oslog")) {
++			} else if (!strcmp(name, "oneios/bin/oneios-init") || !strcmp(name, "oneios/bin/oneios-oslog") || !strcmp(name, "oneios/bin/oneios-pdpd")) {
 +				oneios_service_manager_files++;
 +				if (!oneios_service_bin_name[0]) {
 +					strlcpy(oneios_service_bin_name, name + 11, sizeof(oneios_service_bin_name));

@@ -188,6 +188,7 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
             "clang 23's -Wunused-but-set-global (gZeroRest), which Xcode's clang does not have, is not an error",
         ));
     }
+    plugin_pairs.extend(plugin_webgpu_edits());
     edit(root, "scripts/build-adreno-metal-plugin.py", &plugin_pairs)?;
 
     // The frontend at b0d6a07 has the caller-by-framework answer of supportsFamily: for RenderBox and WebGPU; the
@@ -203,6 +204,7 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     std::fs::write(&frontend, format!("{}{}", &text[..b], &text[e..]))?;
     println!("metal: staged NativeBridgeMetalFrontend.mm: its supportsFamily: caller block removed; build-adreno-metal-plugin.py inserts the base's (RenderBox, WebGPU, ANGLE)");
     edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &frontend_camera_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &frontend_webgpu_edits())?;
     edit(root, "drivers/AdrenoMetal/PrimeShaders.h", &prime_shaders_edits())?;
     edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &pool_row_edits())?;
     edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &client_cache_edits())?;
@@ -1942,7 +1944,17 @@ mod tests {
         std::fs::create_dir_all(dir.join("d")).unwrap();
         std::fs::write(dir.join("d/F.mm"), format!("{}{}", &text[..b], &text[e..])).unwrap();
         edit(&dir, "d/F.mm", &frontend_camera_edits()).unwrap();
+        edit(&dir, "d/F.mm", &frontend_webgpu_edits()).unwrap();
         check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        let plugin_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/Droid-VM-UniXNU/scripts/build-adreno-metal-plugin.py");
+        if let Ok(stext) = std::fs::read_to_string(&plugin_script) {
+            std::fs::write(dir.join("d/build-adreno-metal-plugin.py"), &stext).unwrap();
+            edit(&dir, "d/build-adreno-metal-plugin.py", &plugin_webgpu_edits()).unwrap();
+            let patched = std::fs::read_to_string(dir.join("d/build-adreno-metal-plugin.py")).unwrap();
+            assert!(patched.contains("family==3003 || family==5001"));
+            assert!(patched.contains("nbSupportsFamilyFromCaller("));
+            assert!(patched.contains("nbCallerIsWebGPU("));
+        }
         // Also verify client_cache_edits and pool_row_edits against the pinned NativeAdrenoMetalPlugin.mm.
         let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
         if let Ok(ptext) = std::fs::read_to_string(&plugin) {
@@ -2234,6 +2246,160 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn webgpu_edits_apply_to_frontend_and_plugin_script() {
+        let dir = std::env::temp_dir().join(format!("oneios-ios-webgpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+
+        let f_edits = frontend_webgpu_edits();
+        let f_stand_in: String = f_edits.iter().map(|(old, _, _)| format!("{old}\n/* between */\n")).collect();
+        std::fs::write(dir.join("d/F.mm"), &f_stand_in).unwrap();
+        edit(&dir, "d/F.mm", &f_edits).unwrap();
+        let f_text = std::fs::read_to_string(dir.join("d/F.mm")).unwrap();
+        assert!(f_text.contains("nbSupportsFamilyFromCaller(self,(NSInteger)(MTLGPUFamilyApple1+families[set]-1),__builtin_return_address(0))"));
+        assert!(f_text.contains("ONEIOS_WEBGPU_TRACE"));
+        assert!(f_text.contains("nbCallerIsWebGPU(frames[i])"));
+        assert!(f_text.contains("webgpu missing %s %s"));
+
+        let p_edits = plugin_webgpu_edits();
+        let p_stand_in: String = p_edits.iter().map(|(old, _, _)| format!("{old}\n# between\n")).collect();
+        std::fs::write(dir.join("d/p.py"), &p_stand_in).unwrap();
+        edit(&dir, "d/p.py", &p_edits).unwrap();
+        let p_text = std::fs::read_to_string(dir.join("d/p.py")).unwrap();
+        assert!(p_text.contains("if((family>=1003 && family<2000) || family==3003 || family==5001)"));
+        assert!(p_text.contains("if(kind==FamilyCallerRenderBox && family>=1003 && family<2000)return NO;"));
+        assert!(p_text.contains("if(kind==FamilyCallerANGLE && family==1004)return YES;"));
+        assert!(p_text.contains("if(kind==FamilyCallerWebGPU && (family==1004 || family==1005 || family==3003 || family==5001))return YES;"));
+        assert!(p_text.contains("nbSupportsFamilyFromCaller("));
+        assert!(p_text.contains("nbCallerIsWebGPU("));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// WebGPU `navigator.gpu.requestAdapter()` fixes in `build-adreno-metal-plugin.py`:
+/// - Check `3003` (`MTLGPUFamilyCommon3`) and `5001` (`MTLGPUFamilyMetal3`) in `familyForAddress` alongside `1003..2000`,
+///   and answer `YES` for `Apple4` (`1004`), `Apple5` (`1005`), `Common3` (`3003`), and `Metal3` (`5001`) strictly when
+///   `kind == FamilyCallerWebGPU` (non-WebGPU callers stay identical).
+/// - Provide `nbSupportsFamilyFromCaller` so `-[NBDeviceMethods supportsFeatureSet:]` propagates its caller return
+///   address, and `nbCallerIsWebGPU` for opt-in `ONEIOS_WEBGPU_TRACE=1` diagnostics in `answerMissing`.
+fn plugin_webgpu_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![(
+        concat!(
+            r#"     'static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {\n'"#,
+            "\n",
+            r#"     ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 to Apple10\n'"#,
+            "\n",
+            r#"     '  const FamilyCaller kind=familyCaller(__builtin_return_address(0));\n'"#,
+            "\n",
+            r#"     '  if(kind==FamilyCallerRenderBox)return NO;\n'"#,
+            "\n",
+            r#"     '  if((kind==FamilyCallerWebGPU || kind==FamilyCallerANGLE) && family==1004)return YES;   // MTLGPUFamilyApple4\n'"#,
+            "\n",
+            r#"     ' }\n'"#,
+            "\n",
+            r#"     ' return gFamilyAnswer(self,_cmd,family);\n'"#,
+            "\n",
+            r#"     '}\n'"#,
+            "\n",
+        ),
+        concat!(
+            r#"     'static BOOL familyForAddress(id self,SEL _cmd,NSInteger family,void *address) {\n'"#,
+            "\n",
+            r#"     ' if((family>=1003 && family<2000) || family==3003 || family==5001) {   // Apple3..Apple10, Common3, Metal3\n'"#,
+            "\n",
+            r#"     '  const FamilyCaller kind=familyCaller(address);\n'"#,
+            "\n",
+            r#"     '  if(kind==FamilyCallerRenderBox && family>=1003 && family<2000)return NO;\n'"#,
+            "\n",
+            r#"     '  if(kind==FamilyCallerANGLE && family==1004)return YES;   // MTLGPUFamilyApple4\n'"#,
+            "\n",
+            r#"     '  if(kind==FamilyCallerWebGPU && (family==1004 || family==1005 || family==3003 || family==5001))return YES;\n'"#,
+            "\n",
+            r#"     ' }\n'"#,
+            "\n",
+            r#"     ' return gFamilyAnswer(self,_cmd,family);\n'"#,
+            "\n",
+            r#"     '}\n'"#,
+            "\n",
+            r#"     'static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {\n'"#,
+            "\n",
+            r#"     ' return familyForAddress(self,_cmd,family,__builtin_return_address(0));\n'"#,
+            "\n",
+            r#"     '}\n'"#,
+            "\n",
+            r#"     'static BOOL nbSupportsFamilyFromCaller(id self,NSInteger family,void *caller) {\n'"#,
+            "\n",
+            r#"     ' return gFamilyAnswer?familyForAddress(self,@selector(supportsFamily:),family,caller):[(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)family];\n'"#,
+            "\n",
+            r#"     '}\n'"#,
+            "\n",
+            r#"     'static bool nbCallerIsWebGPU(void *address) {\n'"#,
+            "\n",
+            r#"     ' return familyCaller(address)==FamilyCallerWebGPU;\n'"#,
+            "\n",
+            r#"     '}\n'"#,
+            "\n",
+        )
+        .into(),
+        "FamilyCallerWebGPU answers Apple4/Apple5/Common3/Metal3, supportsFeatureSet: propagates caller address, and nbCallerIsWebGPU supports ONEIOS_WEBGPU_TRACE=1",
+    )]
+}
+
+/// WebGPU frontend edits:
+/// - `-[NBDeviceMethods supportsFeatureSet:]` captures `__builtin_return_address(0)` before querying family support so
+///   `WebGPU.framework` is recognized instead of seeing `NativeAdrenoMetal` (`FamilyCallerOther`).
+/// - `answerMissing` logs the first 32 unanswered selector probes from `WebGPU.framework` when `ONEIOS_WEBGPU_TRACE=1`.
+fn frontend_webgpu_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "static void answerMissing(NSInvocation *invocation) {\n",
+            concat!(
+                "static bool nbCallerIsWebGPU(void *address);\n",
+                "static void answerMissing(NSInvocation *invocation) {\n",
+                " static const bool trace=[](){const char *v=getenv(\"ONEIOS_WEBGPU_TRACE\");return v && !strcmp(v,\"1\");}();\n",
+                " if(trace) {\n",
+                "  void *frames[8];const int n=backtrace(frames,8);\n",
+                "  bool webgpu=false;\n",
+                "  for(int i=0;i<n && !webgpu;i++)webgpu=nbCallerIsWebGPU(frames[i]);\n",
+                "  if(webgpu) {\n",
+                "   static std::atomic<int> told{0};\n",
+                "   if(told.load(std::memory_order_relaxed)<32 && told.fetch_add(1)<32) {\n",
+                "    id target=invocation.target;\n",
+                "    NBLOG(@\"native-metal: webgpu missing %s %s (ret %lu)\",target?class_getName(object_getClass(target)):\"?\",sel_getName(invocation.selector),(unsigned long)invocation.methodSignature.methodReturnLength);\n",
+                "   }\n",
+                "  }\n",
+                " }\n",
+            )
+            .into(),
+            "answerMissing logs the first 32 WebGPU unanswered selector probes when ONEIOS_WEBGPU_TRACE=1",
+        ),
+        (
+            "@implementation NBDeviceMethods\n",
+            "static BOOL nbSupportsFamilyFromCaller(id self,NSInteger family,void *caller);\n@implementation NBDeviceMethods\n".into(),
+            "forward-declare nbSupportsFamilyFromCaller for -[NBDeviceMethods supportsFeatureSet:]",
+        ),
+        (
+            concat!(
+                "- (BOOL)supportsFeatureSet:(MTLFeatureSet)set {\n",
+                " static const uint8_t families[]={1,2,1,2,3,1,2,3,1,2,3,4,1,2,3,4,5};   // MTLFeatureSet_iOS_GPUFamily1_v1 (0) to iOS_GPUFamily5_v1 (16)\n",
+                " if((NSUInteger)set>=sizeof families)return NO;\n",
+                " return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[set]-1)];\n",
+                "}\n",
+            ),
+            concat!(
+                "- (BOOL)supportsFeatureSet:(MTLFeatureSet)set {\n",
+                " static const uint8_t families[]={1,2,1,2,3,1,2,3,1,2,3,4,1,2,3,4,5};   // MTLFeatureSet_iOS_GPUFamily1_v1 (0) to iOS_GPUFamily5_v1 (16)\n",
+                " if((NSUInteger)set>=sizeof families)return NO;\n",
+                " return nbSupportsFamilyFromCaller(self,(NSInteger)(MTLGPUFamilyApple1+families[set]-1),__builtin_return_address(0));\n",
+                "}\n",
+            )
+            .into(),
+            "-[NBDeviceMethods supportsFeatureSet:] propagates caller return address to familyForAddress",
+        ),
+    ]
 }
 
 /// The command pool row (userland/metal/CommandPoolRow.inc, appended by build.sh after this edit): its start declared

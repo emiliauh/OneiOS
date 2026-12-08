@@ -1292,9 +1292,9 @@ pub struct SignalStrength {
 }
 
 fn rsrp_to_dbm(v: i32) -> Option<i32> {
-    if (44..=140).contains(&v) {
+    if (30..=156).contains(&v) {
         Some(-v)
-    } else if (-140..=-44).contains(&v) {
+    } else if (-156..=-30).contains(&v) {
         Some(v)
     } else {
         None
@@ -1308,9 +1308,13 @@ fn skip_nested_parcelable(r: &mut Reader<'_>) -> Result<(), i32> {
 }
 
 impl SignalStrength {
-    /// Best available dBm reading (prefers 5G NR SS-RSRP, then LTE RSRP, then WCDMA RSCP, then GSM RSSI).
+    /// Best available dBm reading (prefers 5G NR SS-RSRP, then NR CSI-RSRP, then LTE RSRP, then WCDMA RSCP, then GSM RSSI).
     pub fn best_dbm(&self) -> Option<i32> {
-        rsrp_to_dbm(self.nr.ss_rsrp).or_else(|| rsrp_to_dbm(self.lte.rsrp)).or(self.wcdma_rscp).or(self.gsm_rssi)
+        rsrp_to_dbm(self.nr.ss_rsrp)
+            .or_else(|| rsrp_to_dbm(self.nr.csi_rsrp))
+            .or_else(|| rsrp_to_dbm(self.lte.rsrp))
+            .or(self.wcdma_rscp)
+            .or(self.gsm_rssi)
     }
 
     /// Standard 0..=4 bar mapping from best dBm (AOSP LTE/NR RSRP thresholds).
@@ -2514,5 +2518,32 @@ mod tests {
         assert_eq!(dec_lte_rf, lte_rf);
         let dbg_lte = format!("{dec_lte_rf:?}");
         assert!(!dbg_lte.contains("98765432") && !dbg_lte.contains("421") && !dbg_lte.contains("55123"));
+    }
+
+    #[test]
+    fn rsrp_range_and_csi_rsrp_fallback() {
+        assert_eq!(rsrp_to_dbm(-156), Some(-156));
+        assert_eq!(rsrp_to_dbm(-30), Some(-30));
+        assert_eq!(rsrp_to_dbm(30), Some(-30));
+        assert_eq!(rsrp_to_dbm(156), Some(-156));
+        assert_eq!(rsrp_to_dbm(-157), None);
+        assert_eq!(rsrp_to_dbm(-29), None);
+        assert_eq!(rsrp_to_dbm(SIGNAL_INVALID), None);
+
+        // Falls back to NR CSI-RSRP when SS-RSRP is unavailable, and still prefers SS-RSRP when present.
+        let csi_only = SignalStrength {
+            nr: NrSignalStrength { csi_rsrp: -91, ..Default::default() },
+            lte: LteSignalStrength { rsrp: 105, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(csi_only.best_dbm(), Some(-91));
+        assert_eq!(csi_only.bars(), 3);
+
+        let ss_and_csi = SignalStrength {
+            nr: NrSignalStrength { ss_rsrp: -145, csi_rsrp: -91, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(ss_and_csi.best_dbm(), Some(-145));
+        assert_eq!(ss_and_csi.bars(), 0);
     }
 }

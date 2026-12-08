@@ -886,10 +886,14 @@ impl SipUa {
             let host = format_sip_host(self.cfg.ue_ip);
             let branch = self.next_branch();
 
+            let via_port = match &auth_res {
+                SimAuthResult::Success(_) => self.cfg.port_s,
+                SimAuthResult::AutsResync(_) => self.cfg.port_c,
+            };
             let mut msg = SipMessage::request("REGISTER", &uri);
             msg.push_header(
                 "Via",
-                format!("SIP/2.0/{} {host}:{};branch={branch};rport", self.cfg.transport.via_proto(), self.cfg.port_c),
+                format!("SIP/2.0/{} {host}:{via_port};branch={branch};rport", self.cfg.transport.via_proto()),
             );
             msg.push_header("Max-Forwards", "70");
             msg.push_header("Route", self.pcscf_route_header());
@@ -1505,6 +1509,7 @@ mod tests {
         let raw_reg = init_reg.encode();
         let parsed_reg = SipMessage::parse(&raw_reg).unwrap();
         assert_eq!(parsed_reg.cseq(), Some((1, "REGISTER")));
+        assert!(parsed_reg.header("Via").unwrap().contains(":6100;"));
         assert!(parsed_reg.header("Security-Client").unwrap().contains("port-c=6100"));
         assert_eq!(parsed_reg.header("Route"), Some("<sip:[2001:1890:1001:2::1]:5060;lr>"));
 
@@ -1536,23 +1541,26 @@ mod tests {
             "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=9001;spi-s=9002;port-c=6100;port-s=6101",
         );
 
-        // First 401 -> AUTS resync
+        // First 401 -> AUTS resync (unprotected, stays on port_c)
         let step1 = ua.handle_register_response(&resp401, &sim, Duration::from_secs(1)).unwrap();
         match step1 {
             RegisterStep::SendAuthRetry { register_msg } => {
+                assert!(register_msg.header("Via").unwrap().contains(":6100;"));
                 assert!(register_msg.header("Authorization").unwrap().contains("auts="));
                 assert!(register_msg.header("Security-Verify").unwrap().contains("spi-s=9002"));
             }
             other => panic!("expected AUTS retry, got {other:?}"),
         }
 
-        // Second 401 -> IPsec bundle + full RES auth
+        // Second 401 -> IPsec bundle + full RES auth (protected 2nd REGISTER Via uses port_s per TS 24.229 §5.1.1.2.2)
         let step2 = ua.handle_register_response(&resp401, &sim, Duration::from_secs(1)).unwrap();
         match step2 {
             RegisterStep::NeedIpsecAndAuth { bundle, pcscf_port_s, register_msg } => {
                 assert_eq!(pcscf_port_s, 6101);
                 assert_eq!(bundle.sas[0].spi, 9002);
                 assert_eq!(bundle.sas[1].spi, 0x1001);
+                let via = register_msg.header("Via").unwrap();
+                assert!(via.contains(":6101;") && via.contains(";rport"), "{via}");
                 assert!(register_msg.header("Authorization").unwrap().contains("response=\""));
             }
             other => panic!("expected NeedIpsecAndAuth, got {other:?}"),

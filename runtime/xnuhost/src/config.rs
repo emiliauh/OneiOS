@@ -644,6 +644,10 @@ const GIVEN_KEYS: &[&str] = &[
     "cell-iradio",
     "cell-sms",
     "cell-voice",
+    "cell-pdp",
+    "cell-baseband",
+    "display-bgrx-opaque",
+    "display-rotation",
     "gnss",
     "bio",
     "cell-apn",
@@ -994,10 +998,15 @@ pub struct Config {
     pub container_fix: bool,
     pub host_storage_statfs: bool,
     pub cpufreq_classes: u32,
-    /// Opt-in `/chosen/xnuhost/aks-passcode`, `cell-sms`, `cell-voice` (`default: false` preserves S24U defaults).
+    /// Opt-in `/chosen/xnuhost/aks-passcode`, `cell-sms`, `cell-voice`, `cell-pdp`, `cell-baseband`,
+    /// `display-bgrx-opaque`, `display-rotation` (`default: false` preserves S24U defaults).
     pub aks_passcode: bool,
     pub cell_sms: bool,
     pub cell_voice: bool,
+    pub cell_pdp: bool,
+    pub cell_baseband: bool,
+    pub display_bgrx_opaque: bool,
+    pub display_rotation: bool,
     pub gnss: bool,
     /// Opt-in biometric bridge (S25U QFS4008 ultrasonic fingerprint + front-camera Vision Face ID in takeover mode).
     pub bio: bool,
@@ -1561,6 +1570,10 @@ impl Config {
             aks_passcode: false,
             cell_sms: false,
             cell_voice: false,
+            cell_pdp: false,
+            cell_baseband: false,
+            display_bgrx_opaque: false,
+            display_rotation: false,
             gnss: false,
             bio: false,
             disable_jobs_add: None,
@@ -1860,6 +1873,10 @@ impl Config {
             "aks-passcode" => self.aks_passcode = flag(value)?,
             "cell-sms" => self.cell_sms = flag(value)?,
             "cell-voice" => self.cell_voice = flag(value)?,
+            "cell-pdp" => self.cell_pdp = flag(value)?,
+            "cell-baseband" => self.cell_baseband = flag(value)?,
+            "display-bgrx-opaque" => self.display_bgrx_opaque = flag(value)?,
+            "display-rotation" => self.display_rotation = flag(value)?,
             "gnss" => self.gnss = flag(value)?,
             "bio" => self.bio = flag(value)?,
             "s25u-ui" => self.s25u_ui = flag(value)?,
@@ -2326,6 +2343,10 @@ impl Config {
         take_device!(self, image, device, "cell-iradio", cell_iradio);
         take_device!(self, image, device, "cell-sms", cell_sms);
         take_device!(self, image, device, "cell-voice", cell_voice);
+        take_device!(self, image, device, "cell-pdp", cell_pdp);
+        take_device!(self, image, device, "cell-baseband", cell_baseband);
+        take_device!(self, image, device, "display-bgrx-opaque", display_bgrx_opaque);
+        take_device!(self, image, device, "display-rotation", display_rotation);
         take_device!(self, image, device, "gnss", gnss);
         take_device!(self, image, device, "bio", bio);
         take_device!(self, image, device, "cell-apn", cell_apn);
@@ -2509,6 +2530,18 @@ impl Config {
             return Err(ConfigError::new(
                 "haptics-native-impacts=1: the boot arguments say oneios_native_impacts= otherwise, or are too long",
             ));
+        }
+        for (enabled, arg) in [
+            (self.cell_pdp, "oneios-pdp=1"),
+            (self.cell_baseband, "oneios-baseband=1"),
+            (self.display_rotation, "oneios-display-rotation=1"),
+        ] {
+            if enabled && add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, arg).is_err() {
+                return Err(ConfigError::new(format!(
+                    "cannot add {arg}: boot arguments do not fit ({} bytes at most)",
+                    BOOT_ARGS_SIZE - 1
+                )));
+            }
         }
         if self.disks.is_empty() {
             self.disks = image.disks.clone();
@@ -2931,6 +2964,10 @@ impl Config {
             | "cell-iradio"
             | "cell-sms"
             | "cell-voice"
+            | "cell-pdp"
+            | "cell-baseband"
+            | "display-bgrx-opaque"
+            | "display-rotation"
             | "gnss"
             | "bio"
             | "cell-apn"
@@ -3091,6 +3128,10 @@ fn device_key(key: &str) -> bool {
             | "cell-iradio"
             | "cell-sms"
             | "cell-voice"
+            | "cell-pdp"
+            | "cell-baseband"
+            | "display-bgrx-opaque"
+            | "display-rotation"
             | "gnss"
             | "bio"
             | "cell-apn"

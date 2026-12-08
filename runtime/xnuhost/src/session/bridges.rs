@@ -542,6 +542,8 @@ struct ArbitratorCtx {
     imsi_prefix: Option<String>,
     ims_cid: Arc<Mutex<Option<i32>>>,
     cell_prefer: bool,
+    cell_pdp: bool,
+    pdp_seq: u32,
     user_data_enabled: bool,
     net_up: Arc<AtomicBool>,
     route_cleanup: Arc<Mutex<Option<CellLinkGuard>>>,
@@ -549,6 +551,7 @@ struct ArbitratorCtx {
     last_uplink: Option<String>,
     last_v6_only_ifname: Option<String>,
     last_setup_attempt: Option<Instant>,
+    last_signal_poll: Option<Instant>,
     last_skip_reason: Option<&'static str>,
     last_net_changes: u32,
     last_sim_changes: u32,
@@ -557,6 +560,67 @@ struct ArbitratorCtx {
     slot_probes: Arc<Mutex<[Option<onecell::client::RadioSlotState>; 2]>>,
     props_map: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     ims_reg_state: Arc<AtomicU8>,
+}
+
+const QRTR_RF_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
+fn merge_cached_qrtr_rf(snap: &mut onecell::state::CellRfSnapshot) {
+    static QRTR_RF_CACHE: Mutex<Option<(Instant, Option<onecell::qrtr_rf::QrtrRfTelemetry>)>> = Mutex::new(None);
+    let cached = {
+        let g = QRTR_RF_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        g.as_ref().and_then(|(at, telem)| (at.elapsed() < QRTR_RF_PROBE_INTERVAL).then(|| telem.clone()))
+    };
+    let telem = match cached {
+        Some(t) => t,
+        None => {
+            let probed = onecell::qrtr_rf::probe_qrtr_rf(Duration::from_millis(250));
+            *QRTR_RF_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), probed.clone()));
+            probed
+        }
+    };
+    if let Some(t) = telem {
+        onecell::qrtr_rf::merge_rf_telemetry(snap, &t);
+    }
+}
+
+fn build_cell_pdp_config_wire(
+    seq: u32,
+    link_up: bool,
+    mtu: Option<u16>,
+    dns: &[[u8; 4]],
+) -> [u8; onebridges::proto::OB_CELL_PDP_CONFIG_SIZE] {
+    use onebridges::proto::{
+        ObCellPdpConfig, Wire, OB_CELL_PDP_CFG_VERSION, OB_CELL_PDP_CONFIG_SIZE, OB_CELL_PDP_FLAG_IPV4,
+        OB_CELL_PDP_FLAG_LINK_UP,
+    };
+    let cfg = if link_up {
+        let dns0 = dns.first().copied().unwrap_or([8, 8, 8, 8]);
+        let dns1 = dns.get(1).copied().unwrap_or([1, 1, 1, 1]);
+        ObCellPdpConfig {
+            version: OB_CELL_PDP_CFG_VERSION,
+            seq,
+            flags: OB_CELL_PDP_FLAG_LINK_UP | OB_CELL_PDP_FLAG_IPV4,
+            mtu: mtu.unwrap_or(1436).clamp(576, 1500),
+            prefix_len: 24,
+            ipv6_prefix_len: 0,
+            ipv4_be: u32::from_le_bytes([192, 168, 77, 2]),
+            gw_ipv4_be: u32::from_le_bytes([192, 168, 77, 1]),
+            dns_be: [u32::from_le_bytes(dns0), u32::from_le_bytes(dns1)],
+            ipv6: [0; 16],
+            reserved: [0; 2],
+        }
+    } else {
+        ObCellPdpConfig {
+            version: OB_CELL_PDP_CFG_VERSION,
+            seq,
+            flags: 0,
+            mtu: mtu.unwrap_or(1436).clamp(576, 1500),
+            ..ObCellPdpConfig::default()
+        }
+    };
+    let mut out = [0u8; OB_CELL_PDP_CONFIG_SIZE];
+    cfg.write_to(&mut out);
+    out
 }
 
 fn active_cell_input_from_state(st: &onebridges::proto::ObCellState) -> onecell::sim_manager::ActiveCellInput {
@@ -586,7 +650,9 @@ fn publish_cell_manager_and_rf(
     ims_reg_state: u8,
 ) {
     if let Some(r) = radio {
-        let rf_wire = r.rf_state_wire(ims_reg_state == 1, st.seq).to_wire_bytes();
+        let mut rf_snap = r.rf_snapshot(ims_reg_state == 1);
+        merge_cached_qrtr_rf(&mut rf_snap);
+        let rf_wire = rf_snap.to_wire(st.seq).to_wire_bytes();
         let _ = cell_status.update_rf_state(rf_wire);
     }
     let active = active_cell_input_from_state(st);
@@ -623,10 +689,23 @@ impl ArbitratorCtx {
                 let _ = client.get_data_registration_state(Duration::from_millis(800));
                 let _ = client.get_operator(Duration::from_millis(800));
                 let _ = client.get_signal_strength(Duration::from_millis(800));
+                self.last_signal_poll = Some(Instant::now());
                 st = client.state();
+            } else {
+                let reg_active = st.data_reg.as_ref().is_some_and(|r| r.reg_state.is_registered());
+                let sig_missing = st.signal.as_ref().and_then(|s| s.best_dbm()).is_none();
+                let poll_due = st.radio_state != RadioState::Off
+                    && ((sig_missing && self.last_signal_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
+                        || (reg_active
+                            && self.last_signal_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))));
+                if poll_due {
+                    self.last_signal_poll = Some(Instant::now());
+                    let _ = client.get_signal_strength(Duration::from_millis(1200));
+                    st = client.state();
+                }
             }
             radio_off = st.radio_state == RadioState::Off;
-            let want_cell = self.cell_prefer || !self.wifi_joined;
+            let want_cell = self.cell_pdp || self.cell_prefer || !self.wifi_joined;
 
             let active_ims_cid = *self.ims_cid.lock().unwrap_or_else(PoisonError::into_inner);
             if !self.user_data_enabled {
@@ -822,8 +901,12 @@ impl ArbitratorCtx {
             );
         }
 
-        let desired =
-            arbitrate_en1(self.wifi_joined, self.cell_prefer, uplink.is_some(), radio_off || !self.user_data_enabled);
+        let desired = arbitrate_en1(
+            self.wifi_joined,
+            self.cell_prefer || self.cell_pdp,
+            uplink.is_some(),
+            radio_off || !self.user_data_enabled,
+        );
         if desired.en1_up {
             if !active_dns.is_empty() {
                 onebridges::net::set_dns_servers(&active_dns);
@@ -847,18 +930,36 @@ impl ArbitratorCtx {
             if nat_ok && self.en1.set_link_up(true) {
                 logi!("cell: en1 carrier UP (uplink {})", uplink.as_deref().unwrap_or("?"));
             }
+            if self.cell_pdp {
+                self.pdp_seq = self.pdp_seq.wrapping_add(1);
+                let _ = self.cell_status.update_pdp_config(build_cell_pdp_config_wire(
+                    self.pdp_seq,
+                    nat_ok,
+                    active_mtu,
+                    &active_dns,
+                ));
+            }
         } else {
             if self.en1.set_link_up(false) {
                 logi!(
                     "cell: en1 carrier DOWN ({})",
                     if !self.user_data_enabled {
                         "user cellular data disabled"
-                    } else if self.wifi_joined && !self.cell_prefer {
+                    } else if self.wifi_joined && !(self.cell_prefer || self.cell_pdp) {
                         "en0 Wi-Fi associated"
                     } else {
                         "no cellular uplink"
                     }
                 );
+            }
+            if self.cell_pdp {
+                self.pdp_seq = self.pdp_seq.wrapping_add(1);
+                let _ = self.cell_status.update_pdp_config(build_cell_pdp_config_wire(
+                    self.pdp_seq,
+                    false,
+                    active_mtu,
+                    &active_dns,
+                ));
             }
             if !self.user_data_enabled && self.net_up.swap(false, AcqRel) {
                 net_script(&self.runtime, "down");
@@ -1294,7 +1395,7 @@ fn cell_state_merge_radio(
         st.signal_dbm = sig
             .best_dbm()
             .and_then(|v| i16::try_from(v).ok())
-            .filter(|v| (-150..=-30).contains(v))
+            .filter(|v| (-156..=-30).contains(v))
             .unwrap_or(OB_CELL_SIGNAL_UNKNOWN);
     }
     if let Some(op) = &radio.operator {
@@ -1493,48 +1594,50 @@ fn ensure_data_call_link_with_flags(
     }
 
     let have_v6_on_host = ipv6.iter().any(|(n, _)| n == &dc.ifname);
-    if let Some(cidr6) = dc.ipv6_addr_cidr() {
-        let should_add_addr = !have_v6_on_host;
-        if should_add_addr || !install_global_uplink {
-            if v4_cidr.is_none() {
-                if let Some(m) = mtu {
-                    let mtu_str = m.to_string();
-                    let _ = run_ip(&["link", "set", "dev", &dc.ifname, "mtu", &mtu_str, "up"]);
-                } else {
-                    let _ = run_ip(&["link", "set", "dev", &dc.ifname, "up"]);
-                }
+    let cidr6_opt = dc.ipv6_addr_cidr();
+    let should_add_addr = !have_v6_on_host && cidr6_opt.is_some();
+    if should_add_addr || (!install_global_uplink && (have_v6_on_host || cidr6_opt.is_some())) {
+        if v4_cidr.is_none() && should_add_addr {
+            if let Some(m) = mtu {
+                let mtu_str = m.to_string();
+                let _ = run_ip(&["link", "set", "dev", &dc.ifname, "mtu", &mtu_str, "up"]);
+            } else {
+                let _ = run_ip(&["link", "set", "dev", &dc.ifname, "up"]);
             }
-            let addr_ok = !should_add_addr || run_ip(&["-6", "addr", "replace", &cidr6, "dev", &dc.ifname]);
-            if addr_ok {
-                let route_ok = if let Some(gw6) = dc.ipv6_gateway() {
-                    let gw_str = gw6.to_string();
-                    run_ip(&[
-                        "-6", "route", "replace", "default", "via", &gw_str, "dev", &dc.ifname, "onlink", "table",
-                        &tbl_str,
-                    ]) || run_ip(&["-6", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
-                } else {
-                    run_ip(&["-6", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
-                };
-                if !route_ok {
-                    logi!("cell: warning: failed setting default IPv6 route on {} (table {tbl_str})", dc.ifname);
-                }
-                let _ = run_ip(&rule_oif_uid0_args("-6", "del", &dc.ifname, &tbl_str));
-                let _ = run_ip(&rule_oif_uid0_args("-6", "add", &dc.ifname, &tbl_str));
-                if install_global_uplink {
-                    let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl_str));
-                    let _ = run_ip(&rule_uid0_uplink_args("-6", "add", &tbl_str));
-                }
-                logi!(
-                    "cell: configured {} IPv6{} (table {}{}) from IRadioData",
-                    dc.ifname,
-                    if install_global_uplink { "" } else { " IMS" },
-                    table,
-                    mtu.map_or(String::new(), |m| format!(", mtu {m}"))
-                );
-                v6_rule_installed = true;
-                if should_add_addr {
-                    v6_cidr = Some(cidr6);
-                }
+        }
+        let addr_ok = match &cidr6_opt {
+            Some(cidr6) if should_add_addr => run_ip(&["-6", "addr", "replace", cidr6, "dev", &dc.ifname]),
+            _ => true,
+        };
+        if addr_ok {
+            let route_ok = if let Some(gw6) = dc.ipv6_gateway() {
+                let gw_str = gw6.to_string();
+                run_ip(&[
+                    "-6", "route", "replace", "default", "via", &gw_str, "dev", &dc.ifname, "onlink", "table", &tbl_str,
+                ]) || run_ip(&["-6", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
+            } else {
+                run_ip(&["-6", "route", "replace", "default", "dev", &dc.ifname, "table", &tbl_str])
+            };
+            if !route_ok {
+                logi!("cell: warning: failed setting default IPv6 route on {} (table {tbl_str})", dc.ifname);
+            }
+            let _ = run_ip(&rule_oif_uid0_args("-6", "del", &dc.ifname, &tbl_str));
+            let _ = run_ip(&rule_oif_uid0_args("-6", "add", &dc.ifname, &tbl_str));
+            if install_global_uplink {
+                let _ = run_ip(&rule_uid0_uplink_args("-6", "del", &tbl_str));
+                let _ = run_ip(&rule_uid0_uplink_args("-6", "add", &tbl_str));
+            }
+            logi!(
+                "cell: configured {} IPv6{} (table {}{}) from IRadioData{}",
+                dc.ifname,
+                if install_global_uplink { "" } else { " IMS" },
+                table,
+                mtu.map_or(String::new(), |m| format!(", mtu {m}")),
+                if should_add_addr { "" } else { " (SLAAC)" }
+            );
+            v6_rule_installed = true;
+            if should_add_addr {
+                v6_cidr = cidr6_opt;
             }
         }
     }
@@ -1876,16 +1979,35 @@ impl Bridges {
             } else {
                 onecell::iradio::RadioSlot::Slot1
             };
-            if let Ok(other) = onecell::client::RadioClient::open(None, other_slot) {
-                let other_st = other.refresh_all(Duration::from_millis(600));
-                self.cell_slot_probes.lock().unwrap_or_else(PoisonError::into_inner)[other_slot.index() as usize] =
-                    Some(other_st);
-                other.close();
+            let mut opened: Option<onecell::client::RadioClient> = None;
+            let mut last_err = None;
+            for attempt in 0..3 {
+                match onecell::client::RadioClient::open(None, slot) {
+                    Ok(c) => {
+                        opened = Some(c);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(400));
+                        }
+                    }
+                }
             }
-            match onecell::client::RadioClient::open(None, slot) {
-                Ok(client) => {
+            match opened {
+                Some(client) => {
                     let mut st = client.refresh_all(Duration::from_millis(1500));
                     self.cell_slot_probes.lock().unwrap_or_else(PoisonError::into_inner)[slot_idx] = Some(st.clone());
+                    let other_idx = other_slot.index() as usize;
+                    if snap.props.sim.get(other_idx).is_some_and(|s| s.present()) {
+                        if let Ok(other) = onecell::client::RadioClient::open(None, other_slot) {
+                            let other_st = other.refresh_all(Duration::from_millis(600));
+                            self.cell_slot_probes.lock().unwrap_or_else(PoisonError::into_inner)[other_idx] =
+                                Some(other_st);
+                            other.close();
+                        }
+                    }
                     let imsi_prefix = match client.get_imsi_prefix_for_slot(Duration::from_millis(1200)) {
                         Ok(p) => p,
                         Err(e) => {
@@ -2060,7 +2182,8 @@ impl Bridges {
                     }
                     self.cell = Some(Arc::new(client));
                 }
-                Err(e) => {
+                None => {
+                    let e = last_err.expect("3 attempts recorded an error");
                     let prop_sim_numeric = onecell::apn::sim_numeric_from_getprop(&getprop, Some(slot_idx));
                     let (profile, profile_src) = onecell::apn::resolve_data_profile_with_context(
                         apn_ov,
@@ -2178,81 +2301,127 @@ impl Bridges {
                         }
                     }
                     if let Some(rc) = client.as_ref().filter(|_| !is_stopped()) {
-                        match onecell::ims::probe::probe_ims_pdn_with_cache(
-                            rc,
-                            imsi_prefix.as_deref(),
-                            registered_plmn.as_deref(),
-                            Some(rc.as_ref()),
-                            Some(&ims_cache_path),
-                            Duration::from_secs(3),
-                        ) {
-                            Ok(probe) => {
-                                if probe.ims_pdn_up {
-                                    *ims_cid_slot.lock().unwrap_or_else(PoisonError::into_inner) = probe.cid;
-                                    let calls = rc.state().data_calls;
-                                    let ims_dc =
-                                        probe.cid.and_then(|cid| calls.iter().find(|d| d.cid == cid)).or_else(|| {
-                                            probe
-                                                .ifname
-                                                .as_deref()
-                                                .and_then(|ifn| calls.iter().find(|d| d.ifname == ifn))
-                                        });
-                                    if let Some(dc) = ims_dc {
-                                        let ipv4 = host_ipv4();
-                                        let ipv6 = host_ipv6();
-                                        if let Some(guard) = ensure_ims_data_call_link(dc, &ipv4, &ipv6) {
-                                            let mut slot =
-                                                ims_route_slot.lock().unwrap_or_else(PoisonError::into_inner);
-                                            if let Some(old) = slot.replace(guard) {
-                                                old.teardown();
+                        const IMS_RETRY_BACKOFFS: [Duration; 4] = [
+                            Duration::from_millis(500),
+                            Duration::from_secs(2),
+                            Duration::from_secs(5),
+                            Duration::from_secs(10),
+                        ];
+                        let publish_ims_state = |reg_state: u8| {
+                            ims_state_slot.store(reg_state, Release);
+                            if let Some(st_now) = ims_status_sink.get() {
+                                let radio_opt = ims_client.as_ref().map(|c| c.state());
+                                let props = ims_props.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                                let probes = ims_probes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                                publish_cell_manager_and_rf(
+                                    &ims_status_sink,
+                                    &st_now,
+                                    radio_opt.as_ref(),
+                                    &ims_sim_mgr,
+                                    &props,
+                                    &probes,
+                                    &ims_auto_prof,
+                                    reg_state,
+                                );
+                            }
+                        };
+
+                        publish_ims_state(2); // Registering
+                        let mut settled = false;
+                        for (attempt, delay) in IMS_RETRY_BACKOFFS.iter().enumerate() {
+                            if is_stopped() {
+                                settled = true;
+                                break;
+                            }
+                            let mut should_retry = false;
+                            match onecell::ims::probe::probe_ims_pdn_with_cache(
+                                rc,
+                                imsi_prefix.as_deref(),
+                                registered_plmn.as_deref(),
+                                Some(rc.as_ref()),
+                                Some(&ims_cache_path),
+                                Duration::from_secs(3),
+                            ) {
+                                Ok(probe) => {
+                                    if probe.ims_pdn_up {
+                                        *ims_cid_slot.lock().unwrap_or_else(PoisonError::into_inner) = probe.cid;
+                                        let calls = rc.state().data_calls;
+                                        let ims_dc =
+                                            probe.cid.and_then(|cid| calls.iter().find(|d| d.cid == cid)).or_else(|| {
+                                                probe
+                                                    .ifname
+                                                    .as_deref()
+                                                    .and_then(|ifn| calls.iter().find(|d| d.ifname == ifn))
+                                            });
+                                        if let Some(dc) = ims_dc {
+                                            let ipv4 = host_ipv4();
+                                            let ipv6 = host_ipv6();
+                                            if let Some(guard) = ensure_ims_data_call_link(dc, &ipv4, &ipv6) {
+                                                let mut slot =
+                                                    ims_route_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                                if let Some(old) = slot.replace(guard) {
+                                                    old.teardown();
+                                                }
                                             }
                                         }
+                                    }
+                                    logi!(
+                                        "cell: ims: pdn_up={} ifname={} pcscf_count={} source={} volte_capable={} (attempt {}/4)",
+                                        probe.ims_pdn_up,
+                                        probe.ifname.as_deref().unwrap_or("none"),
+                                        probe.pcscf_addrs.len(),
+                                        probe.pcscf_source.unwrap_or("none"),
+                                        probe.is_volte_capable(),
+                                        attempt + 1
+                                    );
+                                    if probe.is_volte_capable() && !is_stopped() {
+                                        let reg = voice_arc
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .start_ims_registration(probe, rc.as_ref(), Duration::from_secs(3));
+                                        match reg {
+                                            Ok(code) => {
+                                                if (200..300).contains(&code) {
+                                                    publish_ims_state(1); // Registered
+                                                } else {
+                                                    publish_ims_state(3); // Unavailable
+                                                }
+                                                logi!("cell: ims: REGISTER completed with SIP {code}");
+                                                settled = true;
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                logi!("cell: ims: REGISTER transient error (attempt {}/4): {e}", attempt + 1);
+                                                should_retry = true;
+                                            }
+                                        }
+                                    } else {
+                                        should_retry = true;
                                     }
                                 }
-                                logi!(
-                                    "cell: ims: pdn_up={} ifname={} pcscf_count={} source={} volte_capable={}",
-                                    probe.ims_pdn_up,
-                                    probe.ifname.as_deref().unwrap_or("none"),
-                                    probe.pcscf_addrs.len(),
-                                    probe.pcscf_source.unwrap_or("none"),
-                                    probe.is_volte_capable()
-                                );
-                                if probe.is_volte_capable() && !is_stopped() {
-                                    let reg = voice_arc
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .start_ims_registration(probe, rc.as_ref(), Duration::from_secs(3));
-                                    match reg {
-                                        Ok(code) => {
-                                            let registered = u8::from((200..300).contains(&code));
-                                            ims_state_slot.store(registered, Release);
-                                            if let Some(st_now) = ims_status_sink.get() {
-                                                let radio_opt = ims_client.as_ref().map(|c| c.state());
-                                                let props =
-                                                    ims_props.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                                                let probes =
-                                                    ims_probes.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                                                publish_cell_manager_and_rf(
-                                                    &ims_status_sink,
-                                                    &st_now,
-                                                    radio_opt.as_ref(),
-                                                    &ims_sim_mgr,
-                                                    &props,
-                                                    &probes,
-                                                    &ims_auto_prof,
-                                                    registered,
-                                                );
-                                            }
-                                            logi!("cell: ims: REGISTER completed with SIP {code}");
-                                        }
-                                        Err(e) => {
-                                            ims_state_slot.store(0, Release);
-                                            logi!("cell: ims: REGISTER deferred/failed: {e}");
-                                        }
-                                    }
+                                Err(e) => {
+                                    logi!("cell: ims: PDN probe failed (attempt {}/4): {e}", attempt + 1);
+                                    should_retry = true;
                                 }
                             }
-                            Err(e) => logi!("cell: ims: PDN probe failed: {e}"),
+                            if !should_retry || attempt + 1 >= IMS_RETRY_BACKOFFS.len() {
+                                break;
+                            }
+                            let (lock, cv) = &*stop_worker;
+                            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                            if *guard {
+                                settled = true;
+                                break;
+                            }
+                            let (guard, _) = cv.wait_timeout(guard, *delay).unwrap_or_else(|e| e.into_inner());
+                            if *guard {
+                                settled = true;
+                                break;
+                            }
+                        }
+                        if !settled && !is_stopped() {
+                            publish_ims_state(3); // Unavailable after exhausting retries
+                            logi!("cell: ims: VoLTE registration unavailable after retries");
                         }
                     }
 
@@ -2368,6 +2537,113 @@ impl Bridges {
             dispatch_cell_ipc_frame(sms_cb.as_deref(), voice_cb.as_deref(), msg_type, payload);
         })));
     }
+
+    fn install_cell_qmux_handler(&self, cell_status: &Arc<bridge_dev::CellStatus>) {
+        let emu = Arc::new(Mutex::new(onecell::qmi_emu::QmiEmulator::new()));
+        let status_cb = Arc::clone(cell_status);
+        let cell_cb = self.cell.clone();
+        let props_cb = Arc::clone(&self.cell_props_map);
+        let ims_cb = Arc::clone(&self.cell_ims_reg_state);
+        cell_status.on_qmux_tx(Some(Arc::new(move |channel, payload| {
+            if channel != onebridges::proto::OB_CELL_QMUX_CH_QMUX1 {
+                return;
+            }
+            let ctx = build_qmi_modem_context(
+                status_cb.get().as_ref(),
+                status_cb.pdp_config().as_ref(),
+                cell_cb.as_ref().map(|c| c.state()).as_ref(),
+                &props_cb,
+                ims_cb.load(Acquire),
+            );
+            let resp = emu.lock().unwrap_or_else(PoisonError::into_inner).handle_qmux_frame(&ctx, payload);
+            if let Some(reply) = resp {
+                let _ = status_cb.send_qmux(channel, &reply);
+            }
+        })));
+        logi!("cell: baseband: QMUX/QMI emulator active on qmux1 (cell-baseband=1)");
+    }
+}
+
+fn cstr_trim(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+}
+
+fn build_qmi_modem_context(
+    state: Option<&onebridges::proto::ObCellState>,
+    pdp_wire: Option<&[u8; onebridges::proto::OB_CELL_PDP_CONFIG_SIZE]>,
+    radio: Option<&onecell::client::RadioSlotState>,
+    props_map: &Mutex<std::collections::BTreeMap<String, String>>,
+    ims_reg_state: u8,
+) -> onecell::qmi_emu::QmiModemContext {
+    use onebridges::proto::{
+        ObCellPdpConfig, Wire, OB_CELL_FLAG_DATA_CONNECTED, OB_CELL_PDP_FLAG_LINK_UP, OB_CELL_SIGNAL_UNKNOWN,
+        OB_CELL_SIM_READY,
+    };
+
+    let mut ctx = onecell::qmi_emu::QmiModemContext::default();
+    if let Some(st) = state {
+        let op = cstr_trim(&st.operator_name);
+        if !op.is_empty() {
+            ctx.operator_name = op;
+        }
+        let bb = cstr_trim(&st.baseband_version);
+        if !bb.is_empty() {
+            ctx.baseband_version = bb;
+        }
+        ctx.rat = st.rat;
+        ctx.sim_ready = st.sim_state == OB_CELL_SIM_READY;
+        ctx.signal_dbm = (st.signal_dbm != OB_CELL_SIGNAL_UNKNOWN).then_some(st.signal_dbm);
+        ctx.data_up = (st.flags & OB_CELL_FLAG_DATA_CONNECTED) != 0;
+    }
+    ctx.ims_registered = ims_reg_state == 1;
+    if let Some(r) = radio {
+        if let Some(rf) = &r.rf_identity {
+            if !rf.mcc.is_empty() {
+                ctx.mcc.clone_from(&rf.mcc);
+            }
+            if !rf.mnc.is_empty() {
+                ctx.mnc.clone_from(&rf.mnc);
+            }
+            ctx.band = rf.band;
+            ctx.arfcn = rf.arfcn;
+            ctx.dl_bw_khz = rf.dl_bandwidth_khz;
+        }
+        if let Some(reg) = &r.data_reg {
+            let digits: String = reg.registered_plmn.chars().filter(char::is_ascii_digit).take(6).collect();
+            if digits.len() >= 5 && (ctx.mcc == "310" && ctx.mnc == "410") {
+                ctx.mcc = digits[..3].to_owned();
+                ctx.mnc = digits[3..].to_owned();
+            }
+        }
+    } else if let Some(plmn) =
+        props_map.lock().unwrap_or_else(PoisonError::into_inner).get("gsm.operator.numeric").cloned()
+    {
+        let first = plmn.split(',').next().unwrap_or("").trim();
+        let digits: String = first.chars().filter(char::is_ascii_digit).take(6).collect();
+        if digits.len() >= 5 {
+            ctx.mcc = digits[..3].to_owned();
+            ctx.mnc = digits[3..].to_owned();
+        }
+    }
+    if let Some(wire) = pdp_wire {
+        let pdp = ObCellPdpConfig::read_from(wire);
+        if (pdp.flags & OB_CELL_PDP_FLAG_LINK_UP) != 0 && pdp.ipv4_be != 0 {
+            ctx.data_up = true;
+            ctx.mtu = pdp.mtu;
+            ctx.ipv4_addr = u32::from_be_bytes(pdp.ipv4_be.to_le_bytes());
+            if pdp.gw_ipv4_be != 0 {
+                ctx.gateway = u32::from_be_bytes(pdp.gw_ipv4_be.to_le_bytes());
+            }
+            if pdp.dns_be[0] != 0 {
+                ctx.dns[0] = u32::from_be_bytes(pdp.dns_be[0].to_le_bytes());
+            }
+            if pdp.dns_be[1] != 0 {
+                ctx.dns[1] = u32::from_be_bytes(pdp.dns_be[1].to_le_bytes());
+            }
+        }
+    }
+    ctx
 }
 
 struct VoiceImsSmsAdapter {
@@ -3171,7 +3447,12 @@ impl Bridges {
                 }
                 if self.wifi_up && cell_iradio && !slots.full() && env_or_conf_default(None, "ONEIOS_CELL_EN1", true) {
                     let eth_mac = machine.mac(Mac::Ethernet);
-                    let eth_net = NetConfig { guest_mac: eth_mac, dns_relay: true, ..NetConfig::default() };
+                    let eth_net = NetConfig {
+                        guest_mac: eth_mac,
+                        dns_relay: true,
+                        pdp_raw_ip: config.cell_pdp,
+                        ..NetConfig::default()
+                    };
                     if let Some(en1) = ethernet_device(slots, &eth_net, Net::tap_opener()) {
                         let base_cell = cell_status.get().unwrap_or_default();
                         let initial_radio = self.cell.as_ref().map(|c| c.state());
@@ -3187,6 +3468,8 @@ impl Bridges {
                             imsi_prefix: self.cell_imsi_prefix.clone(),
                             ims_cid: Arc::clone(&self.cell_ims_cid),
                             cell_prefer: env_or_conf_default(None, "ONEIOS_CELL_PREFER", false),
+                            cell_pdp: config.cell_pdp,
+                            pdp_seq: 0,
                             user_data_enabled: self.cell_data_enabled.load(Acquire),
                             net_up: Arc::clone(&self.net_up_dynamic),
                             route_cleanup: Arc::clone(&self.cell_arb_cleanup),
@@ -3194,6 +3477,7 @@ impl Bridges {
                             last_uplink: None,
                             last_v6_only_ifname: None,
                             last_setup_attempt: None,
+                            last_signal_poll: None,
                             last_skip_reason: None,
                             last_net_changes: initial_radio.as_ref().map_or(0, |s| s.network_state_changes),
                             last_sim_changes: initial_radio.as_ref().map_or(0, |s| s.sim_status_changes),
@@ -3212,7 +3496,9 @@ impl Bridges {
                             })));
                             self.cell_arbitrator = Some(arb);
                             logi!(
-                                "cell: on: Stage 3 Ethernet (en1, {}) beside Wi-Fi (en0); uplink arbitration active",
+                                "cell: on: Stage 3 {} ({}, {}) beside Wi-Fi (en0); uplink arbitration active",
+                                if config.cell_pdp { "pdp_ip0 raw-IP" } else { "Ethernet" },
+                                if config.cell_pdp { "pdp_ip0" } else { "en1" },
                                 mac_text(&eth_mac)
                             );
                         }
@@ -3244,6 +3530,9 @@ impl Bridges {
         }
         if have_bridge {
             self.install_cell_ipc_handler(&cell_status);
+            if config.cell_baseband {
+                self.install_cell_qmux_handler(&cell_status);
+            }
         }
 
         // Sound: the helper's stream (bin/oneios-audio), else silence.
@@ -3471,6 +3760,7 @@ impl Bridges {
             let _ = h.join();
         }
         if let Some(status) = &self.cell_status {
+            status.on_qmux_tx(None);
             status.set_ipc_handler(None);
             status.on_set_data(None);
             status.listen(None);
@@ -3983,5 +4273,74 @@ mod uplink_tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, OB_CELL_VOICE_IMS_STATUS);
         assert_eq!(seen[0].1.len(), onebridges::proto::ObCellVoiceImsStatus::SIZE);
+    }
+
+    #[test]
+    fn cell_pdp_config_and_qmux_emulator_wiring() {
+        use onebridges::devices::bridge_dev::CellStatus;
+        use onebridges::proto::{
+            ObCellPdpConfig, ObCellQmuxHdr, ObCellState, Wire, OB_CELL_PDP_CFG_VERSION, OB_CELL_PDP_FLAG_IPV4,
+            OB_CELL_PDP_FLAG_LINK_UP, OB_CELL_QMUX_CH_QMUX1, OB_CELL_QMUX_HDR_SIZE, OB_CELL_QMUX_RX, OB_CELL_QMUX_TX,
+            OB_CELL_RAT_5G_NR, OB_CELL_SIM_READY,
+        };
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        // PDP keeps cellular carrier active beside Wi-Fi en0 unless airplane mode disables it.
+        assert_eq!(
+            super::arbitrate_en1(true, true, true, false),
+            super::En1Desired { en1_up: true, setup_data: false }
+        );
+        assert_eq!(
+            super::arbitrate_en1(true, true, false, false),
+            super::En1Desired { en1_up: false, setup_data: true }
+        );
+
+        let up_wire = super::build_cell_pdp_config_wire(3, true, Some(1420), &[[9, 9, 9, 9]]);
+        let up_cfg = ObCellPdpConfig::read_from(&up_wire);
+        assert_eq!(up_cfg.version, OB_CELL_PDP_CFG_VERSION);
+        assert_eq!(up_cfg.seq, 3);
+        assert_eq!(up_cfg.flags, OB_CELL_PDP_FLAG_LINK_UP | OB_CELL_PDP_FLAG_IPV4);
+        assert_eq!(up_cfg.mtu, 1420);
+        assert_eq!(up_cfg.prefix_len, 24);
+        assert_eq!(up_cfg.ipv4_be.to_le_bytes(), [192, 168, 77, 2]);
+        assert_eq!(up_cfg.gw_ipv4_be.to_le_bytes(), [192, 168, 77, 1]);
+        assert_eq!(up_cfg.dns_be[0].to_le_bytes(), [9, 9, 9, 9]);
+        assert_eq!(up_cfg.dns_be[1].to_le_bytes(), [1, 1, 1, 1]);
+
+        let down_wire = super::build_cell_pdp_config_wire(4, false, None, &[]);
+        let down_cfg = ObCellPdpConfig::read_from(&down_wire);
+        assert_eq!(down_cfg.flags, 0);
+        assert_eq!(down_cfg.ipv4_be, 0);
+
+        // QMUX emulator responds over OB_CELL_QMUX_RX when wired on CellStatus.
+        let mut st = ObCellState {
+            rat: OB_CELL_RAT_5G_NR,
+            sim_state: OB_CELL_SIM_READY,
+            signal_dbm: -156,
+            ..ObCellState::default()
+        };
+        st.operator_name = onebridges::devices::bridge_dev::encode_cell_operator("T-Mobile");
+        let status = Arc::new(CellStatus::new(Some(st)));
+        assert!(status.update_pdp_config(up_wire));
+        let sent: Arc<Mutex<Vec<(u16, Vec<u8>)>>> = Arc::default();
+        let sent_cb = Arc::clone(&sent);
+        status.set_ipc_sender(Some(Arc::new(move |kind, bytes| {
+            sent_cb.lock().unwrap_or_else(PoisonError::into_inner).push((kind, bytes.to_vec()));
+        })));
+
+        let b = super::Bridges::default();
+        b.install_cell_qmux_handler(&status);
+
+        // QMUX CTL GetVersionInfo request: [IF=1][len=0x0f][flags=0][svc=0][cid=0][txn=1][msg=0x0021][tlv_len=0]
+        let mut req = ObCellQmuxHdr { channel: OB_CELL_QMUX_CH_QMUX1, reserved: [0; 3] }.to_bytes();
+        req.extend_from_slice(&[0x01, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x21, 0x00, 0x00, 0x00]);
+        status.handle_guest_ipc(OB_CELL_QMUX_TX, &req);
+
+        let rx = sent.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].0, OB_CELL_QMUX_RX);
+        assert!(rx[0].1.len() > OB_CELL_QMUX_HDR_SIZE);
+        let rx_hdr = ObCellQmuxHdr::read_from(&rx[0].1[..OB_CELL_QMUX_HDR_SIZE]);
+        assert_eq!(rx_hdr.channel, OB_CELL_QMUX_CH_QMUX1);
     }
 }

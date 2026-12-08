@@ -705,15 +705,16 @@ impl ArbitratorCtx {
                         } else if ipv4.iter().any(|(n, _)| n == &dc.ifname) {
                             self.last_v6_only_ifname = None;
                             uplink = Some(dc.ifname.clone());
-                        } else if dc.ipv4_addr_cidr().is_none() && dc.ipv6_addr_cidr().is_some() {
-                            if self.last_v6_only_ifname.as_deref() != Some(dc.ifname.as_str()) {
-                                logi!(
-                                    "cell: {} is IPv6-only without IPv4 or v4-{} 464XLAT (IPv4 NAT/relay waits for v4 CLAT; stopping setupDataCall retries)",
-                                    dc.ifname,
-                                    dc.ifname
-                                );
-                                self.last_v6_only_ifname = Some(dc.ifname.clone());
-                            }
+                        } else if dc.ipv4_addr_cidr().is_none()
+                            && dc.ipv6_addr_cidr().is_some()
+                            && self.last_v6_only_ifname.as_deref() != Some(dc.ifname.as_str())
+                        {
+                            logi!(
+                                "cell: {} is IPv6-only without IPv4 or v4-{} 464XLAT (IPv4 NAT/relay waits for v4 CLAT; stopping setupDataCall retries)",
+                                dc.ifname,
+                                dc.ifname
+                            );
+                            self.last_v6_only_ifname = Some(dc.ifname.clone());
                         }
                     }
                     active_dns = dc.ipv4_dns();

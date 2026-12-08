@@ -297,6 +297,9 @@ pub fn take_ring_waits() -> (u64, u64) {
 static LAST: Mutex<Weak<RxCounts>> = Mutex::new(Weak::new());
 
 #[cfg(test)]
+pub(crate) static TEST_LAST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::RxFn;
@@ -402,6 +405,7 @@ mod tests {
 
     #[test]
     fn link_status_config_and_notifications() {
+        let _last_guard = TEST_LAST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         install();
         let mac0 = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let mac1 = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];

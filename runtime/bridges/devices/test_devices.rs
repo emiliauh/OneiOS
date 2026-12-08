@@ -476,6 +476,7 @@ fn bridge_brightness() {
 
 #[test]
 fn net_device() {
+    let _last_guard = virtio_net::TEST_LAST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let c = NetConfig { guest_mac: [0x02, 0xd7, 0x01, 0x02, 0x03, 0x04], ..NetConfig::default() };
     let wire: Arc<Mutex<Option<(OwnedFd, RxFn)>>> = Arc::default();
     let open: crate::net::NetOpen = {

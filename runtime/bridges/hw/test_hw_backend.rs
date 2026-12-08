@@ -107,6 +107,8 @@ fn host_device() {
                     | "s25u-ui"
                     | "cell-ui"
                     | "container-fix"
+                    | "host-storage-statfs"
+                    | "cpufreq-classes"
                     | "sensors-hz"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");

@@ -525,9 +525,16 @@ fn machine_v54ap_product_island_board_wifi_and_ethernet() {
     assert_eq!(eth.get("compatible").unwrap().value, b"oneios,ethernet\0");
     assert_eq!(u32_of(eth, "droidvm,intid"), Some(machine::BOARD_VIRTIO_SPI + 4));
 
-    // 1080x2340 grid omits large-format-phone while keeping OLED display flags.
-    let mut mini = m.clone();
-    (mini.display_width, mini.display_height) = (1080, 2340);
+    // 1080x2340 fallback with Dynamic Island keeps large-format-phone and Pro Max subtype 2868;
+    // non-island 1080x2340 omits large-format-phone while keeping OLED display flags.
+    let mut island_fhd = m.clone();
+    (island_fhd.display_width, island_fhd.display_height) = (1080, 2340);
+    let ift = island_fhd.tree().unwrap();
+    assert_eq!(u32_of(ift.find("product").unwrap(), "large-format-phone"), Some(1));
+    assert_eq!(u32_of(ift.find("product").unwrap(), "artwork-device-subtype"), Some(2868));
+
+    let mut mini = island_fhd;
+    mini.island_notch_location = None;
     let mt = mini.tree().unwrap();
     assert!(mt.find("product").unwrap().get("large-format-phone").is_none());
     assert_eq!(u32_of(mt.find("product").unwrap(), "oled-display"), Some(1));

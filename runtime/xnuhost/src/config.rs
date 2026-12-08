@@ -271,6 +271,82 @@ named!(
     /// emulation and allow arm64e kernels on non-PAC hosts).
     NonPacEmu { Auto = "auto", Off = "0", On = "1" }
 );
+named!(
+    /// wifi-mac=: synthetic (default: locally-administered MAC derived from ECID/defaults) | host (real host wlan0 MAC
+    /// passed to `/chosen mac-address-wifi0` when bridged with `wifi=auto`).
+    WifiMac { Synthetic = "synthetic", Host = "host" }
+);
+
+/// Optional device-tree ASCII string property: `off` omits/keeps default, `auto` lets the board profile populate
+/// the device's model default (e.g. `"iPhone 17 Pro Max"` on `iPhone18,2`), or a custom ASCII value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DtText {
+    Off,
+    Auto,
+    Fixed(String),
+}
+
+impl DtText {
+    /// Resolves `self` against the device's `auto` string (`None` when unset/`off`, preserving default tree).
+    pub fn resolve(&self, auto_value: Option<&str>) -> Option<String> {
+        match self {
+            DtText::Off => None,
+            DtText::Auto => auto_value.map(str::to_owned),
+            DtText::Fixed(s) => Some(s.clone()),
+        }
+    }
+}
+
+/// Optional device-tree unsigned 32-bit property (`board-id`, `island-notch-location`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtU32 {
+    Off,
+    Auto,
+    Fixed(u32),
+}
+
+impl DtU32 {
+    /// Resolves `self` against the device's `auto` integer (`None` when unset/`off`, preserving default tree).
+    pub fn resolve(self, auto_value: Option<u32>) -> Option<u32> {
+        match self {
+            DtU32::Off => None,
+            DtU32::Auto => auto_value,
+            DtU32::Fixed(v) => Some(v),
+        }
+    }
+}
+
+/// Optional 5-element little-endian `u32` property (`front-cam-offset-from-center`, `side-button-location`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtU32x5 {
+    Off,
+    Auto,
+    Fixed([u32; 5]),
+}
+
+impl DtU32x5 {
+    /// Resolves `self` against the device's `auto` 5-tuple (`None` when unset/`off`, preserving default tree).
+    pub fn resolve(self, auto_value: Option<[u32; 5]>) -> Option<[u32; 5]> {
+        match self {
+            DtU32x5::Off => None,
+            DtU32x5::Auto => auto_value,
+            DtU32x5::Fixed(v) => Some(v),
+        }
+    }
+}
+
+/// data-store-size=: size chosen when creating a new sparse `data.img`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataStoreSize {
+    /// Legacy fixed default (`32 GiB`), preserving existing S24 Ultra / session behavior.
+    Default,
+    /// Match `[data] store_gib` in the image manifest (falling back to the legacy default when unset).
+    Manifest,
+    /// Largest standard capacity tier (`16..=512 GiB`) that fits safely under the Data filesystem's free space.
+    Auto,
+    /// Explicit size in `1 GiB..=4096 GiB` (4 KiB-aligned down when creating the sparse store).
+    Fixed(u64),
+}
 
 impl DisplayFormat {
     /// include/xnuhost/pixels.h's XH_PIXELS_*.
@@ -477,6 +553,16 @@ macro_rules! take {
     };
 }
 
+/// `field` from the image set, else from the host phone's device table, where neither CLI nor image set gave `key`.
+macro_rules! take_device {
+    ($c:expr, $image:expr, $device:expr, $key:literal, $field:ident) => {
+        take!($c, $image, $key, $field);
+        if !$c.given($key) && !$image.given($key) && $device.given($key) {
+            $c.$field = $device.$field.clone();
+        }
+    };
+}
+
 /// The keys whose being given decides a merge or a default ([`Config::given`]).
 const GIVEN_KEYS: &[&str] = &[
     "gpu",
@@ -591,6 +677,20 @@ const GIVEN_KEYS: &[&str] = &[
     "thermal-cap-uclamp-max",
     "ram-tasks-awake",
     "ram-task-idle-cost",
+    "wifi-mac",
+    "product-name",
+    "product-description",
+    "sub-product-type",
+    "board-id",
+    "island-notch-location",
+    "oled-display",
+    "data-store-size",
+    "soc-generation",
+    "front-cam-offset",
+    "side-button-location",
+    "s25u-ui",
+    "cell-ui",
+    "container-fix",
 ];
 
 /// xnuhost's settings. Before [`Config::finish`] they are what was set; after it, what the session uses.
@@ -842,6 +942,34 @@ pub struct Config {
     pub identity_model: Option<String>,
     /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
     pub identity_udid_version: Option<u32>,
+    /// wifi-mac=synthetic|host (synthetic): synthetic = locally-administered MAC; host = real host wlan0 MAC in
+    /// `/chosen mac-address-wifi0` when bridged (`wifi=auto`).
+    pub wifi_mac: WifiMac,
+    /// product-name=off|auto|TEXT (off): `/product product-name` (`auto` -> `"iPhone 17 Pro Max"` on `iPhone18,2`).
+    pub product_name: DtText,
+    /// product-description=off|auto|TEXT (off): `/product product-description`.
+    pub product_description: DtText,
+    /// sub-product-type=off|auto|TEXT (off): `/product sub-product-type` (`auto` -> `"iPhone18,2"`).
+    pub sub_product_type: DtText,
+    /// board-id=off|auto|0..255 (off): `/chosen board-id` (`auto` -> `0x0e` on `iPhone18,2`).
+    pub board_id: DtU32,
+    /// island-notch-location=off|auto|1..10000 (off): `/product island-notch-location` (`auto` -> `144` on `iPhone18,2`).
+    pub island_notch_location: DtU32,
+    /// oled-display=0|1 (0): `/product oled-display`.
+    pub oled_display: bool,
+    /// data-store-size=default|manifest|auto|SIZE (default): virtual capacity for a newly created sparse `data.img`.
+    pub data_store_size: DataStoreSize,
+    /// soc-generation=off|auto|TEXT (off): `/arm-io soc-generation` (`auto` -> `"H18"` on `iPhone18,2`).
+    pub soc_generation: DtText,
+    /// front-cam-offset=off|auto|A,B,C,D,E (off): `/product front-cam-offset-from-center` (`u32[5]`).
+    pub front_cam_offset: DtU32x5,
+    /// side-button-location=off|auto|A,B,C,D,E (off): `/product side-button-location` (`u32[5]`).
+    pub side_button_location: DtU32x5,
+    /// Zero-bootarg dylib/container gating flags under `/chosen/xnuhost` (`s25u-ui`, `cell-ui`, `container-fix`) for
+    /// hosted `0124`/`0127`.
+    pub s25u_ui: bool,
+    pub cell_ui: bool,
+    pub container_fix: bool,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1028,6 +1156,33 @@ impl Config {
             text(&self.identity_imei)
         )
     }
+
+    /// Virtual size in bytes when creating a new sparse `data.img` (`blk.rs`), never below `raw_seed_bytes`.
+    pub fn resolved_data_store_bytes(
+        &self,
+        default_bytes: u64,
+        manifest_store_gib: Option<u32>,
+        host_avail_bytes: Option<u64>,
+        raw_seed_bytes: Option<u64>,
+    ) -> u64 {
+        const DATA_TIERS_GIB: &[u64] = &[512, 256, 128, 64, 32, 16];
+        const HOST_DATA_HEADROOM: u64 = 8 << 30;
+        let manifest_bytes =
+            manifest_store_gib.filter(|&gib| (1..=4096).contains(&gib)).map(|gib| u64::from(gib) * GIB);
+        let base = match self.data_store_size {
+            DataStoreSize::Default => default_bytes,
+            DataStoreSize::Manifest => manifest_bytes.unwrap_or(default_bytes),
+            DataStoreSize::Fixed(bytes) => (bytes & !4095).max(GIB),
+            DataStoreSize::Auto => match host_avail_bytes {
+                Some(avail) if avail > 0 => {
+                    let safe = avail.saturating_sub(HOST_DATA_HEADROOM);
+                    DATA_TIERS_GIB.iter().copied().map(|gib| gib * GIB).find(|&tier| tier <= safe).unwrap_or(16 * GIB)
+                }
+                _ => manifest_bytes.unwrap_or(default_bytes),
+            },
+        };
+        base.max(raw_seed_bytes.unwrap_or(0))
+    }
 }
 
 /// One of a setting's names.
@@ -1052,6 +1207,60 @@ fn parse_memory_class(value: &str) -> Option<MemoryClass> {
         "15" => Some(MemoryClass::Fixed(15)),
         "16" => Some(MemoryClass::Fixed(16)),
         _ => None,
+    }
+}
+
+/// Optional device-tree text value: `off`, `auto`, or non-empty printable ASCII shorter than 64 bytes.
+fn parse_dt_text(value: &str) -> Result<DtText, BadSetting> {
+    match value {
+        "off" => Ok(DtText::Off),
+        "auto" => Ok(DtText::Auto),
+        other if !other.is_empty() && other.len() < 64 && other.bytes().all(|b| (0x20..=0x7e).contains(&b)) => {
+            Ok(DtText::Fixed(other.to_owned()))
+        }
+        _ => Err(BadSetting),
+    }
+}
+
+/// Optional device-tree u32 property: `off`, `auto`, or an integer in `[lo, hi]`.
+fn parse_dt_u32(value: &str, lo: i64, hi: i64) -> Result<DtU32, BadSetting> {
+    match value {
+        "off" => Ok(DtU32::Off),
+        "auto" => Ok(DtU32::Auto),
+        other => Ok(DtU32::Fixed(number(other, lo, hi)?)),
+    }
+}
+
+/// Optional 5-element u32 property: `off`, `auto`, or five comma-separated unsigned integers (`0..=u32::MAX`).
+fn parse_dt_u32x5(value: &str) -> Result<DtU32x5, BadSetting> {
+    match value {
+        "off" => Ok(DtU32x5::Off),
+        "auto" => Ok(DtU32x5::Auto),
+        other => {
+            let mut parts = other.split(',');
+            let mut out = [0u32; 5];
+            for slot in &mut out {
+                let s = parts.next().ok_or(BadSetting)?;
+                *slot = number(s, 0, i64::from(u32::MAX))?;
+            }
+            if parts.next().is_some() {
+                return Err(BadSetting);
+            }
+            Ok(DtU32x5::Fixed(out))
+        }
+    }
+}
+
+/// data-store-size=: `default`, `manifest`, `auto`, or a size in `1 GiB..=4096 GiB`.
+fn parse_data_store_size(value: &str) -> Result<DataStoreSize, BadSetting> {
+    match value {
+        "default" => Ok(DataStoreSize::Default),
+        "manifest" => Ok(DataStoreSize::Manifest),
+        "auto" => Ok(DataStoreSize::Auto),
+        other => match parse_size(other) {
+            Some(bytes) if (GIB..=4096 * GIB).contains(&bytes) => Ok(DataStoreSize::Fixed(bytes)),
+            _ => Err(BadSetting),
+        },
     }
 }
 
@@ -1250,6 +1459,20 @@ impl Config {
             identity_ecid: None,
             identity_model: None,
             identity_udid_version: None,
+            wifi_mac: WifiMac::Synthetic,
+            product_name: DtText::Off,
+            product_description: DtText::Off,
+            sub_product_type: DtText::Off,
+            board_id: DtU32::Off,
+            island_notch_location: DtU32::Off,
+            oled_display: false,
+            data_store_size: DataStoreSize::Default,
+            soc_generation: DtText::Off,
+            front_cam_offset: DtU32x5::Off,
+            side_button_location: DtU32x5::Off,
+            s25u_ui: false,
+            cell_ui: false,
+            container_fix: false,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1523,6 +1746,20 @@ impl Config {
                 self.identity_udid_version =
                     if value == "off" { None } else { Some(named(identity::parse_udid_version(value))?) };
             }
+            "wifi-mac" => self.wifi_mac = named(WifiMac::parse(value))?,
+            "product-name" => self.product_name = parse_dt_text(value)?,
+            "product-description" => self.product_description = parse_dt_text(value)?,
+            "sub-product-type" => self.sub_product_type = parse_dt_text(value)?,
+            "board-id" => self.board_id = parse_dt_u32(value, 0, 255)?,
+            "island-notch-location" => self.island_notch_location = parse_dt_u32(value, 1, 10_000)?,
+            "oled-display" => self.oled_display = flag(value)?,
+            "data-store-size" => self.data_store_size = parse_data_store_size(value)?,
+            "soc-generation" => self.soc_generation = parse_dt_text(value)?,
+            "front-cam-offset" => self.front_cam_offset = parse_dt_u32x5(value)?,
+            "side-button-location" => self.side_button_location = parse_dt_u32x5(value)?,
+            "s25u-ui" => self.s25u_ui = flag(value)?,
+            "cell-ui" => self.cell_ui = flag(value)?,
+            "container-fix" => self.container_fix = flag(value)?,
             "astc" => self.astc = flag(value)?,
             "display-post" => {
                 self.display_post_serial = named(match value {
@@ -1919,7 +2156,7 @@ impl Config {
         take!(self, image, "keystore-tee-alias", keystore_tee_alias);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
-        take!(self, image, "display-zero-copy", display_zero_copy);
+        take_device!(self, image, device, "display-zero-copy", display_zero_copy);
         take!(self, image, "display-ack", display_ack_send);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
             self.display_ack_send = device.display_ack_send;
@@ -1943,7 +2180,7 @@ impl Config {
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
-        take!(self, image, "task-trim-idle", task_trim_idle);
+        take_device!(self, image, device, "task-trim-idle", task_trim_idle);
         take!(self, image, "timer-coalesce", timer_coalesce);
         take!(self, image, "non-pac-emu", non_pac_emu);
         take!(self, image, "a64-table", a64_table);
@@ -1968,8 +2205,8 @@ impl Config {
         take!(self, image, "cpu-pin", cpu_pin);
         take!(self, image, "cpu-fast-first", cpu_fast_first);
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
-        take!(self, image, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
-        take!(self, image, "cell-iradio", cell_iradio);
+        take_device!(self, image, device, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
+        take_device!(self, image, device, "cell-iradio", cell_iradio);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {
@@ -2057,6 +2294,22 @@ impl Config {
         if !self.given("artwork-subtype") && !image.given("artwork-subtype") && device.given("artwork-subtype") {
             self.artwork_subtype = device.artwork_subtype;
         }
+        take_device!(self, image, device, "product-id", product_id);
+        take_device!(self, image, device, "memory-class", memory_class);
+        take_device!(self, image, device, "wifi-mac", wifi_mac);
+        take_device!(self, image, device, "product-name", product_name);
+        take_device!(self, image, device, "product-description", product_description);
+        take_device!(self, image, device, "sub-product-type", sub_product_type);
+        take_device!(self, image, device, "board-id", board_id);
+        take_device!(self, image, device, "island-notch-location", island_notch_location);
+        take_device!(self, image, device, "oled-display", oled_display);
+        take_device!(self, image, device, "data-store-size", data_store_size);
+        take_device!(self, image, device, "soc-generation", soc_generation);
+        take_device!(self, image, device, "front-cam-offset", front_cam_offset);
+        take_device!(self, image, device, "side-button-location", side_button_location);
+        take_device!(self, image, device, "s25u-ui", s25u_ui);
+        take_device!(self, image, device, "cell-ui", cell_ui);
+        take_device!(self, image, device, "container-fix", container_fix);
         take!(self, image, "ios16-fixup", ios16_fixup);
         if self.text_fixups.is_empty() {
             self.text_fixups = image.text_fixups.clone();
@@ -2180,7 +2433,7 @@ impl Config {
     /// The guest's RAM: the command line's ram=, else the image set's, else auto; the lock, the valve, what fits.
     fn finish_ram(&mut self, image: &Config, device: &Config, can_lock: &dyn Fn() -> bool) -> Result<(), ConfigError> {
         take!(self, image, "ram", ram_bytes);
-        take!(self, image, "ram-view", ram_view); // docs/booter.md 2.2 "The memory view"
+        take_device!(self, image, device, "ram-view", ram_view); // docs/booter.md 2.2 "The memory view"
         take!(self, image, "ram-percent", ram_percent);
         take!(self, image, "ram-host-floor", ram_host_floor);
         take!(self, image, "host-mem-log", host_mem_log);
@@ -2524,6 +2777,27 @@ impl Config {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-view"
+            | "product-id"
+            | "memory-class"
+            | "wifi-mac"
+            | "product-name"
+            | "product-description"
+            | "sub-product-type"
+            | "board-id"
+            | "island-notch-location"
+            | "oled-display"
+            | "data-store-size"
+            | "soc-generation"
+            | "front-cam-offset"
+            | "side-button-location"
+            | "s25u-ui"
+            | "cell-ui"
+            | "container-fix"
+            | "display-zero-copy"
+            | "task-trim-idle"
+            | "wifi-cell-if-no-wifi"
+            | "cell-iradio"
             | "sensors-hz" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
@@ -2652,6 +2926,27 @@ fn device_key(key: &str) -> bool {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-view"
+            | "product-id"
+            | "memory-class"
+            | "wifi-mac"
+            | "product-name"
+            | "product-description"
+            | "sub-product-type"
+            | "board-id"
+            | "island-notch-location"
+            | "oled-display"
+            | "data-store-size"
+            | "soc-generation"
+            | "front-cam-offset"
+            | "side-button-location"
+            | "s25u-ui"
+            | "cell-ui"
+            | "container-fix"
+            | "display-zero-copy"
+            | "task-trim-idle"
+            | "wifi-cell-if-no-wifi"
+            | "cell-iradio"
             | "sensors-hz"
     ) || key.starts_with("hw-backend")
 }

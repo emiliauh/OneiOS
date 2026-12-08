@@ -866,6 +866,8 @@ fn bridge_cell_status_advertises_answers_and_pushes_sanitized_updates() {
     // Seed with unsanitized out-of-range fields and dirty tail bytes: CellStatus sanitizes before advertising/sending.
     let mut raw_op = [0xAAu8; OB_CELL_OPERATOR_MAX];
     raw_op[..8].copy_from_slice(b"Car\x07ier\0");
+    let mut raw_bb = [0xBBu8; OB_CELL_BASEBAND_MAX];
+    raw_bb[..20].copy_from_slice(b"S938USQUDDZJB,other\0");
     assert!(cell.update(ObCellState {
         version: 99,
         flags: OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_DATA_CONNECTED | 0xFFFF_0000,
@@ -878,6 +880,7 @@ fn bridge_cell_status_advertises_answers_and_pushes_sanitized_updates() {
         signal_dbm: -92,
         seq: 0,
         operator_name: raw_op,
+        baseband_version: raw_bb,
     }));
 
     // Once active, HELLO advertises 1 << OB_CH_CELL.
@@ -886,14 +889,14 @@ fn bridge_cell_status_advertises_answers_and_pushes_sanitized_updates() {
     assert_eq!(g.reap(OB_QUEUE_RX), Some(16));
     assert_eq!(ObCtlHello::read_from(&g.body(2, ObCtlHello::SIZE)).channels, (1 << OB_CH_CONTROL) | (1 << OB_CH_CELL));
 
-    // OB_CELL_QUERY returns the sanitized 52-byte ObCellState.
+    // OB_CELL_QUERY returns the sanitized 84-byte ObCellState.
     g.post1(OB_QUEUE_RX, 3, OB_MAX_MESSAGE, true);
     g.send_message(OB_CH_CELL, OB_CELL_QUERY, &[]);
     assert_eq!(g.reap(OB_QUEUE_RX), Some((ObHeader::SIZE + ObCellState::SIZE) as u32));
-    assert_eq!(ObCellState::SIZE, 52);
+    assert_eq!(ObCellState::SIZE, 84);
     let h = g.header(3);
-    assert_eq!((h.channel, h.kind, h.length), (OB_CH_CELL, OB_CELL_STATE, 52));
-    let st = ObCellState::read_from(&g.body(3, ObCellState::SIZE));
+    assert_eq!((h.channel, h.kind, h.length), (OB_CH_CELL, OB_CELL_STATE, 84));
+    let st = decode_cell_state_wire(&g.body(3, ObCellState::SIZE)).expect("v2 wire");
     assert_eq!(st.version, OB_CELL_PROTO_VERSION);
     assert_eq!(st.flags, OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_DATA_CONNECTED);
     assert_eq!(st.active_slot, 1);
@@ -902,6 +905,32 @@ fn bridge_cell_status_advertises_answers_and_pushes_sanitized_updates() {
     assert_eq!(st.signal_dbm, -92);
     assert_eq!(&st.operator_name[..7], b"Car?ier");
     assert!(st.operator_name[7..].iter().all(|&b| b == 0), "tail bytes after NUL must be zeroed");
+    assert_eq!(&st.baseband_version[..13], b"S938USQUDDZJB");
+    assert!(st.baseband_version[13..].iter().all(|&b| b == 0), "baseband tail after NUL must be zeroed");
+    assert!(
+        crate::devices::bridge_dev::encode_cell_baseband("351234567890123").iter().all(|&b| b == 0),
+        "numeric identifiers >=10 digits must never pass into baseband_version"
+    );
+
+    // Legacy 52-byte v1 payload still decodes cleanly with zeroed baseband_version.
+    let v1_wire = ObCellStateV1 {
+        version: OB_CELL_PROTO_VERSION_V1,
+        flags: st.flags,
+        active_slot: 1,
+        slot_count: 2,
+        sim_state: OB_CELL_SIM_READY,
+        reg_state: OB_CELL_REG_HOME,
+        rat: OB_CELL_RAT_LTE,
+        bars: 2,
+        signal_dbm: -99,
+        seq: 9,
+        operator_name: encode_cell_operator("Legacy"),
+    }
+    .to_bytes();
+    let v1_decoded = decode_cell_state_wire(&v1_wire).expect("v1 wire");
+    assert_eq!(v1_decoded.version, OB_CELL_PROTO_VERSION);
+    assert_eq!(&v1_decoded.operator_name[..6], b"Legacy");
+    assert!(v1_decoded.baseband_version.iter().all(|&b| b == 0));
 
     // Duplicate state update is suppressed (no spurious message to guest).
     g.post1(OB_QUEUE_RX, 4, OB_MAX_MESSAGE, true);

@@ -1,0 +1,213 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * OneiOS Stage 4 pure cellular UI mapping helpers shared by userland/cellui/OneiOSCellUI.m
+ * (arm64e guest dylib) and userland/cellui/tests/test_cellui.c (host tests).
+ *
+ * Privacy invariant: reads ONLY sanitized fields in struct ob_cell_state (never ICCID, IMSI,
+ * EID, IMEI, MSISDN, PLMN, or cell IDs).
+ */
+#ifndef ONEIOS_CELLUI_MAP_H
+#define ONEIOS_CELLUI_MAP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../../drivers/cell/oneios_cell_proto.h"
+
+enum {
+	CELLUI_PROCESS_IGNORE = 0,
+	CELLUI_PROCESS_SPRINGBOARD = 1,
+	CELLUI_PROCESS_PREFERENCES = 2,
+};
+
+static inline int
+cellui_classify_process(const char *prog)
+{
+	if (!prog) {
+		return CELLUI_PROCESS_IGNORE;
+	}
+	if (strcmp(prog, "SpringBoard") == 0) {
+		return CELLUI_PROCESS_SPRINGBOARD;
+	}
+	if (strcmp(prog, "Preferences") == 0) {
+		return CELLUI_PROCESS_PREFERENCES;
+	}
+	return CELLUI_PROCESS_IGNORE;
+}
+
+static inline bool
+cellui_has_bootarg_token(const char *bootargs, const char *token)
+{
+	if (!bootargs || !token || token[0] == '\0') {
+		return false;
+	}
+	size_t tlen = strlen(token);
+	const char *p = bootargs;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		const char *end = p;
+		while (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\n' && *end != '\r') {
+			end++;
+		}
+		if ((size_t)(end - p) == tlen && memcmp(p, token, tlen) == 0) {
+			return true;
+		}
+		p = end;
+	}
+	return false;
+}
+
+static inline bool
+cellui_bootargs_disabled(const char *bootargs)
+{
+	return cellui_has_bootarg_token(bootargs, "oneios-cell=0") ||
+	       cellui_has_bootarg_token(bootargs, "oneios-cell-ui=0");
+}
+
+static inline bool
+cellui_decode_state(const uint8_t *buf, size_t len, struct ob_cell_state *out)
+{
+	if (!buf || !out || len > UINT32_MAX) {
+		return false;
+	}
+	return ob_cell_from_payload(buf, (uint32_t)len, out);
+}
+
+static inline bool
+cellui_is_registered(const struct ob_cell_state *st)
+{
+	return st && (st->flags & OB_CELL_FLAG_RADIO_ON) != 0 &&
+	       st->sim_state == OB_CELL_SIM_READY &&
+	       (st->reg_state == OB_CELL_REG_HOME || st->reg_state == OB_CELL_REG_ROAMING);
+}
+
+/* Maps sanitized RAT + registration state to STStatusBarDataCellularEntry.type (docs/cellular.md). */
+static inline long
+cellui_rat_to_statusbar_type(const struct ob_cell_state *st)
+{
+	if (!cellui_is_registered(st)) {
+		return 0;
+	}
+	switch (st->rat) {
+	case OB_CELL_RAT_5G_NR:  return 10; /* 5G */
+	case OB_CELL_RAT_LTE_CA: return 6;  /* LTE */
+	case OB_CELL_RAT_LTE:    return 6;  /* LTE */
+	case OB_CELL_RAT_3G:     return 4;  /* UMTS / 3G */
+	case OB_CELL_RAT_EDGE:   return 4;
+	case OB_CELL_RAT_GSM:    return 4;
+	default:                 return 0;
+	}
+}
+
+/* Status bar cellular entry state: 5 = active service/searching bar display, 0 = off/disabled. */
+static inline long
+cellui_statusbar_status(const struct ob_cell_state *st)
+{
+	if (!st || (st->flags & OB_CELL_FLAG_RADIO_ON) == 0 || st->sim_state == OB_CELL_SIM_ABSENT) {
+		return 0;
+	}
+	return 5;
+}
+
+static inline long
+cellui_effective_bars(const struct ob_cell_state *st)
+{
+	if (!cellui_is_registered(st)) {
+		return 0;
+	}
+	return (st->bars > 4u) ? 4L : (long)st->bars;
+}
+
+/* STTelephonyRegistrationStatus style enum (0=unknown, 1=not registered, 2=home, 3=searching, 4=denied, 5=roaming). */
+static inline unsigned long
+cellui_st_reg_status(const struct ob_cell_state *st)
+{
+	if (!st || (st->flags & OB_CELL_FLAG_RADIO_ON) == 0) {
+		return 1;
+	}
+	switch (st->reg_state) {
+	case OB_CELL_REG_HOME:      return 2;
+	case OB_CELL_REG_SEARCHING: return 3;
+	case OB_CELL_REG_DENIED:    return 4;
+	case OB_CELL_REG_ROAMING:   return 5;
+	default:                    return 1;
+	}
+}
+
+static inline const char *
+cellui_ct_sim_status(uint8_t sim_state)
+{
+	switch (sim_state) {
+	case OB_CELL_SIM_READY:      return "kCTSIMSupportSIMStatusReady";
+	case OB_CELL_SIM_NOT_READY:  return "kCTSIMSupportSIMStatusNotReady";
+	case OB_CELL_SIM_PIN_LOCKED: return "kCTSIMSupportSIMStatusPINLocked";
+	case OB_CELL_SIM_PUK_LOCKED: return "kCTSIMSupportSIMStatusPUKLocked";
+	case OB_CELL_SIM_ERROR:      return "kCTSIMSupportSIMStatusMemoryFailure";
+	default:                     return "kCTSIMSupportSIMStatusNotInserted";
+	}
+}
+
+static inline void
+cellui_carrier_display(const struct ob_cell_state *st, char *out, size_t out_cap)
+{
+	if (!out || out_cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (!st || (st->flags & OB_CELL_FLAG_RADIO_ON) == 0 || st->sim_state == OB_CELL_SIM_ABSENT) {
+		return;
+	}
+	if (st->sim_state == OB_CELL_SIM_PIN_LOCKED) {
+		snprintf(out, out_cap, "SIM Locked");
+		return;
+	}
+	if (st->sim_state == OB_CELL_SIM_PUK_LOCKED) {
+		snprintf(out, out_cap, "PUK Locked");
+		return;
+	}
+	if (st->reg_state == OB_CELL_REG_SEARCHING) {
+		snprintf(out, out_cap, "Searching...");
+		return;
+	}
+	if (st->reg_state == OB_CELL_REG_EMERGENCY) {
+		snprintf(out, out_cap, "SOS Only");
+		return;
+	}
+	if (st->reg_state != OB_CELL_REG_HOME && st->reg_state != OB_CELL_REG_ROAMING) {
+		snprintf(out, out_cap, "No Service");
+		return;
+	}
+	if (st->operator_name[0] != '\0') {
+		snprintf(out, out_cap, "%s", st->operator_name);
+	} else {
+		snprintf(out, out_cap, "Cellular");
+	}
+}
+
+static inline void
+cellui_modem_firmware_display(const struct ob_cell_state *st, char *out, size_t out_cap)
+{
+	if (!out || out_cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (!st) {
+		return;
+	}
+	if (st->baseband_version[0] != '\0') {
+		snprintf(out, out_cap, "%s", st->baseband_version);
+	} else if ((st->flags & OB_CELL_FLAG_RADIO_ON) != 0 || (st->flags & OB_CELL_FLAG_SIM_PRESENT) != 0) {
+		snprintf(out, out_cap, "Host Modem");
+	}
+}
+
+#endif

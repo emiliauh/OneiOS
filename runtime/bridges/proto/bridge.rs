@@ -252,8 +252,11 @@ pub fn keystore_alias_valid(alias: &str) -> bool {
 
 // ---- Stage 4 cellular status (drivers/cell/oneios_cell_proto.h) -----------------------------
 pub const ONEIOS_CH_CELL: u16 = OB_CH_CELL;
-pub const OB_CELL_PROTO_VERSION: u32 = 1;
+pub const OB_CELL_PROTO_VERSION_V1: u32 = 1;
+pub const OB_CELL_PROTO_VERSION: u32 = 2;
 pub const OB_CELL_OPERATOR_MAX: usize = 32;
+pub const OB_CELL_BASEBAND_MAX: usize = 32;
+pub const OB_CELL_STATE_V1_SIZE: usize = 52;
 pub const OB_CELL_SIGNAL_UNKNOWN: i16 = -32768;
 
 pub const OB_CELL_QUERY: u16 = 1;
@@ -292,7 +295,24 @@ pub const OB_CELL_RAT_5G_NR: u8 = 6;
 pub const OB_CELL_RAT_IWLAN: u8 = 7;
 
 wire_struct! {
-    /// Sanitized cellular telemetry (52 bytes, zero PII) shared with `drivers/cell/OneiOSCell.c`.
+    /// Sanitized v1 cellular telemetry (52 bytes, zero PII) kept for wire backward compatibility.
+    pub struct ObCellStateV1 {
+        pub version: u32,
+        pub flags: u32,
+        pub active_slot: u8,
+        pub slot_count: u8,
+        pub sim_state: u8,
+        pub reg_state: u8,
+        pub rat: u8,
+        pub bars: u8,
+        pub signal_dbm: i16,
+        pub seq: u32,
+        pub operator_name: [u8; 32],
+    }
+}
+
+wire_struct! {
+    /// Sanitized v2 cellular telemetry (84 bytes, zero PII) shared with `drivers/cell/OneiOSCell.c`.
     pub struct ObCellState {
         pub version: u32,
         pub flags: u32,
@@ -305,5 +325,35 @@ wire_struct! {
         pub signal_dbm: i16,
         pub seq: u32,
         pub operator_name: [u8; 32],
+        pub baseband_version: [u8; 32],
+    }
+}
+
+/// Decodes either a v2 (84-byte) or legacy v1 (52-byte) `OB_CELL_STATE` wire payload into canonical [`ObCellState`].
+pub fn decode_cell_state_wire(bytes: &[u8]) -> Option<ObCellState> {
+    if bytes.len() < OB_CELL_STATE_V1_SIZE {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+    if version == OB_CELL_PROTO_VERSION_V1 {
+        let v1 = ObCellStateV1::read_from(&bytes[..OB_CELL_STATE_V1_SIZE]);
+        Some(ObCellState {
+            version: OB_CELL_PROTO_VERSION,
+            flags: v1.flags,
+            active_slot: v1.active_slot,
+            slot_count: v1.slot_count,
+            sim_state: v1.sim_state,
+            reg_state: v1.reg_state,
+            rat: v1.rat,
+            bars: v1.bars,
+            signal_dbm: v1.signal_dbm,
+            seq: v1.seq,
+            operator_name: v1.operator_name,
+            baseband_version: [0u8; OB_CELL_BASEBAND_MAX],
+        })
+    } else if version == OB_CELL_PROTO_VERSION && bytes.len() >= ObCellState::SIZE {
+        Some(ObCellState::read_from(&bytes[..ObCellState::SIZE]))
+    } else {
+        None
     }
 }

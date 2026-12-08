@@ -330,7 +330,11 @@ public final class OneiOSDisplay {
             try {
                 specs.getClass().getField("displayToken").set(specs, token);
             } catch (NoSuchFieldException ignored) { /* Android 11-16 specs have no displayToken */ }
-            set = sc.getMethod("setDesiredDisplayModeSpecs", binder, arr.getClass()).invoke(null, token, arr);
+            try {
+                set = sc.getMethod("setDesiredDisplayModeSpecs", binder, arr.getClass()).invoke(null, token, arr);
+            } catch (NoSuchMethodException singleArgArray) {
+                set = sc.getMethod("setDesiredDisplayModeSpecs", arr.getClass()).invoke(null, arr);
+            }
             arrayApi = true;
         }
         if (set instanceof Boolean && !((Boolean) set)) {

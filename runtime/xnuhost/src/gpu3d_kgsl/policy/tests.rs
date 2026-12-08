@@ -1483,3 +1483,55 @@ fn safari_stale_gov_ratio_and_1hz_playback_no_pingpong() {
     let (_, f_stall) = p.frame_start(Class::Render, t, 0);
     assert_eq!(f_stall.level, Level::Top, "brief 150 ms stall with active miss backoff must hold Top");
 }
+
+/// Galaxy S25 Ultra (SM8750, Adreno 830, 160-1200 MHz, ratio_x16 = 120) under `gpu-level=deadline` with
+/// `anim_hold_ns = 0`: Boot 1's 1.8 ms median Top work runs ~2.8 ms at interactive Mid (~756 MHz, ~63% top),
+/// staying cleanly in `Level::Mid` across 120 Hz swipes without thermal-pinning 1200 MHz Top, escalating only on
+/// real >budget Mid misses and expiring to `Level::Governor` after touch hysteresis settles idle.
+#[test]
+fn s25_ultra_a830_deadline_three_tier() {
+    let freqs_hz =
+        [1_200_000_000, 1_050_000_000, 900_000_000, 756_000_000, 600_000_000, 450_000_000, 300_000_000, 160_000_000];
+    let mid = pick_mid_level(&freqs_hz).expect("Adreno 830 mid level");
+    assert_eq!(mid.freq_hz, 756_000_000);
+
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = (freqs_hz[0] * 16 / *freqs_hz.last().unwrap()) as u32; // 120
+    p.configure_mid(mid.mid_x16);
+    assert_eq!(p.anim_hold_ns, 0);
+
+    let mut t = 10_000 * MS;
+    // Touch activity wakes Governor -> Mid immediately (never slams 1200 MHz Top).
+    assert_eq!(p.touch_activity(t), Action::Mid);
+    assert_eq!(p.level, Level::Mid);
+
+    // 120 Hz frames at Boot 1's workload (~2.8 ms at Mid) remain at Mid without escalating to Top or lapping budget.
+    let ups_before = p.ups;
+    for _ in 0..60 {
+        t += 8333 * US;
+        let (act, fr) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(act, Action::None);
+        assert_eq!(fr.level, Level::Mid);
+        p.frame_done(&fr, 2800);
+    }
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.ups, ups_before);
+    assert_eq!(p.misses, 0);
+    assert_eq!(p.late, 0);
+
+    // Heavy >budget Mid frame (9.0 ms > 8.33 ms) escalates immediately to 1200 MHz Top.
+    t += 8333 * US;
+    let (_, f_heavy) = p.frame_start(Class::Render, t, 0);
+    p.frame_done(&f_heavy, 9000);
+    assert_eq!(p.level, Level::Top);
+
+    // Once fast 1.8 ms frames return and idle settles past TOUCH_HOLD_NS, ladder steps Top -> Mid -> Governor.
+    for _ in 0..32 {
+        t += 8333 * US;
+        frame(&mut p, Class::Render, t, 0, 1800);
+    }
+    assert_eq!(p.level, Level::Mid);
+    let dl = p.next_idle_deadline_ns().expect("idle deadline at Mid");
+    assert_eq!(p.expire_idle(dl), Some(Action::Governor));
+    assert_eq!(p.level, Level::Governor);
+}

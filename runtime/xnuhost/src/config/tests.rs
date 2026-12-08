@@ -1461,8 +1461,8 @@ fn host_device() {
         assert_eq!(host_clear(c), off);
     }
     // The S25 Ultra: 1440x3120@120 panel fallback, built-in side keys, deferred libmalloc reclaim, background job
-    // disables, S Pen, hardware encoder, and SoC thermal + Oryon CPU placement environment defaults (set by the
-    // session, not here).
+    // disables, S Pen, hardware encoder, zero-copy display, 3-tier A830 GPU deadline pacing, opt-in V54 DT + UI/cell
+    // dylibs, 1792M reserve, auto data-store sizing, and SoC thermal + Oryon CPU placement environment defaults.
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
@@ -1471,16 +1471,50 @@ fn host_device() {
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
-    assert!(c.display_ack_send && c.gpu_level == GpuLevel::Hold);
-    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 250, 20));
-    assert_eq!(c.ram_session_reserve, 2048 << 20);
+    assert!(c.display_ack_send && c.display_zero_copy && c.gpu_level == GpuLevel::Deadline);
+    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (0, 250, 20));
+    assert_eq!(c.ram_session_reserve, 1792 << 20);
+    assert_eq!(c.ram_view, RAM_VIEW_AUTO);
+    assert_eq!(c.memory_class, MemoryClass::Auto);
+    assert_eq!(c.task_trim_idle, 15);
+    assert_eq!(c.ram_tasks_awake, 120);
+    assert_eq!(c.data_store_size, DataStoreSize::Auto);
+    assert_eq!((c.wifi_cell_if_no_wifi, c.cell_iradio, c.wifi_mac), (Some(true), Some(true), WifiMac::Host));
+    assert_eq!(
+        (
+            c.product_name.resolve(Some("iPhone 17 Pro Max")),
+            c.product_description.resolve(Some("iPhone 17 Pro Max")),
+            c.sub_product_type.resolve(Some("iPhone18,2")),
+            c.board_id.resolve(Some(0x0e)),
+            c.soc_generation.resolve(Some("H18")),
+            c.island_notch_location.resolve(Some(144)),
+            c.oled_display,
+        ),
+        (
+            Some("iPhone 17 Pro Max".to_owned()),
+            Some("iPhone 17 Pro Max".to_owned()),
+            Some("iPhone18,2".to_owned()),
+            Some(0x0e),
+            Some("H18".to_owned()),
+            Some(144),
+            true,
+        )
+    );
+    assert!(
+        c.front_cam_offset == DtU32x5::Auto
+            && c.side_button_location == DtU32x5::Auto
+            && c.s25u_ui
+            && c.cell_ui
+            && c.container_fix
+    );
     assert_eq!(c.corner_radius, 19);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(448), 120_000));
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
             && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
-            && c.boot_args.contains("oneios-disable-jobs-add=com.apple.mediaanalysisd,")
+            && c.boot_args.contains("oneios-disable-jobs-add=.mediaanalysisd,")
+            && c.boot_args.contains("kern.compressor_pool_multiplier=2")
     );
     assert!(
         c.host_line.contains(
@@ -1499,11 +1533,32 @@ fn host_device() {
     c.session_mode = SessionMode::Hosted;
     c.touch_exclusive = false;
     c.display_ack_send = false;
+    c.display_zero_copy = false;
     c.gpu_level = GpuLevel::Deadline;
     c.gpu_anim_hold_ms = 0;
     c.cpu_ui_hold_ms = 0;
     c.sensors_hz = 50;
     c.ram_session_reserve = off.ram_session_reserve;
+    c.ram_view = off.ram_view;
+    c.memory_class = off.memory_class;
+    c.task_trim_idle = off.task_trim_idle;
+    c.ram_tasks_awake = off.ram_tasks_awake;
+    c.data_store_size = off.data_store_size;
+    c.wifi_cell_if_no_wifi = off.wifi_cell_if_no_wifi;
+    c.cell_iradio = off.cell_iradio;
+    c.wifi_mac = off.wifi_mac;
+    c.product_name = off.product_name.clone();
+    c.product_description = off.product_description.clone();
+    c.sub_product_type = off.sub_product_type.clone();
+    c.board_id = off.board_id;
+    c.soc_generation = off.soc_generation.clone();
+    c.island_notch_location = off.island_notch_location;
+    c.oled_display = false;
+    c.front_cam_offset = off.front_cam_offset;
+    c.side_button_location = off.side_button_location;
+    c.s25u_ui = false;
+    c.cell_ui = false;
+    c.container_fix = false;
     c.ram_fit = off.ram_fit;
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
@@ -2432,7 +2487,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 15] = [
+    const LOOSE: [&str; 21] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2442,6 +2497,12 @@ fn the_catalog() {
         "disk-rw",
         "data-store",
         "keystore-tee-alias",
+        "product-name",
+        "product-description",
+        "sub-product-type",
+        "soc-generation",
+        "front-cam-offset",
+        "side-button-location",
         // the device-identity profile: its own rules (oneios_switches::identity), not only a length
         "identity-serial",
         "identity-mlb",
@@ -2484,6 +2545,7 @@ fn the_catalog() {
         ("bluetooth", Bluetooth::ALL.iter().map(|v| v.as_str()).collect()),
         ("haptics", Haptics::ALL.iter().map(|v| v.as_str()).collect()),
         ("wifi", Wifi::ALL.iter().map(|v| v.as_str()).collect()),
+        ("wifi-mac", WifiMac::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen", Pen::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen-rotate", PenRotate::ALL.iter().map(|v| v.as_str()).collect()),
         ("encoder", Encoder::ALL.iter().map(|v| v.as_str()).collect()),
@@ -3316,5 +3378,223 @@ fn wifi_and_gpu_level_device_defaults() {
     assert_eq!(s24.gpu_level, GpuLevel::Hold);
     let s24_deadline = rig.finish(Some(&props), None, Some("gpu-level=deadline")).unwrap();
     assert_eq!(s24_deadline.gpu_level, GpuLevel::Deadline);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn identity_dt_wifi_mac_ram_view_and_data_store_size_keys() {
+    // Built-in defaults keep S24 Ultra and iOS 16.5 device trees byte-for-byte unchanged.
+    let def = Config::default();
+    assert_eq!(def.wifi_mac, WifiMac::Synthetic);
+    assert_eq!(def.product_name, DtText::Off);
+    assert_eq!(def.product_description, DtText::Off);
+    assert_eq!(def.sub_product_type, DtText::Off);
+    assert_eq!(def.board_id, DtU32::Off);
+    assert_eq!(def.island_notch_location, DtU32::Off);
+    assert!(!def.oled_display);
+    assert_eq!(def.data_store_size, DataStoreSize::Default);
+    assert_eq!(def.soc_generation, DtText::Off);
+    assert_eq!(def.front_cam_offset, DtU32x5::Off);
+    assert_eq!(def.side_button_location, DtU32x5::Off);
+    assert!(!def.s25u_ui);
+    assert!(!def.cell_ui);
+    assert!(!def.container_fix);
+
+    // Every new + promoted device-table key is registered with GIVEN_KEYS, device_key(), and given_above().
+    for key in [
+        "ram-view",
+        "memory-class",
+        "product-id",
+        "wifi-mac",
+        "product-name",
+        "product-description",
+        "sub-product-type",
+        "board-id",
+        "island-notch-location",
+        "oled-display",
+        "data-store-size",
+        "soc-generation",
+        "front-cam-offset",
+        "side-button-location",
+        "s25u-ui",
+        "cell-ui",
+        "container-fix",
+        "display-zero-copy",
+        "task-trim-idle",
+        "wifi-cell-if-no-wifi",
+        "cell-iradio",
+    ] {
+        assert!(device_key(key), "{key} must be accepted by device_key()");
+        let mut cli = Config::new();
+        let img = Config::new();
+        assert!(!cli.given_above(&img, &HwSettings::default(), key, ""));
+        let val = match key {
+            "ram-view" | "product-id" | "memory-class" => "auto",
+            "wifi-mac" => "host",
+            "oled-display"
+            | "s25u-ui"
+            | "cell-ui"
+            | "container-fix"
+            | "display-zero-copy"
+            | "wifi-cell-if-no-wifi"
+            | "cell-iradio" => "1",
+            "task-trim-idle" => "15",
+            "data-store-size" => "manifest",
+            _ => "auto",
+        };
+        cli.set(key, val).unwrap();
+        assert!(cli.given_above(&img, &HwSettings::default(), key, val), "{key}");
+    }
+
+    // Parsing valid and invalid values.
+    let mut c = Config::new();
+    c.set("wifi-mac", "host").unwrap();
+    c.set("product-name", "iPhone 17 Pro Max").unwrap();
+    c.set("product-description", "auto").unwrap();
+    c.set("sub-product-type", "iPhone18,2").unwrap();
+    c.set("board-id", "14").unwrap();
+    c.set("island-notch-location", "144").unwrap();
+    c.set("oled-display", "1").unwrap();
+    c.set("data-store-size", "128G").unwrap();
+    c.set("soc-generation", "H18").unwrap();
+    c.set("front-cam-offset", "0,7341,5493,1000,0").unwrap();
+    c.set("side-button-location", "auto").unwrap();
+    c.set("s25u-ui", "1").unwrap();
+    c.set("cell-ui", "1").unwrap();
+    assert_eq!(c.wifi_mac, WifiMac::Host);
+    assert_eq!(c.product_name.resolve(Some("Auto")), Some("iPhone 17 Pro Max".to_owned()));
+    assert_eq!(c.product_description.resolve(Some("iPhone 17 Pro Max")), Some("iPhone 17 Pro Max".to_owned()));
+    assert_eq!(c.sub_product_type.resolve(None), Some("iPhone18,2".to_owned()));
+    assert_eq!(c.board_id.resolve(None), Some(14));
+    assert_eq!(c.island_notch_location.resolve(None), Some(144));
+    assert!(c.oled_display);
+    assert_eq!(c.data_store_size, DataStoreSize::Fixed(128 << 30));
+    assert_eq!(c.soc_generation.resolve(None), Some("H18".to_owned()));
+    assert_eq!(c.front_cam_offset.resolve(None), Some([0, 7341, 5493, 1000, 0]));
+    assert_eq!(
+        c.side_button_location.resolve(Some([728_640, 1_583_140, 441_285, 176_950, 10_000])),
+        Some([728_640, 1_583_140, 441_285, 176_950, 10_000])
+    );
+    assert!(c.s25u_ui && c.cell_ui);
+    c.set("container-fix", "1").unwrap();
+    assert!(c.container_fix);
+
+    for (k, v) in [
+        ("wifi-mac", "real"),
+        ("product-name", ""),
+        ("product-name", &"a".repeat(64)),
+        ("product-name", "bad\nline"),
+        ("product-description", ""),
+        ("sub-product-type", ""),
+        ("board-id", "-1"),
+        ("board-id", "256"),
+        ("island-notch-location", "0"),
+        ("island-notch-location", "10001"),
+        ("oled-display", "2"),
+        ("data-store-size", "0"),
+        ("data-store-size", "512M"),
+        ("data-store-size", "4097G"),
+        ("data-store-size", "huge"),
+        ("soc-generation", ""),
+        ("front-cam-offset", "1,2,3,4"),
+        ("front-cam-offset", "1,2,3,4,5,6"),
+        ("front-cam-offset", "1,2,3,4,-1"),
+        ("side-button-location", "1,2,3"),
+        ("s25u-ui", "2"),
+        ("cell-ui", "2"),
+        ("container-fix", "2"),
+    ] {
+        assert!(Config::default().set(k, v).is_err(), "{k}={v:?} must be refused");
+    }
+
+    // Image / session config precedence over built-in defaults through finish_with(), plus S24U invariance.
+    let dir = testdir("identity-dt-storage");
+    let img = image_set(&dir, "image");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig =
+        HostRig { image: img.clone(), meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+    let props_s24 = host_props(&dir, "s24u", "SM-S928B", "SM8650");
+    let s24 = rig.finish(Some(&props_s24), None, None).unwrap();
+    assert_eq!(s24.wifi_mac, WifiMac::Synthetic);
+    assert_eq!(s24.product_name, DtText::Off);
+    assert_eq!(s24.board_id, DtU32::Off);
+    assert_eq!(s24.island_notch_location, DtU32::Off);
+    assert!(!s24.oled_display);
+    assert_eq!(s24.data_store_size, DataStoreSize::Default);
+
+    // Session conf enabling V54 DT + host MAC + manifest storage.
+    fs::write(
+        Path::new(&img).join("xnuhost.conf"),
+        "wifi-mac=host\nproduct-name=auto\nproduct-description=auto\nsub-product-type=auto\nboard-id=auto\nisland-notch-location=auto\noled-display=1\ndata-store-size=auto\nram-view=auto\nmemory-class=auto\n",
+    )
+    .unwrap();
+    let active = rig.finish(Some(&props_s24), None, Some("board-id=20")).unwrap();
+    assert_eq!(active.wifi_mac, WifiMac::Host);
+    assert_eq!(active.product_name.resolve(Some("iPhone 17 Pro Max")), Some("iPhone 17 Pro Max".to_owned()));
+    assert_eq!(active.board_id.resolve(Some(0x0e)), Some(20)); // CLI beats conf
+    assert_eq!(active.island_notch_location.resolve(Some(144)), Some(144));
+    assert!(active.oled_display);
+    assert_eq!(active.data_store_size, DataStoreSize::Auto);
+    assert_eq!(active.ram_view, RAM_VIEW_AUTO);
+    assert_eq!(active.memory_class, MemoryClass::Auto);
+
+    // Sparse Data store sizing helper.
+    let def32 = 32 << 30;
+    let mut s = Config::new();
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(400 << 30), None), 32 << 30);
+    s.set("data-store-size", "manifest").unwrap();
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(400 << 30), None), 16 << 30);
+    assert_eq!(s.resolved_data_store_bytes(def32, None, Some(400 << 30), None), 32 << 30);
+    s.set("data-store-size", "auto").unwrap();
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(400 << 30), None), 256 << 30);
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(200 << 30), None), 128 << 30);
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(100 << 30), None), 64 << 30);
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(42 << 30), None), 32 << 30);
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(16), Some(20 << 30), None), 16 << 30);
+    assert_eq!(s.resolved_data_store_bytes(def32, Some(64), None, None), 64 << 30);
+    s.set("data-store-size", "1073745921").unwrap(); // 1 GiB + 4 KiB + 1 B -> aligned down to 4 KiB
+    assert_eq!(s.resolved_data_store_bytes(def32, None, None, None), (1 << 30) + 4096);
+    assert_eq!(s.resolved_data_store_bytes(def32, None, None, Some(24 << 30)), 24 << 30);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s25u_boot_args_within_budget() {
+    let dir = testdir("s25u-boot-args-budget");
+    let img = image_set(&dir, "image");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image: img, meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+    let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
+    let c = rig.finish(Some(&props), None, None).unwrap();
+
+    // Base `Config::finish_with` + timebase + display must stay well under BOOT_ARGS_SIZE so runtime bridges fit.
+    let mut args = c.boot_args.clone();
+    timebase_boot_arg(&mut args, BOOT_ARGS_SIZE, 19_200_000).unwrap();
+    display_boot_args(&mut args, BOOT_ARGS_SIZE, 3, 120, DisplayFormat::Bgrx8, true).unwrap();
+    assert!(
+        args.len() <= 835,
+        "S25U config+timebase+display boot-args {} B leaves too little headroom below {BOOT_ARGS_SIZE}: {args}",
+        args.len()
+    );
+
+    // Simulate ram-view=auto + Boot 1 session/bridge switches; full boot-args must fit cleanly inside BOOT_ARGS_SIZE.
+    view_boot_args(&mut args, BOOT_ARGS_SIZE, RAM_VIEW_AUTO, 5 << 30).unwrap();
+    add_boot_args(
+        &mut args,
+        BOOT_ARGS_SIZE,
+        "oneios-pen=1 oneios-motion=15 oneios-als-spu=1 owner-hide-vmm=wifip2pd,airplayd,cameracaptured oneios-audio-latency=646 droidvm-vt-paravirt=1",
+    )
+    .unwrap();
+    assert!(
+        args.len() < BOOT_ARGS_SIZE && args.len() <= 1000,
+        "assembled S25U boot-args {} B threatens BOOT_ARGS_SIZE={BOOT_ARGS_SIZE}: {args}",
+        args.len()
+    );
     let _ = fs::remove_dir_all(&dir);
 }

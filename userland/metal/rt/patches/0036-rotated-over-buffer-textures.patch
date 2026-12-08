@@ -1,0 +1,573 @@
+# Rotated textures over buffers (`MTLTextureDescriptor.rotation` 1..=3):
+# validate quarter-turn swapped physical width/height for row stride and buffer bounds,
+# compute full physical `OverCopy.memory`/`range`, guard `named_host`, and dispatch
+# hardware 2D-engine rotated `vkCmdCopyBufferToImage2`/`vkCmdCopyImageToBuffer2`
+# (`VK_STRUCTURE_TYPE` `1_000_999_001`) when configured via `Device::enable_copy_rotation`.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5269950..37ab414 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -414,6 +414,8 @@ pub(crate) struct Core {
+     pub(crate) ycbcr: crate::ycbcr::YcbcrPipeline,
+     /// The extended-range conversion of textures over buffers (`crate::xr`).
+     pub(crate) xr: crate::xr::XrPipeline,
++    /// Optional rotated 2D buffer <-> image copy entry points registered by the consumer.
++    pub(crate) turned_copies: OnceLock<crate::over::TurnedCopyCommands>,
+     /// The translator's decodes and specialized entries of the functions the device's pipeline
+     /// states lowered, which every creation reads, so a module is decoded and a stage
+     /// specialized once for the device rather than once a state. Bounded by the translator: the
+@@ -1000,6 +1002,7 @@ impl Device {
+             own: crate::own::OwnKernels::default(),
+             ycbcr: crate::ycbcr::YcbcrPipeline::default(),
+             xr: crate::xr::XrPipeline::default(),
++            turned_copies: OnceLock::new(),
+             entries: metal2vulkan::pipeline::StageEntries::new(),
+             closed: AtomicBool::new(false),
+             halt: AtomicU8::new(RUNNING),
+@@ -1139,6 +1142,18 @@ impl Device {
+         }
+     }
+ 
++    /// Registers `vkCmdCopyBufferToImage2` / `vkCmdCopyImageToBuffer2` entry points that support
++    /// chained rotated-copy requests (`VK_STRUCTURE_TYPE` `1_000_999_001`) for rotated textures over
++    /// buffers ([`Buffer::new_rotated_texture`]).
++    ///
++    /// # Safety
++    ///
++    /// `commands` must belong to [`Self::raw`]'s `device` and remain valid for the lifetime of this
++    /// [`Device`].
++    pub unsafe fn enable_copy_rotation(&self, commands: crate::over::TurnedCopyCommands) {
++        let _ = self.shared.core.turned_copies.set(commands);
++    }
++
+     /// No Metal counterpart: runs `f` with the presenting queue, holding its lock for the call.
+     /// Where the family has one queue, that lock is the one every submission of the runtime takes,
+     /// so `f` and the runtime never submit at once.
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index c47d5b3..1b7cd5c 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -104,6 +104,7 @@ pub use host_bytes::HostBytes;
+ pub use import::ImportHandle;
+ pub use indirect::{IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType};
+ pub use instance::{Instance, PhysicalDevice};
++pub use over::TurnedCopyCommands;
+ pub use memory::{AllocationId, AllocationInfo, BlockId, BlockInfo, BlockMappings, Footprint, MemoryClass};
+ /// `MTLLibrary`: the translator's, read from AIR or a metallib.
+ /// `MTLSamplerDescriptor`: the translator's.
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 2878048..783a8bc 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -60,10 +60,91 @@ use crate::xr::XrCopy;
+ use crate::ycbcr::YcbcrCopy;
+ use ash::vk;
+ use std::collections::{HashMap, HashSet};
++use std::ffi::c_void;
+ use std::hash::BuildHasherDefault;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, Weak};
+ 
++/// Device copy commands (`vkCmdCopyBufferToImage2` and `vkCmdCopyImageToBuffer2`) that honor a
++/// chained rotation structure (`VK_STRUCTURE_TYPE` `1_000_999_001`) on the 2D transfer engine.
++#[derive(Clone, Copy)]
++pub struct TurnedCopyCommands {
++    /// Device `vkCmdCopyBufferToImage2` / `vkCmdCopyBufferToImage2KHR` entry point.
++    pub to_image: vk::PFN_vkCmdCopyBufferToImage2,
++    /// Device `vkCmdCopyImageToBuffer2` / `vkCmdCopyImageToBuffer2KHR` entry point.
++    pub to_buffer: vk::PFN_vkCmdCopyImageToBuffer2,
++}
++
++#[repr(C)]
++struct CopyRotationInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    rotation: u32,
++}
++
++const COPY_ROTATION_INFO_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_999_001);
++const A2D_ROTATE_90: u32 = 1;
++const A2D_ROTATE_180: u32 = 2;
++const A2D_ROTATE_270: u32 = 3;
++
++/// Maps Metal's `MTLTextureDescriptor.rotation` (`1..=3`) and copy direction (`into == true` loads
++/// from backing buffer into logical image; `false` stores from image into backing buffer) to the
++/// 2D engine's rotation code.
++fn a2d_rotation(rotation: u32, into: bool) -> u32 {
++    match (rotation, into) {
++        (1, true) | (3, false) => A2D_ROTATE_270,
++        (3, true) | (1, false) => A2D_ROTATE_90,
++        (2, _) => A2D_ROTATE_180,
++        _ => unreachable!("checked over-buffer rotation must be 1..=3"),
++    }
++}
++
++/// Records a single rotated buffer <-> image transfer using `TurnedCopyCommands` and chained
++/// `CopyRotationInfo`.
++unsafe fn record_rotated_copy(
++    commands: &TurnedCopyCommands,
++    command: vk::CommandBuffer,
++    copy: &OverCopy,
++    layout: vk::ImageLayout,
++    into: bool,
++) {
++    let regions = [vk::BufferImageCopy2 {
++        buffer_offset: copy.region.buffer_offset,
++        buffer_row_length: copy.region.buffer_row_length,
++        buffer_image_height: copy.region.buffer_image_height,
++        image_subresource: copy.region.image_subresource,
++        image_offset: copy.region.image_offset,
++        image_extent: copy.region.image_extent,
++        ..Default::default()
++    }];
++    let next = CopyRotationInfo {
++        s_type: COPY_ROTATION_INFO_TYPE,
++        p_next: std::ptr::null(),
++        rotation: a2d_rotation(copy.rotation, into),
++    };
++    let next_ptr = (&next as *const CopyRotationInfo).cast();
++    // SAFETY: caller's contract; `regions` and `next` live across the FFI command call.
++    unsafe {
++        if into {
++            let mut info = vk::CopyBufferToImageInfo2::default()
++                .src_buffer(copy.buffer)
++                .dst_image(copy.image)
++                .dst_image_layout(layout)
++                .regions(&regions);
++            info.p_next = next_ptr;
++            (commands.to_image)(command, &info);
++        } else {
++            let mut info = vk::CopyImageToBufferInfo2::default()
++                .src_image(copy.image)
++                .src_image_layout(layout)
++                .dst_buffer(copy.buffer)
++                .regions(&regions);
++            info.p_next = next_ptr;
++            (commands.to_buffer)(command, &info);
++        }
++    }
++}
++
+ /// Bytes of memory a resource lies in: `start..end` of block `block`, from the block's first
+ /// byte. Buffers over the same bytes of a block lie in the same span, whatever their ids.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -604,21 +685,27 @@ pub(crate) unsafe fn record_side(
+                     .image_memory_barriers(&away),
+             );
+             for copy in &plain {
+-                match into {
+-                    true => device.cmd_copy_buffer_to_image(
+-                        command,
+-                        copy.buffer,
+-                        copy.image,
+-                        layout,
+-                        &[copy.region],
+-                    ),
+-                    false => device.cmd_copy_image_to_buffer(
+-                        command,
+-                        copy.image,
+-                        layout,
+-                        copy.buffer,
+-                        copy_out::regions(&copy.unit, copy.region).as_slice(),
+-                    ),
++                if copy.rotation != 0 {
++                    if let Some(turned) = core.turned_copies.get() {
++                        record_rotated_copy(turned, command, copy, layout, into);
++                    }
++                } else {
++                    match into {
++                        true => device.cmd_copy_buffer_to_image(
++                            command,
++                            copy.buffer,
++                            copy.image,
++                            layout,
++                            &[copy.region],
++                        ),
++                        false => device.cmd_copy_image_to_buffer(
++                            command,
++                            copy.image,
++                            layout,
++                            copy.buffer,
++                            copy_out::regions(&copy.unit, copy.region).as_slice(),
++                        ),
++                    }
+                 }
+                 counters.over_copied(copy.bytes, copy.imported, copy.class, copy.kind);
+             }
+@@ -1091,9 +1178,20 @@ mod tests {
+             },
+             ycbcr: None,
+             xr: None,
++            rotation: 0,
+         }
+     }
+ 
++    #[test]
++    fn a2d_rotation_inverts_quarter_turns_between_load_and_store() {
++        assert_eq!(a2d_rotation(1, false), A2D_ROTATE_90);
++        assert_eq!(a2d_rotation(1, true), A2D_ROTATE_270);
++        assert_eq!(a2d_rotation(2, false), A2D_ROTATE_180);
++        assert_eq!(a2d_rotation(2, true), A2D_ROTATE_180);
++        assert_eq!(a2d_rotation(3, false), A2D_ROTATE_270);
++        assert_eq!(a2d_rotation(3, true), A2D_ROTATE_90);
++    }
++
+     #[test]
+     fn writing_a_copied_texture_clears_image_stale_set_by_prior_unbound_draw() {
+         let mut overs = Overs::default();
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 50ebb8b..44fe7c6 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -373,6 +373,41 @@ struct Named {
+     /// One of Apple's extended-range forms in the buffer, converted in and back
+     /// (`Buffer::new_xr_texture`); its colour plane is `places[0]`.
+     xr: Option<crate::xr::XrPlace>,
++    /// Metal `MTLTextureDescriptor.rotation` (`0` = unrotated, `1..=3` = quarter/half turns).
++    rotation: u32,
++}
++
++/// Physical `[width, height]` of a buffer backing an over-buffer texture with `rotation`:
++/// quarter turns (`1` = 90 deg, `3` = 270 deg) store physical rows along `height x width`.
++fn physical_extent(width: u32, height: u32, rotation: u32) -> (u32, u32) {
++    match rotation {
++        1 | 3 => (height, width),
++        _ => (width, height),
++    }
++}
++
++/// Validates and returns the byte end `offset..end` of an over-buffer texture layout inside a
++/// buffer of `buffer_len` bytes, accounting for quarter-turn swapped backing dimensions.
++fn over_buffer_end(
++    width: u32,
++    height: u32,
++    rotation: u32,
++    texel: u64,
++    offset: u64,
++    bytes_per_row: u64,
++    buffer_len: u64,
++) -> Option<u64> {
++    let (phys_w, phys_h) = physical_extent(width, height, rotation);
++    let row = u64::from(phys_w).checked_mul(texel)?;
++    let end = u64::from(phys_h.checked_sub(1)?)
++        .checked_mul(bytes_per_row)
++        .and_then(|span| span.checked_add(row))
++        .and_then(|span| span.checked_add(offset))?;
++    (bytes_per_row.is_multiple_of(texel)
++        && bytes_per_row >= row
++        && offset.is_multiple_of(texel)
++        && end <= buffer_len)
++        .then_some(end)
+ }
+ 
+ impl Named {
+@@ -1646,12 +1681,21 @@ impl Device {
+                     form: Form::Managed,
+                     ycbcr: None,
+                     xr: None,
++                    rotation: 0,
+                 };
+                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
+             }
+-            Source::Over(buffer, offset, bytes_per_row) => {
+-                let checked =
+-                    check_over(core, &d, &shape, &mut plan, buffer, *offset, *bytes_per_row)?;
++            Source::Over(buffer, offset, bytes_per_row, rotation) => {
++                let checked = check_over(
++                    core,
++                    &d,
++                    &shape,
++                    &mut plan,
++                    buffer,
++                    *offset,
++                    *bytes_per_row,
++                    *rotation,
++                )?;
+                 laid = checked.ok();
+                 let named = Named {
+                     buffer: Arc::clone(buffer.object()),
+@@ -1666,6 +1710,7 @@ impl Device {
+                     },
+                     ycbcr: None,
+                     xr: None,
++                    rotation: *rotation,
+                 };
+                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home)
+             }
+@@ -1683,6 +1728,7 @@ impl Device {
+                     form: Form::Copied(OverCause::Linear),
+                     ycbcr: None,
+                     xr: Some(*xr),
++                    rotation: 0,
+                 };
+                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
+             }
+@@ -1716,7 +1762,7 @@ impl Device {
+             {
+                 (Bind::Pooled, None)
+             }
+-            Source::Over(buffer, offset, bytes_per_row) => {
++            Source::Over(buffer, offset, bytes_per_row, _) => {
+                 // The bytes shaders reach: a Managed buffer's device copy, where it has one.
+                 let (memory, class, at) = match buffer.held() {
+                     (_, Some(copy)) => (copy.memory(), MemoryClass::Private, copy.offset()),
+@@ -2266,6 +2312,7 @@ fn check_over(
+     buffer: &Buffer,
+     offset: u64,
+     bytes_per_row: u64,
++    rotation: u32,
+ ) -> Result<Result<Laid, OverCause>, Error> {
+     let gap = || {
+         Error::Unsupported(Gap::TextureOverBuffer {
+@@ -2273,16 +2320,17 @@ fn check_over(
+         })
+     };
+     let texel = over_texel(d, plan)?;
+-    let row = u64::from(d.width) * texel;
+-    let end = u64::from(d.height - 1)
+-        .checked_mul(bytes_per_row)
+-        .and_then(|span| span.checked_add(row))
+-        .and_then(|span| span.checked_add(offset));
+-    let laid = bytes_per_row.is_multiple_of(texel)
+-        && bytes_per_row >= row
+-        && offset.is_multiple_of(texel)
+-        && end.is_some_and(|end| end <= buffer.length());
+-    if !laid {
++    if over_buffer_end(
++        d.width,
++        d.height,
++        rotation,
++        texel,
++        offset,
++        bytes_per_row,
++        buffer.length(),
++    )
++    .is_none()
++    {
+         return Err(Error::Refused(Refusal::BufferTextureLayout {
+             offset,
+             bytes_per_row,
+@@ -2294,6 +2342,18 @@ fn check_over(
+         return Err(gap());
+     }
+     let (block, copy) = buffer.held();
++    if rotation != 0 {
++        let aligned64 = (buffer.device_range().1 + offset).is_multiple_of(64)
++            && bytes_per_row.is_multiple_of(64);
++        if core.turned_copies.get().is_none() || !aligned64 {
++            return Err(gap());
++        }
++        let cause = match (copy, block.memory.own) {
++            (None, Some(own)) => memory_cause(own),
++            _ => OverCause::Linear,
++        };
++        return Ok(Err(cause));
++    }
+     // An image bound in imported memory is made for the import's handle
+     // (VUID-vkBindImageMemory-memory-02989), so in the undefined layout
+     // (VUID-VkImageCreateInfo-pNext-01443), whose move keeps no bytes. Over a dma-buf's one
+@@ -3361,8 +3421,8 @@ enum Source<'a> {
+     Managed(&'a Buffer, &'a [BytesPlace]),
+     /// A block, a heap's range of it, and the texture's offset in the heap.
+     Heap(Arc<Block>, HeapRange, u64),
+-    /// A buffer, the texture's offset in it and its rows' pitch.
+-    Over(&'a Buffer, u64, u64),
++    /// A buffer, the texture's offset in it, its rows' pitch, and its rotation (`0..=3`).
++    Over(&'a Buffer, u64, u64, u32),
+     /// As `Over`, of one of Apple's extended-range forms in the buffer, always in an image of its
+     /// own ([`Buffer::new_xr_texture`]).
+     Converted(&'a Buffer, u64, u64, crate::xr::XrPlace),
+@@ -4152,8 +4212,13 @@ impl TextureInner {
+         level: u32,
+         slice: u32,
+     ) -> Result<Option<(*mut u8, BytesPlace)>, Error> {
+-        if self.named.is_none() {
++        let Some(named) = &self.named else {
+             return Ok(None);
++        };
++        if named.rotation != 0 {
++            return Err(Error::Unsupported(Gap::TextureOverBuffer {
++                pixel_format: self.descriptor.pixel_format,
++            }));
+         }
+         let refused = || Error::Refused(Refusal::ManagedTextureBytes { level, slice });
+         let (_, bytes, place, start) = self.named(region, level, slice)?.ok_or_else(refused)?;
+@@ -4796,6 +4861,7 @@ impl Texture {
+                 form: named.form,
+                 ycbcr,
+                 xr,
++                rotation: named.rotation,
+             }
+         });
+         let view = TextureInner {
+@@ -6171,6 +6237,7 @@ pub(crate) trait TextureObject {
+                     flags,
+                 }),
+                 xr: None,
++                rotation: 0,
+             };
+             return Some((&named.buffer, copy));
+         }
+@@ -6218,14 +6285,16 @@ pub(crate) trait TextureObject {
+                     storage,
+                     encoding: xr.encoding,
+                 }),
++                rotation: 0,
+             };
+             return Some((&named.buffer, copy));
+         }
+         let place = named.places[0];
+         let (buffer, region) = named.region(unit, d)?;
++        let (phys_w, phys_h) = physical_extent(d.width, d.height, named.rotation);
+         let end = place.offset
+-            + u64::from(d.height - 1) * place.bytes_per_row
+-            + u64::from(d.width) * u64::from(unit.bytes);
++            + u64::from(phys_h - 1) * place.bytes_per_row
++            + u64::from(phys_w) * u64::from(unit.bytes);
+         let copy = OverCopy {
+             image: image.image,
+             home: image.home,
+@@ -6253,6 +6322,7 @@ pub(crate) trait TextureObject {
+             },
+             ycbcr: None,
+             xr: None,
++            rotation: named.rotation,
+         };
+         Some((&named.buffer, copy))
+     }
+@@ -6382,7 +6452,28 @@ impl Buffer {
+         offset: u64,
+         bytes_per_row: u64,
+     ) -> Result<Texture, Error> {
+-        self.texture_over(descriptor, Reach::Index(index), offset, bytes_per_row)
++        self.texture_over(descriptor, Reach::Index(index), offset, bytes_per_row, 0)
++    }
++
++    /// As [`Buffer::new_texture`], for a rotated 2D texture over this buffer (`rotation` in
++    /// `0..=3`: `0` unrotated, `1` 90 deg CW, `2` 180 deg, `3` 270 deg CW). Quarter turns swap
++    /// physical buffer width and height when checking `bytes_per_row` and buffer length, and
++    /// copy through [`Device::enable_copy_rotation`] when offset and stride are 64-byte aligned.
++    pub fn new_rotated_texture(
++        &self,
++        descriptor: &TextureDescriptor,
++        index: Option<u32>,
++        offset: u64,
++        bytes_per_row: u64,
++        rotation: u32,
++    ) -> Result<Texture, Error> {
++        self.texture_over(
++            descriptor,
++            Reach::Index(index),
++            offset,
++            bytes_per_row,
++            rotation,
++        )
+     }
+ 
+     /// Two-plane YCbCr or RGB texture over this buffer (`newTextureWithDescriptor:iosurface:plane:`
+@@ -6537,6 +6628,7 @@ impl Buffer {
+             form: Form::Copied(OverCause::Linear),
+             ycbcr: Some((spec, flags)),
+             xr: None,
++            rotation: 0,
+         };
+         let mut stored_desc = d;
+         stored_desc.pixel_format = PixelFormat::RGBA16Float;
+@@ -6689,7 +6781,7 @@ impl Buffer {
+             Some(_) => Reach::Index(index),
+             None => Reach::Views,
+         };
+-        self.texture_over(descriptor, reach, offset, bytes_per_row)
++        self.texture_over(descriptor, reach, offset, bytes_per_row, 0)
+     }
+ 
+     fn texture_over(
+@@ -6698,6 +6790,7 @@ impl Buffer {
+         reach: Reach,
+         offset: u64,
+         bytes_per_row: u64,
++        rotation: u32,
+     ) -> Result<Texture, Error> {
+         let mut d = *descriptor;
+         d.storage_mode = match self.held() {
+@@ -6707,12 +6800,17 @@ impl Buffer {
+                 MemoryClass::Private => StorageMode::Private,
+             },
+         };
++        if rotation > 3 || (rotation != 0 && d.texture_type == TextureType::TextureBuffer) {
++            return Err(Error::Unsupported(Gap::TextureOverBuffer {
++                pixel_format: d.pixel_format,
++            }));
++        }
+         if d.texture_type == TextureType::TextureBuffer {
+             return self
+                 .device()
+                 .texel_texture(&d, reach, self, offset, bytes_per_row);
+         }
+-        let over = Source::Over(self, offset, bytes_per_row);
++        let over = Source::Over(self, offset, bytes_per_row, rotation);
+         self.device().texture(&d, reach, over)
+     }
+ }
+@@ -6966,6 +7064,7 @@ impl Device {
+             form: Form::InPlace,
+             ycbcr: None,
+             xr: None,
++            rotation: 0,
+         };
+         let inner = TextureInner {
+             core: Arc::clone(core),
+@@ -7042,6 +7141,8 @@ pub(crate) struct OverCopy {
+     /// An extended-range texture's conversion of Apple's bytes in and back (`crate::xr`; `None`
+     /// for every other).
+     pub(crate) xr: Option<crate::xr::XrCopy>,
++    /// Metal `MTLTextureDescriptor.rotation` (`0` = unrotated, `1..=3` = quarter/half turns).
++    pub(crate) rotation: u32,
+ }
+ 
+ impl OverCopy {
+@@ -7052,6 +7153,7 @@ impl OverCopy {
+     pub(crate) fn same_conversion(&self, other: &Self) -> bool {
+         self.ycbcr.map(|y| y.flags) == other.ycbcr.map(|y| y.flags)
+             && self.xr.map(|x| x.encoding) == other.xr.map(|x| x.encoding)
++            && self.rotation == other.rotation
+     }
+ }
+ 
+@@ -7361,3 +7463,36 @@ pub(crate) fn view_type_check(
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++mod rotated_over_tests {
++    use super::*;
++
++    #[test]
++    fn quarter_turn_uses_swapped_physical_rows_for_buffer_layout() {
++        assert_eq!(physical_extent(2340, 1080, 0), (2340, 1080));
++        assert_eq!(physical_extent(2340, 1080, 1), (1080, 2340));
++        assert_eq!(physical_extent(2340, 1080, 2), (2340, 1080));
++        assert_eq!(physical_extent(2340, 1080, 3), (1080, 2340));
++
++        // Exact Boot 1 S25U portrait IOSurface (1080x2340, stride 4352, size 10186752) wrapped
++        // as a landscape 2340x1080 texture with rotation 1/3.
++        assert_eq!(
++            over_buffer_end(2340, 1080, 0, 4, 0, 4352, 10_186_752),
++            None
++        );
++        assert_eq!(
++            over_buffer_end(2340, 1080, 1, 4, 0, 4352, 10_186_752),
++            Some(2339 * 4352 + 1080 * 4)
++        );
++        assert_eq!(
++            over_buffer_end(2340, 1080, 3, 4, 0, 4352, 10_186_752),
++            Some(2339 * 4352 + 1080 * 4)
++        );
++        // Short buffer by 1 byte still refuses cleanly.
++        assert_eq!(
++            over_buffer_end(2340, 1080, 1, 4, 0, 4352, 2339 * 4352 + 1080 * 4 - 1),
++            None
++        );
++    }
++}

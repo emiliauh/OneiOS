@@ -21,7 +21,7 @@ pub mod run;
 pub mod snapshot;
 
 pub use buffers::{Buffers, BUFFERS};
-pub use direct::{Direct, PendingFrame, Seg, Slot};
+pub use direct::{Direct, PendingFrame, Seg, Slot, ZeroCopyFrame};
 pub use protocol::*;
 pub use snapshot::{hash_tile, Snapshot, TILES};
 

@@ -1,13 +1,16 @@
 //! `oneios-tool kernel gen net` (was kernel/patches/oneios-hosted/net/build-oneios-net.py).
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //!
-//! The hosted kernel's Wi-Fi, en0: build/oneios-net/liboneiosnet.a, built between the two kernel passes from the
-//! compile records of the first. README.md of the patch folder; docs/hardware.md section 3.
+//! The hosted kernel's Wi-Fi (`en0`) and Stage 3 cellular Ethernet (`en1`): build/oneios-net/liboneiosnet.a,
+//! built between the two kernel passes from the compile records of the first. README.md of the patch folder;
+//! docs/hardware.md section 3.
 //!
 //!   OneiOSWifi.cpp            the Wi-Fi controller and interface wifid drives, their station the host's, and
 //!                             oneios_net_start (oneios_drivers_start calls it): subclasses of the collection's own
 //!                             IOEthernetController and IOEthernetInterface (Apple's IONetworkingFamily is a root of the
 //!                             collection and 25 other roots link it: it cannot be replaced by a copy of ours)
+//!   OneiOSEthernet.cpp        Stage 3 cellular data en1 controller and interface over drivers/net/oneios_eth_virtio
+//!                             (/arm-io/ethernet), sharing the bound IOEthernetController / IOEthernetInterface superclasses
 //!   OneiOSWifiLayout.cpp      IONetworkInterface::setInterfaceSubType's store, with the family's member layout
 //!   DroidVMVirtioNet.c        UniXNU-droidvm's virtio-net transport (external/UniXNU-droidvm/package, f9121cd), staged:
 //!                             its receive filter passes multicast too (IPv6 neighbour discovery, mDNS), compiled as its
@@ -49,9 +52,10 @@ const IONET_REPOSITORY: &str = "https://github.com/apple-oss-distributions/IONet
 const IONET_FILES: [&str; 12] = ["IOEthernetController", "IOEthernetInterface", "IOKernelDebugger", "IOMbufMemoryCursor", "IONetworkController",
                                  "IONetworkData", "IONetworkInterface", "IONetworkMedium", "IONetworkStack", "IONetworkUserClient", "IOOutputQueue",
                                  "IOPacketQueue"];
-const REQUIRED: [&str; 12] = ["_oneios_net_start", "_droidvm_net_start", "_droidvm_net_tx_frame", "_droidvm_net_if_attach", "_droidvm_net_if_input",
+const REQUIRED: [&str; 14] = ["_oneios_net_start", "_droidvm_net_start", "_droidvm_net_tx_frame", "_droidvm_net_if_attach", "_droidvm_net_if_input",
                               "__GLOBAL__sub_I_OneiOSWifi.cpp", "_oneios_net_set_subtype", "_oneios_net_controller_meta_link",
-                              "_oneios_net_interface_meta_link", "_oneios_awdl_init", "_oneios_awdl_vif_create", "_oneios_awdl_neighbor_update"];
+                              "_oneios_net_interface_meta_link", "_oneios_awdl_init", "_oneios_awdl_vif_create", "_oneios_awdl_neighbor_update",
+                              "_oneios_eth_start", "__GLOBAL__sub_I_OneiOSEthernet.cpp"];
 const AWDL_CORE_SOURCES: [&str; 8] = ["awdl_core.c", "awdl_wire.c", "awdl_data.c", "awdl_schedule.c",
                                       "awdl_services.c", "awdl_tx.c", "awdl_radio.c", "awdl_apple80211.c"];
 /// The original classes: the record's key, the name as mangled, the probe class's vtable.
@@ -282,13 +286,18 @@ pub fn bindings(layout: &Value, layout_name: &str, address_of: &IndexMap<String,
     Ok((stubs, targets, functions))
 }
 
+/// Map a subclass vtable symbol in `OneiOSWifi.cpp` or `OneiOSEthernet.cpp` to its IONetworkingFamily base class.
+pub fn parent_for_vtable(vtable_name: &str) -> &'static str {
+    if vtable_name.contains("Interface") { "IOEthernetInterface" } else { "IOEthernetController" }
+}
+
 /// Our vtables keep the originals' slots: the discriminators, and the original function wherever a class does not
 /// override it. Returns the family's slots each of our classes fills itself, by vtable name.
 fn owned_slots(late: &Object, layout: &Value, address_of: &IndexMap<String, u64>) -> Result<IndexMap<String, Vec<usize>>> {
     let mut owned = IndexMap::new();
     for name in late.own_vtables() {
         let table = hid::vtable(late, &name)?;
-        let parent = if name.contains("Interface") { "IOEthernetInterface" } else { "IOEthernetController" };
+        let parent = parent_for_vtable(&name);
         let slots = class_slots(layout, parent)?;
         if table.len() != slots.len() {
             fail!("build-oneios-net: {name}: {} slots, the original {parent} has {}", table.len(), slots.len());
@@ -313,13 +322,18 @@ pub fn main() -> Result<()> {
     let xnu = ctx.tree.join(".cache/xnu-work");
     let package = ctx.repo.join("external/UniXNU-droidvm/package");
     let (transport_source, start, subtype_source) = (package.join("DroidVMVirtioNet.c"), here.join("OneiOSWifi.cpp"), here.join("OneiOSWifiLayout.cpp"));
+    let eth_source = here.join("OneiOSEthernet.cpp");
     let (awdl_cpp, awdl_neighbor_c) = (here.join("OneiOSAwdl.cpp"), here.join("OneiOSAwdlNeighbor.c"));
     let awdl_dir = ctx.repo.join("drivers/net/awdl");
     let awdl_core_sources: Vec<PathBuf> = AWDL_CORE_SOURCES.iter().map(|name| awdl_dir.join(name)).collect();
-    let (layout_path, proto) = (ctx.layout(&here, "IONetworking")?, ctx.repo.join("drivers/net/oneios_wifi_proto.h"));
+    let (layout_path, proto, eth_proto) = (
+        ctx.layout(&here, "IONetworking")?,
+        ctx.repo.join("drivers/net/oneios_wifi_proto.h"),
+        ctx.repo.join("drivers/net/oneios_eth_virtio.h"),
+    );
     // (the script also asked for build-oneios-hid.py here: it imported that script's Mach-O readers, macho_object.rs now)
-    for path in [ctx.repo.join("drivers/sources.txt"), transport_source.clone(), start.clone(), subtype_source.clone(),
-                 awdl_cpp.clone(), awdl_neighbor_c.clone(), proto.clone(), layout_path.clone(),
+    for path in [ctx.repo.join("drivers/sources.txt"), transport_source.clone(), start.clone(), eth_source.clone(), subtype_source.clone(),
+                 awdl_cpp.clone(), awdl_neighbor_c.clone(), proto.clone(), eth_proto.clone(), layout_path.clone(),
                  package.join("DroidVMDmaRegion.h"), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"), xnu.join("bsd")]
         .into_iter().chain(awdl_core_sources.iter().cloned()) {
         if !path.exists() {
@@ -355,11 +369,33 @@ pub fn main() -> Result<()> {
     println!("build-oneios-net: the IONetworkingFamily-188 headers are the kernelcache's classes: {}, {} functions of the family placed",
              counted.join(", "), address_of.len());
 
-    let wifi = compile_source("iokit", &start, out.join("OneiOSWifi.o"), &universe)?;
-    let late = wifi.with_extension("late.o");
-    // The classes' static initializer registers them below the original classes: it runs inside oneios_net_start's
-    // module load, not with the kernel's own initializers. Out of __mod_init_func, and global.
-    gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &wifi, &late, &["__DATA,__mod_init_func"], "__GLOBAL__sub_I_OneiOSWifi.cpp")?;
+    let objcopy = gen::which("llvm-objcopy", "objcopy");
+    let objdump = gen::which("llvm-objdump", "objdump");
+    let mut objects = Vec::new();
+    let mut owned = IndexMap::new();
+    let mut late_vtables = BTreeSet::new();
+    for (src, obj_name, init_sym) in [
+        (&start, "OneiOSWifi.o", "__GLOBAL__sub_I_OneiOSWifi.cpp"),
+        (&eth_source, "OneiOSEthernet.o", "__GLOBAL__sub_I_OneiOSEthernet.cpp"),
+    ] {
+        let obj = compile_source("iokit", src, out.join(obj_name), &universe)?;
+        let late = obj.with_extension("late.o");
+        // The classes' static initializer registers them below the original classes: it runs inside oneios_net_start's
+        // module load, not with the kernel's own initializers. Out of __mod_init_func, and global.
+        gen::late_object(&objcopy, &obj, &late, &["__DATA,__mod_init_func"], init_sym)?;
+        let sections = gen::capture(&[objdump.clone(), "-h".into(), gen::s(&late)], None, None)?.stdout;
+        if sections.contains("__mod_init_func") {
+            fail!("build-oneios-net: {} still has a __mod_init_func section: its classes would register twice", gen::name(&late));
+        }
+        let late_data = gen::read_bytes(&late)?;
+        let late_object = Object::parse(&late_data, NOT_AN_OBJECT)?;
+        owned.extend(owned_slots(&late_object, &layout, &address_of)?);
+        late_vtables.extend(
+            late_object.undefined().filter(|name| PARENTS.iter().any(|(_, mangled, _)| name.starts_with(&format!("__ZTV{mangled}"))))
+                .map(str::to_string),
+        );
+        objects.push(late);
+    }
     let with_keyword: Vec<String> = universe.iter().cloned().chain(["-Wno-keyword-macro".to_string()]).collect();
     let subtype = compile_source("iokit", &subtype_source, out.join("OneiOSWifiLayout.o"), &with_keyword)?;
     let staged = out.join("DroidVMVirtioNet.c");
@@ -372,19 +408,12 @@ pub fn main() -> Result<()> {
     let awdl_neighbor_obj = compile_source("bsd", &awdl_neighbor_c, out.join("OneiOSAwdlNeighbor.o"), &["-I".to_string(), gen::s(&here)])?;
     let awdl_c_flags = ["-I".to_string(), gen::s(&awdl_dir), "-DONEIOS_AWDL_IOS27=1".to_string(), "-std=c11".to_string(),
                         "-Wno-unused-parameter".to_string()];
-    let mut objects = vec![late.clone(), subtype, transport, awdl_obj, awdl_neighbor_obj];
+    objects.extend([subtype, transport, awdl_obj, awdl_neighbor_obj]);
     for src in &awdl_core_sources {
         let obj = out.join(format!("{}.o", gen::stem(src)));
         objects.push(compile_source("mach", src, obj, &awdl_c_flags)?);
     }
-    let sections = gen::capture(&[gen::which("llvm-objdump", "objdump"), "-h".into(), gen::s(&late)], None, None)?.stdout;
-    if sections.contains("__mod_init_func") {
-        fail!("build-oneios-net: OneiOSWifi.late.o still has a __mod_init_func section: its classes would register twice");
-    }
 
-    let late_data = gen::read_bytes(&late)?;
-    let late_object = Object::parse(&late_data, NOT_AN_OBJECT)?;
-    let owned = owned_slots(&late_object, &layout, &address_of)?;
     let mut imports = BTreeSet::new();
     for path in &objects {
         let data = gen::read_bytes(path)?;
@@ -394,8 +423,7 @@ pub fn main() -> Result<()> {
             fail!("build-oneios-net: {} uses a family class's metaClass (OSDynamicCast to an original class): not bound", gen::name(path));
         }
     }
-    imports.extend(late_object.undefined().filter(|name| PARENTS.iter().any(|(_, mangled, _)| name.starts_with(&format!("__ZTV{mangled}"))))
-        .map(str::to_string));
+    imports.extend(late_vtables);
     let layout_name = gen::name(&layout_path);
     let (stubs, targets, functions) = bindings(&layout, &layout_name, &address_of, &tables, &imports)?;
     objects.extend(gen::assemble(&iokit, &out, &[("IONetworking-bindings", &stubs), ("IONetworking-originals", &targets)])?);
@@ -405,7 +433,7 @@ pub fn main() -> Result<()> {
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
     // The staged source in the script's place (the module comment).
     let mut list = Value::list();
-    for path in [transport_source, start, subtype_source, awdl_cpp, awdl_neighbor_c, proto, layout_path, staged]
+    for path in [transport_source, start, eth_source, subtype_source, awdl_cpp, awdl_neighbor_c, proto, eth_proto, layout_path, staged]
         .into_iter().chain(awdl_core_sources.into_iter()) {
         list.push(gen::source_entry(ctx.relative(&path).unwrap_or_else(|_| gen::s(&path)), None, &path)?);
     }
@@ -422,4 +450,31 @@ pub fn main() -> Result<()> {
     println!("build-oneios-net: {} ({} objects, {} original functions bound at their {} iPhone18,2 addresses; {})", archive.display(),
              objects.len(), functions.len(), ctx.build, owns.join(", "));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vtable_parent_classification_covers_wifi_and_ethernet() {
+        assert_eq!(parent_for_vtable("__ZTV20OneiOSWifiController"), "IOEthernetController");
+        assert_eq!(parent_for_vtable("__ZTV16IO80211Interface"), "IOEthernetInterface");
+        assert_eq!(parent_for_vtable("__ZTV24OneiOSEthernetController"), "IOEthernetController");
+        assert_eq!(parent_for_vtable("__ZTV23OneiOSEthernetInterface"), "IOEthernetInterface");
+    }
+
+    #[test]
+    fn required_symbols_include_wifi_and_ethernet_entries() {
+        assert!(REQUIRED.contains(&"_oneios_eth_start"));
+        assert!(REQUIRED.contains(&"__GLOBAL__sub_I_OneiOSEthernet.cpp"));
+        assert!(REQUIRED.contains(&"_oneios_net_start"));
+    }
+
+    #[test]
+    fn owner_parses_wifi_and_ethernet_mangled_names() {
+        assert_eq!(owner("__ZN20IOEthernetControllerC2EPK11OSMetaClass"), Some("IOEthernetController"));
+        assert_eq!(owner("__ZN19IOEthernetInterface4initEP19IONetworkController"), Some("IOEthernetInterface"));
+        assert!(in_family("__ZN20IOEthernetController5startEP9IOService"));
+    }
 }

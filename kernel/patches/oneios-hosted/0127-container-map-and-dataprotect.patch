@@ -175,18 +175,56 @@ index 21456ac..ae49c84 100644
  KALLOC_TYPE_DECLARE(mount_zone);
  
  __END_DECLS
+diff --git a/bsd/kern/oneios_hosted_root.c b/bsd/kern/oneios_hosted_root.c
+index 088b616..6207474 100644
+--- a/bsd/kern/oneios_hosted_root.c
++++ b/bsd/kern/oneios_hosted_root.c
+@@ -46,6 +46,7 @@
+ #include <kern/task.h>
+ #include <libkern/crypto/sha2.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ 
+ /* kernel/patches/oneios-hosted/storage/OneiOSHostedDisk.cpp */
+ extern int oneios_hosted_volume_uuid(const char *role, char uuid[37]);
+@@ -67,6 +68,24 @@ extern void delay(int);
+ int oneios_hosted_data_device(proc_t p, user_addr_t scratch, dev_t *device, char *path, size_t size);
+ int oneios_hosted_data_seed(proc_t p, user_addr_t scratch, const char *root);
+ int native_board_launch_policy(void *process, uint64_t scratch);
++bool oneios_dt_xnuhost_flag(const char *prop);
++
++bool
++oneios_dt_xnuhost_flag(const char *prop)
++{
++	DTEntry entry;
++	const void *value = NULL;
++	unsigned int size = 0;
++	uint32_t flag = 0;
++	if (prop == NULL ||
++	    SecureDTLookupEntry(NULL, "/chosen/xnuhost", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, prop, &value, &size) != kSuccess ||
++	    value == NULL || size != sizeof(flag)) {
++		return false;
++	}
++	memcpy(&flag, value, sizeof(flag));
++	return flag == 1;
++}
+ 
+ /* For a debugger and the boot log. */
+ volatile int oneios_data_format_status = -1;      /* 0 formatted this start; -1 not needed */
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 index 857a480..208d9ac 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -3778,6 +3778,54 @@ native_dataprotect_emulated(vnode_t vp)
+@@ -3778,6 +3778,59 @@ native_dataprotect_emulated(vnode_t vp)
  	       (vnode_isreg(vp) || vnode_isdir(vp));
  }
  
 +#if XNU_HOSTED
 +/*
 + * 0127: Opt-in container mapping and MNT_CPROTECT visibility fix
-+ * (oneios-container-fix=1). Default 0 keeps S24 Ultra behavior unchanged.
++ * (oneios-container-fix=1, oneios-cf=1, or /chosen/xnuhost container-fix=1).
++ * Default 0 keeps S24 Ultra behavior unchanged.
 + */
 +int
 +oneios_container_fix_enabled(void)
@@ -194,7 +232,11 @@ index 857a480..208d9ac 100644
 +	static int enabled = -1;
 +	if (enabled < 0) {
 +		uint32_t value = 0;
-+		(void)PE_parse_boot_argn("oneios-container-fix", &value, sizeof(value));
++		if (!PE_parse_boot_argn("oneios-container-fix", &value, sizeof(value)) &&
++		    !PE_parse_boot_argn("oneios-cf", &value, sizeof(value))) {
++			extern bool oneios_dt_xnuhost_flag(const char *prop);
++			value = oneios_dt_xnuhost_flag("container-fix") ? 1u : 0u;
++		}
 +		enabled = (value == 1);
 +	}
 +	return enabled;

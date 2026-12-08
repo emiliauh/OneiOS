@@ -18,6 +18,8 @@
 //!          bit 2 (OPTION_ZERO_COPY, display-zero-copy=1, step 2): allocate GPU_FRAMEBUFFER panel buffers and send their
 //!          dma-buf fds back in "XHDB" after the hello
 //!   buffers { "XHDB", width, height, stride, format } + the panel pool's dma-buf fds (SCM_RIGHTS, helper -> xnuhost)
+//!   zcframe { "XHDZ", slot, seq low, seq high, flags } (+ optional acquire sync_file fd when ZERO_COPY_ACQUIRE_FENCE)
+//!   done_slot { "XHDA", seq low, seq high, flags | DONE_SLOT, slot_released } (+ optional compositor release fence fd)
 //!
 //! The session's folder is writable by the guest, so nothing from the socket is trusted.
 use super::direct::Direct;
@@ -38,6 +40,7 @@ pub enum Kind {
     Done,
     Options,
     Buffers,
+    ZeroCopyFrame,
 }
 
 impl Kind {
@@ -51,13 +54,24 @@ impl Kind {
             Kind::Done => *b"XHDA",
             Kind::Options => *b"XHDO",
             Kind::Buffers => *b"XHDB",
+            Kind::ZeroCopyFrame => *b"XHDZ",
         }
     }
 
     pub fn from_magic(magic: [u8; 4]) -> Option<Kind> {
-        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::Frame, Kind::Done, Kind::Options, Kind::Buffers]
-            .into_iter()
-            .find(|k| k.magic() == magic)
+        [
+            Kind::Hello,
+            Kind::Flush,
+            Kind::Panel,
+            Kind::Memory,
+            Kind::Frame,
+            Kind::Done,
+            Kind::Options,
+            Kind::Buffers,
+            Kind::ZeroCopyFrame,
+        ]
+        .into_iter()
+        .find(|k| k.magic() == magic)
     }
 }
 
@@ -67,6 +81,12 @@ pub const PANEL_DIRECT: u32 = 1;
 pub const DONE_FAILED: u32 = 1;
 /// The frame was what the layer showed: nothing was posted.
 pub const DONE_UNCHANGED: u32 = 2;
+/// Step 3 zero-copy: `d` names the released `XHDB` pool slot (and an optional compositor release fence fd may accompany).
+pub const DONE_SLOT: u32 = 4;
+/// Step 3 `XHDZ` flag: `xnuhost` already ran `DMA_BUF_IOCTL_SYNC` around its write (no acquire fence required).
+pub const ZERO_COPY_SYNCED: u32 = 1;
+/// Step 3 `XHDZ` flag: 1 `SCM_RIGHTS` acquire `sync_file` fd accompanies the message.
+pub const ZERO_COPY_ACQUIRE_FENCE: u32 = 2;
 /// The options' flags: each frame is posted before the next is read (display-post=serial).
 pub const OPTION_SERIAL_POST: u32 = 1;
 /// The options' flags: the frames go in write-only buffers on a child of the layer (display-present=ahb, xhd::present).
@@ -304,6 +324,22 @@ pub fn send_done(fd: BorrowedFd<'_>, seq: u64, flags: u32) -> Result<()> {
     Message::new(Kind::Done, seq as u32, (seq >> 32) as u32, flags, 0).send(fd, &[], libc::MSG_DONTWAIT)
 }
 
+/// Step 3 zero-copy slot release: tells `xnuhost` that `XHDB` pool `slot` is no longer in flight/on-screen,
+/// carrying an optional compositor `release_fence` fd over `SCM_RIGHTS`.
+pub fn send_done_slot(
+    fd: BorrowedFd<'_>,
+    seq: u64,
+    flags: u32,
+    slot: u32,
+    release_fence: Option<BorrowedFd<'_>>,
+) -> Result<()> {
+    let msg = Message::new(Kind::Done, seq as u32, (seq >> 32) as u32, flags | DONE_SLOT, slot);
+    match release_fence {
+        Some(fence) => msg.send(fd, &[fence], libc::MSG_DONTWAIT),
+        None => msg.send(fd, &[], libc::MSG_DONTWAIT),
+    }
+}
+
 /// Receive the hello and map the frame.
 pub fn recv_hello(fd: BorrowedFd<'_>, timeout_ms: i32) -> Result<Frame> {
     let revents = sys::poll_one(fd, libc::POLLIN, timeout_ms, true)?;
@@ -370,19 +406,27 @@ pub fn drain_direct(
             }
         };
         let m = if got.length == Message::BYTES { Message::parse(&packet) } else { None };
-        if let (Some(m), Some(d)) = (m.filter(|m| m.is(Kind::Memory)), direct.as_deref_mut()) {
-            d.take_memory(&m, got.fds); // the kept ones it owns; the rest are closed here
-        }
+        let mut fds = got.fds;
         if got.length == 0 {
             eprintln!("oneios-display: xnuhost closed the socket");
             return false;
         }
         let Some(m) = m else { continue };
         match m.kind() {
+            Some(Kind::Memory) => {
+                if let Some(d) = direct.as_deref_mut() {
+                    d.take_memory(&m, std::mem::take(&mut fds)); // the kept ones it owns; the rest are closed here
+                }
+            }
             Some(Kind::Frame) => {
                 // The newest frame wins; the answer for it covers the ones before it.
                 if let Some(d) = direct.as_deref_mut() {
                     d.offer(m.a, Message::wide(m.b, m.c), m.d);
+                }
+            }
+            Some(Kind::ZeroCopyFrame) => {
+                if let Some(d) = direct.as_deref_mut() {
+                    d.offer_zero_copy(m.a, Message::wide(m.b, m.c), m.d, std::mem::take(&mut fds));
                 }
             }
             Some(Kind::Options) => {

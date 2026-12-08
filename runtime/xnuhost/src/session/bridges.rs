@@ -3,10 +3,12 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use onebridges::audio::{AudioBackend, AudioHelper, NullAudio};
 use onebridges::battery::{self, Battery};
@@ -461,17 +463,206 @@ pub struct Bridges {
     pub sensors: Option<Arc<Hub>>,
     /// a tap and oneios-net.sh's NAT are up (undone at the stop)
     pub net_up: bool,
+    /// NAT brought up dynamically by Stage 3 `en1` uplink arbitration
+    net_up_dynamic: Arc<AtomicBool>,
     /// wlan0 is the guest's en0 (runtime/bridges/wifi)
     pub wifi_up: bool,
-    /// opt-in AIDL IRadio* v2/v3 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
-    pub cell: Option<onecell::client::RadioClient>,
+    /// opt-in AIDL IRadio* v2/v3 client when wifi=cell or Stage 3/4 runs with cell-iradio=1 (detached at stop)
+    pub cell: Option<Arc<onecell::client::RadioClient>>,
     /// Stage 4 OB_CH_CELL sanitized telemetry channel (active when wifi=cell or cell-iradio=1 runs)
     pub cell_status: Option<Arc<bridge_dev::CellStatus>>,
     /// IPv4 address/route/rule we configured on a `SetupDataCallResult` interface when Android netd hadn't yet
     cell_route_cleanup: Option<CellLinkGuard>,
+    cell_arb_cleanup: Arc<Mutex<Option<CellLinkGuard>>>,
+    cell_arbitrator_tx: Arc<Mutex<Option<Sender<CellArbMsg>>>>,
+    cell_arbitrator: Option<CellUplinkArbitrator>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CellArbMsg {
+    WifiJoined(bool),
+    RadioChanged,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct En1Desired {
+    en1_up: bool,
+    setup_data: bool,
+}
+
+/// Pure arbitration policy for Stage 3 cellular Ethernet (`en1`, `oneios,ethernet`) beside Wi-Fi (`en0`, `wlan0`).
+fn arbitrate_en1(wifi_joined: bool, cell_prefer: bool, data_ready: bool, airplane: bool) -> En1Desired {
+    let want_cell = cell_prefer || !wifi_joined;
+    En1Desired { en1_up: want_cell && data_ready && !airplane, setup_data: want_cell && !data_ready && !airplane }
+}
+
+struct CellUplinkArbitrator {
+    tx: Sender<CellArbMsg>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct ArbitratorCtx {
+    en1: virtio_net::NetHandle,
+    runtime: String,
+    cell: Option<Arc<onecell::client::RadioClient>>,
+    cell_status: Arc<bridge_dev::CellStatus>,
+    base_cell: onebridges::proto::ObCellState,
+    cell_prefer: bool,
+    net_up: Arc<AtomicBool>,
+    route_cleanup: Arc<Mutex<Option<CellLinkGuard>>>,
+    wifi_joined: bool,
+    last_uplink: Option<String>,
+    last_setup_attempt: Option<Instant>,
+}
+
+impl ArbitratorCtx {
+    fn step(&mut self) {
+        use onecell::iradio::{AccessNetwork, AppState, CardState, DataCallActive, DataProfileInfo, DataRequestReason};
+
+        let mut ipv4 = host_ipv4();
+        let mut uplink = mobile_uplink_from_ipv4(&ipv4);
+        let mut active_dns: Vec<[u8; 4]> = Vec::new();
+        let mut active_mtu: Option<u16> = None;
+
+        if let Some(client) = &self.cell {
+            let mut st = client.state();
+            let want_cell = self.cell_prefer || !self.wifi_joined;
+
+            if want_cell && uplink.is_none() {
+                // Recover Linux route/address if rild already holds an active IPv4 call without Linux routing,
+                // or trigger setupDataCall when SIM is ready and data registered (15 s retry cooldown, no spin).
+                let have_active_v4 = st.data_calls.iter().any(|d| {
+                    d.active == DataCallActive::Active && valid_net_ifname(&d.ifname) && d.ipv4_addr_cidr().is_some()
+                });
+                if !have_active_v4 {
+                    let sim_ready = st.card.as_ref().is_some_and(|c| {
+                        c.card_state == CardState::Present
+                            && c.primary_app().is_some_and(|a| a.app_state == AppState::Ready)
+                    });
+                    let reg_rat = st.data_reg.as_ref().filter(|r| r.reg_state.is_registered()).map(|r| r.rat);
+                    let cooldown_ok = self.last_setup_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+                    if sim_ready && cooldown_ok {
+                        if let Some(rat) = reg_rat {
+                            self.last_setup_attempt = Some(Instant::now());
+                            let an = AccessNetwork::from_radio_tech(rat);
+                            match client.setup_data_call(
+                                an,
+                                &DataProfileInfo::internet(""),
+                                true,
+                                DataRequestReason::Normal,
+                                Duration::from_millis(5000),
+                            ) {
+                                Ok(dc) if dc.cause == 0 && dc.active == DataCallActive::Active => {
+                                    logi!("cell: en1 arbitrator setupDataCall active on {}", dc.ifname);
+                                    st = client.refresh_all(Duration::from_millis(1000));
+                                    self.cell_status.update(cell_state_merge_radio(&self.base_cell, &st));
+                                }
+                                Ok(dc) => logi!("cell: en1 arbitrator setupDataCall rejected (cause {})", dc.cause),
+                                Err(e) => logi!("cell: en1 arbitrator setupDataCall failed: {e}"),
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(dc) =
+                st.data_calls.iter().find(|d| d.active == DataCallActive::Active && valid_net_ifname(&d.ifname))
+            {
+                if want_cell && uplink.is_none() {
+                    let guard = ensure_data_call_link(dc, &ipv4);
+                    if let Some(g) = guard {
+                        let mut slot = self.route_cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(old) = slot.replace(g) {
+                            old.teardown();
+                        }
+                        ipv4 = host_ipv4();
+                    }
+                    let clat = format!("v4-{}", dc.ifname);
+                    if ipv4.iter().any(|(n, _)| n == &clat) {
+                        uplink = Some(clat);
+                    } else if ipv4.iter().any(|(n, _)| n == &dc.ifname) {
+                        uplink = Some(dc.ifname.clone());
+                    }
+                }
+                active_dns = dc.ipv4_dns();
+                active_mtu = dc.effective_mtu_v4();
+            }
+        }
+
+        let radio_off = self.cell.as_ref().is_some_and(|c| c.state().radio_state == onecell::iradio::RadioState::Off);
+        let desired = arbitrate_en1(self.wifi_joined, self.cell_prefer, uplink.is_some(), radio_off);
+        if desired.en1_up {
+            if !active_dns.is_empty() {
+                onebridges::net::set_dns_servers(&active_dns);
+            }
+            if let Some(mtu) = active_mtu {
+                onebridges::net::set_tap_mtu(mtu);
+            }
+            let need_script = !self.net_up.load(Acquire) || self.last_uplink.as_deref() != uplink.as_deref();
+            let nat_ok = if need_script {
+                if net_script_with_uplink(&self.runtime, "up", uplink.as_deref()) {
+                    if !self.net_up.swap(true, AcqRel) {
+                        let _ = net_follow(&self.runtime);
+                    }
+                    self.last_uplink = uplink.clone();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if nat_ok && self.en1.set_link_up(true) {
+                logi!("cell: en1 carrier UP (uplink {})", uplink.as_deref().unwrap_or("?"));
+            }
+        } else if self.en1.set_link_up(false) {
+            logi!(
+                "cell: en1 carrier DOWN ({})",
+                if self.wifi_joined && !self.cell_prefer { "en0 Wi-Fi associated" } else { "no cellular uplink" }
+            );
+        }
+    }
+}
+
+impl CellUplinkArbitrator {
+    fn start(mut ctx: ArbitratorCtx) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<CellArbMsg>();
+        let thread = std::thread::Builder::new()
+            .name("cell-en1-arb".into())
+            .spawn(move || {
+                ctx.step();
+                while let Ok(first) = rx.recv() {
+                    let mut stop = matches!(first, CellArbMsg::Stop);
+                    if let CellArbMsg::WifiJoined(up) = first {
+                        ctx.wifi_joined = up;
+                    }
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            CellArbMsg::WifiJoined(up) => ctx.wifi_joined = up,
+                            CellArbMsg::RadioChanged => {}
+                            CellArbMsg::Stop => stop = true,
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+                    ctx.step();
+                }
+            })
+            .ok()?;
+        Some(Self { tx, thread: Some(thread) })
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.tx.send(CellArbMsg::Stop);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 struct CellLinkGuard {
@@ -750,6 +941,8 @@ fn cell_state_from_snapshot(snap: &onecell::Snapshot) -> onebridges::proto::ObCe
         .filter(|s| !s.is_empty())
         .map(bridge_dev::encode_cell_operator)
         .unwrap_or([0u8; OB_CELL_OPERATOR_MAX]);
+    let baseband_version =
+        snap.props.baseband.as_deref().map(bridge_dev::encode_cell_baseband).unwrap_or([0u8; OB_CELL_BASEBAND_MAX]);
 
     let mut st = ObCellState {
         version: OB_CELL_PROTO_VERSION,
@@ -763,6 +956,7 @@ fn cell_state_from_snapshot(snap: &onecell::Snapshot) -> onebridges::proto::ObCe
         signal_dbm: OB_CELL_SIGNAL_UNKNOWN,
         seq: 0,
         operator_name,
+        baseband_version,
     };
     bridge_dev::sanitize_cell_state(&mut st);
     st
@@ -853,9 +1047,22 @@ fn cell_state_merge_radio(
             st.operator_name = bridge_dev::encode_cell_operator(name);
         }
     }
+    if let Some(bb) = radio.baseband_version.as_deref() {
+        let encoded = bridge_dev::encode_cell_baseband(bb);
+        if encoded[0] != 0 {
+            st.baseband_version = encoded;
+        }
+    }
     if !radio.data_calls.is_empty() {
         if radio.data_calls.iter().any(|d| d.active == DataCallActive::Active) {
             st.flags |= OB_CELL_FLAG_DATA_CONNECTED;
+            if radio
+                .data_calls
+                .iter()
+                .any(|d| d.active == DataCallActive::Active && d.ipv4_addr_cidr().is_none() && !d.addresses.is_empty())
+            {
+                st.flags |= OB_CELL_FLAG_XLAT464;
+            }
         } else {
             st.flags &= !OB_CELL_FLAG_DATA_CONNECTED;
         }
@@ -994,8 +1201,12 @@ impl Bridges {
             match onecell::client::RadioClient::open(None, slot) {
                 Ok(client) => {
                     let status_cb = Arc::clone(cell_status);
+                    let arb_tx = Arc::clone(&self.cell_arbitrator_tx);
                     client.on_state_change(Some(Arc::new(move |radio| {
                         status_cb.update(cell_state_merge_radio(&base_cell, radio));
+                        if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                            let _ = tx.send(CellArbMsg::RadioChanged);
+                        }
                     })));
                     let mut st = client.refresh_all(Duration::from_millis(1500));
                     if activate_data
@@ -1066,7 +1277,7 @@ impl Bridges {
                             }
                         }
                     }
-                    self.cell = Some(client);
+                    self.cell = Some(Arc::new(client));
                 }
                 Err(e) => logi!("cell: iradio slot{}: {e}", slot.number()),
             }
@@ -1277,6 +1488,18 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
         slots.add(DeviceKind::Net);
     }
     ok
+}
+
+/// Stage 3 plain Ethernet (`oneios,ethernet` -> `en1`) beside `en0` (`wlan0`).
+fn ethernet_device(
+    slots: &mut Slots,
+    net: &NetConfig,
+    open: onebridges::net::NetOpen,
+) -> Option<virtio_net::NetHandle> {
+    let (base, spi) = slots.next();
+    let (_dev, handle) = virtio_net::create_with_link(base, spi, net, Some(open), false)?;
+    slots.add(DeviceKind::Ethernet);
+    Some(handle)
 }
 
 impl Bridges {
@@ -1666,6 +1889,9 @@ impl Bridges {
                 };
                 if let Some((open, mac)) = onebridges::wifi::wlan::prepare(&wifi_iface, session) {
                     net.guest_mac = mac; // the Wi-Fi's is wlan0's
+                    if config.wifi_mac == cfg::WifiMac::Host {
+                        machine.wifi_mac = Some(mac);
+                    }
                     if net_device(slots, &net, open) {
                         self.wifi_up = true;
                         // iOS 27's wifip2pd rejects AirDrop/AWDL XPC clients with "virtual machine does not support
@@ -1686,12 +1912,46 @@ impl Bridges {
                             }
                         }
                     } else {
+                        machine.wifi_mac = None;
                         onebridges::wifi::wlan::close();
                     }
                 }
                 if cell_iradio && self.cell.is_none() {
-                    // Populate Stage 4 OB_CH_CELL SIM/signal/operator telemetry on S25U even when Wi-Fi owns en0.
+                    // Populate Stage 4 OB_CH_CELL SIM/signal/operator/baseband telemetry on S25U even when Wi-Fi owns en0.
                     let _ = self.start_cell(&cell_status, true, false);
+                }
+                if self.wifi_up && cell_iradio && !slots.full() && env_or_conf_default(None, "ONEIOS_CELL_EN1", true) {
+                    let eth_mac = machine.mac(Mac::Ethernet);
+                    let eth_net = NetConfig { guest_mac: eth_mac, dns_relay: true, ..NetConfig::default() };
+                    if let Some(en1) = ethernet_device(slots, &eth_net, Net::tap_opener()) {
+                        let base_cell = cell_status.get().unwrap_or_default();
+                        let ctx = ArbitratorCtx {
+                            en1,
+                            runtime: config.runtime.clone(),
+                            cell: self.cell.clone(),
+                            cell_status: Arc::clone(&cell_status),
+                            base_cell,
+                            cell_prefer: env_or_conf_default(None, "ONEIOS_CELL_PREFER", false),
+                            net_up: Arc::clone(&self.net_up_dynamic),
+                            route_cleanup: Arc::clone(&self.cell_arb_cleanup),
+                            wifi_joined: false,
+                            last_uplink: None,
+                            last_setup_attempt: None,
+                        };
+                        if let Some(arb) = CellUplinkArbitrator::start(ctx) {
+                            let arb_tx = arb.tx.clone();
+                            *self.cell_arbitrator_tx.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(arb_tx.clone());
+                            onebridges::wifi::wlan::set_link_watch(Some(Arc::new(move |joined| {
+                                let _ = arb_tx.send(CellArbMsg::WifiJoined(joined));
+                            })));
+                            self.cell_arbitrator = Some(arb);
+                            logi!(
+                                "cell: on: Stage 3 Ethernet (en1, {}) beside Wi-Fi (en0); uplink arbitration active",
+                                mac_text(&eth_mac)
+                            );
+                        }
+                    }
                 }
             }
             Wifi::Off => logi!("wifi: off (wifi=off): iOS gets no network device"),
@@ -1897,16 +2157,25 @@ impl Bridges {
         self.battery = None; // read only: the worker stops
         self.thermal = None; // read only; the step was affinities/clamps of our own threads
         cpu::THERMAL_UCLAMP_MAX.store(1024, Release);
+        onebridges::wifi::wlan::set_link_watch(None);
+        *self.cell_arbitrator_tx.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(arb) = self.cell_arbitrator.take() {
+            arb.shutdown();
+        }
         if self.wifi_up {
             onebridges::wifi::wlan::close(); // the network left, the supplicant and wlan0 as One UI left them
         }
-        if self.net_up {
+        if self.net_up || self.net_up_dynamic.load(Acquire) {
             net_script(&self.runtime, "down");
         }
         if let Some(guard) = self.cell_route_cleanup.take() {
             guard.teardown();
         }
+        if let Some(guard) = self.cell_arb_cleanup.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            guard.teardown();
+        }
         if let Some(cell) = self.cell.take() {
+            cell.on_state_change(None);
             cell.close(); // detach IRadio* callbacks cleanly before One UI's com.android.phone restarts
         }
         if let Some(status) = self.cell_status.take() {
@@ -2035,8 +2304,8 @@ mod uplink_tests {
     #[test]
     fn cell_state_snapshot_and_radio_merge_zero_pii() {
         let gp = "[gsm.sim.state]: [ABSENT,READY]\n[gsm.network.type]: [Unknown,NR]\n\
-                  [gsm.operator.alpha]: [,Carrier5G]\n[persist.radio.multisim.config]: [dsds]\n\
-                  [ril.data.intfprefix]: [rmnet_data]\n";
+                  [gsm.operator.alpha]: [,Carrier5G]\n[gsm.version.baseband]: [S938USQUDDZJB,S938USQUDDZJB]\n\
+                  [persist.radio.multisim.config]: [dsds]\n[ril.data.intfprefix]: [rmnet_data]\n";
         let route_v4 = "1.1.1.1 dev v4-rmnet_data2 table rmnet_data2 src 192.0.0.4 mtu 1280 uid 0\n";
         let route_v6 = "2606:4700:4700::1111 from :: dev rmnet_data2 table rmnet_data2 src 2607:fb90::1 uid 0\n";
         let snap = onecell::Snapshot::parse_session_with_v6(gp, route_v4, route_v6);
@@ -2051,6 +2320,8 @@ mod uplink_tests {
         assert_eq!(base.signal_dbm, OB_CELL_SIGNAL_UNKNOWN);
         assert_eq!(&base.operator_name[..9], b"Carrier5G");
         assert!(base.operator_name[9..].iter().all(|&b| b == 0));
+        assert_eq!(&base.baseband_version[..13], b"S938USQUDDZJB");
+        assert!(base.baseband_version[13..].iter().all(|&b| b == 0));
         assert_ne!(base.flags & OB_CELL_FLAG_SIM_PRESENT, 0);
         assert_ne!(base.flags & OB_CELL_FLAG_SIM_READY, 0);
         assert_ne!(base.flags & OB_CELL_FLAG_DATA_CONNECTED, 0);
@@ -2063,6 +2334,7 @@ mod uplink_tests {
         let radio = onecell::client::RadioSlotState {
             slot: Some(RadioSlot::Slot2),
             radio_state: RadioState::On,
+            baseband_version: Some("S938USQUDDZJC".into()),
             card: Some(CardStatus {
                 card_state: CardState::Present,
                 gsm_umts_app_index: 0,
@@ -2102,14 +2374,46 @@ mod uplink_tests {
         assert_ne!(merged.flags & OB_CELL_FLAG_XLAT464, 0);
         assert_eq!(&merged.operator_name[..7], b"TestCar");
         assert!(merged.operator_name[7..].iter().all(|&b| b == 0));
+        assert_eq!(&merged.baseband_version[..13], b"S938USQUDDZJC");
 
-        // If short_name and long_name are empty, PLMN digits must NOT leak into operator_name.
-        let plmn_only = onecell::client::RadioSlotState {
+        // Numeric identifier in baseband_version or empty PLMN fallback must NEVER leak PII.
+        let pii_only = onecell::client::RadioSlotState {
+            baseband_version: Some("351234567890123".into()),
             operator: Some(OperatorInfo { long_name: String::new(), short_name: String::new(), plmn: "310260".into() }),
             ..Default::default()
         };
-        let merged_no_plmn = cell_state_merge_radio(&ObCellState::default(), &plmn_only);
-        assert!(merged_no_plmn.operator_name.iter().all(|&b| b == 0));
+        let merged_no_pii = cell_state_merge_radio(&ObCellState::default(), &pii_only);
+        assert!(merged_no_pii.operator_name.iter().all(|&b| b == 0));
+        assert!(merged_no_pii.baseband_version.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn cell_arbitration_matrix() {
+        // Wi-Fi disconnected + cellular data ready => en1 carrier up, no setup trigger needed.
+        assert_eq!(
+            super::arbitrate_en1(false, false, true, false),
+            super::En1Desired { en1_up: true, setup_data: false }
+        );
+        // Wi-Fi disconnected + no cellular data => en1 down for now, request setupDataCall.
+        assert_eq!(
+            super::arbitrate_en1(false, false, false, false),
+            super::En1Desired { en1_up: false, setup_data: true }
+        );
+        // Wi-Fi associated + default preference => en1 carrier drops so en0 owns the route.
+        assert_eq!(
+            super::arbitrate_en1(true, false, true, false),
+            super::En1Desired { en1_up: false, setup_data: false }
+        );
+        // Explicit cell preference keeps en1 up even when Wi-Fi is associated.
+        assert_eq!(
+            super::arbitrate_en1(true, true, true, false),
+            super::En1Desired { en1_up: true, setup_data: false }
+        );
+        // Airplane mode suppresses both en1 carrier and setupDataCall.
+        assert_eq!(
+            super::arbitrate_en1(false, true, true, true),
+            super::En1Desired { en1_up: false, setup_data: false }
+        );
     }
 
     // The IRadio client's slot: the READY SIM's (an eSIM active in slot 2 was asked on slot 1 before).

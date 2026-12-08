@@ -31,7 +31,7 @@ use crate::{br_error, br_info, br_log};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -375,7 +375,7 @@ fn bss_of(data: &[u8]) -> Option<Bss> {
         }
         i += 2 + len;
     }
-    Some(Bss { bss: b, ies: ies.to_vec() })
+    Some(Bss { bss: b, ies: frames::clip_ies_tlv(ies, OW_MAX_IES) })
 }
 
 /// The networks the driver has for the interface: each to `each`; their number.
@@ -516,11 +516,40 @@ struct Control {
     traffic_last: Counts,        // the counts at the last one
 }
 
+pub type LinkWatch = Arc<dyn Fn(bool) + Send + Sync>;
+
+static LINK_WATCH: Mutex<Option<LinkWatch>> = Mutex::new(None);
+
+/// Registers a Stage 3 callback notified when Wi-Fi station association transitions (`true` = joined on `en0`,
+/// `false` = disconnected/left/closed). Immediately invokes `cb` with the current association state if prepared.
+pub fn set_link_watch(cb: Option<LinkWatch>) {
+    let current = lock(&THE_WLAN).as_ref().map(|s| lock(&s.wlan.ctl).joined);
+    *lock(&LINK_WATCH) = cb.clone();
+    if let (Some(cb), Some(joined)) = (cb, current) {
+        cb(joined);
+    }
+}
+
+fn pack_mac(mac: [u8; 6]) -> u64 {
+    u64::from(mac[0])
+        | (u64::from(mac[1]) << 8)
+        | (u64::from(mac[2]) << 16)
+        | (u64::from(mac[3]) << 24)
+        | (u64::from(mac[4]) << 32)
+        | (u64::from(mac[5]) << 40)
+}
+
+fn unpack_mac(v: u64) -> [u8; 6] {
+    [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, (v >> 32) as u8, (v >> 40) as u8]
+}
+
 /// The session's Wi-Fi: everything the three threads and the guest's sends share.
 struct Wlan {
     ifname: String,
     ifindex: u32,
     mac: [u8; 6],
+    radio_mac: AtomicU64,
+    link_watch_state: AtomicU8,
     nl: Mutex<Nl80211>, // the control thread's (and prepare's before it starts)
     events: OwnedFd,    // nl80211 scan events: the events thread's
     packet: OwnedFd,    // AF_PACKET
@@ -562,6 +591,43 @@ impl Wlan {
         self.rx.get().is_some_and(|rx| rx(frame))
     }
 
+    fn notify_link_watch(&self, up: bool) {
+        let code = if up { 2 } else { 1 };
+        if self.link_watch_state.swap(code, Ordering::AcqRel) == code {
+            return;
+        }
+        if let Some(cb) = lock(&LINK_WATCH).clone() {
+            cb(up);
+        }
+    }
+
+    fn refresh_radio_mac(&self) {
+        let Some((_, cur)) = interface(&self.ifname) else { return };
+        let prev = unpack_mac(self.radio_mac.swap(pack_mac(cur), Ordering::AcqRel));
+        if cur != prev {
+            if cur == self.mac {
+                br_info!(
+                    "wifi: {} MAC {:02x}:{:02x}:{:02x}:.. restored to en0 MAC",
+                    self.ifname,
+                    cur[0],
+                    cur[1],
+                    cur[2]
+                );
+            } else {
+                br_info!(
+                    "wifi: {} MAC changed {:02x}:{:02x}:{:02x}:.. -> {:02x}:{:02x}:{:02x}:.. (translating L2/ARP/NDP for en0)",
+                    self.ifname,
+                    prev[0],
+                    prev[1],
+                    prev[2],
+                    cur[0],
+                    cur[1],
+                    cur[2]
+                );
+            }
+        }
+    }
+
     fn finish_scan(&self, error: i32) {
         if !std::mem::replace(&mut lock(&self.ctl).scanning, false) {
             return;
@@ -583,6 +649,7 @@ impl Wlan {
         };
         match e {
             Event::Joined => {
+                self.refresh_radio_mac();
                 {
                     let mut c = lock(&self.ctl);
                     if !c.joining {
@@ -598,6 +665,7 @@ impl Wlan {
                 self.dhcp_said.store(0, Ordering::Relaxed);
                 self.dhcp_others.store(0, Ordering::Relaxed);
                 self.station.join_done(OW_JOIN_OK, 0);
+                self.notify_link_watch(true);
             }
             Event::JoinFailed { status, code } => {
                 if !std::mem::replace(&mut lock(&self.ctl).joining, false) {
@@ -627,6 +695,7 @@ impl Wlan {
                 if let Some(reason) = down {
                     br_info!("wifi: link down (reason {reason})");
                     self.station.link_changed();
+                    self.notify_link_watch(false);
                 }
             }
         }
@@ -654,6 +723,7 @@ impl Wlan {
             }
         );
         *lock(&self.supplicant) = s;
+        self.refresh_radio_mac();
         let mut poll_at = Instant::now() + Duration::from_millis(LINK_POLL_MS);
         loop {
             let m = {
@@ -850,6 +920,7 @@ impl Wlan {
     /// syscalls on 5 GHz bursts), continuing past non-guest frames and single-frame `EINVAL` FISA UDP errors instead
     /// of exiting the drain loop prematurely.
     fn receive(&self, buffers: &[u8], msgs: &mut [libc::mmsghdr; RX_BATCH]) {
+        let mut rx_scratch = Vec::new();
         loop {
             // SAFETY: msgs points into `buffers` (fixed for the thread's lifetime) with RX_SLOT_LEN per slot.
             let got_msgs = unsafe {
@@ -888,10 +959,26 @@ impl Wlan {
                 }
                 let buffer = &buffers[i * RX_SLOT_LEN..i * RX_SLOT_LEN + got];
                 let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
-                let frame = &buffer[VNET_HDR..got];
-                if !frames::to_guest(frame, &self.mac) {
-                    continue;
-                }
+                let radio_mac = unpack_mac(self.radio_mac.load(Ordering::Acquire));
+                let raw = &buffer[VNET_HDR..got];
+                let frame: &[u8] = if radio_mac == self.mac {
+                    if !frames::to_guest(raw, &self.mac) {
+                        continue;
+                    }
+                    raw
+                } else {
+                    if !frames::to_guest(raw, &radio_mac) {
+                        continue;
+                    }
+                    if rx_scratch.len() < raw.len() {
+                        rx_scratch.resize(RX_SLOT_LEN.max(raw.len()), 0);
+                    }
+                    rx_scratch[..raw.len()].copy_from_slice(raw);
+                    if !frames::translate_rx(&mut rx_scratch[..raw.len()], &radio_mac, &self.mac) {
+                        continue;
+                    }
+                    &rx_scratch[..raw.len()]
+                };
                 self.say_dhcp(frame, false);
                 // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
                 let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
@@ -990,8 +1077,12 @@ impl Wlan {
             return Err(libc::EINVAL);
         }
         self.say_dhcp(frame, true);
+        let radio_mac = unpack_mac(self.radio_mac.load(Ordering::Acquire));
         let mut packet = [0u8; VNET_HDR + FRAME];
         packet[VNET_HDR..VNET_HDR + frame.len()].copy_from_slice(frame);
+        if radio_mac != self.mac {
+            let _ = frames::translate_tx(&mut packet[VNET_HDR..VNET_HDR + frame.len()], &self.mac, &radio_mac);
+        }
         let packet = &packet[..VNET_HDR + frame.len()];
         match self.uplink.send(packet, VNET_HDR, Instant::now(), &self.traffic, |p| self.packet_send(p))? {
             Sent::Now | Sent::Held { first: false } => {}
@@ -1059,11 +1150,15 @@ impl Radio for WlanRadio {
 
     fn join(&self, _st: &Station, join: &OwJoin, bss: Option<&Bss>) -> Result<(), i32> {
         let Some(w) = self.0.upgrade() else { return Err(-libc::ENODEV) };
-        lock(&w.ctl).joined = false;
+        let was_joined = std::mem::replace(&mut lock(&w.ctl).joined, false);
+        if was_joined {
+            w.notify_link_watch(false);
+        }
         let rc = match lock(&w.supplicant).as_mut() {
             None => return Err(-libc::ENODEV),
             Some(s) => s.join(join, bss.map(|b| &b.ies[..(b.bss.ie_length as usize).min(b.ies.len())])),
         };
+        w.refresh_radio_mac();
         let mut c = lock(&w.ctl);
         c.joining = rc.is_ok();
         if rc.is_ok() {
@@ -1074,11 +1169,14 @@ impl Radio for WlanRadio {
 
     fn leave(&self, _st: &Station) -> Result<(), i32> {
         let Some(w) = self.0.upgrade() else { return Ok(()) };
-        {
+        let was_joined = {
             let mut c = lock(&w.ctl);
             c.joining = false;
-            c.joined = false;
             c.reason = 3; // the station left
+            std::mem::replace(&mut c.joined, false)
+        };
+        if was_joined {
+            w.notify_link_watch(false);
         }
         let rc = lock(&w.supplicant).as_mut().map_or(Ok(()), |s| s.leave());
         rc
@@ -1536,6 +1634,8 @@ fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8
             ifname: ifname.clone(),
             ifindex,
             mac,
+            radio_mac: AtomicU64::new(pack_mac(mac)),
+            link_watch_state: AtomicU8::new(0),
             nl: Mutex::new(nl),
             events,
             packet,
@@ -1598,6 +1698,7 @@ pub fn close() {
 
 fn close_session(s: Session) {
     let w = &s.wlan;
+    w.notify_link_watch(false);
     // Tear down Wonder (wonder0 / wondertap0) before restoring wlan0 so One UI's Wi-Fi and Quick Share stay clean.
     if let Some(a) = &w.awdl {
         a.close();

@@ -5,7 +5,7 @@
  * Receives privacy-safe cellular telemetry from xnuhost over OB_CH_CELL (SIM present, active slot,
  * operator short name, RAT, bars, registration state — zero ICCID/IMSI/EID/IMEI/phone numbers/cell IDs)
  * and publishes it to iOS userland (`SpringBoard` `STTelephonyStateProvider` hook / diagnostic tools) via:
- *   - read-only `sysctl kern.oneios_cell_state` (fixed 52-byte `struct ob_cell_state`)
+ *   - read-only `sysctl kern.oneios_cell_state` (fixed 84-byte `struct ob_cell_state`)
  *   - read-only character device `/dev/oneios-cell` (mode 0444)
  *
  * Boot argument: `oneios-cell=0` disables the driver cleanly before reading bridge channels or state.
@@ -74,10 +74,11 @@ oneios_cell_rx(void *context __unused, uint16_t type, const uint8_t *payload, ui
 	wakeup(&oc.state);
 	lck_mtx_unlock(&oc_lock);
 
-	printf("ONEIOS CELL: slot=%u (%s), %s, %s, %u/4 bars, op=%s (seq=%u)\n",
+	printf("ONEIOS CELL: slot=%u (%s), %s, %s, %u/4 bars, op=%s, bb=%s (seq=%u)\n",
 	    next.active_slot, ob_cell_sim_name(next.sim_state), ob_cell_reg_name(next.reg_state),
 	    ob_cell_rat_name(next.rat), next.bars,
-	    next.operator_name[0] ? next.operator_name : "-", next.seq);
+	    next.operator_name[0] ? next.operator_name : "-",
+	    next.baseband_version[0] ? next.baseband_version : "-", next.seq);
 }
 
 static int

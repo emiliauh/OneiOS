@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MIT
+#include "s25u_ui_geometry.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool find_bootarg_token(const char *bootargs, const char *key, const char **value_out, size_t *len_out) {
+    if (!bootargs || !key) {
+        return false;
+    }
+    size_t key_len = strlen(key);
+    const char *p = bootargs;
+    const char *last_val = NULL;
+    size_t last_len = 0;
+    bool found = false;
+
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *tok = p;
+        while (*p && !isspace((unsigned char)*p)) {
+            p++;
+        }
+        size_t tok_len = (size_t)(p - tok);
+        if (tok_len > key_len && strncmp(tok, key, key_len) == 0 && tok[key_len] == '=') {
+            last_val = tok + key_len + 1;
+            last_len = tok_len - key_len - 1;
+            found = true;
+        }
+    }
+    if (found) {
+        if (value_out) {
+            *value_out = last_val;
+        }
+        if (len_out) {
+            *len_out = last_len;
+        }
+    }
+    return found;
+}
+
+bool s25u_ui_bootarg_enabled(const char *bootargs) {
+    const char *val = NULL;
+    size_t len = 0;
+    if (!find_bootarg_token(bootargs, "oneios-s25u-ui", &val, &len)) {
+        return false;
+    }
+    return len == 1 && val[0] == '1';
+}
+
+bool s25u_ui_bootarg_disabled(const char *bootargs) {
+    const char *val = NULL;
+    size_t len = 0;
+    if (!find_bootarg_token(bootargs, "oneios-s25u-ui", &val, &len)) {
+        return false;
+    }
+    return len == 1 && val[0] == '0';
+}
+
+bool s25u_ui_should_activate(const char *bootargs, bool dt_flag, const char *env_flag, const char *dyld_insert) {
+    if (s25u_ui_bootarg_disabled(bootargs)) {
+        return false;
+    }
+    if (s25u_ui_bootarg_enabled(bootargs) || dt_flag) {
+        return true;
+    }
+    if (env_flag && strcmp(env_flag, "1") == 0) {
+        return true;
+    }
+    if (dyld_insert && strstr(dyld_insert, "liboneios-s25u-ui.dylib") != NULL) {
+        return true;
+    }
+    return false;
+}
+
+s25u_process_role_t s25u_ui_process_role(const char *progname) {
+    if (!progname || !*progname) {
+        return S25U_ROLE_NONE;
+    }
+    if (strcmp(progname, "SpringBoard") == 0) {
+        return S25U_ROLE_SPRINGBOARD;
+    }
+    if (strcmp(progname, "Preferences") == 0 ||
+        strcmp(progname, "WidgetRenderer_Default") == 0 ||
+        strcmp(progname, "MobileSafari") == 0 ||
+        strcmp(progname, "Camera") == 0) {
+        return S25U_ROLE_UI_APP;
+    }
+    return S25U_ROLE_NONE;
+}
+
+bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *height, double *top_y) {
+    const char *val = NULL;
+    size_t len = 0;
+    if (!find_bootarg_token(bootargs, "oneios-s25u-ui-pill", &val, &len) || len == 0 || len >= 64) {
+        return false;
+    }
+    char buf[64];
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+
+    char *end = NULL;
+    double w = strtod(buf, &end);
+    if (!end || (*end != 'x' && *end != 'X') || !isfinite(w) || w < 60.0 || w > 280.0) {
+        return false;
+    }
+    double h = strtod(end + 1, &end);
+    if (!end || *end != '@' || !isfinite(h) || h < 20.0 || h > 80.0) {
+        return false;
+    }
+    double y = strtod(end + 1, &end);
+    if (!end || *end != '\0' || !isfinite(y) || y < 0.0 || y > 40.0) {
+        return false;
+    }
+    if (width) {
+        *width = w;
+    }
+    if (height) {
+        *height = h;
+    }
+    if (top_y) {
+        *top_y = y;
+    }
+    return true;
+}
+
+s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double scale, const char *bootargs) {
+    s25u_ui_layout_t out;
+    memset(&out, 0, sizeof(out));
+
+    if (!isfinite(screen_w) || !isfinite(screen_h) || !isfinite(scale) ||
+        screen_w < 300.0 || screen_h < 300.0 || scale <= 0.0) {
+        return out;
+    }
+
+    out.screen_w = screen_w;
+    out.screen_h = screen_h;
+    out.scale = scale;
+
+    bool portrait = screen_h >= screen_w;
+    double short_pt = portrait ? screen_w : screen_h;
+    double long_pt = portrait ? screen_h : screen_w;
+
+    // Recognize S25 Ultra QHD+ (480x1040 @3x) or FHD+ fallback (360x780 @3x) within tiny rounding slack.
+    bool is_qhd = fabs(short_pt - 480.0) <= 2.0 && fabs(long_pt - 1040.0) <= 2.0;
+    bool is_fhd = fabs(short_pt - 360.0) <= 2.0 && fabs(long_pt - 780.0) <= 2.0;
+    if (!is_qhd && !is_fhd) {
+        return out;
+    }
+
+    out.valid = true;
+    // Physical corner radii from dumpsys-display.txt: 56 px @ QHD+ (18.67 pt -> 19 pt), 42 px @ FHD+ (14 pt).
+    out.corner_radius = is_qhd ? 19.0 : 14.0;
+
+    if (!portrait) {
+        // Landscape: punch hole sits on the horizontal bezel edge rather than top status bar.
+        double cutout_side = is_qhd ? 46.0 : 34.0;
+        out.show_island = false;
+        out.status_bar_height = 24.0;
+        out.ear_center_y = 12.0;
+        out.safe_area.top = 0.0;
+        out.safe_area.bottom = 21.0;
+        out.safe_area.left = cutout_side;
+        out.safe_area.right = cutout_side;
+        return out;
+    }
+
+    // Physical S25U front camera punch-hole + black ring geometry:
+    // QHD+ (480x1040 pt): dia ~23 pt, centered at x = 240.0 pt, y = 11..34 pt (DisplayCutout bottom = 32 pt).
+    // FHD+ (360x780 pt): proportional 0.75x ratio -> dia ~17.25 pt, x = 180.0 pt, y = 8.25..25.5 pt.
+    double ratio = is_qhd ? 1.0 : 0.75;
+    double hole_dia = 23.0 * ratio;
+    double hole_top = 11.0 * ratio;
+    out.punch_hole.x = (screen_w - hole_dia) * 0.5;
+    out.punch_hole.y = hole_top;
+    out.punch_hole.w = hole_dia;
+    out.punch_hole.h = hole_dia;
+
+    // Default compact iPhone Dynamic Island enclosing the punch-hole cleanly:
+    // QHD+: 126x37 pt at y = 8..45 pt (3 pt margin above 11 pt hole, 11 pt margin below 34 pt ring).
+    // FHD+: 112x32 pt at y = 6..38 pt (2.25 pt above, 12.5 pt below).
+    double pill_w = is_qhd ? 126.0 : 112.0;
+    double pill_h = is_qhd ? 37.0 : 32.0;
+    double pill_y = is_qhd ? 8.0 : 6.0;
+
+    double ov_w = 0.0, ov_h = 0.0, ov_y = 0.0;
+    if (s25u_ui_parse_pill_override(bootargs, &ov_w, &ov_h, &ov_y)) {
+        pill_w = ov_w;
+        pill_h = ov_h;
+        pill_y = ov_y;
+    }
+
+    // Never allow pill horizontally narrower than hole + 10 pt or vertically failing to cover hole top/bottom.
+    if (pill_w < hole_dia + 12.0) {
+        pill_w = hole_dia + 12.0;
+    }
+    if (pill_w > screen_w - 160.0) {
+        pill_w = screen_w - 160.0;
+    }
+    if (pill_y > hole_top - 2.0) {
+        pill_y = hole_top >= 2.0 ? (hole_top - 2.0) : 0.0;
+    }
+    double hole_bot = hole_top + hole_dia;
+    if (pill_y + pill_h < hole_bot + 4.0) {
+        pill_h = (hole_bot + 4.0) - pill_y;
+    }
+
+    out.show_island = true;
+    out.island_pill.x = (screen_w - pill_w) * 0.5;
+    out.island_pill.y = pill_y;
+    out.island_pill.w = pill_w;
+    out.island_pill.h = pill_h;
+    out.island_corner_radius = pill_h * 0.5;
+
+    out.ear_center_y = pill_y + pill_h * 0.5;
+    out.status_bar_height = pill_y + pill_h + (is_qhd ? 9.0 : 8.0);
+
+    double side_margin = is_qhd ? 16.0 : 12.0;
+    double island_gap = is_qhd ? 8.0 : 6.0;
+    double ear_h = pill_h;
+
+    out.left_ear.x = side_margin;
+    out.left_ear.y = pill_y;
+    out.left_ear.w = out.island_pill.x - side_margin - island_gap;
+    out.left_ear.h = ear_h;
+
+    out.right_ear.x = out.island_pill.x + out.island_pill.w + island_gap;
+    out.right_ear.y = pill_y;
+    out.right_ear.w = (screen_w - side_margin) - out.right_ear.x;
+    out.right_ear.h = ear_h;
+
+    out.safe_area.top = out.status_bar_height;
+    out.safe_area.bottom = is_qhd ? 26.0 : 22.0;
+    out.safe_area.left = 0.0;
+    out.safe_area.right = 0.0;
+
+    return out;
+}

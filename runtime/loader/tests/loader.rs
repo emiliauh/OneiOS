@@ -455,6 +455,93 @@ fn machine_artwork_subtype() {
 }
 
 #[test]
+fn machine_v54ap_product_island_board_wifi_and_ethernet() {
+    let base = machine_default();
+    let base_hash = machine::identity_hash(&base.tree().unwrap());
+
+    // Opt-in S25U / iPhone18,2 properties leave defaults untouched until set, and then write exact DT bytes.
+    let mut m = machine_default();
+    m.board(
+        6,
+        &[
+            DeviceKind::Block,
+            DeviceKind::DataStore,
+            DeviceKind::Input,
+            DeviceKind::Net,
+            DeviceKind::Ethernet,
+            DeviceKind::Gpu,
+        ],
+    );
+    m.display_width = 1440;
+    m.display_height = 3120;
+    m.display_scale = 3;
+    m.corner_radius = 19;
+    m.board_id = Some(0x0e);
+    m.wifi_mac = Some([0xda, 0x6c, 0x19, 0x01, 0x02, 0x03]);
+    m.product_id = Some([0x19; 20]);
+    m.product_name = Some("iPhone 17 Pro Max".into());
+    m.sub_product_type = Some("iPhone18,2".into());
+    m.island_notch_location = Some(144);
+    m.oled_display = true;
+    m.front_cam_offset = Some([0, 7341, 5493, 1000, 0]);
+    m.side_button_location = Some([728_640, 1_583_140, 441_285, 176_950, 10_000]);
+    m.soc_generation = Some("H18".into());
+    m.s25u_ui = true;
+    m.cell_ui = true;
+    m.container_fix = true;
+
+    let t = m.tree().unwrap();
+    let ch = t.find("chosen").unwrap();
+    assert_eq!(u32_of(ch, "board-id"), Some(0x0e));
+    assert_eq!(ch.get("mac-address-wifi0").unwrap().value, [0xda, 0x6c, 0x19, 0x01, 0x02, 0x03]);
+    let xh = ch.child("xnuhost").unwrap();
+    assert_eq!(u32_of(xh, "s25u-ui"), Some(1));
+    assert_eq!(u32_of(xh, "cell-ui"), Some(1));
+    assert_eq!(u32_of(xh, "container-fix"), Some(1));
+    assert_eq!(t.get("compatible").unwrap().value, b"oneios,xnuhost\0");
+
+    let pr = t.find("product").unwrap();
+    assert_eq!(str_of(pr, "product-name"), Some("iPhone 17 Pro Max"));
+    assert_eq!(str_of(pr, "product-description"), Some("iPhone 17 Pro Max"));
+    assert_eq!(str_of(pr, "sub-product-type"), Some("iPhone18,2"));
+    assert_eq!(str_of(pr, "fdr-product-type"), Some("iPhone18,2"));
+    assert_eq!(u32_of(pr, "island-notch-location"), Some(144));
+    assert_eq!(u32_of(pr, "oled-display"), Some(1));
+    assert_eq!(u32_of(pr, "thin-bezel"), Some(1));
+    assert_eq!(u32_of(pr, "supports-burnin-mitigation"), Some(1));
+    assert_eq!(u32_of(pr, "large-format-phone"), Some(1));
+    assert_eq!(u32_of(pr, "ui-background-quality"), Some(100));
+    assert_eq!(u32_of(pr, "ui-weather-quality"), Some(100));
+    let front_cam = &pr.get("front-cam-offset-from-center").unwrap().value;
+    assert_eq!(front_cam.len(), 20);
+    assert_eq!(&front_cam[..4], &0u32.to_le_bytes());
+    let side_btn = &pr.get("side-button-location").unwrap().value;
+    assert_eq!(side_btn.len(), 20);
+    assert_eq!(&side_btn[..4], &728_640u32.to_le_bytes());
+
+    let arm_io = t.find("arm-io").unwrap();
+    assert_eq!(str_of(arm_io, "soc-generation"), Some("H18"));
+    let eth = t.find("arm-io/ethernet").unwrap();
+    assert_eq!(eth.get("compatible").unwrap().value, b"oneios,ethernet\0");
+    assert_eq!(u32_of(eth, "droidvm,intid"), Some(machine::BOARD_VIRTIO_SPI + 4));
+
+    // 1080x2340 grid omits large-format-phone while keeping OLED display flags.
+    let mut mini = m.clone();
+    (mini.display_width, mini.display_height) = (1080, 2340);
+    let mt = mini.tree().unwrap();
+    assert!(mt.find("product").unwrap().get("large-format-phone").is_none());
+    assert_eq!(u32_of(mt.find("product").unwrap(), "oled-display"), Some(1));
+
+    // Invalid NUL/empty product strings are refused by check().
+    let mut bad = m.clone();
+    bad.product_name = Some(String::new());
+    assert!(bad.tree().is_err());
+
+    // Default machine hash stays invariant.
+    assert_eq!(machine::identity_hash(&machine_default().tree().unwrap()), base_hash);
+}
+
+#[test]
 fn machine_identity_tree() {
     use DeviceKind::*;
     // identity from a donor tree: model, target-type, board first in compatible, /product filtered

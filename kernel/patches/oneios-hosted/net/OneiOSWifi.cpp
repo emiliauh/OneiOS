@@ -57,6 +57,11 @@ extern "C" const uint32_t oneios_net_controller_size, oneios_net_interface_size;
 extern "C" bool oneios_net_set_subtype(IONetworkInterface *interface, uint32_t subtype);
 extern char oneios_net_controller_meta[] __asm__("__ZN17IO80211Controller10gMetaClassE");
 extern char oneios_net_interface_meta[] __asm__("__ZN16IO80211Interface10gMetaClassE");
+extern "C" void oneios_eth_static_init(void) __asm__("__GLOBAL__sub_I_OneiOSEthernet.cpp");
+extern "C" void oneios_eth_set_registered(bool ready);
+extern "C" void oneios_eth_start(void);
+extern char oneios_eth_controller_meta[] __asm__("__ZN24OneiOSEthernetController10gMetaClassE");
+extern char oneios_eth_interface_meta[] __asm__("__ZN23OneiOSEthernetInterface10gMetaClassE");
 // The kernel's own event post. Not kev_msg_post, the one for kernel extensions: that one refuses every vendor code
 // that is not a registered third party's, KEV_VENDOR_APPLE among them (EINVAL), and with it no IEEE 802.11 event of
 // this driver ever reached wifid: it asked for a scan, the scan was done, and it never fetched the results (the
@@ -1270,46 +1275,51 @@ static bool gRegistered;
 
 // On the caller's thread (the board's late start), as hid/ does: the kext load and the class registration take the
 // kext and class-loading locks and must not run beside another thread's kext loads.
-static bool register_classes() {
+static bool register_classes(bool reg_wifi, bool reg_eth) {
     OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
     const OSMetaClass *controller = nullptr, *interface = nullptr;
     if (const OSSymbol *name = OSSymbol::withCString("IOEthernetController")) { controller = OSMetaClass::getMetaClassWithName(name); name->release(); }
     if (const OSSymbol *name = OSSymbol::withCString("IOEthernetInterface")) { interface = OSMetaClass::getMetaClassWithName(name); name->release(); }
     if (status != kOSReturnSuccess || !controller || !interface) {
-        IOLog("ONEIOS WIFI: off: no IONetworkingFamily (load status 0x%x; the kernel is not in a kernel collection)\n", status);
+        IOLog("ONEIOS NET: off: no IONetworkingFamily (load status 0x%x; the kernel is not in a kernel collection)\n", status);
         return false;
     }
-    oneios_wifi_stage = 1;
+    if (reg_wifi) oneios_wifi_stage = 1;
     const OSMetaClass *boundController = reinterpret_cast<const OSMetaClass *>(oneios_net_controller_meta_link + vm_kernel_slide);
     const OSMetaClass *boundInterface = reinterpret_cast<const OSMetaClass *>(oneios_net_interface_meta_link + vm_kernel_slide);
     if (controller != boundController || interface != boundInterface || controller->getClassSize() != oneios_net_controller_size ||
         interface->getClassSize() != oneios_net_interface_size) {
-        IOLog("ONEIOS WIFI: off: the live IOEthernetController/IOEthernetInterface (%p %u, %p %u) are not the bound ones (%p %u, %p %u): "
+        IOLog("ONEIOS NET: off: the live IOEthernetController/IOEthernetInterface (%p %u, %p %u) are not the bound ones (%p %u, %p %u): "
               "the bindings are for another kernel collection\n", controller, controller->getClassSize(), interface, interface->getClassSize(),
               boundController, oneios_net_controller_size, boundInterface, oneios_net_interface_size);
         return false;
     }
-    oneios_wifi_stage = 2;
+    if (reg_wifi) oneios_wifi_stage = 2;
     void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!module) { IOLog("ONEIOS WIFI: off: the kernel's module could not be opened for class registration\n"); return false; }
-    oneios_net_static_init();
+    if (!module) { IOLog("ONEIOS NET: off: the kernel's module could not be opened for class registration\n"); return false; }
+    if (reg_wifi) oneios_net_static_init();
+    if (reg_eth) oneios_eth_static_init();
     // The superclass each static initializer passed is the absolute symbol's value: the link address.
-    struct { char *meta; const OSMetaClass *bound; uint64_t link; } fix[] = {
-        { oneios_net_controller_meta, boundController, oneios_net_controller_meta_link },
-        { oneios_net_interface_meta, boundInterface, oneios_net_interface_meta_link },
+    struct MetaFix { char *meta; const OSMetaClass *bound; uint64_t link; bool active; } fix[] = {
+        { oneios_net_controller_meta, boundController, oneios_net_controller_meta_link, reg_wifi },
+        { oneios_net_interface_meta, boundInterface, oneios_net_interface_meta_link, reg_wifi },
+        { oneios_eth_controller_meta, boundController, oneios_net_controller_meta_link, reg_eth },
+        { oneios_eth_interface_meta, boundInterface, oneios_net_interface_meta_link, reg_eth },
     };
     bool linked = true;
     for (auto &f : fix) {
+        if (!f.active) continue;
         MetaClassHead *head = reinterpret_cast<MetaClassHead *>(f.meta);
         if (reinterpret_cast<uint64_t>(head->superClassLink) == f.link) head->superClassLink = f.bound;
         linked = linked && head->superClassLink == f.bound;
     }
     const OSReturn postStatus = OSMetaClass::postModLoad(module); // always: releases the class-loading lock preModLoad took
     if (!linked || postStatus != kOSReturnSuccess) {
-        IOLog("ONEIOS WIFI: off: the classes did not register below IOEthernetController and IOEthernetInterface\n");
+        IOLog("ONEIOS NET: off: the classes did not register below IOEthernetController and IOEthernetInterface\n");
         return false;
     }
-    oneios_wifi_stage = 3;
+    if (reg_wifi) oneios_wifi_stage = 3;
+    oneios_eth_set_registered(reg_eth);
     return true;
 }
 
@@ -1362,14 +1372,32 @@ void droidvm_net_if_input(const void *frame, unsigned length) {
     if (gController) gController->input(frame, length);
 }
 
+extern "C" bool oneios_eth_virtio_present(void);
+
 void oneios_net_start(void) {
-    uint32_t enabled = 1;
-    PE_parse_boot_argn("oneios-wifi", &enabled, sizeof enabled);
-    if (!enabled) { IOLog("ONEIOS WIFI: off (oneios-wifi=0)\n"); return; }
-    oneios_wifi::gStartTime = mach_absolute_time();
-    if (!oneios_wifi::station_init()) { IOLog("ONEIOS WIFI: off: no memory for the station\n"); return; }
-    gRegistered = register_classes();
-    if (!gRegistered) return;
-    IOLog("ONEIOS WIFI: classes registered below the collection's IOEthernetController and IOEthernetInterface; starting /arm-io/net\n");
-    droidvm_net_start();   // the transport: maps /arm-io/net, starts its worker, which calls droidvm_net_if_attach
+    uint32_t wifi_on = 1, eth_on = 1;
+    PE_parse_boot_argn("oneios-wifi", &wifi_on, sizeof wifi_on);
+    PE_parse_boot_argn("oneios-eth", &eth_on, sizeof eth_on);
+    const bool reg_eth = eth_on != 0 && oneios_eth_virtio_present();
+    if (!wifi_on) IOLog("ONEIOS WIFI: off (oneios-wifi=0)\n");
+    if (!wifi_on && !reg_eth) return;
+
+    bool reg_wifi = false;
+    if (wifi_on) {
+        oneios_wifi::gStartTime = mach_absolute_time();
+        reg_wifi = oneios_wifi::station_init();
+        if (!reg_wifi) IOLog("ONEIOS WIFI: off: no memory for the station\n");
+    }
+    if (!reg_wifi && !reg_eth) return;
+
+    const bool registered = register_classes(reg_wifi, reg_eth);
+    if (!registered) return;
+    if (reg_wifi) {
+        gRegistered = true;
+        IOLog("ONEIOS WIFI: classes registered below the collection's IOEthernetController and IOEthernetInterface; starting /arm-io/net\n");
+        droidvm_net_start();   // the transport: maps /arm-io/net, starts its worker, which calls droidvm_net_if_attach
+    }
+    if (reg_eth) {
+        oneios_eth_start();
+    }
 }

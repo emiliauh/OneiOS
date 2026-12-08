@@ -138,9 +138,12 @@ static void
 test_proto_sanitize_and_wire(void)
 {
 	struct ob_cell_state st;
+	struct ob_cell_state_v1 v1;
 	uint8_t wire[sizeof(struct ob_cell_state)];
 	struct ob_cell_state out;
 
+	assert(sizeof(struct ob_cell_state_v1) == 52);
+	assert(sizeof(struct ob_cell_state) == 84);
 	ob_cell_state_init(&st);
 	assert(st.version == OB_CELL_PROTO_VERSION);
 	assert(st.signal_dbm == OB_CELL_SIGNAL_UNKNOWN);
@@ -149,6 +152,8 @@ test_proto_sanitize_and_wire(void)
 	memset(st.operator_name, 0xaa, sizeof(st.operator_name));
 	memcpy(st.operator_name, "Ex\x01Mo\xff", 6);
 	st.operator_name[6] = '\0';
+	memset(st.baseband_version, 0xbb, sizeof(st.baseband_version));
+	memcpy(st.baseband_version, "S938USQUDDZJB,extra", 20);
 	st.bars = 9;
 	st.active_slot = 7;
 	st.slot_count = 4;
@@ -159,8 +164,28 @@ test_proto_sanitize_and_wire(void)
 	st.version = 999;   /* wrong version rejected on decode, sanitized if directly called */
 
 	memcpy(wire, &st, sizeof(wire));
-	assert(!ob_cell_from_payload(wire, sizeof(wire) - 1, &out));
+	assert(!ob_cell_from_payload(wire, OB_CELL_STATE_V1_SIZE - 1, &out));
 	assert(!ob_cell_from_payload(wire, sizeof(wire), &out)); /* wrong version */
+
+	/* Truncated v2 payload (only 52 bytes) is rejected; true v1 (52 bytes) decodes with empty baseband. */
+	st.version = OB_CELL_PROTO_VERSION;
+	memcpy(wire, &st, sizeof(wire));
+	assert(!ob_cell_from_payload(wire, OB_CELL_STATE_V1_SIZE, &out));
+
+	memset(&v1, 0, sizeof(v1));
+	v1.version = OB_CELL_PROTO_VERSION_V1;
+	v1.active_slot = 1;
+	v1.slot_count = 2;
+	v1.sim_state = OB_CELL_SIM_READY;
+	v1.reg_state = OB_CELL_REG_HOME;
+	v1.rat = OB_CELL_RAT_LTE;
+	v1.bars = 3;
+	v1.signal_dbm = -95;
+	snprintf(v1.operator_name, sizeof(v1.operator_name), "Carrier");
+	assert(ob_cell_from_payload((const uint8_t *)&v1, sizeof(v1), &out));
+	assert(out.version == OB_CELL_PROTO_VERSION);
+	assert(strcmp(out.operator_name, "Carrier") == 0);
+	assert(out.baseband_version[0] == '\0');
 
 	st.version = OB_CELL_PROTO_VERSION;
 	memcpy(wire, &st, sizeof(wire));
@@ -176,6 +201,18 @@ test_proto_sanitize_and_wire(void)
 	for (size_t i = 7; i < OB_CELL_OPERATOR_MAX; i++) {
 		assert(out.operator_name[i] == '\0');
 	}
+	assert(strcmp(out.baseband_version, "S938USQUDDZJB") == 0);
+	for (size_t i = 14; i < OB_CELL_BASEBAND_MAX; i++) {
+		assert(out.baseband_version[i] == '\0');
+	}
+
+	/* Suspicious >=10-digit identifier in baseband_version must be scrubbed empty. */
+	memset(st.baseband_version, 0, sizeof(st.baseband_version));
+	snprintf(st.baseband_version, sizeof(st.baseband_version), "123456789012345");
+	memcpy(wire, &st, sizeof(wire));
+	assert(ob_cell_from_payload(wire, sizeof(wire), &out));
+	assert(out.baseband_version[0] == '\0');
+
 	assert(strcmp(ob_cell_rat_name(OB_CELL_RAT_5G_NR), "5G NR") == 0);
 	assert(strcmp(ob_cell_sim_name(OB_CELL_SIM_READY), "ready") == 0);
 	assert(strcmp(ob_cell_reg_name(OB_CELL_REG_HOME), "home") == 0);
@@ -257,6 +294,7 @@ case_active_channel_updates_and_readers(void)
 	tx.bars = 3;
 	tx.signal_dbm = -90;
 	snprintf(tx.operator_name, sizeof(tx.operator_name), "ExMo");
+	snprintf(tx.baseband_version, sizeof(tx.baseband_version), "S938USQUDDZJB");
 	memcpy(wire, &tx, sizeof(wire));
 
 	oneios_cell_rx(NULL, OB_CELL_STATE, wire, sizeof(wire));
@@ -264,6 +302,7 @@ case_active_channel_updates_and_readers(void)
 	assert(snap.seq == 1);
 	assert(snap.active_slot == 2 && snap.bars == 3 && snap.signal_dbm == -90);
 	assert(snap.rat == OB_CELL_RAT_5G_NR && strcmp(snap.operator_name, "ExMo") == 0);
+	assert(strcmp(snap.baseband_version, "S938USQUDDZJB") == 0);
 
 	/* Identical payload does not bump seq. */
 	oneios_cell_rx(NULL, OB_CELL_STATE, wire, sizeof(wire));
@@ -276,10 +315,17 @@ case_active_channel_updates_and_readers(void)
 	oneios_cell_rx(NULL, OB_CELL_STATE, wire, sizeof(wire));
 	assert(oneios_cell_copy_state(&snap) && snap.seq == 2 && snap.bars == 4);
 
-	/* sysctl kern.oneios_cell_state copies exact 52-byte struct. */
+	/* Baseband change alone bumps seq to 3. */
+	snprintf(tx.baseband_version, sizeof(tx.baseband_version), "S938USQUDDZJC");
+	memcpy(wire, &tx, sizeof(wire));
+	oneios_cell_rx(NULL, OB_CELL_STATE, wire, sizeof(wire));
+	assert(oneios_cell_copy_state(&snap) && snap.seq == 3);
+	assert(strcmp(snap.baseband_version, "S938USQUDDZJC") == 0);
+
+	/* sysctl kern.oneios_cell_state copies exact 84-byte struct. */
 	memset(&snap, 0, sizeof(snap));
 	assert(oneios_test_sysctl_oneios_cell_state(NULL, NULL, 0, &req) == 0);
-	assert(req.written == sizeof(snap) && snap.seq == 2 && snap.bars == 4);
+	assert(req.written == sizeof(snap) && snap.seq == 3 && snap.bars == 4);
 
 	/* /dev/oneios-cell is read-only and rejects short reads. */
 	assert(mock_cdev->d_open(0, FWRITE, 0, NULL) == EACCES);
@@ -289,7 +335,7 @@ case_active_channel_updates_and_readers(void)
 	assert(mock_cdev->d_read(0, &uio, 0) == EINVAL);
 	memset(&snap, 0, sizeof(snap));
 	uio = (struct uio){ &snap, sizeof(snap), 0 };
-	assert(mock_cdev->d_read(0, &uio, 0) == 0 && uio.resid == 0 && snap.seq == 2 && snap.active_slot == 2);
+	assert(mock_cdev->d_read(0, &uio, 0) == 0 && uio.resid == 0 && snap.seq == 3 && snap.active_slot == 2);
 	assert(mock_cdev->d_close(0, 0, 0, NULL) == 0);
 }
 

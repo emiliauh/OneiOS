@@ -1049,9 +1049,11 @@ impl<L: run::Layer + ?Sized> run::Layer for &L {
     }
 }
 
-/// A post the fake compositor took: its slot, damage, first-post dataspace, the buffer's bytes, its completion.
+/// A post the fake compositor took: its slot, damage, first-post dataspace, optional acquire fence, the buffer's
+/// bytes, its completion.
 struct FakePost {
     slot: usize,
+    acquire: Option<std::os::fd::OwnedFd>,
     damage: Rect,
     first: Option<i32>,
     bytes: Vec<u8>,
@@ -1157,7 +1159,7 @@ impl present::Backend for FakeAhb {
     fn post(
         &mut self,
         slot: usize,
-        _: Option<std::os::fd::OwnedFd>,
+        acquire: Option<std::os::fd::OwnedFd>,
         damage: Rect,
         first: Option<i32>,
         done: present::Done,
@@ -1167,7 +1169,7 @@ impl present::Backend for FakeAhb {
             return Err(-32);
         }
         let bytes = s.buffers[slot].clone();
-        s.posts.push(FakePost { slot, damage, first, bytes });
+        s.posts.push(FakePost { slot, acquire, damage, first, bytes });
         if s.hold {
             s.held.push(done);
         } else {
@@ -1674,4 +1676,148 @@ fn test_present_zero_copy_run_sends_xhdb_during_hold() {
     });
     assert_eq!(end, run::End::Closed);
     assert!(p.is_ahb() && p.is_zero_copy());
+}
+
+/// Step 3 `XHDZ` / `DONE_SLOT` wire messages, `SCM_RIGHTS` acquire/release fds, and `drain_direct` queuing.
+#[test]
+fn test_xhdz_and_done_slot_wire() {
+    assert_eq!(DONE_FAILED, 1);
+    assert_eq!(DONE_UNCHANGED, 2);
+    assert_eq!(DONE_SLOT, 4);
+    assert_eq!(Kind::ZeroCopyFrame.magic(), *b"XHDZ");
+
+    let (a, b) = sys::seqpacket_pair().unwrap();
+    let (acq_r, acq_w) = FakeAhb::fence(true);
+    let _ = acq_w;
+    Message::new(Kind::ZeroCopyFrame, 2, 7, 0, ZERO_COPY_ACQUIRE_FENCE).send(a.as_fd(), &[acq_r.as_fd()], 0).unwrap();
+    Message::new(Kind::ZeroCopyFrame, 1, 8, 0, ZERO_COPY_SYNCED).send(a.as_fd(), &[], 0).unwrap();
+    // Invalid slot >= SLOTS must be dropped safely.
+    Message::new(Kind::ZeroCopyFrame, 99, 9, 0, ZERO_COPY_SYNCED).send(a.as_fd(), &[], 0).unwrap();
+
+    let mut d = Direct::new();
+    let mut damage = Rect::EMPTY;
+    assert!(drain_direct(b.as_fd(), RW, RH, &mut damage, Some(&mut d)));
+    assert_eq!(d.zero_copy_queue.len(), 2);
+    let f0 = d.zero_copy_queue.pop_front().unwrap();
+    assert_eq!((f0.slot, f0.seq, f0.flags), (2, 7, ZERO_COPY_ACQUIRE_FENCE));
+    assert!(f0.acquire_fence.is_some());
+    let f1 = d.zero_copy_queue.pop_front().unwrap();
+    assert_eq!((f1.slot, f1.seq, f1.flags), (1, 8, ZERO_COPY_SYNCED));
+    assert!(f1.acquire_fence.is_none());
+
+    let (rel_r, rel_w) = FakeAhb::fence(true);
+    let _ = rel_w;
+    send_done_slot(b.as_fd(), 0, 0, 2, Some(rel_r.as_fd())).unwrap();
+    let mut buf = [0u8; Message::BYTES];
+    let pkt = sys::recv_packet(a.as_fd(), &mut buf, 0).unwrap();
+    let m = Message::parse(&buf).unwrap();
+    assert!(m.is(Kind::Done));
+    assert_eq!((Message::wide(m.a, m.b), m.c, m.d), (0, DONE_SLOT, 2));
+    assert_eq!(pkt.fds.len(), 1);
+}
+
+/// Step 3 `Present::post_zero_copy` posts arbitrary free slots without locking, wakes `release_wake_fd`, forwards
+/// compositor release fences (including coalesced/deferred slots), and flushes owned slots on fallback/drop.
+#[test]
+fn test_present_zero_copy_step3_post_and_release() {
+    let window = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb = FakeAhb::working();
+    ahb.st().hold = true;
+    let (wake_r, wake_w) = sys::pipe().unwrap();
+    let rel_queue = run::ReleaseQueue::new(Some(std::os::fd::AsRawFd::as_raw_fd(&wake_w)));
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    run::Layer::set_geometry(&p, PW, PH, BUFFER_BGRA_8888);
+    run::Layer::choose(&p, OPTION_PRESENT_AHB | OPTION_ZERO_COPY);
+    assert!(p.is_zero_copy());
+    let _ = run::Layer::take_pool(&p).expect("XHDB pool");
+    run::Layer::set_release_queue(&p, Some(std::sync::Arc::clone(&rel_queue)));
+
+    // Post slot 2, complete -> becomes on_screen, nothing released yet.
+    run::Layer::post_zero_copy(&p, 2, None, &Rect::new(1, 2, 3, 4)).unwrap();
+    ahb.st().held.remove(0)(None);
+    assert!(rel_queue.take().is_empty());
+
+    // Post slot 0 and slot 1; slot 0 completes superseded (no fence) while slot 1 is still pending -> deferred.
+    let (acq_r, _acq_w) = FakeAhb::fence(true);
+    run::Layer::post_zero_copy(&p, 0, Some(acq_r), &Rect::new(0, 0, 4, 4)).unwrap();
+    run::Layer::post_zero_copy(&p, 1, None, &Rect::whole(PW, PH)).unwrap();
+    assert!(ahb.st().posts[1].acquire.is_some());
+    assert_eq!(ahb.st().locks, 0, "zero-copy never CPU-locks buffers");
+
+    ahb.st().held.remove(0)(None);
+    assert!(rel_queue.take().is_empty(), "slot 2 stays protected until slot 1 latches");
+
+    // Slot 1 completes with real release fence -> both slot 0 and slot 2 are released with cloned fence + wake pipe!
+    let (rel_r, _rel_w) = FakeAhb::fence(true);
+    ahb.st().held.remove(0)(Some(rel_r));
+    assert_ne!(sys::poll_one(wake_r.as_fd(), libc::POLLIN, 500, true).unwrap(), 0);
+    let rels = rel_queue.take();
+    assert_eq!(rels.len(), 2);
+    assert!(rels.iter().any(|(s, f)| *s == 0 && f.is_some()));
+    assert!(rels.iter().any(|(s, f)| *s == 2 && f.is_some()));
+
+    // Drop Present while slot 1 is on screen -> end_ahb emits release for slot 1 before closing.
+    drop(p);
+    let tail = rel_queue.take();
+    assert!(tail.iter().any(|(s, _)| *s == 1));
+    rel_queue.clear_wake();
+    drop((wake_r, wake_w));
+}
+
+/// Full `run::run` Step 3 session: `XHDB` export -> `XHDF` + `XHDZ` frames -> `XHDA` receipt acks + async `DONE_SLOT`
+/// releases without CPU buffer locks or window fallback.
+#[test]
+fn test_present_zero_copy_step3_run_xhdz_roundtrip() {
+    let (g, helper, frame) = run_guest();
+    Message::new(Kind::Options, OPTION_PRESENT_AHB | OPTION_ZERO_COPY, 0, 0, 0).send(g.x.as_fd(), &[], 0).unwrap();
+    let window = FakeLayer::new(3, 0, usize::MAX, RW, RH);
+    let ahb = FakeAhb::working();
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    let end = std::thread::scope(|s| {
+        let poster = s.spawn(|| {
+            let mut d = Direct::new();
+            run::run(helper.as_fd(), &frame, &mut d, &p, BUFFER_BGRA_8888, DATASPACE_SRGB, None, None, &|| false)
+        });
+        let mut buf = [0u8; Message::BYTES];
+        assert!(sys::poll_one(g.x.as_fd(), libc::POLLIN, 2000, true).unwrap() != 0);
+        let pkt = sys::recv_packet(g.x.as_fd(), &mut buf, 0).unwrap();
+        assert!(Message::parse(&buf).unwrap().is(Kind::Buffers));
+        assert_eq!(pkt.fds.len(), present::SLOTS);
+
+        // Send damage Flush + XHDZ slot 0 (SYNCED), then XHDZ slot 1 (with acquire fence).
+        send_flush(g.x.as_fd(), 2, 3, 4, 5).unwrap();
+        Message::new(Kind::ZeroCopyFrame, 0, 1, 0, ZERO_COPY_SYNCED).send(g.x.as_fd(), &[], 0).unwrap();
+        let (acq_r, _acq_w) = FakeAhb::fence(true);
+        Message::new(Kind::ZeroCopyFrame, 1, 2, 0, ZERO_COPY_ACQUIRE_FENCE)
+            .send(g.x.as_fd(), &[acq_r.as_fd()], 0)
+            .unwrap();
+
+        let mut acks = Vec::new();
+        let mut released_slots = Vec::new();
+        for _ in 0..10 {
+            if acks.len() >= 2 && !released_slots.is_empty() {
+                break;
+            }
+            assert!(sys::poll_one(g.x.as_fd(), libc::POLLIN, 2000, true).unwrap() != 0);
+            let pkt = sys::recv_packet(g.x.as_fd(), &mut buf, 0).unwrap();
+            let m = Message::parse(&buf).unwrap();
+            assert!(m.is(Kind::Done));
+            if m.c & DONE_SLOT != 0 {
+                released_slots.push((m.d, pkt.fds.len()));
+            } else {
+                acks.push((Message::wide(m.a, m.b), m.c, m.d));
+            }
+        }
+        assert_eq!(acks, vec![(1, 0, 0), (2, 0, 0)]);
+        assert!(released_slots.contains(&(0, 1)), "slot 0 released with fence fd: {released_slots:?}");
+        drop(g);
+        poster.join().unwrap()
+    });
+    assert_eq!(end, run::End::Closed);
+    assert_eq!(ahb.st().locks, 0, "zero-copy XHDZ never CPU-locks");
+    assert_eq!(ahb.st().posts.len(), 2);
+    assert_eq!(ahb.st().posts[0].slot, 0);
+    assert_eq!(ahb.st().posts[1].slot, 1);
+    assert!(ahb.st().posts[1].acquire.is_some());
+    assert!(window.posted().is_empty());
 }

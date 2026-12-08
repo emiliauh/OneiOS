@@ -24,7 +24,7 @@
 //! allocation, a lock or a post refused), the helper says why once and posts through the layer's window, as before.
 //! The way back to One UI: the child is hidden and taken off the layer when the run ends ([`Present`]'s drop), and
 //! the Java half then removes the layer itself (which takes its children with it); every buffer goes with the process.
-use super::run::{Layer, Locked};
+use super::run::{Layer, Locked, ReleaseQueue};
 use super::{PoolBuffers, Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB, OPTION_ZERO_COPY};
 use crate::sys;
 use std::os::fd::{AsFd, OwnedFd};
@@ -114,6 +114,9 @@ struct Flight {
     /// scanned-out buffer and ensures the real release fence is waited on).
     deferred: [bool; SLOTS],
     release: [Option<OwnedFd>; SLOTS],
+    /// Step 3 zero-copy: forward `(slot, release_fence)` events out-of-band instead of storing in `release[]`.
+    emit_releases: bool,
+    release_queue: Option<Arc<ReleaseQueue>>,
     /// Completions that came (the end's log).
     completed: u64,
 }
@@ -131,6 +134,42 @@ impl Flight {
     /// order in normal operation.
     fn pick_free(&self, start: usize) -> Option<usize> {
         (0..SLOTS).map(|k| (start + k) % SLOTS).find(|&s| !self.slot_busy(s))
+    }
+
+    fn push_released(&self, slot: usize, fence: Option<OwnedFd>) {
+        if let Some(q) = &self.release_queue {
+            q.push(slot, fence);
+        }
+    }
+
+    fn release_all_for_cleanup(&mut self) {
+        if !self.emit_releases {
+            for fence in self.release.iter_mut() {
+                *fence = None;
+            }
+            return;
+        }
+        let mut emit = [false; SLOTS];
+        if let Some(s) = self.on_screen.take() {
+            emit[s] = true;
+        }
+        for (s, flag) in self.deferred.iter_mut().enumerate() {
+            if *flag {
+                *flag = false;
+                emit[s] = true;
+            }
+        }
+        for (_, s) in self.pending.drain(..) {
+            if s < SLOTS {
+                emit[s] = true;
+            }
+        }
+        for (s, should) in emit.into_iter().enumerate() {
+            let fence = self.release[s].take();
+            if should || fence.is_some() {
+                self.push_released(s, fence);
+            }
+        }
     }
 
     fn complete(&mut self, tx_id: u64, slot: usize, fence: Option<OwnedFd>) {
@@ -168,7 +207,11 @@ impl Flight {
         while let Some(s) = targets.next() {
             let assigned =
                 if targets.peek().is_some() { fence.as_ref().and_then(|fd| fd.try_clone().ok()) } else { fence.take() };
-            self.release[s] = assigned;
+            if self.emit_releases {
+                self.push_released(s, assigned);
+            } else {
+                self.release[s] = assigned;
+            }
         }
         self.on_screen = Some(slot);
         self.completed += 1;
@@ -372,6 +415,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
         i.zero_copy = pool.is_some();
         i.exported_pool = pool;
         i.mode = Mode::Ahb;
+        self.flights.lock().emit_releases = i.zero_copy;
         if i.zero_copy {
             eprintln!(
                 "oneios-display: display-zero-copy=1: {SLOTS} GPU_FRAMEBUFFER buffers ({w}x{h} {}, stride {} px) \
@@ -409,9 +453,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
             f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         }
         let (left, completed) = (f.inflight(), f.completed);
-        for fence in f.release.iter_mut() {
-            *fence = None;
-        }
+        f.release_all_for_cleanup();
         drop(f);
         i.backend.close();
         eprintln!(
@@ -505,6 +547,68 @@ impl<W: Layer, B: Backend> Present<W, B> {
         i.posts += 1;
         Ok(())
     }
+
+    fn post_zero_copy_slot(
+        &self,
+        i: &mut Inner<B>,
+        slot: usize,
+        acquire: Option<OwnedFd>,
+        changed: &Rect,
+    ) -> Result<(), i32> {
+        if !matches!(i.mode, Mode::Ahb) || !i.zero_copy || slot >= SLOTS {
+            return Err(-libc::EINVAL);
+        }
+        let deadline = Instant::now() + i.in_flight_wait;
+        let mut f = self.flights.lock();
+        let can_post_slot = |f: &Flight| {
+            f.inflight() < IN_FLIGHT
+                && (!f.slot_busy(slot) || (f.on_screen == Some(slot) && f.inflight() == 0 && !f.deferred[slot]))
+        };
+        if !can_post_slot(&f) {
+            i.flight_waits += 1;
+        }
+        loop {
+            if can_post_slot(&f) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                i.late += 1;
+                drop(f);
+                return Err(-libc::ETIMEDOUT);
+            }
+            f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let _ = f.release[slot].take();
+        f.next_id += 1;
+        let tx_id = f.next_id;
+        f.pending.push((tx_id, slot));
+        drop(f);
+
+        let first = i.shown.is_none();
+        let mut damage = if first { Rect::whole(i.width, i.height) } else { *changed };
+        if !damage.clip(i.width, i.height) {
+            damage = Rect::whole(i.width, i.height);
+        }
+        let flights = self.flights.clone();
+        let done: Done = Box::new(move |fence| {
+            let mut f = flights.lock();
+            f.complete(tx_id, slot, fence);
+            drop(f);
+            flights.changed.notify_all();
+        });
+        if let Err(e) = i.backend.post(slot, acquire, damage, first.then_some(i.dataspace), done) {
+            let mut f = self.flights.lock();
+            if let Some(pos) = f.pending.iter().position(|&(id, _)| id == tx_id) {
+                f.pending.remove(pos);
+            }
+            f.push_released(slot, None);
+            return Err(e);
+        }
+        i.shown = Some(slot);
+        i.posts += 1;
+        Ok(())
+    }
 }
 
 impl<W: Layer, B: Backend> Layer for Present<W, B> {
@@ -578,6 +682,24 @@ impl<W: Layer, B: Backend> Layer for Present<W, B> {
         }
         drop(i);
         self.window.unlock_and_post(changed)
+    }
+
+    fn post_zero_copy(&self, slot: usize, acquire: Option<OwnedFd>, damage: &Rect) -> Result<(), i32> {
+        let mut i = self.inner();
+        if !matches!(i.mode, Mode::Ahb) || !i.zero_copy || slot >= SLOTS {
+            return Err(-libc::EINVAL);
+        }
+        match self.post_zero_copy_slot(&mut i, slot, acquire, damage) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.give_up(&mut i, format!("zero-copy slot {slot} post failed ({e})"));
+                Err(e)
+            }
+        }
+    }
+
+    fn set_release_queue(&self, queue: Option<Arc<ReleaseQueue>>) {
+        self.flights.lock().release_queue = queue;
     }
 }
 

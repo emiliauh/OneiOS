@@ -14,12 +14,14 @@
 
 use crate::net::{NetBackend, NetConfig, NetOpen, FRAME_MAX};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use xh_core::virtio::{self, Device, Info, Viov, Virtio};
 
 const NET_F_MAC: u64 = 1 << 5;
+const NET_F_STATUS: u64 = 1 << 16;
+const NET_S_LINK_UP: u8 = 1;
 const NET_HDR: usize = 12;
 /// A frame of the Wi-Fi station's own type (drivers/net/oneios_wifi_proto.h: scan records, the scan's end, a join's
 /// result, AWDL action/data MPDUs) is not traffic that may be dropped when the guest has no buffer free: it waits for
@@ -67,23 +69,55 @@ impl RxCounts {
 thread_local! {
     /// Set while the device hands a guest's frame to the backend (on the vCPU): a frame for the guest made there
     /// does not wait for buffers.
+    #[allow(clippy::missing_const_for_thread_local)]
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The device's state.
 pub struct NetDevice {
     mac: [u8; 6],
+    link_up: Arc<AtomicBool>,
     backend: RefCell<Option<Box<dyn NetBackend>>>,
     posted: Arc<Posted>,
     pub rx: Arc<RxCounts>,
     pub tx_frames: AtomicU64,
 }
 
+/// Control handle for a `virtio-net` instance created with [`create_with_link`], exposing guest-visible carrier
+/// transitions (`VIRTIO_NET_F_STATUS`) and per-device counters.
+#[derive(Clone)]
+pub struct NetHandle {
+    dev: Arc<Virtio<NetDevice>>,
+    link_up: Arc<AtomicBool>,
+    pub rx: Arc<RxCounts>,
+}
+
+impl NetHandle {
+    /// Current carrier link state advertised via VirtIO config space.
+    pub fn is_link_up(&self) -> bool {
+        self.link_up.load(Ordering::Acquire)
+    }
+
+    /// Updates `VIRTIO_NET_S_LINK_UP` and raises `ISR_CONFIG` when the carrier state changes.
+    pub fn set_link_up(&self, up: bool) -> bool {
+        if self.link_up.swap(up, Ordering::AcqRel) == up {
+            return false;
+        }
+        self.dev.config_changed();
+        true
+    }
+
+    /// Total frames transmitted by the guest through this device.
+    pub fn tx_frames(&self) -> u64 {
+        self.dev.lock().tx_frames.load(Ordering::Relaxed)
+    }
+}
+
 impl Device for NetDevice {
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, size: u32) -> u32 {
-        let mut config = [0u8; 12]; // mac[6], status (link up), max_virtqueue_pairs
+        let mut config = [0u8; 12]; // mac[6], status (u16 LE: bit 0 = link up), max_virtqueue_pairs
         config[..6].copy_from_slice(&self.mac);
-        config[6] = 1;
+        config[6] = if self.link_up.load(Ordering::Acquire) { NET_S_LINK_UP } else { 0 };
         config_word(&config, offset, size)
     }
 
@@ -197,29 +231,60 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
     ok
 }
 
-/// "droidvm,net": the device at `base` with its SPI. `open` makes the backend with the device's receive function
-/// (`Net::tap_opener()` on the phone; None: the link is up and silent). None when the device cannot be made.
-pub fn create(base: u64, spi: u32, config: &NetConfig, open: Option<NetOpen>) -> Option<Arc<Virtio<NetDevice>>> {
-    let info = Info { device_id: 1, features: NET_F_MAC, nqueues: 2, manual: 1 };
+fn create_inner(
+    base: u64,
+    spi: u32,
+    config: &NetConfig,
+    open: Option<NetOpen>,
+    status_feature: bool,
+    initial_link_up: bool,
+    record_last: bool,
+) -> Option<(Arc<Virtio<NetDevice>>, NetHandle)> {
+    let features = if status_feature { NET_F_MAC | NET_F_STATUS } else { NET_F_MAC };
+    let info = Info { device_id: 1, features, nqueues: 2, manual: 1 };
     let posted = Arc::new(Posted::default());
     let counts = Arc::new(RxCounts::default());
+    let link_up = Arc::new(AtomicBool::new(initial_link_up));
     let device = NetDevice {
         mac: config.guest_mac,
+        link_up: Arc::clone(&link_up),
         backend: RefCell::new(None),
         posted: Arc::clone(&posted),
         rx: Arc::clone(&counts),
         tx_frames: AtomicU64::new(0),
     };
     let dev = Virtio::create(base, spi, info, device, "virtio-net").ok()?;
-    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&counts);
+    if record_last {
+        *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&counts);
+    }
     if let Some(open) = open {
         let weak: Weak<Virtio<NetDevice>> = Arc::downgrade(&dev);
+        let rx_counts = Arc::clone(&counts);
         let rx =
-            Arc::new(move |frame: &[u8]| weak.upgrade().is_some_and(|dev| to_guest(&dev, &posted, &counts, frame)));
+            Arc::new(move |frame: &[u8]| weak.upgrade().is_some_and(|dev| to_guest(&dev, &posted, &rx_counts, frame)));
         let backend = open(config, rx);
         *dev.lock().backend.borrow_mut() = backend;
     }
-    Some(dev)
+    let handle = NetHandle { dev: Arc::clone(&dev), link_up, rx: counts };
+    Some((dev, handle))
+}
+
+/// "droidvm,net": the device at `base` with its SPI. `open` makes the backend with the device's receive function
+/// (`Net::tap_opener()` on the phone; None: the link is up and silent). None when the device cannot be made.
+pub fn create(base: u64, spi: u32, config: &NetConfig, open: Option<NetOpen>) -> Option<Arc<Virtio<NetDevice>>> {
+    create_inner(base, spi, config, open, false, true, true).map(|(dev, _)| dev)
+}
+
+/// Like [`create`], but advertises `VIRTIO_NET_F_STATUS` (bit 16) with dynamic carrier control via [`NetHandle`] and
+/// without replacing `en0`'s [`take_ring_waits`] tracker. Used by Stage 3 cellular Ethernet (`en1`, `oneios,ethernet`).
+pub fn create_with_link(
+    base: u64,
+    spi: u32,
+    config: &NetConfig,
+    open: Option<NetOpen>,
+    initial_link_up: bool,
+) -> Option<(Arc<Virtio<NetDevice>>, NetHandle)> {
+    create_inner(base, spi, config, open, true, initial_link_up, false)
 }
 
 /// The receive ring of the last device made (there is one en0): the frames that found it full and waited, and the
@@ -333,5 +398,51 @@ mod tests {
             "BENCH bench_net_tx_rx: {ITERS} TX ({tx_ms:.2} ms, {tx_mb_s:.1} MB/s) + \
              {ITERS} RX ({rx_ms:.2} ms, {rx_mb_s:.1} MB/s) = {total_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn link_status_config_and_notifications() {
+        install();
+        let mac0 = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mac1 = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let cfg0 = NetConfig { guest_mac: mac0, ..NetConfig::default() };
+        let cfg1 = NetConfig { guest_mac: mac1, ..NetConfig::default() };
+
+        // Standard en0 (`create`): static link up, NET_F_MAC only.
+        let dev0 = create(0, 41, &cfg0, None).unwrap();
+        assert_eq!(dev0.mmio_read(0x10, 4) & NET_F_STATUS, 0);
+        assert_eq!((dev0.mmio_read(0x104, 4) >> 16) & 0xff, u64::from(NET_S_LINK_UP));
+
+        // Dynamic en1 (`create_with_link`): advertises NET_F_STATUS and starts down.
+        let (dev1, handle) = create_with_link(0, 42, &cfg1, None, false).unwrap();
+        assert_ne!(dev1.mmio_read(0x10, 4) & NET_F_STATUS, 0);
+        let ram = GuestRam::new(0x10000);
+        let drv = Driver::up(dev1, NET_F_MAC | NET_F_STATUS, 2, 16, ram.pa(0)).unwrap();
+
+        assert!(!handle.is_link_up());
+        assert_eq!(drv.read(0x100), u32::from_le_bytes([mac1[0], mac1[1], mac1[2], mac1[3]]));
+        assert_eq!(drv.read(0x104), u32::from_le_bytes([mac1[4], mac1[5], 0, 0]));
+        let gen0 = drv.read(0xfc);
+
+        // No-op transition does not bump generation or raise ISR_CONFIG.
+        assert!(!handle.set_link_up(false));
+        assert_eq!(drv.read(0xfc), gen0);
+        assert_eq!(drv.read(0x60) & 2, 0);
+
+        // Down -> up sets VIRTIO_NET_S_LINK_UP, bumps config generation, and raises ISR_CONFIG (2).
+        assert!(handle.set_link_up(true));
+        assert!(handle.is_link_up());
+        assert_eq!((drv.read(0x104) >> 16) & 0xffff, u32::from(NET_S_LINK_UP));
+        assert_eq!(drv.read(0xfc), gen0.wrapping_add(1));
+        assert_eq!(drv.read(0x60) & 2, 2);
+        drv.write(0x64, 2);
+        assert_eq!(drv.read(0x60) & 2, 0);
+
+        // Up -> down clears VIRTIO_NET_S_LINK_UP and raises ISR_CONFIG again.
+        assert!(handle.set_link_up(false));
+        assert!(!handle.is_link_up());
+        assert_eq!((drv.read(0x104) >> 16) & 0xffff, 0);
+        assert_eq!(drv.read(0xfc), gen0.wrapping_add(2));
+        assert_eq!(drv.read(0x60) & 2, 2);
     }
 }

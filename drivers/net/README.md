@@ -15,5 +15,11 @@ collection's own `IOEthernetController` and `IOEthernetInterface`, so both `en0`
 built into the hosted kernel's Wi-Fi archive `kernel/patches/oneios-hosted/net` (`OneiOSWifi.cpp`, `OneiOSAwdl.cpp`,
 `OneiOSAwdlNeighbor.c`, its README), with UniXNU-droidvm's transport `package/DroidVMVirtioNet.c` (f9121cd). The host's
 side: `runtime/bridges/wifi` (station + `awdl.rs` Wonder 1.5 bridge) and `runtime/bridges/devices/virtio_net.rs` at
-`/arm-io/net` (`droidvm,net`; the transport reads its interrupt from the node's `droidvm,intid`). The design and what
+`/arm-io/net` (`droidvm,net`; the transport reads its interrupt from the node's `droidvm,intid`).
+
+`oneios_eth_virtio.{c,h}` (wired in `drivers/sources.txt`, unit-tested by `drivers/tests/test_eth_virtio.c`): Stage 3
+guest VirtIO-MMIO Ethernet transport for cellular data (`en1`) over `/arm-io/ethernet` (`oneios,ethernet`), paired
+with `OneiOSEthernet.cpp` in `liboneiosnet.a` and `runtime/bridges/devices/virtio_net.rs`. Exposes `VIRTIO_NET_F_MAC`
+(`OEV_F_MAC`), `VIRTIO_NET_F_STATUS` (`OEV_F_STATUS`), `VIRTIO_NET_F_VERSION_1`, and `VIRTIO_INT_CONFIG` (`OEV_ISR_CONFIG`)
+dynamic carrier notifications (`oneios-eth=0` opts out; absent `/arm-io/ethernet` stays inert). The design and what
 was tested: `docs/hardware.md` sections 3 and 4a.

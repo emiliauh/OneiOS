@@ -40,12 +40,23 @@ struct proc {
 typedef struct proc *proc_t;
 
 static uint32_t g_boot_container_fix = 0;
+static int g_has_container_fix_arg = 0;
+static uint32_t g_boot_cf = 0;
+static int g_has_cf_arg = 0;
+static bool g_dt_container_fix = false;
 static uint32_t g_boot_dataprotect = 1;
 static int g_has_dataprotect_arg = 0;
 static uint32_t g_boot_mac_enotsup = 1;
 static int g_has_mac_enotsup_arg = 0;
 static int g_print_count = 0;
 static char g_last_log[256];
+
+bool oneios_dt_xnuhost_flag(const char *prop);
+bool
+oneios_dt_xnuhost_flag(const char *prop)
+{
+	return prop != NULL && strcmp(prop, "container-fix") == 0 && g_dt_container_fix;
+}
 
 static uint32_t
 vfs_flags(mount_t mp)
@@ -79,8 +90,18 @@ PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len)
 		return 0;
 	}
 	if (strcmp(arg_string, "oneios-container-fix") == 0) {
+		if (!g_has_container_fix_arg && g_boot_container_fix == 0) {
+			return 0;
+		}
 		*out = g_boot_container_fix;
-		return g_boot_container_fix != 0 ? 1 : 0;
+		return 1;
+	}
+	if (strcmp(arg_string, "oneios-cf") == 0) {
+		if (!g_has_cf_arg && g_boot_cf == 0) {
+			return 0;
+		}
+		*out = g_boot_cf;
+		return 1;
 	}
 	if (strcmp(arg_string, "owner-dataprotect") == 0) {
 		if (!g_has_dataprotect_arg) {
@@ -208,6 +229,36 @@ case_mac_enotsup_opt_out(void)
 	CHECK(g_print_count == 0);
 }
 
+static void
+case_dt_fallback_and_kill_switch(void)
+{
+	struct mount apfs_sysdata = { 0, MNTK_SYSTEMDATA, { "apfs" } };
+	g_dt_container_fix = true;
+	CHECK(oneios_container_fix_enabled() == 1);
+	CHECK(oneios_cp_emul_visflags(&apfs_sysdata) == MNT_CPROTECT);
+}
+
+static void
+case_bootarg_zero_overrides_dt(void)
+{
+	struct mount apfs_sysdata = { 0, MNTK_SYSTEMDATA, { "apfs" } };
+	g_dt_container_fix = true;
+	g_has_container_fix_arg = 1;
+	g_boot_container_fix = 0;
+	CHECK(oneios_container_fix_enabled() == 0);
+	CHECK(oneios_cp_emul_visflags(&apfs_sysdata) == 0);
+}
+
+static void
+case_short_alias_cf(void)
+{
+	struct mount apfs_sysdata = { 0, MNTK_SYSTEMDATA, { "apfs" } };
+	g_has_cf_arg = 1;
+	g_boot_cf = 1;
+	CHECK(oneios_container_fix_enabled() == 1);
+	CHECK(oneios_cp_emul_visflags(&apfs_sysdata) == MNT_CPROTECT);
+}
+
 int
 main(void)
 {
@@ -217,8 +268,11 @@ main(void)
 	bad += run_child(case_dataprotect_zero_suppresses_visflags);
 	bad += run_child(case_mac_enotsup_cap_and_null_guards);
 	bad += run_child(case_mac_enotsup_opt_out);
+	bad += run_child(case_dt_fallback_and_kill_switch);
+	bad += run_child(case_bootarg_zero_overrides_dt);
+	bad += run_child(case_short_alias_cf);
 	if (bad == 0) {
-		printf("0127: container fix + CPROTECT visflags + mac ENOTSUP diag: 5 cases\n");
+		printf("0127: container fix + CPROTECT visflags + mac ENOTSUP diag: 8 cases\n");
 	}
 	return bad != 0;
 }

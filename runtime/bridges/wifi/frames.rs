@@ -43,6 +43,192 @@ pub fn to_guest(frame: &[u8], mac: &[u8; 6]) -> bool {
     frame[0] & 1 != 0 || frame[..6] == *mac
 }
 
+fn is_critical_ie(tlv: &[u8]) -> bool {
+    if tlv.len() < 2 {
+        return false;
+    }
+    match tlv[0] {
+        // SSID, Rates, DS, Country, HT Cap, RSN, Ext Rates, Mobility Domain, HT Op, VHT Cap/Op, RSNX
+        0 | 1 | 3 | 7 | 45 | 48 | 50 | 54 | 61 | 191 | 192 | 244 => true,
+        // Vendor Specific: Microsoft WPA/WMM/WPS (00:50:f2) or WFA (50:6f:9a)
+        221 if tlv.len() >= 6 => matches!(&tlv[2..5], [0x00, 0x50, 0xf2] | [0x50, 0x6f, 0x9a]),
+        _ => false,
+    }
+}
+
+/// Clips raw 802.11 `[id, len, payload...]` information elements cleanly at whole-TLV boundaries to at most `limit`
+/// bytes. Preserves exact prefix ordering unless a critical security/association IE (`RSN`, `RSNX`, `WPA`, `SSID`,
+/// `Country`, etc.) would be truncated past `limit`, in which case critical IEs are kept first and non-critical IEs
+/// fill the remaining budget. Never leaves a split/partial IE.
+pub fn clip_ies_tlv(ies: &[u8], limit: usize) -> Vec<u8> {
+    let mut tlvs: Vec<(&[u8], bool)> = Vec::new();
+    let mut total_valid = 0usize;
+    let mut i = 0usize;
+    while i + 2 <= ies.len() {
+        let len = ies[i + 1] as usize;
+        if i + 2 + len > ies.len() {
+            break;
+        }
+        let slice = &ies[i..i + 2 + len];
+        tlvs.push((slice, is_critical_ie(slice)));
+        total_valid += slice.len();
+        i += slice.len();
+    }
+    if total_valid <= limit {
+        return ies[..total_valid].to_vec();
+    }
+    let mut prefix_count = 0usize;
+    let mut prefix_len = 0usize;
+    for &(tlv, _) in &tlvs {
+        if prefix_len + tlv.len() > limit {
+            break;
+        }
+        prefix_len += tlv.len();
+        prefix_count += 1;
+    }
+    let skipped_critical = tlvs[prefix_count..].iter().any(|&(_, crit)| crit);
+    if !skipped_critical {
+        return ies[..prefix_len].to_vec();
+    }
+    let mut out = Vec::with_capacity(limit);
+    let mut used = vec![false; tlvs.len()];
+    for (idx, &(tlv, crit)) in tlvs.iter().enumerate() {
+        if crit && out.len() + tlv.len() <= limit {
+            out.extend_from_slice(tlv);
+            used[idx] = true;
+        }
+    }
+    for (idx, &(tlv, _)) in tlvs.iter().enumerate() {
+        if !used[idx] && out.len() + tlv.len() <= limit {
+            out.extend_from_slice(tlv);
+        }
+    }
+    out
+}
+
+fn rewrite_ndp_arp_dhcp_mac(frame: &mut [u8], from_mac: &[u8; 6], to_mac: &[u8; 6], tx: bool) {
+    match ethertype(frame) {
+        // IPv4 ARP over Ethernet (hw=1, proto=0x0800, hlen=6, plen=4)
+        0x0806 if frame.len() >= 42 && frame[14..20] == [0x00, 0x01, 0x08, 0x00, 6, 4] => {
+            let off = if tx { 22 } else { 32 };
+            if frame[off..off + 6] == *from_mac {
+                frame[off..off + 6].copy_from_slice(to_mac);
+            }
+        }
+        // IPv4 DHCP (BOOTP chaddr + opt 61 Client-ID)
+        0x0800 => {
+            if let Some(m) = dhcp(frame) {
+                let want_op = if tx { 1 } else { 2 };
+                if m.client == *from_mac {
+                    let ihl = (frame[14] & 15) as usize * 4;
+                    let udp_off = 14 + ihl;
+                    let bootp_off = udp_off + 8;
+                    let l3_len = frame.len() - 14;
+                    let udp_len = frame.len() - udp_off;
+                    if frame[bootp_off] == want_op && frame[bootp_off + 1] == 1 && frame[bootp_off + 2] == 6 {
+                        let mut changed = false;
+                        if frame[bootp_off + 28..bootp_off + 34] == *from_mac {
+                            frame[bootp_off + 28..bootp_off + 34].copy_from_slice(to_mac);
+                            changed = true;
+                        }
+                        let mut o = bootp_off + 240;
+                        while o < frame.len() && frame[o] != 255 {
+                            if frame[o] == 0 {
+                                o += 1;
+                                continue;
+                            }
+                            if o + 2 > frame.len() {
+                                break;
+                            }
+                            let len = frame[o + 1] as usize;
+                            if o + 2 + len > frame.len() {
+                                break;
+                            }
+                            if frame[o] == 61 && len == 7 && frame[o + 2] == 1 && frame[o + 3..o + 9] == *from_mac {
+                                frame[o + 3..o + 9].copy_from_slice(to_mac);
+                                changed = true;
+                            }
+                            o += 2 + len;
+                        }
+                        if changed {
+                            l4_checksums(&mut frame[14..], false, l3_len.min(ihl + udp_len), udp_len, 17);
+                        }
+                    }
+                }
+            }
+        }
+        // IPv6 ICMPv6 Neighbor Discovery (RS=133, RA=134, NS=135, NA=136, Redirect=137)
+        0x86dd if frame.len() >= 14 + 40 + 8 && frame[14] >> 4 == 6 && frame[14 + 6] == 58 => {
+            let plen = be::u16(&frame[14..], 4) as usize;
+            if plen < 8 || 14 + 40 + plen > frame.len() {
+                return;
+            }
+            let icmp_off = 14 + 40;
+            let opt_rel = match frame[icmp_off] {
+                133 => 8,
+                134 => 16,
+                135 | 136 => 24,
+                137 => 40,
+                _ => return,
+            };
+            if opt_rel >= plen {
+                return;
+            }
+            let end = icmp_off + plen;
+            let mut o = icmp_off + opt_rel;
+            let mut changed = false;
+            while o + 2 <= end {
+                let len8 = frame[o + 1] as usize;
+                if len8 == 0 || o + len8 * 8 > end {
+                    break;
+                }
+                let step = len8 * 8;
+                let opt_type = frame[o];
+                let want_opt = if tx { opt_type == 1 || opt_type == 2 } else { opt_type == 2 };
+                if want_opt && step == 8 && frame[o + 2..o + 8] == *from_mac {
+                    frame[o + 2..o + 8].copy_from_slice(to_mac);
+                    changed = true;
+                }
+                o += step;
+            }
+            if changed {
+                l4_checksums(&mut frame[14..], true, 40, plen, 58);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validates an outbound guest frame against `guest_mac` and translates L2 source / ARP / DHCP / ICMPv6 NDP MAC
+/// fields to `radio_mac` when `wlan0`'s host MAC changed after `prepare`.
+pub fn translate_tx(frame: &mut [u8], guest_mac: &[u8; 6], radio_mac: &[u8; 6]) -> bool {
+    if !to_radio(frame, guest_mac) {
+        return false;
+    }
+    if guest_mac == radio_mac {
+        return true;
+    }
+    frame[6..12].copy_from_slice(radio_mac);
+    rewrite_ndp_arp_dhcp_mac(frame, guest_mac, radio_mac, true);
+    true
+}
+
+/// Filters an inbound radio frame against `radio_mac` and translates unicast Ethernet dst / ARP / DHCP / ICMPv6 NDP
+/// MAC fields to `guest_mac` when `wlan0`'s host MAC changed after `prepare`.
+pub fn translate_rx(frame: &mut [u8], radio_mac: &[u8; 6], guest_mac: &[u8; 6]) -> bool {
+    if !to_guest(frame, radio_mac) {
+        return false;
+    }
+    if radio_mac == guest_mac {
+        return true;
+    }
+    if frame[..6] == *radio_mac {
+        frame[..6].copy_from_slice(guest_mac);
+    }
+    rewrite_ndp_arp_dhcp_mac(frame, radio_mac, guest_mac, false);
+    true
+}
+
 fn fold(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -75,11 +261,15 @@ fn add(mut sum: u32, data: &[u8]) -> u32 {
     sum
 }
 
-/// The checksums of one IPv4 or IPv6 TCP segment or UDP datagram: the IPv4 header (when IPv4) and the transport's
-/// over the pseudo-header (`protocol` 6 or 17; the checksum at 16 or 6 of the transport header). A UDP sum of 0 is
-/// sent as 0xffff (RFC 768: 0 says "no checksum", which IPv6 does not allow).
+/// The checksums of one IPv4 or IPv6 TCP segment, UDP datagram, or ICMPv6 message: the IPv4 header (when IPv4) and
+/// the transport's over the pseudo-header (`protocol` 6, 17, or 58; checksum at 16, 6, or 2 of the L4 header). A UDP
+/// sum of 0 is sent as 0xffff (RFC 768: 0 says "no checksum", which IPv6 does not allow).
 fn l4_checksums(l3: &mut [u8], v6: bool, l3_len: usize, l4_len: usize, protocol: u8) {
-    let at = if protocol == 17 { 6 } else { 16 };
+    let at = match protocol {
+        17 => 6,
+        58 => 2,
+        _ => 16,
+    };
     let mut sum = if v6 {
         add(0, &l3[8..40]) // source and destination
     } else {
@@ -1168,6 +1358,84 @@ pub(crate) mod tests {
         let all_ff = [0xffu8; 71];
         assert_eq!(fold(add(0, &all_ff)), fold(add_ref(0, &all_ff)));
         assert_eq!(fold(add(0xffff, &all_ff)), fold(add_ref(0xffff, &all_ff)));
+    }
+
+    #[test]
+    fn tlv_clip_preserves_security_ies() {
+        let mut ies = Vec::new();
+        // SSID (tag 0): "WiFi7"
+        ies.extend_from_slice(&[0, 5, b'W', b'i', b'F', b'i', b'7']);
+        // Bloated vendor/MLO extension before RSN (exceeding limit if untouched)
+        ies.extend_from_slice(&[221, 200]);
+        ies.extend(std::iter::repeat_n(0xaa, 200));
+        ies.extend_from_slice(&[255, 200]);
+        ies.extend(std::iter::repeat_n(0xbb, 200));
+        // RSN (tag 48) + RSNX (tag 244) sitting late in the beacon
+        ies.extend_from_slice(&[48, 20]);
+        ies.extend(std::iter::repeat_n(0x01, 20));
+        ies.extend_from_slice(&[244, 4, 0, 0, 0, 0x20]);
+
+        let clipped = clip_ies_tlv(&ies, 120);
+        assert!(clipped.len() <= 120);
+        // Whole TLVs only: walking clipped reaches exact end.
+        let mut pos = 0usize;
+        let mut saw_tags = Vec::new();
+        while pos + 2 <= clipped.len() {
+            saw_tags.push(clipped[pos]);
+            pos += 2 + clipped[pos + 1] as usize;
+        }
+        assert_eq!(pos, clipped.len());
+        assert!(saw_tags.contains(&0), "SSID preserved");
+        assert!(saw_tags.contains(&48), "RSN preserved");
+        assert!(saw_tags.contains(&244), "RSNX preserved");
+    }
+
+    #[test]
+    fn mac_translation_arp_dhcp_and_ndp() {
+        const GUEST: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        const RADIO: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        const BCAST: [u8; 6] = [0xff; 6];
+
+        // ARP request from guest -> translates L2 src & SHA to RADIO.
+        let mut arp_req = vec![0u8; 42];
+        arp_req[..6].copy_from_slice(&BCAST);
+        arp_req[6..12].copy_from_slice(&GUEST);
+        arp_req[12..14].copy_from_slice(&[0x08, 0x06]);
+        arp_req[14..22].copy_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01]);
+        arp_req[22..28].copy_from_slice(&GUEST);
+        assert!(translate_tx(&mut arp_req, &GUEST, &RADIO));
+        assert_eq!(&arp_req[6..12], &RADIO);
+        assert_eq!(&arp_req[22..28], &RADIO);
+
+        // Unicast ARP reply to RADIO -> translates L2 dst & THA back to GUEST.
+        let mut arp_rep = vec![0u8; 42];
+        arp_rep[..6].copy_from_slice(&RADIO);
+        arp_rep[6..12].copy_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        arp_rep[12..14].copy_from_slice(&[0x08, 0x06]);
+        arp_rep[14..22].copy_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x02]);
+        arp_rep[32..38].copy_from_slice(&RADIO);
+        assert!(translate_rx(&mut arp_rep, &RADIO, &GUEST));
+        assert_eq!(&arp_rep[..6], &GUEST);
+        assert_eq!(&arp_rep[32..38], &GUEST);
+
+        // ICMPv6 Neighbor Solicitation with SLLAO translates MAC & recomputes ICMPv6 checksum.
+        let mut ns = vec![0u8; 14 + 40 + 32];
+        ns[..6].copy_from_slice(&[0x33, 0x33, 0xff, 0, 0, 1]);
+        ns[6..12].copy_from_slice(&GUEST);
+        ns[12..14].copy_from_slice(&[0x86, 0xdd]);
+        ns[14] = 0x60;
+        ns[14 + 4..14 + 6].copy_from_slice(&32u16.to_be_bytes());
+        ns[14 + 6] = 58; // ICMPv6
+        ns[14 + 7] = 255;
+        ns[14 + 40] = 135; // NS
+        ns[14 + 40 + 24] = 1; // SLLAO
+        ns[14 + 40 + 25] = 1; // 8 bytes
+        ns[14 + 40 + 26..14 + 40 + 32].copy_from_slice(&GUEST);
+        assert!(translate_tx(&mut ns, &GUEST, &RADIO));
+        assert_eq!(&ns[6..12], &RADIO);
+        assert_eq!(&ns[14 + 40 + 26..14 + 40 + 32], &RADIO);
+        let pseudo = add(0, &ns[14 + 8..14 + 40]) + 58 + 32;
+        assert_eq!(fold(add(pseudo, &ns[14 + 40..])), 0, "ICMPv6 checksum must verify");
     }
 
     #[test]

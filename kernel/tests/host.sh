@@ -701,4 +701,51 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: 0127 test (no ${CC:-cc})"
 fi
+
+p0128=kernel/patches/oneios-hosted/0128-hosted-dyld-inject-multi.patch
+grep -qFx '0128-hosted-dyld-inject-multi.patch' kernel/patches/oneios-hosted/series || fail "0128: missing from series"
+grep -qF 'DYLD_INSERT_LIBRARIES=' "$p0128" &&
+  grep -qF '/System/Library/Extensions/liboneios-cellui.dylib' "$p0128" &&
+  grep -qF '/System/Library/Extensions/liboneios-s25u-ui.dylib' "$p0128" ||
+  fail "0128: missing cellui/s25u-ui Extension paths"
+# Guard rule: kill switches must be evaluated before imgp->ip_strings / oneios_exec_leaf(imgp).
+awk '
+  /^\+oneios_extra_inject_mask\(struct image_params \*imgp\)$/ { infn = 1 }
+  infn && /^\+.*if \(!cell_gate && !s25u_gate\)/ { gate = NR }
+  infn && /imgp->ip_strings/ && !gate { print "0128: imgp field read before boot-arg gate"; bad = 1 }
+  infn && /oneios_exec_leaf\(imgp\)/ && !gate { print "0128: leaf read before boot-arg gate"; bad = 1 }
+  infn && /^\+\}/ { infn = 0 }
+  END { if (!gate) { print "0128: missing gate in oneios_extra_inject_mask"; bad = 1 } exit bad }
+' "$p0128" || fail "0128: inject guard order violated"
+awk '
+  /^\+.*if \(oneios_extra_inject_mask\(imgp\)\) \{$/ { guarded = NR }
+  /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (guarded && NR - guarded > 3) bad = 1 }
+  END { if (!guarded) bad = 1; exit bad }
+' "$p0128" || fail "0128: CS_GET_TASK_ALLOW must sit inside gated oneios_extra_inject_mask() check"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '
+    /^\+enum \{$/ { copy = 1 }
+    copy && /^ #endif/ { copy = 0; exit }
+    copy && /^\+/ { print substr($0, 2) }
+  ' "$p0128" > "$t/extract.c"
+  grep -qF 'oneios_extra_inject_mask(' "$t/extract.c" || fail "0128: oneios_extra_inject_mask missing from extract"
+  grep -qF 'oneios_dyld_inject_env_apply(' "$t/extract.c" || fail "0128: oneios_dyld_inject_env_apply missing from extract"
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  c0128=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_dyld_inject.c -o "$t/test_0128")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0128[@]}" 2> /dev/null || "${CC:-cc}" "${c0128[@]}" || fail "0128: build"
+  "$t/test_0128" || fail "0128: multi-dylib DYLD injection test failed"
+  rm -rf "$t"
+  ok "0128: multi-dylib DYLD injection (DT/marker gate, missing-dylib guard, colon-concat)"
+else
+  echo "skipped: 0128 test (no ${CC:-cc})"
+fi
+
+p0129=kernel/patches/oneios-hosted/0129-cryptex-bindfs-dedup.patch
+grep -qFx '0129-cryptex-bindfs-dedup.patch' kernel/patches/oneios-hosted/series || fail "0129: missing from series"
+grep -qF 'oneios_is_bindfs_mount("/private/preboot", ctx)' "$p0129" &&
+  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/System", ctx)' "$p0129" &&
+  grep -qF 'oneios_is_bindfs_mount("/private/preboot/Cryptexes/OS/usr", ctx)' "$p0129" ||
+  fail "0129: preboot bindfs deduplication checks missing"
+ok "0129: oneios_cryptex_views avoids duplicate preboot/OS bindfs mounts"
 echo "all $pass tests passed"

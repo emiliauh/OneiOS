@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Direct frames: the helper copies the guest's scanout from guest RAM itself (xnuhost's "memory" and "frame"
 //! messages, runtime/xnuhost/src/display.rs).
-use super::protocol::Message;
+use super::present::SLOTS;
+use super::protocol::{Message, ZERO_COPY_ACQUIRE_FENCE};
 use super::Rect;
 use crate::sys::{self, Errno, Map, Result};
+use std::collections::VecDeque;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use xh_core::bytes::le;
@@ -95,6 +97,15 @@ pub struct PendingFrame {
     pub sent_us: u32,
 }
 
+/// A Step 3 zero-copy frame referencing an exported `XHDB` pool slot and optional acquire `sync_file` fd.
+#[derive(Debug)]
+pub struct ZeroCopyFrame {
+    pub slot: u32,
+    pub seq: u64,
+    pub flags: u32,
+    pub acquire_fence: Option<OwnedFd>,
+}
+
 /// Guest RAM and the table, both mapped read-only.
 struct Memory {
     ram: Map,
@@ -110,6 +121,8 @@ pub struct Direct {
     memory: Option<Memory>,
     /// A frame came: the newest.
     pub pending: Option<PendingFrame>,
+    /// Queued Step 3 `XHDZ` zero-copy frames waiting to be posted to the layer (each slot must be answered/released).
+    pub zero_copy_queue: VecDeque<ZeroCopyFrame>,
     /// xnuhost's options (OPTION_*), 0 until an "options" message says otherwise.
     pub options: u32,
     /// True after receiving an `Options` message not yet handed to `Shared`.
@@ -168,6 +181,15 @@ impl Direct {
         if self.memory.as_ref().is_some_and(|m| slot < m.slots) && self.pending.is_none_or(|p| seq > p.seq) {
             self.pending = Some(PendingFrame { slot, seq, sent_us });
         }
+    }
+
+    /// Queue a Step 3 `XHDZ` zero-copy pool frame (each valid slot is kept in order so slot ownership is never lost).
+    pub(crate) fn offer_zero_copy(&mut self, slot: u32, seq: u64, flags: u32, fds: Vec<OwnedFd>) {
+        if slot as usize >= SLOTS || self.zero_copy_queue.len() >= SLOTS * 2 {
+            return;
+        }
+        let acquire_fence = if flags & ZERO_COPY_ACQUIRE_FENCE != 0 { fds.into_iter().next() } else { None };
+        self.zero_copy_queue.push_back(ZeroCopyFrame { slot, seq, flags, acquire_fence });
     }
 
     /// The rows of the pending frame's slot.

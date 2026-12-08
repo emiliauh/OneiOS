@@ -3109,10 +3109,29 @@ workload with the option on and off. The backport requires a phone boot and memo
 
 **Why.** On booted 24B156 sessions, `containermanagerd_system[105]` fails `__mac_syscall("Sandbox", ...)` (`bsd 381 errno 45`, `ENOTSUP`) and 26 daemons (including `com.apple.adid`, `com.apple.akd`, `fairplayd.H2`, `appstored`, `apsd`, `mobileactivationd`, `locationd`) hit `Sandbox: no system container path found for ID`. Tracing XNU VFS against `0004` and `0022` shows `/private/var` (user-mounted APFS Data without `-R`) lacks `MNTK_SYSTEM | MNTK_SYSTEMDATA` (`MNT_EXT_ROOT_DATA_VOL`), does not expose `MNT_CPROTECT` in userland `statfs`/`ATTR_VOL_MOUNTFLAGS` despite `0022` xattr protection-class emulation, and lacks `/private/var/tmp` on upgraded Data stores (causing `akd` SQLite temp-dir probes to hit `EPERM` on `/var/mobile/tmp/` and `ENOENT` on `/var/tmp`). Default `0034` summaries also omit the `__mac_syscall` policy string and op number on `ENOTSUP`.
 
-**What 0127 changes (opt-in `oneios-container-fix=1`, default `0` preserves S24 Ultra behavior):**
+**What 0127 changes (opt-in `oneios-container-fix=1`, alias `oneios-cf=1`, or DT `/chosen/xnuhost` `container-fix = <1>`, default `0` preserves S24 Ultra behavior; `oneios-container-fix=0` overrides DT):**
 - Marks the verified rw APFS `/private/var` mount with `vfs_setmntsystem` + `vfs_setmntsystemdata` (`MNTK_SYSTEM | MNTK_SYSTEMDATA`, exposing `MNT_EXT_ROOT_DATA_VOL` `0x1` in `f_flags_ext` and `ATTR_VOL_MOUNTEXTFLAGS`).
-- Exposes `MNT_CPROTECT` via `oneios_cp_emul_visflags()` on all userland flag readbacks (`vfs_get_statfs64`, `munge_statfs` 64/32, `VFS_CTL_STATFS64` 64/32, `ATTR_VOL_MOUNTFLAGS`) when both `oneios-container-fix=1` and `owner-dataprotect != 0` hold, while leaving `mp->mnt_flag` itself clear so `apfs.kext` never attempts SEP key wrapping.
+- Exposes `MNT_CPROTECT` via `oneios_cp_emul_visflags()` on all userland flag readbacks (`vfs_get_statfs64`, `munge_statfs` 64/32, `VFS_CTL_STATFS64` 64/32, `ATTR_VOL_MOUNTFLAGS`) when `oneios_container_fix_enabled()` and `owner-dataprotect != 0` hold, while leaving `mp->mnt_flag` itself clear so `apfs.kext` never attempts SEP key wrapping.
 - Runs `oneios_container_dirs()` before `launchd` to idempotently ensure `/private/var/tmp` (`0:0 01777`), `/private/var/mobile`, `/private/var/mobile/tmp`, `/private/var/containers/{Bundle,Data,Data/System,Shared,Shared/SystemGroup,Temp}`, and `/private/var/keybags` exist without altering existing container ownership or contents.
 - Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, capped at 32 lines per boot, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
 
-**Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c` + invariants), `.github/scripts/check-invariants.sh`, and zero-fuzz `git apply` against XNU `12377.121.6` + `0001..0126`. **Not booted.**
+**Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c`, 8 cases, + invariants), `.github/scripts/check-invariants.sh`, and zero-fuzz `git apply` against XNU `12377.121.6` + `0001..0126`. **Not booted.**
+
+## 0128-hosted-dyld-inject-multi.patch (Multi-dylib DYLD_INSERT_LIBRARIES injection for Stage 4 cell UI and S25U UI overlays, 2026-12-07)
+
+**Why.** `0124-sapd-dyld-inject.patch` injects a single dylib for `sapd`, whereas S25 Ultra brings two independent optional overlays in `/System/Library/Extensions/` (mounted via 0031 addons): `liboneios-cellui.dylib` (`SpringBoard`, `Preferences`) and `liboneios-s25u-ui.dylib` (`SpringBoard`, `Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`). With `boot-args` on S25U already near the `BOOT_ARGS_SIZE = 1024` byte cap (983 B in Boot 1), enabling overlays cannot afford new long boot-arg strings.
+
+**What 0128 changes:**
+- Keeps `0124-sapd-dyld-inject.patch` intact and hooks into `exec_add_env_procs()` (or beside `0124` in `kern_exec.c`) so an exec of a matching leaf checks kill-switch gates (`oneios-cell != 0 && oneios-cell-ui != 0` for `cellui`; `oneios-s25u-ui != 0` for `s25u-ui`) **before** dereferencing `imgp` fields.
+- Resolves enablement via boot-arg `=1`, zero-bootarg DT property under `/chosen/xnuhost` (`cell-ui` / `s25u-ui`, via `oneios_dt_xnuhost_flag`), or `/private/var/oneios/enabled/{cellui,s25u-ui}` marker, plus a non-negative `vnode_lookup` guard verifying the dylib actually exists in `/System/Library/Extensions/` before touching `CS_GET_TASK_ALLOW`, clearing `CS_RESTRICT`, or setting `DYLD_INSERT_LIBRARIES`.
+- Concatenates multiple active dylibs cleanly with `:` into a single `DYLD_INSERT_LIBRARIES=` entry (renaming any earlier `DYLD_INSERT_LIBRARIES=` string in `imgp` env to `ONEIOS_PRIOR_DYLD_INS=`), and injects `ONEIOS_S25U_UI=1` when `liboneios-s25u-ui.dylib` activates. Inert when absent.
+
+**Tested:** `kernel/tests/host.sh` (`tests/test_dyld_inject.c`, 5 cases) and `.github/scripts/check-invariants.sh`. **Not booted.**
+
+## 0129-cryptex-bindfs-dedup.patch (Deduplicate preboot/OS cryptex bindfs mounts in oneios_cryptex_views, 2026-12-07)
+
+**Why.** On Boot 1 (`xnuhost.log`), `native_cryptex_os_view` (0047) and `oneios_cryptex_views` (0004) both mounted `bindfs` instances over `/private/preboot`, `/private/preboot/Cryptexes/OS/System`, and `/private/preboot/Cryptexes/OS/usr`, appearing as two stacked unmount passes during shutdown prior to `vnode_rele_ext: usecount -ve : -1`.
+
+**What 0129 changes:** Adds `oneios_is_bindfs_mount(const char *path)` in `bsd/kern/oneios_hosted_root.c` checking `vfsp->vfs_vfc->vfc_name == "bindfs"` on the lookup vnode's mount before each `oneios_cryptex_views` mount; when `native_cryptex_os_view` already mounted `bindfs` there, `oneios_cryptex_views` logs and skips the duplicate mount (preserving separate paths/errors intact).
+
+**Tested:** `kernel/tests/host.sh` + synthetic `git apply --check` on post-0047/0127 `oneios_hosted_root.c`. **Not booted.**

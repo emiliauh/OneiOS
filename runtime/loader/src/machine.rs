@@ -25,6 +25,8 @@ pub enum DeviceKind {
     Input,
     /// "droidvm,net"
     Net,
+    /// "oneios,ethernet": plain Ethernet controller (en1, DroidVMVirtioEthernet)
+    Ethernet,
     /// "droidvm,virtio-gpu"
     Gpu,
     /// "droidvm,virtio-snd"
@@ -235,6 +237,33 @@ pub struct Machine {
     /// /product udid-version (24A446 V54's is 2: MobileGestalt's UniqueDeviceID is then CHIPID-ECID; without it adid
     /// and MobileGestaltHelper log `missing value for property udid-version`). None: no property, as before.
     pub udid_version: Option<u32>,
+    /// /chosen/board-id (u32 LE, e.g. 0x0e for iPhone18,2 / V54): None keeps the legacy tree without board-id.
+    pub board_id: Option<u32>,
+    /// /chosen/mac-address-wifi0 override (6 bytes): None falls back to synthetic `self.mac(Mac::Wifi)`.
+    pub wifi_mac: Option<[u8; 6]>,
+    /// /product product-name (without an identity tree; None keeps `"OneiOS guest"`).
+    pub product_name: Option<String>,
+    /// /product product-description (without an identity tree when product_id is set; None falls back to product-name).
+    pub product_description: Option<String>,
+    /// /product sub-product-type & fdr-product-type (e.g. `"iPhone18,2"`); None omits both.
+    pub sub_product_type: Option<String>,
+    /// /product island-notch-location (u32 LE, e.g. 144 on V54AP for Dynamic Island layout): None omits it.
+    pub island_notch_location: Option<u32>,
+    /// /product OLED & V54 UI traits (oled-display, thin-bezel, supports-burnin-mitigation, ui-background/weather-quality,
+    /// and large-format-phone when not a 1080x2340 mini grid): false omits them.
+    pub oled_display: bool,
+    /// /product front-cam-offset-from-center (`u32[5]`, 20 B LE): None omits it.
+    pub front_cam_offset: Option<[u32; 5]>,
+    /// /product side-button-location (`u32[5]`, 20 B LE): None omits it.
+    pub side_button_location: Option<[u32; 5]>,
+    /// /arm-io soc-generation (C string, e.g. `"H18"` -> `"H18\0"` 4 B): None omits it.
+    pub soc_generation: Option<String>,
+    /// Zero-bootarg dylib/container enable flags written under `/chosen/xnuhost` (`s25u-ui = 1`, `cell-ui = 1`,
+    /// `container-fix = 1`) for hosted `0124`/`0127` without consuming `boot-args` space. Default false keeps S24U's
+    /// tree unchanged.
+    pub s25u_ui: bool,
+    pub cell_ui: bool,
+    pub container_fix: bool,
     /// The root's model-number (the part number, e.g. `MXYZ3HN/A`): MobileGestalt answers ModelNumber and the region
     /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
     /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
@@ -320,6 +349,19 @@ impl Default for Machine {
             mlb_serial_number: None,
             imei: None,
             udid_version: None,
+            board_id: None,
+            wifi_mac: None,
+            product_name: None,
+            product_description: None,
+            sub_product_type: None,
+            island_notch_location: None,
+            oled_display: false,
+            front_cam_offset: None,
+            side_button_location: None,
+            soc_generation: None,
+            s25u_ui: false,
+            cell_ui: false,
+            container_fix: false,
             model_number: None,
             text_fixups: None,
             host_vector: 0,
@@ -580,6 +622,11 @@ fn words(values: &[u64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+fn put_u32_slice(node: &mut Node, name: &str, values: &[u32]) {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    node.put(name, bytes);
+}
+
 impl Machine {
     /// Fills the windows for `ncpu` CPUs and the given devices from the BOARD_* layout.
     pub fn board(&mut self, ncpu: u32, kinds: &[DeviceKind]) {
@@ -632,6 +679,19 @@ impl Machine {
         }
         if self.imei.as_deref().is_some_and(|s| imei_property(s).is_none()) {
             return Err(Error("the IMEI must be 15 digits"));
+        }
+        for field in [
+            self.product_name.as_deref(),
+            self.product_description.as_deref(),
+            self.sub_product_type.as_deref(),
+            self.soc_generation.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if field.is_empty() || field.len() > 128 || field.contains('\0') {
+                return Err(Error("product/soc strings must be non-empty NUL-free strings of at most 128 bytes"));
+            }
         }
         if self.ncpu == 0 || self.ncpu as usize > MAX_CPUS {
             return Err(Error("1 to 8 CPUs"));
@@ -758,7 +818,7 @@ impl Machine {
         // The three addresses the userland's boot contract requires, each stable for one unique chip ID.
         let chosen = root.add("chosen");
         chosen.put("mac-address-bluetooth0", bt_mac);
-        chosen.put("mac-address-wifi0", self.mac(Mac::Wifi));
+        chosen.put("mac-address-wifi0", self.wifi_mac.unwrap_or_else(|| self.mac(Mac::Wifi)));
         chosen.put("mac-address-ethernet0", self.mac(Mac::Ethernet));
 
         let buttons = root.add("buttons");
@@ -786,6 +846,9 @@ impl Machine {
         if let Some(c) = self.chip_id {
             chosen.put_u64("unique-chip-id", c.unique);
             chosen.put_u32("chip-id", c.chip);
+        }
+        if let Some(id) = self.board_id {
+            chosen.put_u32("board-id", id);
         }
         chosen.put_str("osenvironment", "main");
         chosen.put_u32("certificate-production-status", 0);
@@ -862,6 +925,15 @@ impl Machine {
                 host.put_u32("display-height", self.display_height);
                 host.put_u32("display-scale", self.display_scale);
                 host.put_u32("display-hz", self.display_hz);
+            }
+            if self.s25u_ui {
+                host.put_u32("s25u-ui", 1);
+            }
+            if self.cell_ui {
+                host.put_u32("cell-ui", 1);
+            }
+            if self.container_fix {
+                host.put_u32("container-fix", 1);
             }
         }
         Ok(())
@@ -943,13 +1015,15 @@ impl Machine {
                 audio.put("acoustic-id", &acoustic.value);
             }
         } else {
-            product.put_str("product-name", "OneiOS guest");
+            let name = self.product_name.as_deref().unwrap_or("OneiOS guest");
+            product.put_str("product-name", name);
             // The product (xnuhost: the iPhone X's for an iOS 16.5 image set, the iPhone18,2's for iOS 27): MobileGestalt
             // finds it by product-id (MGIsDeviceOfType compares it) and reads the marketing name and the description from
             // /product (product-name, product-description).
             if let Some(id) = &self.product_id {
                 product.put("product-id", id);
-                product.put_str("product-description", "OneiOS guest");
+                let desc = self.product_description.as_deref().unwrap_or(name);
+                product.put_str("product-description", desc);
             }
             // No identity tree (the phone's image set has none): the iPhone18,2 answers that CoreUI asks
             // MobileGestalt for (kMGArtworkDeviceIdiom, kMGArtworkDisplayGamut, kMGArtworkGraphicsFeatureSetClass, the
@@ -1008,6 +1082,31 @@ impl Machine {
         if let Some(v) = self.udid_version {
             product.put_u32("udid-version", v);
         }
+        if let Some(v) = self.island_notch_location {
+            product.put_u32("island-notch-location", v);
+        }
+        if self.oled_display {
+            product.put_u32("oled-display", 1);
+            product.put_u32("thin-bezel", 1);
+            product.put_u32("supports-burnin-mitigation", 1);
+            let is_large = self.artwork_subtype != 2340
+                && (self.artwork_subtype != 0 || (self.display_width, self.display_height) != (1080, 2340));
+            if is_large {
+                product.put_u32("large-format-phone", 1);
+            }
+            product.put_u32("ui-background-quality", 100);
+            product.put_u32("ui-weather-quality", 100);
+        }
+        if let Some(sub) = &self.sub_product_type {
+            product.put_str("sub-product-type", sub);
+            product.put_str("fdr-product-type", sub);
+        }
+        if let Some(v) = &self.front_cam_offset {
+            put_u32_slice(product, "front-cam-offset-from-center", v);
+        }
+        if let Some(v) = &self.side_button_location {
+            put_u32_slice(product, "side-button-location", v);
+        }
         product.put_str("model", "oneios,xnuhost");
         // The cameras (with the camera device only, so a host without one keeps the tree it had). 24A446's
         // libMobileGestalt answers video-camera from /product/camera being there (no property of it is needed;
@@ -1042,6 +1141,9 @@ impl Machine {
         io.put_u32("#address-cells", 2);
         io.put_u32("#size-cells", 2);
         io.put("ranges", words(&[0, self.armio_base, self.armio_size]));
+        if let Some(gen) = &self.soc_generation {
+            io.put_str("soc-generation", gen);
+        }
         let intc = io.add("intc");
         intc.put_str("compatible", "arm,gic-v3");
         intc.put(
@@ -1084,6 +1186,7 @@ impl Machine {
                     (format!("input-{}", inputs - 1), "droidvm,virtio-input")
                 }
                 DeviceKind::Net => ("net".into(), "droidvm,net"),
+                DeviceKind::Ethernet => ("ethernet".into(), "oneios,ethernet"),
                 DeviceKind::Gpu => ("virtio-gpu".into(), "droidvm,virtio-gpu"),
                 DeviceKind::Snd => ("virtio-snd".into(), "droidvm,virtio-snd"),
                 DeviceKind::Bridge => ("bridge".into(), "oneios,bridge"),

@@ -153,6 +153,9 @@ pub enum Command {
     /// Container and volume UUIDs of a raw APFS image
     ApfsInfo {
         image: String,
+        /// Read the newest valid checkpoint instead of block 0 (for a Data store copied after use)
+        #[arg(long)]
+        newest: bool,
         #[command(flatten)]
         more: More,
     },
@@ -206,6 +209,9 @@ pub enum Command {
         seed_info: Vec<String>,
         #[arg(long, value_name = "FILE")]
         tweaks: Vec<String>,
+        /// Override `[data] store_gib` in the written manifest.json (1..=4096 GiB)
+        #[arg(long = "store-gib", value_name = "GIB")]
+        store_gib: Option<u32>,
         #[command(flatten)]
         more: More,
     },
@@ -464,7 +470,10 @@ fn dispatch(command: Command) -> Result<(), Fail> {
             let mut out = std::io::stdout().lock();
             out.write_all(text.as_bytes()).and_then(|_| out.flush()).map_err(|e| crash!("stdout: {e}"))
         }
-        Command::ApfsInfo { image, .. } => say(&json::dumps(&apfs::apfs_info(&image)?.to_value(), Some(2), false)),
+        Command::ApfsInfo { image, newest, .. } => {
+            let info = if newest { apfs::apfs_info_newest(&image)? } else { apfs::apfs_info(&image)? };
+            say(&json::dumps(&info.to_value(), Some(2), false))
+        }
         Command::ApfsOwners { image, dir, .. } => {
             let tree = apfs::ApfsTree::open(&image)?;
             let walked = tree.walk(dir.as_deref().unwrap_or(""))?;
@@ -500,12 +509,13 @@ fn dispatch(command: Command) -> Result<(), Fail> {
             info.set("changed", changed);
             say(&json::dumps(&info, None, false))
         }
-        Command::Manifest { profile, setdir, inputs, seed_info, tweaks, .. } => {
+        Command::Manifest { profile, setdir, inputs, seed_info, tweaks, store_gib, .. } => {
             let profile = profile::load_profile(&profile)?;
             let inputs = load_json(first(&inputs))?;
             let seed_info = load_json(first(&seed_info))?;
             let tweaks = load_json(first(&tweaks))?;
-            let (files, bytes) = manifest::make_manifest(&profile, &setdir, inputs, seed_info, tweaks)?;
+            let (files, bytes) =
+                manifest::make_manifest_with_store_gib(&profile, &setdir, inputs, seed_info, tweaks, store_gib)?;
             say(&format!("manifest.json: {files} files, {bytes} bytes"))
         }
         Command::Verify { set, quick, more } => {

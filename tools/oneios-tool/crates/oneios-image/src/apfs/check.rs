@@ -599,6 +599,30 @@ impl Container {
         })
     }
 
+    /// Container and volume facts at the newest valid checkpoint (unlike [`apfs_info`], works when block 0 is stale).
+    pub fn info(&self) -> Result<Info, Fail> {
+        let cp = self.newest()?;
+        let mut t = self.tree.fork();
+        t.xid = cp.xid;
+        t.blocks = cp.blocks;
+        let head = t.object(cp.block, What::Super, Some(OID_NX_SUPERBLOCK), NOWHERE)?;
+        let container_uuid = uuid_text(head.get(72..88).ok_or_else(|| outside(&self.tree.path))?);
+        let mut volumes = Vec::new();
+        for &oid in &cp.fs_oids {
+            if oid == 0 {
+                continue;
+            }
+            let Some((_, _, _, paddr)) =
+                cp.mappings.iter().filter(|m| m.0 == oid && m.1 <= cp.xid && m.2 & OMAP_VAL_DELETED == 0).max_by_key(|m| m.1).copied()
+            else {
+                return Err(err!("{}: volume object {oid} is not in the container's object map", self.tree.path));
+            };
+            let sb = t.object(paddr, What::VolumeSuper, Some(oid), NOWHERE)?;
+            volumes.push(super::volume_from_superblock(&self.tree.path, paddr, sb)?);
+        }
+        Ok(Info { container_offset: self.tree.base, block_size: self.tree.block as u32, block_count: cp.blocks, container_uuid, volumes })
+    }
+
     /// How many volume places the container has at its newest readable checkpoint: one more than the number of
     /// its last volume. A volume's number is its place in the superblock's list (`nx_fs_oid`; `apfs_fs_index`),
     /// as apfs-fuse's `vol=N` counts: a place may be empty (the Data store iOS made on the PC has its one volume

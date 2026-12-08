@@ -1171,6 +1171,62 @@ Audited Boot 1 logs from Galaxy S25 Ultra (`SM-S938U`, SM8750, `/dev/kgsl-3d0` c
      on CoreImage stitchable (`TYPE=5`) kernel `_asgDownH` (`available: 233`) and Espresso `TARR_transpose_kernel_f16_pack4`
      (`available: 4`), and rotated texture `over` support for non-portrait buffers (`userland/metal/rt/README.md`).
 
+### 2.7 S25 Ultra (SM8750, Adreno 830) zero-copy display (`XHDB`/`XHDZ`), rotated over-buffers, and gen8 Turnip fixes (2026-12-07)
+
+Follow-up fixes from the S25 Ultra Boot 1 audit (`out/session-logs/2026-12-07-s25u-boot1/`, host-verified only; awaiting
+Linux build, coordinator config wiring, and Boot 2 phone verification):
+
+1. **Zero-copy `XHDB`/`XHDZ` dma-buf display post path (`runtime/xnuhost/src/display.rs`, `display/tests.rs`):**
+   - Boot 1 spent `3.3-4.6 ms` (max `19.3 ms`) per frame on the helper reading guest RAM + `AHardwareBuffer` locking
+     with `139` release-fence waits (`display.log`).
+   - Under opt-in `display-zero-copy=1` (`OPTION_ZERO_COPY`, leaving `galaxy-s24-ultra` default `0` unchanged),
+     `ZeroCopyPool::from_buffers` maps the helper's `Kind::Buffers` (`XHDB`) dma-buf swapchain (`stride` in pixels,
+     e.g., `1472 px` on `1440x3120`, supporting `BUFFER_BGRA_8888` and `BUFFER_RGBX_8888` with `swap_bgrx_in_place`).
+   - `display::post` enqueues `ZeroCopyJob` onto a dedicated `xh-zc-copy` thread (`DrmQueue`-style coalescing mailbox
+     with `display-ack=send` backpressure so `virtio-gpu` fast-lane `SUBMIT_3D` never stalls behind full-screen memcpys),
+     waits for any unsignaled `DONE_SLOT` release `sync_file` fence off the fast lane, brackets guest-to-dma-buf
+     copies (`virtio_gpu::blob_rows_bgrx` via the 4-strip copy pool) with `DMA_BUF_IOCTL_SYNC`, and sends `Kind::Flush`
+     + `Kind::ZeroCopyFrame` (`XHDZ`, `ZERO_COPY_SYNCED`) back-to-back.
+   - `reader_main` handles `Kind::Done` `DONE_SLOT` releases (returning slot ownership + optional release fence and
+     marking `DONE_FAILED` slots full-stale) and `DONE_FAILED` receipt errors (cleanly falling back to `XHDS` / SHM
+     without dropping `c.direct`).
+   - `display::close` and `helper_attach` quiesce `xh-zc-copy` and retire any pending un-acked flush. Unit tests
+     added in `runtime/xnuhost/src/display/tests.rs`: `zero_copy_pool_validates_stride_format_and_bounds`,
+     `zero_copy_slot_damage_fence_preference_and_release`, and `zero_copy_enqueue_and_socket_roundtrip` (`cargo clippy
+     --target x86_64-linux-android -p xnuhost --no-deps --tests -- -D warnings` clean; Linux execution pending).
+
+2. **Adreno 830 (`160-1200 MHz`) `gpu-level=deadline` vs `gpu-level=hold` Boot 1 thermal audit (`gpu3d_kgsl/policy/tests.rs`):**
+   - Boot 1's `galaxy-s25-ultra` defaults (`gpu-level=hold`, `gpu-anim-hold-ms=1200`) bypassed `Mode::Deadline`'s 3-tier
+     `Governor <-> Mid (~63% = ~756 MHz) <-> Top (1200 MHz)` ladder and disabled `touch_wake`, pinning `1200 MHz` +
+     `PWR_MAX` + `uclamp.min 640` even when UI GPU time at `Top` was `1.6-1.8 ms` p50, driving `policy0` 100% @ `3532 MHz`,
+     SoC `105.5 C`, and `thermal: trapping` (`case 46.3-48.5 C`).
+   - Added `gpu3d_kgsl::policy::tests::s25_ultra_a830_deadline_three_tier` verifying `Mode::Deadline` with
+     `anim_hold_ns = 0` wakes `Governor -> Mid` (`756 MHz`) on touch, holds Boot 1's `2.8 ms @ Mid` 120 Hz swipes with
+     `0` Top escalations and `0` late frames, and escalates to `1200 MHz Top` only on `> budget` misses. Recommend A/B
+     switching `galaxy-s25-ultra` to `display-zero-copy=1`, `gpu-level=deadline`, and `gpu-anim-hold-ms=0` (keeping
+     `galaxy-s24-ultra` unchanged).
+
+3. **`metal2vulkan-rt` and Adreno 830 Turnip fixes (`userland/metal/`):**
+   - **`rt` `0015-compute-storage-texture-format-variants.patch`:** Admitted `RuntimeFact::StorageTextureNumericType`
+     through `check_passthrough_runtime_fact` in `pipeline.rs::interface()`, clearing Boot 1's 8× `rwppCornerResponseShort`
+     `StorageTextureNumericType` failures (Note: Boot 1's `_asgDownH` and `TARR_transpose_kernel_f16_pack4`
+     `EntryNotFound` entries reflect unimplemented upstream AIR/Espresso pipelines, not missing Turnip selectors).
+   - **`rt` `0036-rotated-over-buffer-textures.patch` + `abi/{device,texture}.rs` + `turnip-rotated-copy.patch`:**
+     Added native rotated `over`-buffer texture support (`Device::enable_copy_rotation`, `Buffer::new_rotated_texture`,
+     swapped physical extent for `rotation = 1|3`, 64-byte pitch/offset checks), fixing Boot 1's `1,837`
+     `texture over buffer refused` retries on `1080x2340` portrait IOSurfaces wrapped as `2340x1080` textures.
+   - **7 S25U/Adreno 830 Mesa Turnip patches added to `userland/metal/` (all clean `git apply` onto `cecc0e9`;
+     awaiting `build_metal.rs`/`metal.rs` wiring + Linux build):** `turnip-rotated-copy.patch`,
+     `turnip-a8xx-split-large-indirect-draws.patch`, `fdl-a8xx-buffer-descriptor-num-elements.patch`,
+     `turnip-gen8-tex-line-offset.patch`, `fdl-gen8-multi-plane-descriptor-base.patch`,
+     `turnip-graphics-cache-feedback.patch`, and `turnip-msaa-resolved-prefers-gmem.patch` (gated on `chip >= 8` or
+     `TU_MSAA_RESOLVED_GMEM=1` so Adreno 750 S24 Ultra is unchanged).
+
+4. **Boot 2 phone lines to confirm:**
+   `display: mapped XHDB zero-copy pool`, zero `XHDZ` / `DONE_FAILED` fallbacks in `display.log`, `frame:` 120 Hz
+   interval / copy time reduction, `gpu: 10 s level:` stepping `Governor <-> Mid (~756 MHz)` without `thermal: trapping`,
+   and zero `StorageTextureNumericType` or rotated `texture over buffer refused` entries in `ioslog.txt`.
+
 ## 3. Tests on the PC
 
 `cd runtime && cargo test -p xnuhost -p drm2kgsl-sys` (also part of `runtime/host-tests.sh` and `runtime/build.sh

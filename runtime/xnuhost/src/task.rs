@@ -206,6 +206,13 @@ pub fn trim_backoff_cooldown_s(base_idle: u32, streak: u32, pressed: bool) -> u3
     base.saturating_mul(1u32 << shift).min(cap)
 }
 
+/// Seconds the trim scanner sleeps between sweeps: 5 s when calm, 2 s when the host is under its memory headroom
+/// (`pressed`) so newly idle tasks reclaim host page tables promptly without changing calm wakeups.
+pub fn trim_poll_sleep_s(base_idle: u32, pressed: bool) -> u32 {
+    let cap = if pressed { 2 } else { 5 };
+    trim_idle_s(base_idle, pressed).min(cap)
+}
+
 /// What the trim did, summed from the session's start (the trim's 60 s line).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrimCounts {
@@ -1360,7 +1367,7 @@ mod machine {
         unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10) };
         let hz = cpu::counter_hz().max(1);
         loop {
-            let sleep_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), TRIM_PRESSED.load(Relaxed)).min(5);
+            let sleep_s = trim_poll_sleep_s(TRIM_IDLE_S.load(Relaxed), TRIM_PRESSED.load(Relaxed));
             std::thread::sleep(Duration::from_secs(u64::from(sleep_s)));
             if SOCK.load(Acquire) < 0 {
                 return; // the stop
@@ -1372,6 +1379,9 @@ mod machine {
             let awake_for = u64::from(base_idle_s) * hz;
             let mut look = TrimLook::default();
             for t in TASKS.iter() {
+                if SOCK.load(Acquire) < 0 {
+                    return; // abort scan promptly on session shutdown / return to One UI
+                }
                 if !t.used.load(Acquire) || t.dead() || t.killing.load(Relaxed) || t.pid() <= 0 {
                     continue;
                 }
@@ -2985,5 +2995,16 @@ mod tests {
         assert!(!maps_out_try_acquire(&maps_out), "new lock-free map must yield to ORDER_ACTIVE");
         assert!(maps_out_release(&maps_out), "last map under ORDER_ACTIVE must signal futex wake");
         assert_eq!(maps_out.load(Relaxed), ORDER_ACTIVE);
+    }
+
+    #[test]
+    fn trim_poll_sleep_tightens_under_pressure() {
+        assert_eq!(trim_poll_sleep_s(30, false), 5);
+        assert_eq!(trim_poll_sleep_s(15, false), 5);
+        assert_eq!(trim_poll_sleep_s(3, false), 3);
+        assert_eq!(trim_poll_sleep_s(30, true), 2);
+        assert_eq!(trim_poll_sleep_s(15, true), 2);
+        assert_eq!(trim_poll_sleep_s(1, true), 1);
+        assert_eq!(trim_poll_sleep_s(0, true), 1);
     }
 }

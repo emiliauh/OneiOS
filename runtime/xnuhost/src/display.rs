@@ -40,8 +40,8 @@ use xh_core::bytes::le;
 
 use oneios_display::sys::{self as dsys, Errno, Map};
 use oneios_display::xhd::{
-    Kind, Message, PoolBuffers, Seg, Slot, DONE_FAILED, MAX_SIDE, OPTION_PRESENT_AHB, OPTION_SERIAL_POST,
-    OPTION_ZERO_COPY, PANEL_DIRECT,
+    swap_bgrx_in_place, Kind, Message, PoolBuffers, Seg, Slot, BUFFER_BGRA_8888, BUFFER_RGBX_8888, DONE_FAILED,
+    DONE_SLOT, MAX_SIDE, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, OPTION_ZERO_COPY, PANEL_DIRECT, ZERO_COPY_SYNCED,
 };
 use xh_core::{loge, logi, pixels};
 
@@ -121,6 +121,8 @@ struct Outstanding {
     /// display-ack=send: the guest's flush was already answered at the send (`done(seq)` ran); this entry only
     /// tracks the helper's copy (its answer records the copy's time, never answers again).
     acked: bool,
+    /// True when sent via `Kind::ZeroCopyFrame` (`XHDZ`) rather than `Kind::Frame` (`XHDS`).
+    zero_copy: bool,
     done: Done,
 }
 
@@ -133,6 +135,14 @@ struct Taken {
 impl Taken {
     fn new() -> Taken {
         Taken { items: Default::default(), n: 0 }
+    }
+
+    fn push(&mut self, seq: u64, done: Done) {
+        if self.n >= OUTSTANDING {
+            self.answer();
+        }
+        self.items[self.n] = Some((seq, done));
+        self.n += 1;
     }
 
     fn answer(&mut self) {
@@ -166,6 +176,190 @@ struct Table {
     map: Map,
 }
 
+const MAX_ZC_SLOTS: usize = 8;
+const ZC_FENCE_WAIT_MS: i32 = 50;
+const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+const DMA_BUF_IOCTL_SYNC: u32 = xh_core::ioctl::iow(b'b', 0, std::mem::size_of::<u64>());
+
+/// Issues Linux `DMA_BUF_IOCTL_SYNC` for CPU write start/end around host dma-buf pixel updates.
+fn dma_buf_sync(fd: BorrowedFd<'_>, start: bool) {
+    let mut sync = DMA_BUF_SYNC_WRITE | if start { DMA_BUF_SYNC_START } else { DMA_BUF_SYNC_END };
+    // Ignore ENOTTY/EINVAL so memfd-backed host unit tests exercise the exact same zero-copy code path.
+    // SAFETY: `fd` is borrowed live for the call and `sync` is an initialized `u64` matching `_IOW('b', 0, __u64)`.
+    let _ = unsafe { xh_core::ioctl::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC, &mut sync) };
+}
+
+struct ZeroCopyBuf {
+    fd: OwnedFd,
+    map: Map,
+}
+
+struct ZeroCopySlot {
+    buf: Arc<Mutex<ZeroCopyBuf>>,
+    busy: bool,
+    release_fence: Option<OwnedFd>,
+    stale: Rect,
+}
+
+struct ZeroCopyTarget {
+    slot: usize,
+    buf: Arc<Mutex<ZeroCopyBuf>>,
+    fence: Option<OwnedFd>,
+    copy_rect: Rect,
+    width: u32,
+    height: u32,
+    byte_stride: u32,
+    need_swap: bool,
+}
+
+/// Exported `XHDB` dma-buf swapchain shared by `oneios-display` (host copies changed guest rows directly into the
+/// slot's linear dma-buf mapping, then sends `XHDF` + `XHDZ`).
+struct ZeroCopyPool {
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    byte_stride: u32,
+    format: u32,
+    need_swap: bool,
+    active: bool,
+    slots: Vec<ZeroCopySlot>,
+}
+
+impl ZeroCopyPool {
+    fn from_buffers(pool: PoolBuffers, frame_w: u32, frame_h: u32, frame_format: u32) -> Option<Self> {
+        if frame_format != pixels::BGRX8
+            || frame_w == 0
+            || frame_h == 0
+            || pool.width != frame_w
+            || pool.height != frame_h
+            || pool.stride < frame_w
+            || pool.stride > MAX_SIDE
+            || pool.fds.len() < 2
+            || pool.fds.len() > MAX_ZC_SLOTS
+        {
+            return None;
+        }
+        let need_swap = match pool.format as i32 {
+            BUFFER_BGRA_8888 => false,
+            BUFFER_RGBX_8888 => true,
+            _ => return None,
+        };
+        let byte_stride = pool.stride.checked_mul(4)?;
+        let map_bytes = (byte_stride as usize).checked_mul(pool.height as usize)?;
+        let full = (0, 0, frame_w, frame_h);
+        let mut slots = Vec::with_capacity(pool.fds.len());
+        for fd in pool.fds {
+            let map = Map::new(fd.as_fd(), map_bytes, true).ok()?;
+            slots.push(ZeroCopySlot {
+                buf: Arc::new(Mutex::new(ZeroCopyBuf { fd, map })),
+                busy: false,
+                release_fence: None,
+                stale: full,
+            });
+        }
+        Some(ZeroCopyPool {
+            width: frame_w,
+            height: frame_h,
+            stride_px: pool.stride,
+            byte_stride,
+            format: pool.format,
+            need_swap,
+            active: true,
+            slots,
+        })
+    }
+
+    fn is_active_for(&self, w: u32, h: u32) -> bool {
+        self.active && self.width == w && self.height == h
+    }
+
+    fn clip_rect(&self, [x, y, w, h]: [u32; 4]) -> Rect {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return (0, 0, 0, 0);
+        }
+        (x, y, w.min(self.width - x), h.min(self.height - y))
+    }
+
+    fn damage_all(&mut self) {
+        let full = (0, 0, self.width, self.height);
+        for s in &mut self.slots {
+            s.stale = full;
+        }
+    }
+
+    fn acquire_slot(&mut self, dirty: Rect) -> Option<ZeroCopyTarget> {
+        let best = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.busy)
+            .min_by_key(|(_, s)| {
+                let unsignaled = s
+                    .release_fence
+                    .as_ref()
+                    .is_some_and(|fd| !dsys::poll_one(fd.as_fd(), libc::POLLIN, 0, true).is_ok_and(|n| n != 0));
+                let area = s.stale.2 as u64 * s.stale.3 as u64;
+                (unsignaled, area)
+            })
+            .map(|(i, _)| i)?;
+        let dirty = self.clip_rect([dirty.0, dirty.1, dirty.2, dirty.3]);
+        let copy_rect = {
+            let r = rect_union(dirty, self.slots[best].stale);
+            self.clip_rect([r.0, r.1, r.2, r.3])
+        };
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if i == best {
+                s.stale = (0, 0, 0, 0);
+                s.busy = true;
+            } else {
+                s.stale = rect_union(s.stale, dirty);
+            }
+        }
+        let fence = self.slots[best].release_fence.take();
+        Some(ZeroCopyTarget {
+            slot: best,
+            buf: self.slots[best].buf.clone(),
+            fence,
+            copy_rect,
+            width: self.width,
+            height: self.height,
+            byte_stride: self.byte_stride,
+            need_swap: self.need_swap,
+        })
+    }
+
+    fn release_slot(&mut self, slot: usize, fence: Option<OwnedFd>, failed: bool) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.busy = false;
+            s.release_fence = fence;
+            if failed {
+                s.stale = (0, 0, self.width, self.height);
+            }
+        }
+    }
+
+    fn fail_slot(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.busy = false;
+            s.stale = (0, 0, self.width, self.height);
+        }
+    }
+}
+
+struct ZeroCopyJob {
+    entries: Vec<Entry>,
+    offset: u64,
+    stride: u32,
+    size: (u32, u32),
+    rect: Rect,
+    seq: u64,
+    posted_us: i64,
+    acked: bool,
+    done: Done,
+}
+
 /// What client_lock guards.
 struct Client {
     fd: Option<OwnedFd>,
@@ -176,7 +370,9 @@ struct Client {
     ram_phys: u64,
     ram_size: u64,
     table: Option<Table>,
-    zero_copy_pool: Option<PoolBuffers>,
+    zero_copy_pool: Option<ZeroCopyPool>,
+    zc_pending: Option<ZeroCopyJob>,
+    zc_closed: bool,
     out: Vec<Outstanding>,
     stats: Stats,
 }
@@ -666,6 +862,8 @@ struct Display {
     drm_job: Mutex<DrmQueue>,
     drm_job_posted: Condvar,
     client: Mutex<Client>,
+    /// wakes `xh-zc-copy` when zero-copy work arrives, a slot is freed (`DONE_SLOT`), or zero-copy shuts down
+    zc_wake: Condvar,
 }
 
 static DISPLAY: OnceLock<Display> = OnceLock::new();
@@ -695,16 +893,19 @@ pub fn zero_copy_pool_meta() -> Option<(u32, u32, u32, u32, usize)> {
     let d = DISPLAY.get()?;
     let c = client(d);
     let p = c.zero_copy_pool.as_ref()?;
-    Some((p.width, p.height, p.stride, p.format, p.fds.len()))
+    Some((p.width, p.height, p.stride_px, p.format, p.slots.len()))
 }
 
 impl Client {
     /// Takes the frames up to `seq` (all of them: u64::MAX; or those posted before `older_than_us`) off the list into
     /// `done`, for the caller to answer once the lock is let go. Frames already answered at the send (display-ack=send)
-    /// record only the helper's confirming copy time.
-    fn take_done(&mut self, seq: u64, older_than_us: i64, done: &mut Taken, timed_out: bool) {
+    /// record only the helper's confirming copy time. Returns `Some(true)` if any taken entry was sent via
+    /// `Kind::ZeroCopyFrame`, `Some(false)` if only non-zero-copy entries matched, or `None` if nothing matched.
+    fn take_done(&mut self, seq: u64, older_than_us: i64, done: &mut Taken, timed_out: bool) -> Option<bool> {
         let now = now_us();
         let mut kept = 0;
+        let mut matched = false;
+        let mut any_zc = false;
         for i in 0..self.out.len() {
             let o = &self.out[i];
             let take = if older_than_us != 0 { o.posted_us < older_than_us } else { o.seq <= seq };
@@ -713,6 +914,8 @@ impl Client {
                 kept += 1;
                 continue;
             }
+            matched = true;
+            any_zc |= o.zero_copy;
             let (o_seq, o_acked, o_done) = (o.seq, o.acked, o.done.clone());
             if o_acked {
                 if !timed_out {
@@ -731,13 +934,32 @@ impl Client {
                     self.stats.total_us += us;
                     self.stats.max_us = self.stats.max_us.max(us);
                 }
-                if done.n < OUTSTANDING {
-                    done.items[done.n] = Some((o_seq, o_done));
-                    done.n += 1;
-                }
+                done.push(o_seq, o_done);
             }
         }
         self.out.truncate(kept);
+        matched.then_some(any_zc)
+    }
+
+    fn zc_ready_for(&self, w: u32, h: u32) -> bool {
+        !self.zc_closed && self.fd.is_some() && self.zero_copy_pool.as_ref().is_some_and(|p| p.is_active_for(w, h))
+    }
+
+    fn zc_enqueue(&mut self, mut job: ZeroCopyJob, ack_send: bool, over: &mut Taken) -> bool {
+        let pool_slots = self.zero_copy_pool.as_ref().map_or(2, |p| p.slots.len());
+        let can_ack = ack_send && self.zc_pending.is_none() && self.out.len() < pool_slots;
+        if let Some(old) = self.zc_pending.take() {
+            job.rect = rect_union(old.rect, job.rect);
+            if !old.acked {
+                over.push(old.seq, old.done);
+            }
+        }
+        job.acked = can_ack;
+        if can_ack {
+            self.stats.acks += 1;
+        }
+        self.zc_pending = Some(job);
+        can_ack
     }
 
     /// The RAM and the table go to a direct helper once the RAM is known (set_ram).
@@ -800,14 +1022,16 @@ pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
     }
 }
 
-/// Whether a helper that copies frames from guest RAM itself is connected and has the RAM.
+/// Whether a helper that copies frames from guest RAM itself (or receives host zero-copy dma-buf updates) is connected.
 pub fn direct() -> bool {
     DISPLAY.get().is_some_and(|d| {
         if d.drm.is_some() {
             return true; // the DRM copy thread (drm_post)
         }
         let c = client(d);
-        d.backend == DisplayBackend::Shm && c.fd.is_some() && c.direct && c.memory
+        d.backend == DisplayBackend::Shm
+            && c.fd.is_some()
+            && ((c.direct && c.memory) || c.zc_ready_for(d.frame.width, d.frame.height))
     })
 }
 
@@ -835,20 +1059,47 @@ pub fn post(
     }
     let mut over = Taken::new();
     let mut dropped_helper = false;
-    let (posted, acked_now) = post_locked(
-        d,
-        &mut client(d),
-        entries,
-        offset,
-        stride,
-        width,
-        height,
-        rect,
-        seq,
-        done,
-        &mut over,
-        &mut dropped_helper,
-    );
+    let (posted, acked_now) = {
+        let mut c = client(d);
+        let can_zc = d.backend == DisplayBackend::Shm
+            && d.present_ahb
+            && d.zero_copy
+            && c.zc_ready_for(width, height)
+            && !entries.is_empty()
+            && entries.iter().all(|e| xh_core::hooks::ram(e.addr, e.length as u64).is_some());
+        if can_zc {
+            let sent = now_us();
+            let job = ZeroCopyJob {
+                entries: entries.to_vec(),
+                offset,
+                stride,
+                size: (width, height),
+                rect: (rect[0], rect[1], rect[2], rect[3]),
+                seq,
+                posted_us: sent,
+                acked: false,
+                done: done.clone(),
+            };
+            let acked = c.zc_enqueue(job, d.ack_send, &mut over);
+            d.zc_wake.notify_one();
+            (true, acked)
+        } else {
+            post_locked(
+                d,
+                &mut c,
+                entries,
+                offset,
+                stride,
+                width,
+                height,
+                rect,
+                seq,
+                done,
+                &mut over,
+                &mut dropped_helper,
+            )
+        }
+    };
     over.answer();
     if acked_now {
         done(seq);
@@ -944,12 +1195,233 @@ fn post_locked(
         c.stats.acks += 1;
         acked = true;
     }
-    c.out.push(Outstanding { seq, posted_us: sent, acked, done: done.clone() });
+    c.out.push(Outstanding { seq, posted_us: sent, acked, zero_copy: false, done: done.clone() });
     (true, acked)
 }
 
-/// One per helper: reads its messages (the late panel report that says it is direct, the frames it has shown),
-/// answers for frames it took too long over, and when it goes, for all of them.
+fn copy_zero_copy_target(target: &ZeroCopyTarget, job: &ZeroCopyJob) -> bool {
+    if let Some(ref fence) = target.fence {
+        let _ = dsys::poll_one(fence.as_fd(), libc::POLLIN, ZC_FENCE_WAIT_MS, false);
+    }
+    let (rx, ry, rw, rh) = target.copy_rect;
+    if rw == 0 || rh == 0 {
+        return true;
+    }
+    let mut buf = target.buf.lock().unwrap_or_else(|e| e.into_inner());
+    dma_buf_sync(buf.fd.as_fd(), true);
+    let (ptr, len) = {
+        let bytes = buf.map.bytes_mut();
+        (bytes.as_mut_ptr(), bytes.len())
+    };
+    let ok = NonNull::new(ptr).is_some_and(|nn| {
+        // SAFETY: `buf` keeps `Map` live and this slot is marked `busy = true` (sole writer).
+        let dst = unsafe { Frame::new(nn, len, target.width, target.height, target.byte_stride, pixels::BGRX8) };
+        let copied =
+            crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [rx, ry, rw, rh], &dst);
+        if copied && target.need_swap {
+            let bytes = buf.map.bytes_mut();
+            let row_bytes = target.byte_stride as usize;
+            let x0 = rx as usize * 4;
+            let row_span = rw as usize * 4;
+            for row in ry as usize..ry as usize + rh as usize {
+                let start = row * row_bytes + x0;
+                swap_bgrx_in_place(&mut bytes[start..start + row_span]);
+            }
+        }
+        copied
+    });
+    dma_buf_sync(buf.fd.as_fd(), false);
+    ok
+}
+
+fn finish_zero_copy_send(
+    d: &Display,
+    pool_gen: u64,
+    target: &ZeroCopyTarget,
+    job: &ZeroCopyJob,
+    copied: bool,
+    copy_us: u64,
+    note: &mut crate::virtio_gpu::FlushNote,
+) {
+    let mut over = Taken::new();
+    let mut dropped_helper = false;
+    let mut acked_fallback = false;
+    {
+        let mut c = client(d);
+        if c.gen != pool_gen || !c.zc_ready_for(target.width, target.height) {
+            if c.gen == pool_gen {
+                if let Some(p) = c.zero_copy_pool.as_mut() {
+                    p.fail_slot(target.slot);
+                }
+            }
+            if copied && c.gen == pool_gen && c.fd.is_some() && c.direct && c.memory {
+                let (posted, acked_now) = post_locked(
+                    d,
+                    &mut c,
+                    &job.entries,
+                    job.offset,
+                    job.stride,
+                    job.size.0,
+                    job.size.1,
+                    [job.rect.0, job.rect.1, job.rect.2, job.rect.3],
+                    job.seq,
+                    &job.done,
+                    &mut over,
+                    &mut dropped_helper,
+                );
+                if !posted && !job.acked {
+                    over.push(job.seq, job.done.clone());
+                }
+                acked_fallback = posted && acked_now && !job.acked;
+            } else if !job.acked {
+                over.push(job.seq, job.done.clone());
+            }
+        } else if !copied {
+            c.zero_copy_pool.as_mut().unwrap().fail_slot(target.slot);
+            d.zc_wake.notify_all();
+            if !job.acked {
+                over.push(job.seq, job.done.clone());
+            }
+        } else {
+            if c.out.len() == OUTSTANDING {
+                let oldest = c.out[0].seq;
+                c.take_done(oldest, 0, &mut over, true);
+            }
+            let (rx, ry, rw, rh) = target.copy_rect;
+            let flush_msg = Message::new(Kind::Flush, rx, ry, rw, rh);
+            let zc_msg = Message::new(
+                Kind::ZeroCopyFrame,
+                target.slot as u32,
+                job.seq as u32,
+                (job.seq >> 32) as u32,
+                ZERO_COPY_SYNCED,
+            );
+            let raw = c.fd.as_ref().unwrap().as_raw_fd();
+            // SAFETY: `raw` remains open while `c` lock is held.
+            let bfd = unsafe { BorrowedFd::borrow_raw(raw) };
+            match flush_msg.send(bfd, &[], libc::MSG_DONTWAIT).and_then(|()| zc_msg.send(bfd, &[], libc::MSG_DONTWAIT))
+            {
+                Ok(()) => {
+                    note.note(copy_us, rw as u64 * rh as u64 * 4);
+                    c.out.push(Outstanding {
+                        seq: job.seq,
+                        posted_us: job.posted_us,
+                        acked: job.acked,
+                        zero_copy: true,
+                        done: job.done.clone(),
+                    });
+                }
+                Err(Errno(e)) if matches!(e, libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => {
+                    logi!("display: the helper's socket is gone ({}): closed", e);
+                    c.take_done(u64::MAX, 0, &mut over, true);
+                    c.drop_helper();
+                    d.headless.store(true, Ordering::Release);
+                    dropped_helper = true;
+                    if !job.acked {
+                        over.push(job.seq, job.done.clone());
+                    }
+                }
+                Err(_) => {
+                    c.zero_copy_pool.as_mut().unwrap().fail_slot(target.slot);
+                    d.zc_wake.notify_all();
+                    if !job.acked {
+                        over.push(job.seq, job.done.clone());
+                    }
+                }
+            }
+        }
+    }
+    over.answer();
+    if acked_fallback {
+        (job.done)(job.seq);
+    }
+    if dropped_helper {
+        crate::gpu3d_kgsl::quiesce();
+    }
+}
+
+fn zc_copy_main() {
+    let Some(d) = DISPLAY.get() else { return };
+    crate::virtio_gpu::drm_copy_init();
+    let mut note = crate::virtio_gpu::FlushNote::default();
+    loop {
+        let mut over = Taken::new();
+        let mut dropped_helper = false;
+        let mut acked_fallback: Option<ZeroCopyJob> = None;
+        let picked = {
+            let mut c = client(d);
+            loop {
+                if c.zc_closed {
+                    return;
+                }
+                let Some(job) = c.zc_pending.take() else {
+                    c = d.zc_wake.wait(c).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                if !c.zc_ready_for(job.size.0, job.size.1) {
+                    let (posted, acked_now) = post_locked(
+                        d,
+                        &mut c,
+                        &job.entries,
+                        job.offset,
+                        job.stride,
+                        job.size.0,
+                        job.size.1,
+                        [job.rect.0, job.rect.1, job.rect.2, job.rect.3],
+                        job.seq,
+                        &job.done,
+                        &mut over,
+                        &mut dropped_helper,
+                    );
+                    if !posted && !job.acked {
+                        over.push(job.seq, job.done);
+                    } else if posted && acked_now && !job.acked {
+                        acked_fallback = Some(job);
+                    }
+                    break None;
+                }
+                if let Some(target) = c.zero_copy_pool.as_mut().unwrap().acquire_slot(job.rect) {
+                    break Some((job, c.gen, target));
+                }
+                let elapsed = (now_us() - job.posted_us).max(0);
+                let left_us = DIRECT_TIMEOUT_MS * 1000 - elapsed;
+                if left_us <= 0 {
+                    if let Some(p) = c.zero_copy_pool.as_mut() {
+                        p.damage_all();
+                    }
+                    if !job.acked {
+                        c.stats.timeouts += 1;
+                        over.push(job.seq, job.done);
+                    }
+                    break None;
+                }
+                c.zc_pending = Some(job);
+                c = d
+                    .zc_wake
+                    .wait_timeout(c, std::time::Duration::from_micros(left_us as u64))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        };
+        over.answer();
+        if let Some(job) = acked_fallback {
+            (job.done)(job.seq);
+        }
+        if dropped_helper {
+            crate::gpu3d_kgsl::quiesce();
+        }
+        let Some((job, pool_gen, target)) = picked else {
+            continue;
+        };
+        let t0 = now_us();
+        let copied = copy_zero_copy_target(&target, &job);
+        let copy_us = (now_us() - t0).max(0) as u64;
+        finish_zero_copy_send(d, pool_gen, &target, &job, copied, copy_us, &mut note);
+    }
+}
+
+/// One per helper: reads its messages (the late panel report that says it is direct, `XHDB` dma-buf pool, `DONE_SLOT`
+/// releases, and the frames it has shown), answers for frames it took too long over, and when it goes, for all of them.
 fn reader_main(fd: OwnedFd, gen: u64) {
     let d = DISPLAY.get().expect("the display");
     let mut done = Taken::new();
@@ -968,67 +1440,106 @@ fn reader_main(fd: OwnedFd, gen: u64) {
         };
         if ready > 0 {
             let mut packet = [0u8; Message::BYTES];
-            let gone = match dsys::recv_packet(fd.as_fd(), &mut packet, libc::MSG_DONTWAIT) {
-                Ok(r) if r.length == 0 => true,
-                Ok(r) => {
-                    let m = (r.length == Message::BYTES).then(|| Message::parse(&packet)).flatten();
-                    if let Some(m) = m.filter(|m| m.is(Kind::Done)) {
-                        let mut c = client(d);
-                        c.take_done(Message::wide(m.a, m.b), 0, &mut done, false);
-                        let off = m.c & DONE_FAILED != 0 && gen == c.gen && c.direct;
-                        if off {
-                            c.direct = false;
-                        }
-                        drop(c);
-                        if off {
-                            loge!("display: the helper could not copy a frame from guest RAM; xnuhost copies the frames again");
-                        }
-                    } else if let Some(_m) = m.filter(|m| m.is(Kind::Panel) && m.d & PANEL_DIRECT != 0) {
-                        let mut c = client(d);
-                        if gen == c.gen && !c.direct {
-                            c.direct = true;
-                            c.send_memory(fd.as_fd(), d.direct_enabled);
-                        }
-                    } else if let Some(m) = m.filter(|m| m.is(Kind::Buffers)) {
-                        let valid = !r.truncated
-                            && d.present_ahb
-                            && d.zero_copy
-                            && m.a > 0
-                            && m.b > 0
-                            && m.a <= MAX_SIDE
-                            && m.b <= MAX_SIDE
-                            && m.c >= m.a
-                            && m.c <= MAX_SIDE
-                            && !r.fds.is_empty();
-                        if valid {
-                            let count = r.fds.len();
-                            let pool = PoolBuffers { width: m.a, height: m.b, stride: m.c, format: m.d, fds: r.fds };
+            let mut gone = false;
+            for _ in 0..16 {
+                match dsys::recv_packet(fd.as_fd(), &mut packet, libc::MSG_DONTWAIT) {
+                    Ok(r) if r.length == 0 => {
+                        gone = true;
+                        break;
+                    }
+                    Ok(r) => {
+                        let m = (r.length == Message::BYTES).then(|| Message::parse(&packet)).flatten();
+                        if let Some(m) = m.filter(|m| m.is(Kind::Done)) {
                             let mut c = client(d);
-                            if gen == c.gen {
-                                c.zero_copy_pool = Some(pool);
-                                drop(c);
-                                logi!(
-                                    "display: received XHDB zero-copy pool: {} dma-buf fds ({}x{}, stride {} px, format {})",
-                                    count,
-                                    m.a,
-                                    m.b,
-                                    m.c,
-                                    m.d
-                                );
-                            }
-                        } else if d.present_ahb && d.zero_copy {
-                            let mut c = client(d);
-                            if gen == c.gen {
-                                c.zero_copy_pool = None;
+                            let mut dropped_zc = false;
+                            let mut dropped_direct = false;
+                            if m.c & DONE_SLOT != 0 {
+                                let fence = r.fds.into_iter().next();
+                                let failed = m.c & DONE_FAILED != 0;
+                                if gen == c.gen {
+                                    if let Some(pool) = c.zero_copy_pool.as_mut() {
+                                        pool.release_slot(m.d as usize, fence, failed);
+                                        d.zc_wake.notify_all();
+                                    }
+                                }
+                            } else {
+                                let taken = c.take_done(Message::wide(m.a, m.b), 0, &mut done, false);
+                                if m.c & DONE_FAILED != 0 && gen == c.gen {
+                                    let was_zc = match taken {
+                                        Some(v) => v,
+                                        None => c.zero_copy_pool.is_some(),
+                                    };
+                                    if was_zc {
+                                        dropped_zc = c.zero_copy_pool.take().is_some();
+                                        d.zc_wake.notify_all();
+                                    } else if c.direct {
+                                        c.direct = false;
+                                        dropped_direct = true;
+                                    }
+                                }
                             }
                             drop(c);
-                            loge!("display: unusable XHDB buffer message; keeping AHB/window fallback");
+                            if dropped_zc {
+                                loge!(
+                                    "display: the helper could not present a zero-copy frame; falling back to direct \
+                                     AHB/SHM frames"
+                                );
+                            } else if dropped_direct {
+                                loge!(
+                                    "display: the helper could not copy a frame from guest RAM; xnuhost copies the \
+                                     frames again"
+                                );
+                            }
+                        } else if let Some(_m) = m.filter(|m| m.is(Kind::Panel) && m.d & PANEL_DIRECT != 0) {
+                            let mut c = client(d);
+                            if gen == c.gen && !c.direct {
+                                c.direct = true;
+                                c.send_memory(fd.as_fd(), d.direct_enabled);
+                            }
+                        } else if let Some(m) = m.filter(|m| m.is(Kind::Buffers)) {
+                            let format_ok =
+                                !r.truncated && d.present_ahb && d.zero_copy && m.a <= MAX_SIDE && m.b <= MAX_SIDE;
+                            let count = r.fds.len();
+                            let pool = PoolBuffers { width: m.a, height: m.b, stride: m.c, format: m.d, fds: r.fds };
+                            let mapped = if format_ok {
+                                ZeroCopyPool::from_buffers(pool, d.frame.width, d.frame.height, d.frame.format)
+                            } else {
+                                None
+                            };
+                            if let Some(zc_pool) = mapped {
+                                let mut c = client(d);
+                                if gen == c.gen {
+                                    c.zero_copy_pool = Some(zc_pool);
+                                    d.zc_wake.notify_all();
+                                    drop(c);
+                                    logi!(
+                                        "display: mapped XHDB zero-copy pool: {} dma-buf fds ({}x{}, stride {} px, \
+                                         format {})",
+                                        count,
+                                        m.a,
+                                        m.b,
+                                        m.c,
+                                        m.d
+                                    );
+                                }
+                            } else if d.present_ahb && d.zero_copy {
+                                let mut c = client(d);
+                                if gen == c.gen {
+                                    c.zero_copy_pool = None;
+                                    d.zc_wake.notify_all();
+                                }
+                                drop(c);
+                                loge!("display: unusable XHDB buffer message; keeping AHB/window fallback");
+                            }
                         }
                     }
-                    false
+                    Err(Errno(libc::EAGAIN | libc::EINTR)) => break,
+                    Err(_) => {
+                        gone = true;
+                        break;
+                    }
                 }
-                Err(Errno(e)) => e != libc::EAGAIN && e != libc::EINTR,
-            };
+            }
             if gone {
                 break;
             }
@@ -1124,6 +1635,9 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         let mut c = client(d);
         // the newest helper wins; the last one's frames: it will not answer for them now
         c.take_done(u64::MAX, 0, &mut done, true);
+        if let Some(old) = c.zc_pending.take().filter(|j| !j.acked) {
+            done.push(old.seq, old.done);
+        }
         let reader = fd.try_clone();
         c.fd = Some(fd);
         c.gen += 1;
@@ -1131,6 +1645,7 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         c.direct = d.direct_enabled && flags & PANEL_DIRECT != 0;
         c.memory = false;
         c.zero_copy_pool = None;
+        d.zc_wake.notify_all();
         let raw = c.fd.as_ref().unwrap().as_raw_fd();
         // SAFETY: the client's descriptor, held by `c`.
         c.send_memory(unsafe { BorrowedFd::borrow_raw(raw) }, d.direct_enabled);
@@ -4154,9 +4669,12 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
             ram_size: 0,
             table: None,
             zero_copy_pool: None,
+            zc_pending: None,
+            zc_closed: false,
             out: Vec::with_capacity(OUTSTANDING),
             stats: Stats::default(),
         }),
+        zc_wake: Condvar::new(),
     };
     if DISPLAY.set(display).is_err() {
         loge!("display: shared frame: {}", "already made");
@@ -4172,6 +4690,13 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         }
     }
     if backend == DisplayBackend::Shm {
+        if d.present_ahb
+            && d.zero_copy
+            && std::thread::Builder::new().name("xh-zc-copy".into()).spawn(zc_copy_main).is_err()
+        {
+            loge!("display: thread xh-zc-copy: {}", std::io::Error::last_os_error());
+            return Err(Failed);
+        }
         if let Some(fd) = first_client.take() {
             helper_attach(d, fd, first_flags);
         }
@@ -4245,6 +4770,9 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
     {
         let mut c = client(d);
         c.stats.copies += 1;
+        if let Some(pool) = c.zero_copy_pool.as_mut() {
+            pool.damage_all();
+        }
         let Some(fd) = c.fd.as_ref() else { return };
         // Only a helper that is gone loses its socket. A full queue (EAGAIN) or a passing shortage (ENOBUFS, ENOMEM) drops
         // this flush only: the next one names the damage again. On 2026-11-12 (15:35 session) the helper's socket was
@@ -4287,12 +4815,17 @@ pub fn close() {
     let mut done = Taken::new();
     {
         let mut c = client(d);
+        c.zc_closed = true;
+        if let Some(old) = c.zc_pending.take().filter(|j| !j.acked) {
+            done.push(old.seq, old.done);
+        }
         if let Some(fd) = c.fd.as_ref() {
             // SAFETY: shuts the helper's socket down so both peer and reader_main wake immediately.
             unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
         }
         c.take_done(u64::MAX, 0, &mut done, true);
         c.drop_helper();
+        d.zc_wake.notify_all();
     }
     done.answer();
     if let Some(drm) = d.drm.as_ref() {

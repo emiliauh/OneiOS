@@ -72,17 +72,43 @@ pub fn parcel_string(reply: &str) -> Option<String> {
 }
 
 /// The phone's own IMEI (its default slot), read as root: Android's phone service, getDeviceId (iphonesubinfo
-/// transaction 1 on Android 14-17; 2 is tried too). Only a 15-digit value with a valid Luhn digit is taken.
+/// Extracts a Luhn-valid 15-digit IMEI from `dumpsys iphonesubinfo` output (`Device ID = ...`).
+pub fn dumpsys_imei(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        if (key.eq_ignore_ascii_case("Device ID") || key.eq_ignore_ascii_case("IMEI"))
+            && identity::imei_ok(v.trim())
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// The phone's own IMEI (its default slot), read as root: Android's phone service, getDeviceId / getImeiForSlot
+/// (trying `iphonesubinfo` transaction signatures across Android 14-17, then `dumpsys iphonesubinfo`). Only a
+/// 15-digit value with a valid Luhn check digit is taken.
 pub fn phone_imei(adb: &Adb) -> Result<String> {
-    for code in [1, 2] {
-        let r = adb.root(&format!("service call iphonesubinfo {code} s16 com.android.shell\n"))?;
+    for args in [
+        "1 s16 com.android.shell",
+        "2 s16 com.android.shell",
+        "1 s16 com.android.shell s16 \"\"",
+        "3 i32 0 s16 com.android.shell s16 \"\"",
+        "4 i32 0 s16 com.android.shell s16 \"\"",
+    ] {
+        let r = adb.root(&format!("service call iphonesubinfo {args}\n"))?;
         if let Some(s) = parcel_string(&r.out) {
             if identity::imei_ok(&s) {
                 return Ok(s);
             }
         }
     }
-    bail!("the phone service gave no IMEI with a valid check digit (service call iphonesubinfo 1 and 2): give it as `phone identity imei VALUE`")
+    let dump = adb.root("dumpsys iphonesubinfo 2>/dev/null\n")?;
+    if let Some(s) = dumpsys_imei(&dump.out) {
+        return Ok(s);
+    }
+    bail!("the phone service gave no IMEI with a valid check digit (service call iphonesubinfo / dumpsys iphonesubinfo): give it as `phone identity imei VALUE`")
 }
 
 fn shown(value: &str, reveal: bool) -> String {
@@ -231,5 +257,15 @@ mod tests {
         assert_eq!(parcel_string("Result: Parcel(\n0x00000000: fffffffe 0000001f 00610050 '....P.a.'\n"), None);
         assert_eq!(parcel_string("Result: Parcel(00000000 ffffffff   '........')\n"), None);
         assert_eq!(parcel_string("service: not found"), None);
+    }
+
+    #[test]
+    fn dumpsys_imei_parses_valid_luhn_only() {
+        let sample = "Phone Type = GSM\n  Device ID = 352099001761481\n";
+        assert_eq!(dumpsys_imei(sample).as_deref(), Some("352099001761481"));
+        let bad_luhn = "Phone Type = GSM\n  Device ID = 352099001761482\n";
+        assert_eq!(dumpsys_imei(bad_luhn), None);
+        let imei_key = "Slot 0:\n  IMEI = 490154203237518\n";
+        assert_eq!(dumpsys_imei(imei_key).as_deref(), Some("490154203237518"));
     }
 }

@@ -1,0 +1,108 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Host unit tests for userland/cellui/cellui_map.h and drivers/cell/oneios_cell_proto.h decoding.
+ * Run via: userland/cellui/tests/host.sh
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../cellui_map.h"
+
+static void
+test_process_and_bootarg_gates(void)
+{
+	assert(cellui_classify_process("SpringBoard") == CELLUI_PROCESS_SPRINGBOARD);
+	assert(cellui_classify_process("Preferences") == CELLUI_PROCESS_PREFERENCES);
+	assert(cellui_classify_process("backboardd") == CELLUI_PROCESS_IGNORE);
+	assert(cellui_classify_process(NULL) == CELLUI_PROCESS_IGNORE);
+
+	assert(!cellui_bootargs_disabled("serial=3 oneios-cell=1"));
+	assert(cellui_bootargs_disabled("serial=3 oneios-cell=0"));
+	assert(cellui_bootargs_disabled("oneios-cell-ui=0 debug=1"));
+	assert(!cellui_bootargs_disabled("oneios-cell-ui=10"));
+}
+
+static void
+test_statusbar_and_firmware_mapping(void)
+{
+	struct ob_cell_state st;
+	struct ob_cell_state_v1 v1;
+	struct ob_cell_state decoded;
+	char buf[64];
+
+	ob_cell_state_init(&st);
+	assert(cellui_statusbar_status(&st) == 0);
+	assert(cellui_rat_to_statusbar_type(&st) == 0);
+	assert(cellui_effective_bars(&st) == 0);
+	cellui_carrier_display(&st, buf, sizeof(buf));
+	assert(buf[0] == '\0');
+	cellui_modem_firmware_display(&st, buf, sizeof(buf));
+	assert(buf[0] == '\0');
+
+	/* Active 5G NR slot with sanitized baseband_version */
+	st.flags = OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY |
+	           OB_CELL_FLAG_DATA_CONNECTED | OB_CELL_FLAG_DUAL_SIM | OB_CELL_FLAG_XLAT464;
+	st.active_slot = 2;
+	st.slot_count = 2;
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	st.rat = OB_CELL_RAT_5G_NR;
+	st.bars = 3;
+	st.signal_dbm = -89;
+	snprintf(st.operator_name, sizeof(st.operator_name), "Carrier5G");
+	snprintf(st.baseband_version, sizeof(st.baseband_version), "S938USQUDDZJB");
+
+	assert(cellui_decode_state((const uint8_t *)&st, sizeof(st), &decoded));
+	assert(cellui_statusbar_status(&decoded) == 5);
+	assert(cellui_rat_to_statusbar_type(&decoded) == 10);
+	assert(cellui_effective_bars(&decoded) == 3);
+	assert(cellui_st_reg_status(&decoded) == 2);
+	assert(strcmp(cellui_ct_sim_status(decoded.sim_state), "kCTSIMSupportSIMStatusReady") == 0);
+	cellui_carrier_display(&decoded, buf, sizeof(buf));
+	assert(strcmp(buf, "Carrier5G") == 0);
+	cellui_modem_firmware_display(&decoded, buf, sizeof(buf));
+	assert(strcmp(buf, "S938USQUDDZJB") == 0);
+
+	/* Roaming LTE */
+	decoded.rat = OB_CELL_RAT_LTE;
+	decoded.reg_state = OB_CELL_REG_ROAMING;
+	decoded.bars = 9;
+	ob_cell_sanitize_state(&decoded);
+	assert(cellui_rat_to_statusbar_type(&decoded) == 6);
+	assert(cellui_effective_bars(&decoded) == 4);
+	assert(cellui_st_reg_status(&decoded) == 5);
+
+	/* Searching state clears RAT badge & shows Searching... */
+	decoded.reg_state = OB_CELL_REG_SEARCHING;
+	assert(cellui_statusbar_status(&decoded) == 5);
+	assert(cellui_rat_to_statusbar_type(&decoded) == 0);
+	assert(cellui_effective_bars(&decoded) == 0);
+	cellui_carrier_display(&decoded, buf, sizeof(buf));
+	assert(strcmp(buf, "Searching...") == 0);
+
+	/* Legacy 52-byte v1 fallback produces Host Modem string cleanly */
+	memset(&v1, 0, sizeof(v1));
+	v1.version = OB_CELL_PROTO_VERSION_V1;
+	v1.flags = OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY;
+	v1.sim_state = OB_CELL_SIM_READY;
+	v1.reg_state = OB_CELL_REG_HOME;
+	v1.rat = OB_CELL_RAT_3G;
+	v1.bars = 2;
+	v1.signal_dbm = -102;
+	snprintf(v1.operator_name, sizeof(v1.operator_name), "Carrier3G");
+	assert(cellui_decode_state((const uint8_t *)&v1, sizeof(v1), &decoded));
+	assert(cellui_rat_to_statusbar_type(&decoded) == 4);
+	cellui_modem_firmware_display(&decoded, buf, sizeof(buf));
+	assert(strcmp(buf, "Host Modem") == 0);
+}
+
+int
+main(void)
+{
+	test_process_and_bootarg_gates();
+	test_statusbar_and_firmware_mapping();
+	printf("userland/cellui: process/bootarg gates, status bar & firmware mapping ok\n");
+	return 0;
+}

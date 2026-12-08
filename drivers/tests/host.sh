@@ -14,6 +14,7 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE haptics/test_actuator
 [ "$(grep -c 'printf("ONEIOS HAPTIC: counters: ' haptics/oneios_haptic.c)" -eq 2 ] || { echo "drivers: ONEIOS HAPTIC counters must stay split into two printf lines (<255 bytes each)" >&2; exit 1; }
 echo "drivers: haptics counter line split ok"
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -Ibluetooth -Ibluetooth/test-include bluetooth/test_bt_env.c bluetooth/oneios_bt_h4.c -o "${TMPDIR:-/tmp}/oneios-test-bt-env.$$" && "${TMPDIR:-/tmp}/oneios-test-bt-env.$$"; rc=$?; rm -f "${TMPDIR:-/tmp}/oneios-test-bt-env.$$"; [ $rc = 0 ]
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -Inet tests/test_eth_virtio.c -o "${TMPDIR:-/tmp}/oneios-test-eth-virtio.$$" && "${TMPDIR:-/tmp}/oneios-test-eth-virtio.$$"; rc=$?; rm -f "${TMPDIR:-/tmp}/oneios-test-eth-virtio.$$"; [ $rc = 0 ]
 if compgen -G "../out/kernel/unixnu/oneios/*/oneios/tree/build/xnu/ios-obj/*/osfmk/DEVELOPMENT/startup.o.json" >/dev/null ||
    compgen -G "../out/kernel-hosted*/unixnu/oneios/*/oneios_hosted/tree/build/xnu/ios-obj/*/osfmk/DEVELOPMENT/startup.o.json" >/dev/null; then
   # (drivers/build.py until 2026-11-13; the list of sources is drivers/sources.txt)

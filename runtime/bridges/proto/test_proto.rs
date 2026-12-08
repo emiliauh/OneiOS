@@ -120,8 +120,11 @@ fn cell_proto_matches_the_c_header() {
     let h = Header::read(&repo_file("drivers/cell/oneios_cell_proto.h"));
     #[rustfmt::skip]
     let values: &[(&str, i64)] = &[
+        ("OB_CELL_PROTO_VERSION_V1", OB_CELL_PROTO_VERSION_V1.into()),
         ("OB_CELL_PROTO_VERSION", OB_CELL_PROTO_VERSION.into()),
         ("OB_CELL_OPERATOR_MAX", OB_CELL_OPERATOR_MAX as i64),
+        ("OB_CELL_BASEBAND_MAX", OB_CELL_BASEBAND_MAX as i64),
+        ("OB_CELL_STATE_V1_SIZE", OB_CELL_STATE_V1_SIZE as i64),
         ("OB_CELL_QUERY", OB_CELL_QUERY.into()), ("OB_CELL_STATE", OB_CELL_STATE.into()),
         ("OB_CELL_FLAG_SIM_PRESENT", OB_CELL_FLAG_SIM_PRESENT.into()),
         ("OB_CELL_FLAG_SIM_READY", OB_CELL_FLAG_SIM_READY.into()),
@@ -145,10 +148,16 @@ fn cell_proto_matches_the_c_header() {
     check_values(&h, &["OB_CELL_"], values);
     assert_eq!(h.value("ONEIOS_CH_CELL"), i64::from(ONEIOS_CH_CELL));
     assert_eq!(OB_CELL_SIGNAL_UNKNOWN, -32768);
-    assert_eq!(ObCellState::SIZE, 52);
+    assert_eq!(ObCellStateV1::SIZE, 52);
+    assert_eq!(ObCellState::SIZE, 84);
+    #[rustfmt::skip]
+    check_struct::<ObCellStateV1>(&h, "ob_cell_state_v1", &[
+        "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
+        "rat", "bars", "signal_dbm", "seq", "operator_name",
+    ]);
     #[rustfmt::skip]
     check_struct::<ObCellState>(&h, "ob_cell_state", &[
         "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
-        "rat", "bars", "signal_dbm", "seq", "operator_name",
+        "rat", "bars", "signal_dbm", "seq", "operator_name", "baseband_version",
     ]);
 }

@@ -173,28 +173,20 @@ impl Station {
         }
     }
 
-    /// One network of a scan: whole elements only, as many as iOS's scan record holds.
+    /// One network of a scan: whole elements only, prioritizing security IEs when a Wi-Fi 6E/7 beacon exceeds `SENT_IES`.
     pub fn scan_add(&self, bss: &OwBss, ies: &[u8]) {
-        let mut whole = 0;
-        while whole + 2 <= ies.len() {
-            let next = whole + 2 + ies[whole + 1] as usize;
-            if next > ies.len() || next > SENT_IES {
-                break;
-            }
-            whole = next;
-        }
-        let ies = &ies[..whole];
-        let record = OwBss { ie_length: whole as u16, ..*bss };
+        let clipped = crate::wifi::frames::clip_ies_tlv(ies, SENT_IES);
+        let record = OwBss { ie_length: clipped.len() as u16, ..*bss };
         let keep = {
             let mut i = self.lock();
             let keep = i.scan.len() < SCAN_KEEP;
             if keep {
-                i.scan.push(Bss { bss: record, ies: ies.to_vec() });
+                i.scan.push(Bss { bss: record, ies: clipped.clone() });
             }
             keep
         };
         if keep {
-            self.send(OW_BSS, &[&record.to_bytes(), ies]);
+            self.send(OW_BSS, &[&record.to_bytes(), &clipped]);
         }
     }
 

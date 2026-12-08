@@ -31,6 +31,13 @@ const MESA_PATCHES: &[&str] = &[
     "turnip-dynamic-feedback-gmem",
     "turnip-a750-sysmem-clear-coherency",
     "turnip-a750-sysmem-prim-mode",
+    "turnip-rotated-copy",
+    "turnip-a8xx-split-large-indirect-draws",
+    "fdl-a8xx-buffer-descriptor-num-elements",
+    "turnip-gen8-tex-line-offset",
+    "fdl-gen8-multi-plane-descriptor-base",
+    "turnip-graphics-cache-feedback",
+    "turnip-msaa-resolved-prefers-gmem",
 ];
 const EXTRA_MESA_PATCHES: &[&str] = &[
     "trace-turnip-init.patch",
@@ -46,6 +53,13 @@ const EXTRA_MESA_PATCHES: &[&str] = &[
     "turnip-dynamic-feedback-gmem.patch",
     "turnip-a750-sysmem-clear-coherency.patch",
     "turnip-a750-sysmem-prim-mode.patch",
+    "turnip-rotated-copy.patch",
+    "turnip-a8xx-split-large-indirect-draws.patch",
+    "fdl-a8xx-buffer-descriptor-num-elements.patch",
+    "turnip-gen8-tex-line-offset.patch",
+    "fdl-gen8-multi-plane-descriptor-base.patch",
+    "turnip-graphics-cache-feedback.patch",
+    "turnip-msaa-resolved-prefers-gmem.patch",
 ];
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     (

@@ -132,9 +132,9 @@ impl OsLogSink {
 
 /// Host-side sanitized cellular status store for Stage 4 `OB_CH_CELL` (`drivers/cell/oneios_cell_proto.h`).
 ///
-/// Privacy invariant: holds only the 52-byte [`ObCellState`] wire struct (SIM presence/ready/eSIM/roaming/data/radio
-/// flags, active slot, slot count, SIM/reg/RAT enums, bars, dBm, and sanitized ASCII short operator name — strictly
-/// zero ICCID, IMSI, EID, IMEI, phone numbers, or cell tower IDs).
+/// Privacy invariant: holds only the 84-byte [`ObCellState`] wire struct (SIM presence/ready/eSIM/roaming/data/radio
+/// flags, active slot, slot count, SIM/reg/RAT enums, bars, dBm, sanitized ASCII short operator name, and sanitized
+/// non-PII modem firmware token — strictly zero ICCID, IMSI, EID, IMEI, phone numbers, or cell tower IDs).
 pub struct CellStatus {
     inner: Mutex<CellStatusInner>,
 }
@@ -192,6 +192,26 @@ pub fn sanitize_cell_state(st: &mut ObCellState) {
         st.operator_name[i] = 0;
         i += 1;
     }
+    let mut j = 0usize;
+    let mut digits = 0usize;
+    while j < OB_CELL_BASEBAND_MAX - 1 && st.baseband_version[j] != 0 {
+        let ch = st.baseband_version[j];
+        let ok = ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'+' | b'-');
+        if !ok {
+            break;
+        }
+        if ch.is_ascii_digit() {
+            digits += 1;
+        }
+        j += 1;
+    }
+    if digits >= 10 {
+        j = 0;
+    }
+    while j < OB_CELL_BASEBAND_MAX {
+        st.baseband_version[j] = 0;
+        j += 1;
+    }
 }
 
 /// Encodes a short carrier display name into a sanitized, NUL-terminated 32-byte ASCII buffer.
@@ -202,6 +222,28 @@ pub fn encode_cell_operator(name: &str) -> [u8; OB_CELL_OPERATOR_MAX] {
             break;
         }
         *slot = if (0x20..0x7f).contains(&b) { b } else { b'?' };
+    }
+    out
+}
+
+/// Encodes a modem firmware token (first non-empty comma component) into a sanitized, NUL-terminated 32-byte ASCII
+/// buffer (`[A-Za-z0-9._+-]`, scrubbing strings with 10+ digits as a PII guard).
+pub fn encode_cell_baseband(version: &str) -> [u8; OB_CELL_BASEBAND_MAX] {
+    let mut out = [0u8; OB_CELL_BASEBAND_MAX];
+    let token = version.split(',').map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
+    let mut digits = 0usize;
+    for (len, &b) in token.as_bytes().iter().take(OB_CELL_BASEBAND_MAX - 1).enumerate() {
+        let ok = b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-');
+        if !ok {
+            break;
+        }
+        if b.is_ascii_digit() {
+            digits += 1;
+        }
+        out[len] = b;
+    }
+    if digits >= 10 {
+        return [0u8; OB_CELL_BASEBAND_MAX];
     }
     out
 }
@@ -218,6 +260,7 @@ pub fn cell_states_equal(a: &ObCellState, b: &ObCellState) -> bool {
         && a.bars == b.bars
         && a.signal_dbm == b.signal_dbm
         && a.operator_name == b.operator_name
+        && a.baseband_version == b.baseband_version
 }
 
 impl CellStatus {

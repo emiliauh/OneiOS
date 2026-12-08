@@ -64,6 +64,11 @@ pub struct Info {
 }
 
 impl Info {
+    /// Total logical container size in bytes (`block_size * block_count`).
+    pub fn container_bytes(&self) -> u64 {
+        u64::from(self.block_size).saturating_mul(self.block_count)
+    }
+
     /// The dict `apfs_info` returns, in its key order.
     pub fn to_value(&self) -> Value {
         let volumes: Vec<Value> = self
@@ -149,6 +154,30 @@ fn read_at(f: &File, path: &str, offset: u128, count: usize) -> Result<Vec<u8>, 
     Ok(data)
 }
 
+/// Parses a raw APFS volume superblock into [`Volume`] metadata.
+pub(super) fn volume_from_superblock(path: &str, paddr: u64, sb: &[u8]) -> Result<Volume, Fail> {
+    let bad = || outside(path);
+    if sb.get(32..36) != Some(b"APSB") {
+        return Err(err!("{path}: block {paddr} is not a volume superblock"));
+    }
+    let incompat = u64_at(sb, 56).ok_or_else(bad)?;
+    let role = u16_at(sb, 964).ok_or_else(bad)?;
+    let name = sb.get(704..960).ok_or_else(bad)?;
+    let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())];
+    Ok(Volume {
+        name: String::from_utf8_lossy(name).into_owned(),
+        uuid: uuid_text(sb.get(240..256).ok_or_else(bad)?),
+        role: role_name(role),
+        case_sensitive: incompat & 1 == 0,
+        sealed: incompat & 0x20 != 0,
+    })
+}
+
+/// Container and volume facts at the newest valid checkpoint (use for a Data store copied after a boot whose block 0 is stale).
+pub fn apfs_info_newest(path: &str) -> Result<Info, Fail> {
+    Container::open(path, Pick::Newest)?.info()
+}
+
 /// `apfs_info(path)`: container offset, block size, UUIDs and volumes of a raw APFS image (plain, or one APFS
 /// partition in a GPT), **as block 0's superblock has them and without checks**: imagetool.py's reader, for the
 /// read-only images of the set (written once, block 0 current). A store copied after use is read through
@@ -216,20 +245,7 @@ pub fn apfs_info(path: &str) -> Result<Info, Fail> {
             return Err(err!("{path}: volume object {oid} is not in the container's object map"));
         };
         let sb = node(paddr)?;
-        if sb.get(32..36) != Some(b"APSB") {
-            return Err(err!("{path}: block {paddr} is not a volume superblock"));
-        }
-        let incompat = u64_at(&sb, 56).ok_or_else(bad)?;
-        let role = u16_at(&sb, 964).ok_or_else(bad)?;
-        let name = sb.get(704..960).ok_or_else(bad)?;
-        let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())];
-        volumes.push(Volume {
-            name: String::from_utf8_lossy(name).into_owned(),
-            uuid: uuid_text(sb.get(240..256).ok_or_else(bad)?),
-            role: role_name(role),
-            case_sensitive: incompat & 1 == 0,
-            sealed: incompat & 0x20 != 0,
-        });
+        volumes.push(volume_from_superblock(path, paddr, &sb)?);
     }
     Ok(Info { container_offset: base, block_size: block, block_count: blocks, container_uuid, volumes })
 }
@@ -820,5 +836,86 @@ mod tests {
         data[3 * 4096 + 0x88..3 * 4096 + 0x90].fill(0); // fake_apfs's root folder taken away
         std::fs::write(&plain, data).unwrap();
         assert!(ApfsTree::open(&plain).is_err());
+    }
+
+    #[test]
+    fn newest_checkpoint_info_reads_updated_container_blocks() {
+        use super::files::fletcher64;
+        fn stamp_csum(block: &mut [u8]) {
+            let sum = fletcher64(block);
+            block[..8].copy_from_slice(&sum.to_le_bytes());
+        }
+        let tmp = Tmp::new("apfs-newest-info");
+        let block = 4096usize;
+        let blocks = 48u64;
+        let mut disk = vec![0u8; blocks as usize * block];
+        let cont_uuid = [0xAAu8; 16];
+        let vol_uuid = [0xBBu8; 16];
+        let put_hdr = |b: &mut [u8], oid: u64, xid: u64, kind: u32, subtype: u32| {
+            b[8..16].copy_from_slice(&oid.to_le_bytes());
+            b[16..24].copy_from_slice(&xid.to_le_bytes());
+            b[24..28].copy_from_slice(&kind.to_le_bytes());
+            b[28..32].copy_from_slice(&subtype.to_le_bytes());
+        };
+        let write_ckpt = |disk: &mut [u8], sb_blk: usize, xid: u64, nblocks: u64, cpm_blk: usize, omap_blk: usize, omap_leaf_blk: usize, vsb_blk: usize, vol_name: &[u8]| {
+            let vsb = &mut disk[vsb_blk * block..(vsb_blk + 1) * block];
+            vsb.fill(0);
+            put_hdr(vsb, 1026, xid, 0xD, 0);
+            vsb[32..36].copy_from_slice(b"APSB");
+            vsb[56..64].copy_from_slice(&0x08u64.to_le_bytes());
+            vsb[240..256].copy_from_slice(&vol_uuid);
+            vsb[704..704 + vol_name.len()].copy_from_slice(vol_name);
+            vsb[964..966].copy_from_slice(&0x0040u16.to_le_bytes());
+            stamp_csum(vsb);
+            let leaf = &mut disk[omap_leaf_blk * block..(omap_leaf_blk + 1) * block];
+            leaf.fill(0);
+            put_hdr(leaf, omap_leaf_blk as u64, xid, 0x4000_0002, 0xB);
+            leaf[32..34].copy_from_slice(&7u16.to_le_bytes());
+            leaf[36..40].copy_from_slice(&1u32.to_le_bytes());
+            leaf[42..44].copy_from_slice(&4u16.to_le_bytes());
+            leaf[56..58].copy_from_slice(&0u16.to_le_bytes());
+            leaf[58..60].copy_from_slice(&16u16.to_le_bytes());
+            leaf[60..68].copy_from_slice(&1026u64.to_le_bytes());
+            leaf[68..76].copy_from_slice(&xid.to_le_bytes());
+            let vals = block - 40;
+            leaf[vals - 12..vals - 8].copy_from_slice(&(block as u32).to_le_bytes());
+            leaf[vals - 8..vals].copy_from_slice(&(vsb_blk as u64).to_le_bytes());
+            leaf[block - 36..block - 32].copy_from_slice(&(block as u32).to_le_bytes());
+            stamp_csum(leaf);
+            let omap = &mut disk[omap_blk * block..(omap_blk + 1) * block];
+            omap.fill(0);
+            put_hdr(omap, omap_blk as u64, xid, 0x4000_000B, 0);
+            omap[48..56].copy_from_slice(&(omap_leaf_blk as u64).to_le_bytes());
+            stamp_csum(omap);
+            let cpm = &mut disk[cpm_blk * block..(cpm_blk + 1) * block];
+            cpm.fill(0);
+            put_hdr(cpm, cpm_blk as u64, xid, 0x4000_000C, 0);
+            cpm[32..36].copy_from_slice(&1u32.to_le_bytes());
+            stamp_csum(cpm);
+            let sb = &mut disk[sb_blk * block..(sb_blk + 1) * block];
+            sb.fill(0);
+            put_hdr(sb, 1, xid, 0x8000_0001, 0);
+            sb[32..36].copy_from_slice(b"NXSB");
+            sb[36..40].copy_from_slice(&(block as u32).to_le_bytes());
+            sb[40..48].copy_from_slice(&nblocks.to_le_bytes());
+            sb[72..88].copy_from_slice(&cont_uuid);
+            sb[104..108].copy_from_slice(&4u32.to_le_bytes());
+            sb[112..120].copy_from_slice(&1u64.to_le_bytes());
+            if sb_blk != 0 {
+                sb[136..140].copy_from_slice(&((cpm_blk - 1) as u32).to_le_bytes());
+                sb[140..144].copy_from_slice(&2u32.to_le_bytes());
+            }
+            sb[160..168].copy_from_slice(&(omap_blk as u64).to_le_bytes());
+            sb[180..184].copy_from_slice(&1u32.to_le_bytes());
+            sb[184..192].copy_from_slice(&1026u64.to_le_bytes());
+            stamp_csum(sb);
+        };
+        write_ckpt(&mut disk, 0, 1, 32, 1, 5, 6, 7, b"OldData");
+        write_ckpt(&mut disk, 4, 2, blocks, 3, 8, 9, 10, b"Data");
+        let path = tmp.write("store.img", &disk);
+        let b0 = apfs_info(&path).unwrap();
+        assert_eq!((b0.block_count, b0.container_bytes(), b0.volumes[0].name.as_str()), (32, 32 * 4096, "OldData"));
+        let newest = apfs_info_newest(&path).unwrap();
+        assert_eq!((newest.block_count, newest.container_bytes(), newest.volumes[0].name.as_str()), (48, 48 * 4096, "Data"));
     }
 }

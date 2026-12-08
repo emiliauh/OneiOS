@@ -48,6 +48,23 @@ fn kernel_has_legacy_wake_gesture(kernel_bytes: &[u8]) -> bool {
     kernel_bytes.windows(LEGACY_WAKE_GESTURE_HID.len()).any(|w| w == LEGACY_WAKE_GESTURE_HID)
 }
 
+/// Available host filesystem bytes in the parent directory of `path`.
+fn host_avail_bytes(path: &str) -> Option<u64> {
+    let dir = match std::path::Path::new(path).parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let c_dir = std::ffi::CString::new(dir.to_str()?).ok()?;
+    // SAFETY: `libc::statvfs` is plain old data; all fields are overwritten by `statvfs`.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_dir` is a valid NUL-terminated path and `st` is writable.
+    if unsafe { libc::statvfs(c_dir.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
+    Some(st.f_bavail.saturating_mul(block))
+}
+
 /// Whether `boot_args` enables `oneios-motion` with a non-zero mask.
 fn motion_boot_arg_on(boot_args: &str) -> bool {
     boot_args.split_whitespace().any(|w| w.starts_with("oneios-motion=") && w != "oneios-motion=0")
@@ -462,9 +479,21 @@ impl Session {
             u8::from(config.blk_late_flush)
         );
         self.disk_identity = vec![DiskIdentity::default(); config.disks.len()];
+        let manifest_store_gib = self.image_set.as_ref().map(|s| s.store_gib).filter(|&g| g > 0);
         for i in 0..config.disks.len() {
             let c = config.disks[i].clone();
-            let disk = Blk::open(&c).map_err(|e| {
+            let disk = if c.data_store {
+                let target = config.resolved_data_store_bytes(
+                    crate::blk::DATA_DEFAULT_BYTES,
+                    manifest_store_gib,
+                    host_avail_bytes(&c.path),
+                    None,
+                );
+                Blk::open_with_data_size(&c, Some(target))
+            } else {
+                Blk::open(&c)
+            }
+            .map_err(|e| {
                 loge!("disk {}: {} ({})", c.path, e.what, xh_core::sys::error_text(&e.error));
                 BootFailed
             })?;
@@ -917,6 +946,21 @@ impl Session {
         machine.model_number = config.identity_model.clone();
         machine.udid_version = config.identity_udid_version;
         logi!("{identity}");
+        let is_iphone18_2 = machine.model.as_deref() == Some("iPhone18,2");
+        machine.board_id = config.board_id.resolve(is_iphone18_2.then_some(0x0e));
+        machine.product_name = config.product_name.resolve(is_iphone18_2.then_some("iPhone 17 Pro Max"));
+        machine.product_description = config.product_description.resolve(is_iphone18_2.then_some("iPhone 17 Pro Max"));
+        machine.sub_product_type = config.sub_product_type.resolve(is_iphone18_2.then_some("iPhone18,2"));
+        machine.island_notch_location = config.island_notch_location.resolve(is_iphone18_2.then_some(144));
+        machine.oled_display = config.oled_display;
+        machine.soc_generation = config.soc_generation.resolve(is_iphone18_2.then_some("H18"));
+        machine.front_cam_offset = config.front_cam_offset.resolve(is_iphone18_2.then_some([0, 7341, 5493, 1000, 0]));
+        machine.side_button_location = config
+            .side_button_location
+            .resolve(is_iphone18_2.then_some([728_640, 1_583_140, 441_285, 176_950, 10_000]));
+        machine.s25u_ui = config.s25u_ui;
+        machine.cell_ui = config.cell_ui;
+        machine.container_fix = config.container_fix;
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;

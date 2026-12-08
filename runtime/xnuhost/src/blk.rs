@@ -22,7 +22,7 @@ use crate::config::DiskConfig;
 use crate::imageset::Verify;
 
 /// sparse: costs what the guest writes
-const DATA_DEFAULT_BYTES: u64 = 32 << 30;
+pub const DATA_DEFAULT_BYTES: u64 = 32 << 30;
 /// the disks the reports list at most
 const MAX_BLK: usize = 8;
 
@@ -101,7 +101,7 @@ fn copy_seed(from: &File, to: &File, bytes: u64) -> io::Result<()> {
 }
 
 /// First start: a new store, written under a temporary name so a crash leaves no half store.
-fn create_store(config: &DiskConfig) -> Result<File, OpenError> {
+fn create_store(config: &DiskConfig, data_store_bytes: Option<u64>) -> Result<File, OpenError> {
     let temporary = format!("{}.new", config.path);
     let file = OpenOptions::new()
         .read(true)
@@ -117,7 +117,8 @@ fn create_store(config: &DiskConfig) -> Result<File, OpenError> {
             let len = s.metadata().ok()?.len();
             (!is_tar(&s) && len >= 4096).then_some((s, len))
         });
-        let bytes = image.as_ref().map_or(DATA_DEFAULT_BYTES, |(_, len)| (*len).max(DATA_DEFAULT_BYTES));
+        let target = data_store_bytes.filter(|&b| b >= 4096).map(|b| b & !4095).unwrap_or(DATA_DEFAULT_BYTES);
+        let bytes = image.as_ref().map_or(target, |(_, len)| (*len).max(target));
         file.set_len(bytes)?;
         if let Some((seed, len)) = &image {
             copy_seed(seed, &file, *len)?;
@@ -135,12 +136,18 @@ fn create_store(config: &DiskConfig) -> Result<File, OpenError> {
 impl Blk {
     /// xh_blk_open: the disk of `config` (a writable one is created on the first start).
     pub fn open(config: &DiskConfig) -> Result<Arc<Blk>, OpenError> {
+        Self::open_with_data_size(config, None)
+    }
+
+    /// Opens `config`, sizing a newly created writable store to `data_store_bytes` (aligned down to 4 KiB,
+    /// floored by any raw APFS seed image length) when given, or [`DATA_DEFAULT_BYTES`] otherwise.
+    pub fn open_with_data_size(config: &DiskConfig, data_store_bytes: Option<u64>) -> Result<Arc<Blk>, OpenError> {
         let file = if !config.writable {
             File::open(&config.path).map_err(|e| OpenError::new("cannot open the image", e))?
         } else {
             match OpenOptions::new().read(true).write(true).open(&config.path) {
                 Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => create_store(config)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => create_store(config, data_store_bytes)?,
                 Err(e) => return Err(OpenError::new("cannot open the Data store", e)),
             }
         };
@@ -432,6 +439,40 @@ mod tests {
         assert_eq!(e.what, "the image is empty");
         let e = Blk::open(&DiskConfig { path: dir.join("none").to_str().unwrap().into(), ..Default::default() });
         assert_eq!(e.err().unwrap().what, "cannot open the image");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_data_size_respects_requested_size_seed_and_existing() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-blk-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sized = dir.join("data-sized.img");
+        let cfg =
+            DiskConfig { path: sized.to_str().unwrap().into(), writable: true, data_store: true, ..Default::default() };
+        let b = Blk::open_with_data_size(&cfg, Some(16 * 4096 + 511)).unwrap();
+        assert_eq!(b.bytes(), 16 * 4096);
+        assert_eq!(b.label(), "data");
+        drop(b);
+
+        // Existing data.img keeps its size even when a different target is passed later.
+        let b2 = Blk::open_with_data_size(&cfg, Some(64 * 4096)).unwrap();
+        assert_eq!(b2.bytes(), 16 * 4096);
+        drop(b2);
+
+        // Raw seed larger than requested target never gets truncated.
+        let raw_seed = dir.join("seed.img");
+        fs::write(&raw_seed, vec![0x5a; 32 * 4096]).unwrap();
+        let seeded = dir.join("data-seeded.img");
+        let seed_cfg = DiskConfig {
+            path: seeded.to_str().unwrap().into(),
+            seed: raw_seed.to_str().unwrap().into(),
+            writable: true,
+            data_store: true,
+        };
+        let b3 = Blk::open_with_data_size(&seed_cfg, Some(8 * 4096)).unwrap();
+        assert_eq!(b3.bytes(), 32 * 4096);
         let _ = fs::remove_dir_all(&dir);
     }
 }

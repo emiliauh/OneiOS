@@ -17,13 +17,42 @@
 //! buffer from it, so a post is always one whole frame as read (never half of the next). The reader waits for a fill at
 //! most (about 1 ms on the phone), never for a buffer.
 use super::{
-    Buffers, Direct, Frame, Rect, Snapshot, BUFFER_BGRA_8888, BUFFER_RGBA_FP16, BUFFER_RGBX_8888, DATASPACE_SCRGB,
-    DATASPACE_SCRGB_LINEAR, DATASPACE_SRGB, DONE_FAILED, DONE_UNCHANGED, FORMAT_BGRX, OPTION_SERIAL_POST,
+    Buffers, Direct, Frame, Rect, Snapshot, ZeroCopyFrame, BUFFER_BGRA_8888, BUFFER_RGBA_FP16, BUFFER_RGBX_8888,
+    DATASPACE_SCRGB, DATASPACE_SCRGB_LINEAR, DATASPACE_SRGB, DONE_FAILED, DONE_UNCHANGED, FORMAT_BGRX,
+    OPTION_SERIAL_POST, OPTION_ZERO_COPY,
 };
 use crate::sys::{self, Errno};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::collections::VecDeque;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+/// Thread-safe async slot-release queue (`Send + Sync`) shared between `Present::Flights` completions and `read_loop`.
+#[derive(Default)]
+pub struct ReleaseQueue {
+    wake_fd: Mutex<Option<RawFd>>,
+    slots: Mutex<Vec<(usize, Option<OwnedFd>)>>,
+}
+
+impl ReleaseQueue {
+    pub fn new(wake_fd: Option<RawFd>) -> Arc<Self> {
+        Arc::new(Self { wake_fd: Mutex::new(wake_fd), slots: Mutex::new(Vec::new()) })
+    }
+
+    pub fn push(&self, slot: usize, fence: Option<OwnedFd>) {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).push((slot, fence));
+        let wake = *self.wake_fd.lock().unwrap_or_else(|e| e.into_inner());
+        wake_rel_pipe(wake.unwrap_or(-1));
+    }
+
+    pub fn take(&self) -> Vec<(usize, Option<OwnedFd>)> {
+        std::mem::take(&mut *self.slots.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn clear_wake(&self) {
+        *self.wake_fd.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 /// A locked buffer of the layer: `stride` pixels a row, `format` the buffer's (AHARDWAREBUFFER_FORMAT_*). `key` tells
 /// the buffers apart for xhd::buffers (the window's: the address it is mapped at; the write-only ones: their slot).
@@ -53,6 +82,12 @@ pub trait Layer {
     fn take_pool(&self) -> Option<super::PoolBuffers> {
         None
     }
+    /// Step 3 zero-copy: post `XHDB` pool `slot` directly with optional acquire fence and damage.
+    fn post_zero_copy(&self, _slot: usize, _acquire: Option<OwnedFd>, _damage: &Rect) -> Result<(), i32> {
+        Err(-libc::ENOTSUP)
+    }
+    /// Register a `ReleaseQueue` signaled when Step 3 releases `XHDB` pool slots.
+    fn set_release_queue(&self, _queue: Option<Arc<ReleaseQueue>>) {}
 }
 
 /// How the run loop ended (nRun's answer to the Java half).
@@ -198,6 +233,14 @@ struct Shared {
     options_seen: bool,
     /// Poster has run `layer.choose` and exported `XHDB` (if zero-copy).
     chosen: bool,
+    /// Queued Step 3 `XHDZ` zero-copy frames paired with accumulated damage rectangles.
+    zc_queue: VecDeque<(ZeroCopyFrame, Rect)>,
+    /// Receipt/failure acks `(seq, flags)` queued by `post_loop` for `read_loop` to send on `display.sock`.
+    zc_acks: VecDeque<(u64, u32)>,
+    /// Slots dropped locally (before `Flights` tracked them) needing immediate `DONE_SLOT` release.
+    zc_dropped: VecDeque<usize>,
+    /// Non-blocking pipe write fd waking `read_loop` when `zc_acks` / `released` events arrive.
+    wake_rel_raw: RawFd,
 }
 
 struct Pipe {
@@ -250,6 +293,21 @@ pub fn run(
              posted"
         );
     }
+    // The poster's way to wake the reader when it ends (the reader may sleep in poll for good).
+    let (wake_read, wake_write) = match sys::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("oneios-display: no pipe for the reader ({e})");
+            return End::PollFailed;
+        }
+    };
+    let (rel_read, rel_write) = match sys::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("oneios-display: no release pipe for the reader ({e})");
+            return End::PollFailed;
+        }
+    };
     let pipe = Pipe {
         shared: Mutex::new(Shared {
             snapshot,
@@ -264,21 +322,30 @@ pub fn run(
             options: 0,
             options_seen: false,
             chosen: false,
+            zc_queue: VecDeque::new(),
+            zc_acks: VecDeque::new(),
+            zc_dropped: VecDeque::new(),
+            wake_rel_raw: rel_write.as_raw_fd(),
         }),
         work: Condvar::new(),
         posted: Condvar::new(),
     };
-    // The poster's way to wake the reader when it ends (the reader may sleep in poll for good).
-    let (wake_read, wake_write) = match sys::pipe() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("oneios-display: no pipe for the reader ({e})");
-            return End::PollFailed;
-        }
-    };
+    let rel_queue = ReleaseQueue::new(Some(rel_write.as_raw_fd()));
+    layer.set_release_queue(Some(Arc::clone(&rel_queue)));
     let end = std::thread::scope(|scope| {
         let reader = std::thread::Builder::new().name("oneios-display-read".into()).spawn_scoped(scope, || {
-            read_loop(fd, f, direct, &pipe, ready.as_ref(), signal, wake_read.as_fd(), stopping)
+            read_loop(
+                fd,
+                f,
+                direct,
+                &rel_queue,
+                &pipe,
+                ready.as_ref(),
+                signal,
+                wake_read.as_fd(),
+                rel_read.as_fd(),
+                stopping,
+            )
         });
         let Ok(reader) = reader else {
             eprintln!("oneios-display: the reader thread could not start");
@@ -303,7 +370,9 @@ pub fn run(
             read_end
         }
     });
-    drop((wake_read, wake_write));
+    rel_queue.clear_wake();
+    layer.set_release_queue(None);
+    drop((wake_read, wake_write, rel_read, rel_write));
     let frames = pipe.lock().frames;
     let what = match end {
         End::Closed => "the socket closed",
@@ -312,6 +381,41 @@ pub fn run(
     };
     eprintln!("oneios-display: {what} after {frames} frames");
     end
+}
+
+fn drain_pipe(fd: BorrowedFd<'_>) {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `fd` is a valid non-blocking pipe read end and `buf` is stack-allocated.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn wake_rel_pipe(raw: RawFd) {
+    if raw >= 0 {
+        let byte = 1u8;
+        // SAFETY: single byte written to a live non-blocking pipe write end.
+        let _ = unsafe { libc::write(raw, (&byte as *const u8).cast(), 1) };
+    }
+}
+
+fn flush_zero_copy_done(fd: BorrowedFd<'_>, rel_queue: &ReleaseQueue, pipe: &Pipe) {
+    let (acks, dropped) = {
+        let mut s = pipe.lock();
+        (std::mem::take(&mut s.zc_acks), std::mem::take(&mut s.zc_dropped))
+    };
+    for (seq, flags) in acks {
+        let _ = super::send_done(fd, seq, flags);
+    }
+    for slot in dropped {
+        let _ = super::send_done_slot(fd, 0, 0, slot as u32, None);
+    }
+    for (slot, fence) in rel_queue.take() {
+        let _ = super::send_done_slot(fd, 0, 0, slot as u32, fence.as_ref().map(AsFd::as_fd));
+    }
 }
 
 /// The direct frame is answered: done (flags), and no longer pending.
@@ -327,15 +431,18 @@ fn read_loop(
     fd: BorrowedFd<'_>,
     f: &Frame,
     direct: &mut Direct,
+    rel_queue: &ReleaseQueue,
     pipe: &Pipe,
     ready: Option<&PathBuf>,
     signal: Option<BorrowedFd<'_>>,
     wake: BorrowedFd<'_>,
+    rel_read: BorrowedFd<'_>,
     stopping: &(dyn Fn() -> bool + Sync),
 ) -> End {
     let ready_name = ready.map_or(String::new(), |p| p.display().to_string());
     let whole = Rect::whole(f.width, f.height);
     let mut pending = whole; // xnuhost's own damage (the memfd's flushes), not in the snapshot yet
+    let mut initial_pending = true;
     let mut unposted = Rect::EMPTY; // read by a refused direct frame: goes with the next post
     let (mut refused, mut held_flushes, mut direct_frames) = (0u64, 0u64, 0u64);
     let (mut held, mut announced) = (false, false);
@@ -360,9 +467,10 @@ fn read_loop(
                 s.held = Some(((sys::now_us() - hold_start) as f64 / 1e6, held_flushes));
             }
         }
+        let has_zc_work = !hold && !direct.zero_copy_queue.is_empty();
         let timeout = if hold {
             super::HOLD_POLL_MS
-        } else if pending.w != 0 || direct.pending.is_some() {
+        } else if pending.w != 0 || direct.pending.is_some() || has_zc_work {
             0
         } else {
             -1
@@ -370,15 +478,20 @@ fn read_loop(
         let mut watched = [
             libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: rel_read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: signal.map_or(-1, |s| s.as_raw_fd()), events: libc::POLLIN, revents: 0 },
         ];
-        let n_watched = if signal.is_some() { 3 } else { 2 };
+        let n_watched = if signal.is_some() { 4 } else { 3 };
         let ready_count = match sys::poll_slice(&mut watched[..n_watched], timeout, false) {
             Ok(n) => n as i32,
             Err(Errno(libc::EINTR)) => -1,
             Err(_) => break End::PollFailed,
         };
-        if stopping() || (ready_count > 0 && signal.is_some() && watched[2].revents != 0) {
+        if ready_count > 0 && watched[2].revents != 0 {
+            drain_pipe(rel_read);
+        }
+        flush_zero_copy_done(fd, rel_queue, pipe);
+        if stopping() || (ready_count > 0 && signal.is_some() && watched[3].revents != 0) {
             break End::Stopped;
         }
         if let Some(e) = pipe.lock().end {
@@ -389,6 +502,10 @@ fn read_loop(
         }
         if direct.options_seen {
             direct.options_seen = false;
+            if initial_pending && direct.options & OPTION_ZERO_COPY != 0 {
+                pending = Rect::EMPTY;
+                initial_pending = false;
+            }
             let mut s = pipe.lock();
             s.options = direct.options;
             s.options_seen = true;
@@ -396,10 +513,45 @@ fn read_loop(
                 pipe.work.notify_one();
             }
         }
+        if !direct.zero_copy_queue.is_empty() || direct.pending.is_some() {
+            initial_pending = false;
+        }
         if hold {
             if ready_count > 0 {
                 held_flushes += 1;
             }
+            continue;
+        }
+        if !direct.zero_copy_queue.is_empty() && pending.w == 0 && direct.pending.is_none() {
+            // Pure Step 3 zero-copy frame (`XHDZ`, with optional preceding `Flush` already drained or whole).
+            let mut s = pipe.lock();
+            while let Some(zc) = direct.zero_copy_queue.pop_front() {
+                if s.changed_at == 0 {
+                    s.changed_at = sys::now_us();
+                }
+                s.zc_queue.push_back((zc, whole));
+            }
+            pipe.work.notify_one();
+            let (seen, forg) = (s.buffers_seen, s.forgotten);
+            s.stats.report(f.height, seen, forg);
+            continue;
+        }
+        if !direct.zero_copy_queue.is_empty() && pending.w != 0 && direct.pending.is_none() {
+            // Preceding `XHDF` gave exact damage rectangle for this `XHDZ` zero-copy frame: do not copy memfd.
+            let dmg = std::mem::take(&mut pending);
+            let mut s = pipe.lock();
+            if let Some(zc) = direct.zero_copy_queue.pop_front() {
+                if s.changed_at == 0 {
+                    s.changed_at = sys::now_us();
+                }
+                s.zc_queue.push_back((zc, dmg));
+            }
+            while let Some(zc) = direct.zero_copy_queue.pop_front() {
+                s.zc_queue.push_back((zc, whole));
+            }
+            pipe.work.notify_one();
+            let (seen, forg) = (s.buffers_seen, s.forgotten);
+            s.stats.report(f.height, seen, forg);
             continue;
         }
         if pending.w == 0 && direct.pending.is_none() {
@@ -508,8 +660,18 @@ fn read_loop(
     if s.end.is_none() {
         s.end = Some(end);
     }
+    let leftover_zc = std::mem::take(&mut s.zc_queue);
     pipe.work.notify_one();
     drop(s);
+    flush_zero_copy_done(fd, rel_queue, pipe);
+    for (zc, _) in leftover_zc {
+        let _ = super::send_done(fd, zc.seq, DONE_FAILED);
+        let _ = super::send_done_slot(fd, 0, DONE_FAILED, zc.slot, None);
+    }
+    while let Some(zc) = direct.zero_copy_queue.pop_front() {
+        let _ = super::send_done(fd, zc.seq, DONE_FAILED);
+        let _ = super::send_done_slot(fd, 0, DONE_FAILED, zc.slot, None);
+    }
     // A frame still pending (the poster failed, or a stop): answered, so xnuhost does not wait for it.
     answer(fd, direct, DONE_FAILED);
     end
@@ -530,13 +692,13 @@ fn post_loop(
     loop {
         {
             let mut s = pipe.lock();
-            while s.changed.w == 0 && !(s.options_seen && !s.chosen) && s.end.is_none() {
+            while s.changed.w == 0 && s.zc_queue.is_empty() && !(s.options_seen && !s.chosen) && s.end.is_none() {
                 s = pipe.work.wait(s).unwrap_or_else(|e| e.into_inner());
             }
             if let Some(e) = s.end {
                 return e;
             }
-            if !s.chosen && (s.options_seen || s.changed.w != 0) {
+            if !s.chosen && (s.options_seen || s.changed.w != 0 || !s.zc_queue.is_empty()) {
                 s.chosen = true;
                 let options = s.options;
                 drop(s);
@@ -549,6 +711,51 @@ fn post_loop(
                         eprintln!("oneios-display: sending XHDB dma-buf pool failed ({e})");
                     }
                 }
+                continue;
+            }
+            if let Some((zc, zc_damage)) = s.zc_queue.pop_front() {
+                let changed_at =
+                    if s.zc_queue.is_empty() && s.changed.w == 0 { std::mem::take(&mut s.changed_at) } else { 0 };
+                let wake_fd = s.wake_rel_raw;
+                drop(s);
+                let t0 = sys::now_us();
+                let res = layer.post_zero_copy(zc.slot as usize, zc.acquire_fence, &zc_damage);
+                let t1 = sys::now_us();
+                match res {
+                    Ok(()) => {
+                        if frames == 0 {
+                            eprintln!(
+                                "oneios-display: first frame posted (zero-copy slot {}, {}x{}, format {} {}; \
+                                 the guest's frame: {})",
+                                zc.slot,
+                                f.width,
+                                f.height,
+                                format,
+                                format_name(format),
+                                crate::pixels::name(f.format)
+                            );
+                        }
+                        frames += 1;
+                        let mut s = pipe.lock();
+                        s.frames = frames;
+                        pipe.posted.notify_all();
+                        s.zc_acks.push_back((zc.seq, 0));
+                        s.stats.posted += 1;
+                        s.stats.lock_us += t1 - t0;
+                        if changed_at != 0 {
+                            s.stats.shown_us += t1 - changed_at;
+                            s.stats.shown_max = s.stats.shown_max.max(t1 - changed_at);
+                        }
+                    }
+                    Err(e) => {
+                        let mut s = pipe.lock();
+                        s.zc_acks.push_back((zc.seq, DONE_FAILED));
+                        if e == -libc::EINVAL {
+                            s.zc_dropped.push_back(zc.slot as usize);
+                        }
+                    }
+                }
+                wake_rel_pipe(wake_fd);
                 continue;
             }
         }

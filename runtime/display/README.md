@@ -265,13 +265,17 @@ and `test_present_zero_copy_run_sends_xhdb` / `test_present_zero_copy_run_sends_
 adds `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER`, duplicates each slot's primary dma-buf fd via `AHardwareBuffer_getNativeHandle`,
 and sends `XHDB` (`width`, `height`, `stride` in pixels, `format`) over `display.sock` via `SCM_RIGHTS` as soon as `Kind::Options`
 arrives—even while holding for `session/ready`—falling back to standard AHB CPU copy if `GPU_FRAMEBUFFER` is
-unsupported). On `SM-S938U` (`R5CXC3LHCEZ`), NDK unit test `jni::tests::ahb_write_only_and_gpu_framebuffer_dmabuf`
+unsupported), plus `test_xhdz_and_done_slot_wire`, `test_present_zero_copy_step3_post_and_release`, and
+`test_present_zero_copy_step3_run_xhdz_roundtrip` for Step 3 (`Kind::ZeroCopyFrame` `XHDZ` + `Kind::Done` `XHDA`
+`DONE_SLOT = 4`, optional `SCM_RIGHTS` acquire/release fences via `ZERO_COPY_ACQUIRE_FENCE = 2` / `ReleaseQueue`,
+passing slots directly to `ASurfaceTransaction_setBuffer` without CPU locking when opted into `OPTION_ZERO_COPY`).
+On `SM-S938U` (`R5CXC3LHCEZ`), NDK unit test `jni::tests::ahb_write_only_and_gpu_framebuffer_dmabuf`
 verified `1440x3120 BGRA_8888` `WRITE_ONLY | GPU_FRAMEBUFFER` allocation succeeds with `stride = 1472 px` (`18,370,560`-byte
 dma-buf fd, CPU `AHardwareBuffer_lock` fallback also functional). On the `xnuhost` side (`runtime/xnuhost/src/{config.rs,display.rs}`, `runtime/switches/src/lib.rs`), opt-in
 `display-zero-copy=1` (default `0`, leaving S24 Ultra's `display-present=ahb` default unchanged) emits `OPTION_ZERO_COPY`
 alongside `OPTION_PRESENT_AHB`, receives and validates `XHDB` `SCM_RIGHTS` dma-buf fds in `reader_main` (tested by
 `display::tests::the_zero_copy_option_and_xhdb_receipt`), and falls back cleanly to `ahb`/`window` on any missing or
-malformed `XHDB`. This covers step 1 and both sides of step 2 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`; Step 3 GPU 2D blit into the `XHDB` dma-bufs + acquire fence handoff awaits `gpu3d_kgsl`; host-tested only, not yet iOS-booted).
+malformed `XHDB`. Step 3 in `oneios-display` (`src/xhd/{protocol,direct,present,run}.rs`) is Android clippy-checked; Linux `cargo test -p oneios-display`, `xnuhost` `XHDZ` submission (`gpu3d_kgsl`), and A/B phone boot remain (`docs/s24-fps-heat-camera.md`).
 
 ## In a session
 
@@ -362,10 +366,16 @@ extended sRGB: components below 0 and above 1), white at 1.0, white at 2.0. What
 - The dataspaces, `RGBA_FP16` buffers and the half-float path (2026-11-13) are host-tested only (the C helper's `make test` then: 110 +
   10 checks; today `cargo test -p oneios-display`): whether this phone's surfaceflinger takes an `RGBA_FP16` BLAST layer, and how One UI's screen modes
   show `SRGB` and `SCRGB_LINEAR` layers, is the wide-colour test above. No HDR headroom is asked for.
-- Not every framework call has been seen working on Android 17 (the native-mode request and the projection, `--takeover`, have no log of a run here): the hidden methods used are all
+- Not every framework call has been seen working on Android 17 (on SM-S938U Android 17 Boot 1,
+  `getDesiredDisplayModeSpecs(IBinder)`, `setDisplayProjection`, `getDynamicDisplayInfo`, and
+  `display-present=ahb` via `ASurfaceControl_create` all succeeded, while
+  `setDesiredDisplayModeSpecs(IBinder, DesiredDisplayModeSpecs)` hit `NoSuchMethodException`;
+  `java/OneiOSDisplay.java` now falls back through both `(IBinder, DesiredDisplayModeSpecs[])`
+  and `(DesiredDisplayModeSpecs[])` with `specs.displayToken` populated — host-tested in
+  `tests/TestModes.java`, not yet phone-booted): the hidden methods used are all
   in `java/OneiOSDisplay.java`, and each has a fallback or a logged failure.
-- The copy is not zero-copy: one CPU copy a frame remains (`docs/booter.md` 2.8 says why; `display-present=ahb` takes
-  away the cache maintenance of the whole buffer around it, not the copy). The helper maps all of
+- The default copy path is not yet zero-copy: one CPU copy a frame remains (`docs/booter.md` 2.8 says why; `display-present=ahb` takes
+  away the cache maintenance of the whole buffer around it, not the copy), while the opt-in Step 3 `OPTION_ZERO_COPY` / `XHDZ` zero-copy helper path awaits `xnuhost`/`gpu3d_kgsl` wiring and Linux/phone testing. The helper maps all of
   guest RAM read-only for it; the pages it touches count in its resident size as well as xnuhost's.
 - Direct frames ran on the phone on 2026-11-22 (S24 Ultra, runtime 0.1.15 with the offset fix, `docs/booter.md`
   2.8). Before that fix, xnuhost gave the helper the window's address instead of the address of the RAM memfd's
@@ -410,9 +420,11 @@ extended sRGB: components below 0 and above 1), white at 1.0, white at 2.0. What
   `Surface::lock` on an 8x8 picture through 300 frames of changing rectangles. The old way shows a wrong picture
   with 3 and 4 buffers and none with 2, and the new way none with 1 to 5 buffers, in turn or in any order. How many
   buffers this phone's queue has is not known yet: the phone's line says it.
-- The native-mode request (`setDesiredDisplayModeSpecs` by reflection) is unproven like the rest; a refusal is
-  logged and the frame is scaled. At 1440x3120 a full-frame copy is 18 MB, 2.2 GB/s at 120 Hz when every frame
-  is all damage.
+- The native-mode request (`setDesiredDisplayModeSpecs` by reflection) now tries the Android 11-16
+  `(IBinder, DesiredDisplayModeSpecs)` form and Android 17 `(IBinder, DesiredDisplayModeSpecs[])` /
+  `(DesiredDisplayModeSpecs[])` array overloads (setting `displayToken` when present; host-tested in
+  `tests/TestModes.java`, not yet phone-booted); a refusal is logged and the frame is scaled. At 1440x3120 a
+  full-frame copy is 18 MB, 2.2 GB/s at 120 Hz when every frame is all damage.
 - A guest that truncates the memfd kills the helper (SIGBUS) and the screen goes dark; the session and the way
   back are not affected.
 - Direct frames have a handshake (`done`, above), the memfd's flushes have none: xnuhost can write the memfd while

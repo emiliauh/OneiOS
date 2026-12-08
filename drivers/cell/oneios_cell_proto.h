@@ -7,7 +7,7 @@
  *
  * Wire messages on OB_CH_CELL:
  *   guest -> host  OB_CELL_QUERY (1): empty payload; host answers with OB_CELL_STATE and sends updates on change.
- *   host -> guest  OB_CELL_STATE (2): struct ob_cell_state (52 bytes, little-endian).
+ *   host -> guest  OB_CELL_STATE (2): struct ob_cell_state (84 bytes v2, or 52 bytes v1, little-endian).
  *
  * Privacy invariant: NEVER carries ICCID, IMSI, EID, IMEI, phone numbers, cell tower IDs, or exact locations.
  */
@@ -21,10 +21,13 @@
 #endif
 
 /* Mirrors OB_CH_CELL = 9 in drivers/bridge/oneios_bridge_proto.h. */
-#define ONEIOS_CH_CELL         9u
-#define OB_CELL_PROTO_VERSION  1u
-#define OB_CELL_OPERATOR_MAX   32u
-#define OB_CELL_SIGNAL_UNKNOWN ((int16_t)-32768)
+#define ONEIOS_CH_CELL            9u
+#define OB_CELL_PROTO_VERSION_V1  1u
+#define OB_CELL_PROTO_VERSION     2u
+#define OB_CELL_OPERATOR_MAX      32u
+#define OB_CELL_BASEBAND_MAX      32u
+#define OB_CELL_STATE_V1_SIZE     52u
+#define OB_CELL_SIGNAL_UNKNOWN    ((int16_t)-32768)
 
 enum {
 	OB_CELL_QUERY = 1,                  /* guest -> host: no payload; host replies OB_CELL_STATE */
@@ -71,8 +74,8 @@ enum {
 	OB_CELL_RAT_IWLAN  = 7,
 };
 
-struct ob_cell_state {
-	uint32_t version;                   /* OB_CELL_PROTO_VERSION */
+struct ob_cell_state_v1 {
+	uint32_t version;                   /* OB_CELL_PROTO_VERSION_V1 (1) */
 	uint32_t flags;                     /* OB_CELL_FLAG_* */
 	uint8_t  active_slot;               /* 0 = none, 1 = SIM1, 2 = SIM2 */
 	uint8_t  slot_count;                /* 0..=2 */
@@ -85,9 +88,26 @@ struct ob_cell_state {
 	char     operator_name[OB_CELL_OPERATOR_MAX]; /* short carrier display name, NUL-terminated ASCII */
 };
 
+struct ob_cell_state {
+	uint32_t version;                   /* OB_CELL_PROTO_VERSION (2) */
+	uint32_t flags;                     /* OB_CELL_FLAG_* */
+	uint8_t  active_slot;               /* 0 = none, 1 = SIM1, 2 = SIM2 */
+	uint8_t  slot_count;                /* 0..=2 */
+	uint8_t  sim_state;                 /* OB_CELL_SIM_* */
+	uint8_t  reg_state;                 /* OB_CELL_REG_* */
+	uint8_t  rat;                       /* OB_CELL_RAT_* */
+	uint8_t  bars;                      /* 0..=4 */
+	int16_t  signal_dbm;                /* dBm (-150..-30), or OB_CELL_SIGNAL_UNKNOWN */
+	uint32_t seq;                       /* monotonic change counter maintained by guest driver */
+	char     operator_name[OB_CELL_OPERATOR_MAX];     /* short carrier display name, NUL-terminated ASCII */
+	char     baseband_version[OB_CELL_BASEBAND_MAX]; /* sanitized modem firmware token, NUL-terminated ASCII */
+};
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct ob_cell_state) == 52, "ob_cell_state wire layout");
+_Static_assert(sizeof(struct ob_cell_state_v1) == OB_CELL_STATE_V1_SIZE, "ob_cell_state_v1 wire layout");
+_Static_assert(sizeof(struct ob_cell_state) == 84, "ob_cell_state wire layout");
 _Static_assert(offsetof(struct ob_cell_state, operator_name) == 20, "ob_cell_state operator_name offset");
+_Static_assert(offsetof(struct ob_cell_state, baseband_version) == 52, "ob_cell_state baseband_version offset");
 #endif
 
 static inline void
@@ -102,6 +122,35 @@ ob_cell_state_init(struct ob_cell_state *st)
 	}
 	st->version = OB_CELL_PROTO_VERSION;
 	st->signal_dbm = OB_CELL_SIGNAL_UNKNOWN;
+}
+
+static inline void
+ob_cell_sanitize_baseband(char *buf, size_t max_len)
+{
+	size_t i = 0;
+	size_t digits = 0;
+	if (!buf || max_len == 0u) {
+		return;
+	}
+	/* Keep only non-whitespace modem firmware token bytes ([A-Za-z0-9._+-]); scrub anything else. */
+	for (; i < max_len - 1u && buf[i] != '\0'; i++) {
+		unsigned char ch = (unsigned char)buf[i];
+		bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+		          (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '+' || ch == '-';
+		if (!ok) {
+			break;
+		}
+		if (ch >= '0' && ch <= '9') {
+			digits++;
+		}
+	}
+	/* Reject suspicious long numeric identifiers (IMSI/IMEI/ICCID/MSISDN) as defense in depth. */
+	if (digits >= 10u) {
+		i = 0;
+	}
+	for (; i < max_len; i++) {
+		buf[i] = '\0';
+	}
 }
 
 static inline void
@@ -143,6 +192,21 @@ ob_cell_sanitize_state(struct ob_cell_state *st)
 	for (; i < OB_CELL_OPERATOR_MAX; i++) {
 		st->operator_name[i] = '\0';
 	}
+	ob_cell_sanitize_baseband(st->baseband_version, OB_CELL_BASEBAND_MAX);
+}
+
+static inline bool
+ob_cell_cstr_equal(const char *a, const char *b, size_t max_len)
+{
+	for (size_t i = 0; i < max_len; i++) {
+		if (a[i] != b[i]) {
+			return false;
+		}
+		if (a[i] == '\0') {
+			return true;
+		}
+	}
+	return true;
 }
 
 static inline bool
@@ -150,14 +214,24 @@ ob_cell_from_payload(const uint8_t *payload, uint32_t length, struct ob_cell_sta
 {
 	const uint8_t *src = payload;
 	uint8_t *dst = (uint8_t *)out;
-	if (!payload || !out || length < sizeof(struct ob_cell_state)) {
+	uint32_t version = 0;
+	size_t copy_len = 0;
+
+	if (!payload || !out || length < OB_CELL_STATE_V1_SIZE) {
 		return false;
 	}
-	for (size_t i = 0; i < sizeof(struct ob_cell_state); i++) {
+	ob_cell_state_init(out);
+	version = (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+	          ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+	if (version == OB_CELL_PROTO_VERSION_V1) {
+		copy_len = OB_CELL_STATE_V1_SIZE;
+	} else if (version == OB_CELL_PROTO_VERSION && length >= sizeof(struct ob_cell_state)) {
+		copy_len = sizeof(struct ob_cell_state);
+	} else {
+		return false;
+	}
+	for (size_t i = 0; i < copy_len; i++) {
 		dst[i] = src[i];
-	}
-	if (out->version != OB_CELL_PROTO_VERSION) {
-		return false;
 	}
 	ob_cell_sanitize_state(out);
 	return true;
@@ -174,13 +248,11 @@ ob_cell_states_equal(const struct ob_cell_state *a, const struct ob_cell_state *
 	    a->rat != b->rat || a->bars != b->bars || a->signal_dbm != b->signal_dbm) {
 		return false;
 	}
-	for (size_t i = 0; i < OB_CELL_OPERATOR_MAX; i++) {
-		if (a->operator_name[i] != b->operator_name[i]) {
-			return false;
-		}
-		if (a->operator_name[i] == '\0') {
-			break;
-		}
+	if (!ob_cell_cstr_equal(a->operator_name, b->operator_name, OB_CELL_OPERATOR_MAX)) {
+		return false;
+	}
+	if (!ob_cell_cstr_equal(a->baseband_version, b->baseband_version, OB_CELL_BASEBAND_MAX)) {
+		return false;
 	}
 	return true;
 }

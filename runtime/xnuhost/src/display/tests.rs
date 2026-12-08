@@ -1474,3 +1474,276 @@ fn kms_pick_bounce_mode_and_vrr_bounce_trigger() {
     assert_eq!(panel_vrr::read_vrr_hz_at(&dir), Some(120));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zero_copy_pool_validates_stride_format_and_bounds() {
+    use super::{dsys, PoolBuffers, ZeroCopyPool, BUFFER_BGRA_8888, BUFFER_RGBX_8888, DMA_BUF_IOCTL_SYNC, MAX_SIDE};
+    use oneios_display::xhd::BUFFER_RGBA_FP16;
+    use std::os::fd::AsFd;
+    use xh_core::pixels;
+
+    assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);
+
+    let make_fds = |n: usize, bytes: usize| -> Vec<std::os::fd::OwnedFd> {
+        (0..n).map(|_| dsys::memfd("zc-test", bytes).unwrap()).collect()
+    };
+
+    // Valid QHD+ 1440x3120 with 64-px aligned 1472 px stride (BGRA8888) and RGBX8888.
+    let stride_px = 1472u32;
+    let map_bytes = stride_px as usize * 4 * 3120usize;
+    let bgra = PoolBuffers {
+        width: 1440,
+        height: 3120,
+        stride: stride_px,
+        format: BUFFER_BGRA_8888 as u32,
+        fds: make_fds(3, map_bytes),
+    };
+    let zc = ZeroCopyPool::from_buffers(bgra, 1440, 3120, pixels::BGRX8).expect("valid BGRA pool");
+    assert_eq!((zc.width, zc.height, zc.byte_stride, zc.need_swap, zc.slots.len()), (1440, 3120, 5888, false, 3));
+
+    let rgbx = PoolBuffers {
+        width: 1440,
+        height: 3120,
+        stride: stride_px,
+        format: BUFFER_RGBX_8888 as u32,
+        fds: make_fds(3, map_bytes),
+    };
+    let zc_swap = ZeroCopyPool::from_buffers(rgbx, 1440, 3120, pixels::BGRX8).expect("valid RGBX pool");
+    assert!(zc_swap.need_swap);
+
+    // Must reject mismatched geometry, stride < width, single-slot pool, unknown/FP16 buffer, or RGBA16F guest frame.
+    let small_bytes = 64 * 4 * 64;
+    assert!(ZeroCopyPool::from_buffers(
+        PoolBuffers {
+            width: 64,
+            height: 64,
+            stride: 64,
+            format: BUFFER_BGRA_8888 as u32,
+            fds: make_fds(1, small_bytes)
+        },
+        64,
+        64,
+        pixels::BGRX8,
+    )
+    .is_none());
+    assert!(ZeroCopyPool::from_buffers(
+        PoolBuffers {
+            width: 64,
+            height: 64,
+            stride: 60,
+            format: BUFFER_BGRA_8888 as u32,
+            fds: make_fds(3, small_bytes)
+        },
+        64,
+        64,
+        pixels::BGRX8,
+    )
+    .is_none());
+    assert!(ZeroCopyPool::from_buffers(
+        PoolBuffers {
+            width: 64,
+            height: 64,
+            stride: 64,
+            format: BUFFER_BGRA_8888 as u32,
+            fds: make_fds(3, small_bytes)
+        },
+        64,
+        64,
+        pixels::RGBA16F,
+    )
+    .is_none());
+    assert!(ZeroCopyPool::from_buffers(
+        PoolBuffers {
+            width: 64,
+            height: 64,
+            stride: 64,
+            format: BUFFER_RGBA_FP16 as u32,
+            fds: make_fds(3, small_bytes)
+        },
+        64,
+        64,
+        pixels::BGRX8,
+    )
+    .is_none());
+    assert!(ZeroCopyPool::from_buffers(
+        PoolBuffers {
+            width: 64,
+            height: 64,
+            stride: MAX_SIDE + 1,
+            format: BUFFER_BGRA_8888 as u32,
+            fds: make_fds(3, small_bytes),
+        },
+        64,
+        64,
+        pixels::BGRX8,
+    )
+    .is_none());
+    let mismatched_fd = vec![dsys::memfd("zc-too-small", 4).unwrap(), dsys::memfd("zc-ok", small_bytes).unwrap()];
+    assert!(ZeroCopyPool::from_buffers(
+        PoolBuffers { width: 64, height: 64, stride: 64, format: BUFFER_BGRA_8888 as u32, fds: mismatched_fd },
+        64,
+        64,
+        pixels::BGRX8,
+    )
+    .is_none());
+    // Ensure fd borrowing works cleanly for dma_buf_sync even on memfd.
+    super::dma_buf_sync(zc.slots[0].buf.lock().unwrap().fd.as_fd(), true);
+}
+
+#[test]
+fn zero_copy_slot_damage_fence_preference_and_release() {
+    use super::{dsys, PoolBuffers, ZeroCopyPool, BUFFER_BGRA_8888};
+    use std::os::fd::FromRawFd;
+    use xh_core::pixels;
+
+    let bytes = 128 * 4 * 64;
+    let fds = (0..3).map(|_| dsys::memfd("zc-slot-test", bytes).unwrap()).collect();
+    let mut pool = ZeroCopyPool::from_buffers(
+        PoolBuffers { width: 100, height: 64, stride: 128, format: BUFFER_BGRA_8888 as u32, fds },
+        100,
+        64,
+        pixels::BGRX8,
+    )
+    .unwrap();
+
+    // First 3 frames acquire slots 0, 1, 2 cleanly; slot 0 receives full stale (100x64), then tracks per-slot deltas.
+    let t0 = pool.acquire_slot((0, 0, 10, 10)).unwrap();
+    assert_eq!((t0.slot, t0.copy_rect), (0, (0, 0, 100, 64)));
+    let t1 = pool.acquire_slot((10, 20, 30, 15)).unwrap();
+    assert_eq!((t1.slot, t1.copy_rect), (1, (0, 0, 100, 64)));
+    assert_eq!(pool.slots[0].stale, (10, 20, 30, 15));
+    let t2 = pool.acquire_slot((50, 5, 10, 10)).unwrap();
+    assert_eq!((t2.slot, t2.copy_rect), (2, (0, 0, 100, 64)));
+    assert_eq!(pool.slots[0].stale, (10, 5, 50, 30));
+    assert_eq!(pool.slots[1].stale, (50, 5, 10, 10));
+    // All 3 busy -> no free slot.
+    assert!(pool.acquire_slot((0, 0, 5, 5)).is_none());
+
+    // Release slot 0 with an UNSIGNALED eventfd fence, and slot 1 with no fence -> acquire prefers slot 1 (less stale
+    // + immediately ready fence).
+    // SAFETY: `libc::eventfd` returns a freshly allocated file descriptor owned exclusively here.
+    let raw_ev = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    assert!(raw_ev >= 0);
+    // SAFETY: `raw_ev` was validated >= 0 above and is unowned until wrapped.
+    let ev_unsignaled = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_ev) };
+    pool.release_slot(0, Some(ev_unsignaled), false);
+    pool.release_slot(1, None, false);
+    let t_next = pool.acquire_slot((20, 20, 5, 5)).unwrap();
+    assert_eq!(t_next.slot, 1);
+    assert_eq!(t_next.copy_rect, (20, 5, 40, 20)); // union of slot 1's stale (50,5,10,10) + dirty (20,20,5,5)
+
+    // DONE_FAILED on slot 2 resets its stale rectangle to the full frame so it never scans partial damage.
+    pool.release_slot(2, None, true);
+    assert_eq!(pool.slots[2].stale, (0, 0, 100, 64));
+}
+
+#[test]
+fn zero_copy_enqueue_and_socket_roundtrip() {
+    use super::{
+        dsys, swap_bgrx_in_place, Client, Kind, Message, PoolBuffers, Stats, Taken, ZeroCopyJob, ZeroCopyPool,
+        BUFFER_RGBX_8888, DONE_FAILED, DONE_SLOT, OUTSTANDING, ZERO_COPY_SYNCED,
+    };
+    use std::os::fd::AsFd;
+    use std::sync::{Arc, Mutex};
+
+    let mut client = Client {
+        fd: None,
+        gen: 1,
+        direct: false,
+        memory: false,
+        ram_fd: -1,
+        ram_phys: 0,
+        ram_size: 0,
+        table: None,
+        zero_copy_pool: None,
+        zc_pending: None,
+        zc_closed: false,
+        out: Vec::with_capacity(OUTSTANDING),
+        stats: Stats::default(),
+    };
+    let bytes = 8 * 4 * 2;
+    let pool_fds = (0..2).map(|_| dsys::memfd("zc-sock-test", bytes).unwrap()).collect();
+    client.zero_copy_pool = ZeroCopyPool::from_buffers(
+        PoolBuffers { width: 4, height: 2, stride: 8, format: BUFFER_RGBX_8888 as u32, fds: pool_fds },
+        4,
+        2,
+        xh_core::pixels::BGRX8,
+    );
+
+    let done_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let make_done = || {
+        let log = done_seqs.clone();
+        Arc::new(move |seq: u64| log.lock().unwrap().push(seq)) as crate::virtio_gpu::Done
+    };
+    let make_job = |seq: u64, rect: super::Rect| ZeroCopyJob {
+        entries: Vec::new(),
+        offset: 0,
+        stride: 16,
+        size: (4, 2),
+        rect,
+        seq,
+        posted_us: 1000,
+        acked: false,
+        done: make_done(),
+    };
+
+    // Case 1: empty mailbox under ack_send=true answers immediately at send.
+    let mut over = Taken::new();
+    assert!(client.zc_enqueue(make_job(1, (0, 0, 2, 2)), true, &mut over));
+    assert_eq!(client.stats.acks, 1);
+
+    // Case 2: queued unpopped job superseded under ack_send=false retires older un-acked job and unions rects.
+    client.zc_pending = None;
+    assert!(!client.zc_enqueue(make_job(2, (0, 0, 2, 2)), false, &mut over));
+    assert!(!client.zc_enqueue(make_job(3, (2, 0, 2, 2)), true, &mut over));
+    over.answer();
+    assert_eq!(*done_seqs.lock().unwrap(), vec![2]);
+    assert_eq!(client.zc_pending.as_ref().unwrap().rect, (0, 0, 4, 2));
+
+    // Pixel BGRX -> RGBX in-place swap on stride-padded dma-buf row matches R,G,B,0xff.
+    let mut target = client.zero_copy_pool.as_mut().unwrap().acquire_slot((0, 0, 2, 1)).unwrap();
+    {
+        let mut buf = target.buf.lock().unwrap();
+        let row_bytes = target.byte_stride as usize;
+        let data = buf.map.bytes_mut();
+        data[..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x00, 0xaa, 0xbb, 0xcc, 0x44]);
+        swap_bgrx_in_place(&mut data[..8]);
+        assert_eq!(&data[..8], &[0x33, 0x22, 0x11, 0xff, 0xcc, 0xbb, 0xaa, 0xff]);
+        assert_eq!(row_bytes, 32);
+    }
+
+    // Wire roundtrip of XHDB -> XHDF + XHDZ -> XHDA (receipt + DONE_SLOT + release fence) over seqpacket_pair.
+    let (host, helper) = dsys::seqpacket_pair().unwrap();
+    let f0 = dsys::memfd("slot0", 64).unwrap();
+    let f1 = dsys::memfd("slot1", 64).unwrap();
+    Message::new(Kind::Buffers, 4, 2, 8, BUFFER_RGBX_8888 as u32)
+        .send(helper.as_fd(), &[f0.as_fd(), f1.as_fd()], 0)
+        .unwrap();
+    let mut pkt = [0u8; Message::BYTES];
+    let r = dsys::recv_packet(host.as_fd(), &mut pkt, 0).unwrap();
+    let m = Message::parse(&pkt).unwrap();
+    assert!(m.is(Kind::Buffers) && m.c == 8 && r.fds.len() == 2);
+
+    Message::new(Kind::Flush, 0, 0, 4, 2).send(host.as_fd(), &[], 0).unwrap();
+    Message::new(Kind::ZeroCopyFrame, target.slot as u32, 3, 0, ZERO_COPY_SYNCED).send(host.as_fd(), &[], 0).unwrap();
+    let _ = dsys::recv_packet(helper.as_fd(), &mut pkt, 0).unwrap();
+    assert!(Message::parse(&pkt).unwrap().is(Kind::Flush));
+    let _ = dsys::recv_packet(helper.as_fd(), &mut pkt, 0).unwrap();
+    let z = Message::parse(&pkt).unwrap();
+    assert!(z.is(Kind::ZeroCopyFrame) && z.a == target.slot as u32 && z.d == ZERO_COPY_SYNCED);
+
+    let rel_fence = dsys::memfd("rel-fence", 4).unwrap();
+    Message::new(Kind::Done, 3, 0, 0, 0).send(helper.as_fd(), &[], 0).unwrap();
+    Message::new(Kind::Done, 0, 0, DONE_SLOT | DONE_FAILED, target.slot as u32)
+        .send(helper.as_fd(), &[rel_fence.as_fd()], 0)
+        .unwrap();
+    let _ = dsys::recv_packet(host.as_fd(), &mut pkt, 0).unwrap();
+    let d1 = Message::parse(&pkt).unwrap();
+    assert!(d1.is(Kind::Done) && d1.c & DONE_SLOT == 0 && Message::wide(d1.a, d1.b) == 3);
+    let r2 = dsys::recv_packet(host.as_fd(), &mut pkt, 0).unwrap();
+    let d2 = Message::parse(&pkt).unwrap();
+    assert!(d2.is(Kind::Done) && d2.c & DONE_SLOT != 0 && d2.d == target.slot as u32 && r2.fds.len() == 1);
+    target.fence = r2.fds.into_iter().next();
+    client.zero_copy_pool.as_mut().unwrap().release_slot(target.slot, target.fence, true);
+    assert!(!client.zero_copy_pool.as_ref().unwrap().slots[target.slot].busy);
+}

@@ -182,6 +182,31 @@ pub fn open(loader: &str, cache: Option<&str>) -> Result<NmbDevice, String> {
         let (_, raw) = instance.raw();
         // SAFETY: the instance listed the device.
         let limits = unsafe { raw.get_physical_device_properties(physical.raw()) }.limits;
+        let mut driver_props = ash::vk::PhysicalDeviceDriverProperties::default();
+        let mut props2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+        // SAFETY: the instance supports Vulkan 1.1+ physical device properties2.
+        unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props2) };
+        if driver_props.driver_id == ash::vk::DriverId::MESA_TURNIP {
+            let dev_raw = device.raw();
+            let get_proc = |names: [&CStr; 2]| {
+                names.into_iter().find_map(|sym| {
+                    // SAFETY: `dev_raw.device` belongs to `dev_raw.instance`.
+                    unsafe { dev_raw.instance.get_device_proc_addr(dev_raw.device.handle(), sym.as_ptr()) }
+                })
+            };
+            if let (Some(to_image), Some(to_buffer)) = (
+                get_proc([c"vkCmdCopyBufferToImage2", c"vkCmdCopyBufferToImage2KHR"]),
+                get_proc([c"vkCmdCopyImageToBuffer2", c"vkCmdCopyImageToBuffer2KHR"]),
+            ) {
+                // SAFETY: both entry points come from `dev_raw.device` and stay valid for its life.
+                unsafe {
+                    device.enable_copy_rotation(rt::TurnedCopyCommands {
+                        to_image: std::mem::transmute::<unsafe extern "system" fn(), ash::vk::PFN_vkCmdCopyBufferToImage2>(to_image),
+                        to_buffer: std::mem::transmute::<unsafe extern "system" fn(), ash::vk::PFN_vkCmdCopyImageToBuffer2>(to_buffer),
+                    });
+                }
+            }
+        }
         return Ok(NmbDevice {
             device,
             indices,

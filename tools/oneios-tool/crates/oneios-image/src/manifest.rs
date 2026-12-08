@@ -75,6 +75,23 @@ pub fn make_manifest(
     seed_info: Option<Value>,
     tweaks: Option<Value>,
 ) -> Result<(usize, i128), Fail> {
+    make_manifest_with_store_gib(profile, setdir, inputs, seed_info, tweaks, None)
+}
+
+/// Like [`make_manifest`], with an optional explicit `store_gib` (1..=4096 GiB) override for `data.store_gib`.
+pub fn make_manifest_with_store_gib(
+    profile: &Profile,
+    setdir: &str,
+    inputs: Option<Value>,
+    seed_info: Option<Value>,
+    tweaks: Option<Value>,
+    store_gib: Option<u32>,
+) -> Result<(usize, i128), Fail> {
+    if let Some(g) = store_gib {
+        if !(1..=4096).contains(&g) {
+            return Err(err!("--store-gib {g}: must be a whole number of GiB from 1 to 4096"));
+        }
+    }
     let (o, image) = (profile.table("os"), profile.table("image"));
     let empty = Value::dict();
     let names = image.get("files").unwrap_or(&empty).as_dict().unwrap_or(&[]);
@@ -256,7 +273,11 @@ pub fn make_manifest(
     d.set("volume_uuid", data.get("volume_uuid").and_then(Value::as_str).unwrap_or("").to_uppercase());
     d.set("volume_name", data.get("volume_name").cloned().unwrap_or(Value::str("Data")));
     d.set("case_sensitive", true);
-    d.set("store_gib", data.get("store_gib").cloned().unwrap_or(Value::Int(16)));
+    let gib = store_gib.map_or_else(
+        || data.get("store_gib").cloned().unwrap_or(Value::Int(16)),
+        |g| Value::Int(i128::from(g)),
+    );
+    d.set("store_gib", gib);
     m.set("data", d);
     m.set("kernel", if have.contains(kernel) { Value::str(kernel) } else { Value::Null });
     m.set("tweaks", tweaks.unwrap_or(Value::Null));
@@ -290,6 +311,11 @@ pub fn load_manifest(path: &str) -> Result<Value, Fail> {
     for key in ["version", "build", "device"] {
         if !matches!(m.get(key), Some(Value::Str(_))) {
             return Err(err!("{path}: {key} is missing"));
+        }
+    }
+    if let Some(gib) = m.get("data").and_then(|d| d.get("store_gib")) {
+        if !py::as_int(gib).is_some_and(|n| (1..=4096).contains(&n)) {
+            return Err(err!("{path}: data.store_gib must be a whole number of GiB from 1 to 4096"));
         }
     }
     let files = match m.get("files") {
@@ -773,5 +799,34 @@ mod tests {
         verify_dir(&set, true).unwrap();
         fs::remove_file(format!("{set}/overlay/userland/xnuhost.conf")).unwrap();
         verify_dir(&set, false).unwrap();
+    }
+
+    #[test]
+    fn manifest_store_gib_override_and_validation() {
+        let tmp = Tmp::new("manifest-store-gib");
+        let set = fake_set(&tmp, true, true);
+        let profile = profile::load_profile(&tmp.path("test.toml")).unwrap();
+
+        assert_eq!(
+            error(make_manifest_with_store_gib(&profile, &set, None, None, None, Some(0))),
+            "--store-gib 0: must be a whole number of GiB from 1 to 4096"
+        );
+        assert_eq!(
+            error(make_manifest_with_store_gib(&profile, &set, None, None, None, Some(4097))),
+            "--store-gib 4097: must be a whole number of GiB from 1 to 4096"
+        );
+
+        make_manifest_with_store_gib(&profile, &set, None, None, None, Some(256)).unwrap();
+        let m = load(&format!("{set}/manifest.json"));
+        assert_eq!(m.get("data").and_then(|d| d.get("store_gib")).and_then(py::as_int), Some(256));
+        verify_dir(&set, true).unwrap();
+
+        let mut bad = m.clone();
+        bad.get_mut("data").unwrap().set("store_gib", Value::Int(0));
+        fs::write(format!("{set}/manifest.json"), json::dumps(&bad, Some(2), false)).unwrap();
+        assert_eq!(
+            error(verify_dir(&set, true)),
+            format!("{set}/manifest.json: data.store_gib must be a whole number of GiB from 1 to 4096")
+        );
     }
 }

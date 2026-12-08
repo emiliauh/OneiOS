@@ -147,6 +147,9 @@ pub enum Command {
         /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
         #[arg(long, value_name = "DIR")]
         service_tree: Option<PathBuf>,
+        /// additional signed arm64e extension dylib(s) to stage under addons/NAME.dylib (e.g. liboneios-cellui.dylib)
+        #[arg(long = "ext-dylib", value_name = "FILE")]
+        ext_dylibs: Vec<PathBuf>,
     },
 }
 
@@ -187,8 +190,8 @@ fn run(command: Command) -> anyhow::Result<i32> {
         Command::MetalRecord { root, bundle, record, hooks, target } => metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0),
         Command::BundleRecord { root, bundle, record, target, sources } => metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0),
         Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
-        Command::Addon { output, metal, camera, gl, merge, replace, service_tree } => {
-            metal::addon_with(&output, metal.as_deref(), camera.as_deref(), gl.as_deref(), merge.as_deref(), replace, service_tree.as_deref()).map(|()| 0)
+        Command::Addon { output, metal, camera, gl, merge, replace, service_tree, ext_dylibs } => {
+            metal::addon_with_ext(&output, metal.as_deref(), camera.as_deref(), gl.as_deref(), merge.as_deref(), replace, service_tree.as_deref(), &ext_dylibs).map(|()| 0)
         }
     }
 }

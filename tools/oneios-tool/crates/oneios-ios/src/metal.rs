@@ -102,6 +102,20 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-a750-sysmem-clear-coherency.patch".into()));
                 // userland/metal/turnip-a750-sysmem-prim-mode.patch: Adreno 750 dynamic FLUSH_PER_OVERLAP override on dynamic feedback / input-attachment draws.
                 a.push(Value::String("patches/mesa/turnip-a750-sysmem-prim-mode.patch".into()));
+                // userland/metal/turnip-rotated-copy.patch: Turnip VK_EXT_image_2d_view_of_3d / rotated buffer-image copy support.
+                a.push(Value::String("patches/mesa/turnip-rotated-copy.patch".into()));
+                // userland/metal/turnip-a8xx-split-large-indirect-draws.patch (CHIP >= A8XX): split large indirect draws to prevent A8xx CP hang.
+                a.push(Value::String("patches/mesa/turnip-a8xx-split-large-indirect-draws.patch".into()));
+                // userland/metal/fdl-a8xx-buffer-descriptor-num-elements.patch (CHIP >= A8XX): fix fdl6 buffer descriptor num_elements encoding.
+                a.push(Value::String("patches/mesa/fdl-a8xx-buffer-descriptor-num-elements.patch".into()));
+                // userland/metal/turnip-gen8-tex-line-offset.patch (CHIP >= A8XX): Gen8 texture line offset layout fix.
+                a.push(Value::String("patches/mesa/turnip-gen8-tex-line-offset.patch".into()));
+                // userland/metal/fdl-gen8-multi-plane-descriptor-base.patch (CHIP >= A8XX): Gen8 multi-plane descriptor base fix.
+                a.push(Value::String("patches/mesa/fdl-gen8-multi-plane-descriptor-base.patch".into()));
+                // userland/metal/turnip-graphics-cache-feedback.patch: avoid stale graphics cache feedback invalidations.
+                a.push(Value::String("patches/mesa/turnip-graphics-cache-feedback.patch".into()));
+                // userland/metal/turnip-msaa-resolved-prefers-gmem.patch (chip >= 8 or TU_MSAA_RESOLVED_GMEM=1): keep resolved MSAA surfaces in GMEM.
+                a.push(Value::String("patches/mesa/turnip-msaa-resolved-prefers-gmem.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },
@@ -1459,6 +1473,33 @@ fn camera_files(dir: &Path) -> Result<Vec<AddonFile>> {
     Ok(vec![("camera/MediaCapture/H9ISP.mediacapture".into(), file_mode(&file)?, data)])
 }
 
+/// Validate an external signed `arm64e` guest dylib and return its `addons/<filename>` entry at mode `0o755`.
+fn ext_dylib_file(path: &Path) -> Result<AddonFile> {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\') && n.ends_with(".dylib"))
+        .ok_or_else(|| anyhow!("{}: --ext-dylib must name a *.dylib file", path.display()))?;
+    let data = std::fs::read(path).with_context(|| path.display().to_string())?;
+    let slices = oneios_tweaks::macho::describe(&data)
+        .map_err(|e| anyhow!("{}: not a valid signed Mach-O ({e})", path.display()))?;
+    if slices.is_empty() {
+        bail!("{}: Mach-O has no slices", path.display());
+    }
+    for slice in &slices {
+        if slice.arch != "arm64e" {
+            bail!("{}: slice {} is not arm64e", path.display(), slice.arch);
+        }
+        if !slice.adhoc {
+            bail!("{}: slice ({}) must be ad-hoc signed", path.display(), slice.identifier);
+        }
+        if slice.identifier.is_empty() || slice.identifier.starts_with("com.apple.") {
+            bail!("{}: invalid bundle/install identifier {:?}", path.display(), slice.identifier);
+        }
+    }
+    Ok((format!("addons/{filename}"), 0o755, data))
+}
+
 /// `ios gpuaddon BUNDLE OUTPUT`: the Metal bundle alone as the boot addon (byte for byte what it was before
 /// `ios addon`).
 pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
@@ -1491,8 +1532,22 @@ pub fn addon_with(
     replace: bool,
     service_tree: Option<&Path>,
 ) -> Result<()> {
-    if metal.is_none() && camera.is_none() && merge.is_none() && service_tree.is_none() {
-        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --service-tree DIR or --merge ADDON: nothing to put in it");
+    addon_with_ext(output, metal, camera, gl, merge, replace, service_tree, &[])
+}
+
+/// Composable [`addon_with`] plus repeatable `--ext-dylib` signed extension dylibs under `addons/`.
+pub fn addon_with_ext(
+    output: &Path,
+    metal: Option<&Path>,
+    camera: Option<&Path>,
+    gl: Option<&Path>,
+    merge: Option<&Path>,
+    replace: bool,
+    service_tree: Option<&Path>,
+    ext_dylibs: &[std::path::PathBuf],
+) -> Result<()> {
+    if metal.is_none() && camera.is_none() && merge.is_none() && service_tree.is_none() && ext_dylibs.is_empty() {
+        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --service-tree DIR, --ext-dylib FILE or --merge ADDON: nothing to put in it");
     }
     let mut files = if let Some(path) = merge {
         let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
@@ -1512,6 +1567,9 @@ pub fn addon_with(
     }
     if let Some(tree) = service_tree {
         added.extend(boot_addon::service_tree_files(tree)?);
+    }
+    for dylib in ext_dylibs {
+        added.push(ext_dylib_file(dylib)?);
     }
     if replace {
         let Some(path) = merge else { bail!("ios addon --replace needs --merge ADDON: there is nothing to replace") };
@@ -2000,6 +2058,105 @@ mod tests {
         std::fs::write(dir.join("other.dylib"), b"x").unwrap();
         assert!(addon(&dir.join("x"), None, Some(&dir.join("other.dylib")), None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ext_dylib_merges_replaces_and_emits_cdhashes() {
+        fn fake_signed_macho(arch_subtype: u32, ident: &[u8]) -> Vec<u8> {
+            use sha2::Digest;
+            let payload = b"oneios test dylib";
+            let mut ident_z = ident.to_vec();
+            ident_z.push(0);
+            let hash_offset = 44 + ident_z.len() as u32;
+            let code_hash = sha2::Sha256::digest(payload).to_vec();
+            let mut fields = Vec::new();
+            for value in [0x20400u32, 0x2, hash_offset, 44, 0, 1, payload.len() as u32] {
+                fields.extend_from_slice(&value.to_be_bytes());
+            }
+            fields.extend_from_slice(&[32, 2, 0, 12]);
+            fields.extend_from_slice(&0u32.to_be_bytes());
+            let mut directory = vec![0xFADE0C02u32.to_be_bytes().as_slice()].concat();
+            directory.extend_from_slice(&((8 + fields.len() + ident_z.len() + code_hash.len()) as u32).to_be_bytes());
+            directory.extend_from_slice(&fields);
+            directory.extend_from_slice(&ident_z);
+            directory.extend_from_slice(&code_hash);
+            let mut signature = Vec::new();
+            for value in [0xFADE0CC0u32, 20 + directory.len() as u32, 1, 0, 20] {
+                signature.extend_from_slice(&value.to_be_bytes());
+            }
+            signature.extend_from_slice(&directory);
+            let build: Vec<u8> = [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            let commands_size = build.len() as u32 + 16;
+            let signature_offset = 32 + commands_size + payload.len() as u32;
+            let mut data = Vec::new();
+            for value in [0xFEEDFACFu32, 0x0100000C, arch_subtype, 6, 2, commands_size, 0, 0] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(&build);
+            for value in [0x1Du32, 16, signature_offset, signature.len() as u32] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(payload);
+            data.extend_from_slice(&signature);
+            data
+        }
+
+        let dir = std::env::temp_dir().join(format!("oneios-ios-ext-dylib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = dir.join("NativeAdrenoMetal.bundle");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("Info.plist"), b"<plist/>").unwrap();
+
+        let cellui = dir.join("liboneios-cellui.dylib");
+        let s25u = dir.join("liboneios-s25u-ui.dylib");
+        std::fs::write(&cellui, fake_signed_macho(0x8000_0002, b"com.oneios.cellui")).unwrap();
+        std::fs::write(&s25u, fake_signed_macho(0x8000_0002, b"com.oneios.s25u-ui")).unwrap();
+
+        let base = dir.join("base.gpuaddon");
+        addon(&base, Some(&b), None, None).unwrap();
+
+        let merged = dir.join("merged.gpuaddon");
+        addon_with_ext(&merged, None, None, None, Some(&base), true, None, &[cellui.clone(), s25u]).unwrap();
+        let files = read_gpuaddon(&std::fs::read(&merged).unwrap()).unwrap();
+        let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                "addons/NativeAdrenoMetal.bundle/Info.plist",
+                "addons/NativeAdrenoMetal.publish",
+                "addons/liboneios-cellui.dylib",
+                "addons/liboneios-s25u-ui.dylib",
+            ]
+        );
+        let hashes = std::fs::read_to_string(dir.join("merged.gpuaddon.cdhashes")).unwrap();
+        assert!(hashes.contains("addons/liboneios-cellui.dylib"), "{hashes}");
+        assert!(hashes.contains("addons/liboneios-s25u-ui.dylib"), "{hashes}");
+
+        // Replace one dylib without dropping Metal bundle or other ext dylib.
+        let cellui_v2 = dir.join("v2/liboneios-cellui.dylib");
+        std::fs::create_dir_all(cellui_v2.parent().unwrap()).unwrap();
+        std::fs::write(&cellui_v2, fake_signed_macho(0x8000_0002, b"com.oneios.cellui")).unwrap();
+        let replaced = dir.join("replaced.gpuaddon");
+        addon_with_ext(&replaced, None, None, None, Some(&merged), true, None, &[cellui_v2]).unwrap();
+        let rnames: Vec<String> = read_gpuaddon(&std::fs::read(&replaced).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
+        assert_eq!(
+            rnames,
+            [
+                "addons/NativeAdrenoMetal.bundle/Info.plist",
+                "addons/NativeAdrenoMetal.publish",
+                "addons/liboneios-s25u-ui.dylib",
+                "addons/liboneios-cellui.dylib",
+            ]
+        );
+
+        // Refusals: non-arm64e slice and com.apple.* identifier.
+        let non_arm64e = dir.join("libbadarch.dylib");
+        std::fs::write(&non_arm64e, fake_signed_macho(0, b"com.oneios.bad")).unwrap();
+        assert!(ext_dylib_file(&non_arm64e).is_err());
+        let apple_id = dir.join("libapple.dylib");
+        std::fs::write(&apple_id, fake_signed_macho(0x8000_0002, b"com.apple.bad")).unwrap();
+        assert!(ext_dylib_file(&apple_id).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

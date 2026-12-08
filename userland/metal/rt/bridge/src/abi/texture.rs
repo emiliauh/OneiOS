@@ -165,7 +165,8 @@ fn over_buffer(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor,
     let b = get(buffer)?;
     let d = device_of(b.device);
     let (desc, source) = descriptor(descriptor_, swizzle)?;
-    let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| b.buffer.new_texture(&desc, i, offset, bytes_per_row))
+    let rotation = u32_of(source.rotation, "rotation")?;
+    let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| b.buffer.new_rotated_texture(&desc, i, offset, bytes_per_row, rotation))
         .map_err(|w| format!("texture over a buffer: {w}"))?;
     Ok(boxed(NmbTexture::new(t, d, index, source, b.key)))
 }

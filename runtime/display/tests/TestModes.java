@@ -92,6 +92,18 @@ public final class TestModes {
         }
     }
 
+    public static final class SingleArgArraySc {
+        static ArraySpecs lastSpecs;
+
+        public static boolean setDesiredDisplayModeSpecs(ArraySpecs[] specs) {
+            if (specs == null || specs.length != 1 || specs[0] == null || specs[0].displayToken == null) {
+                return false;
+            }
+            lastSpecs = specs[0];
+            return "disp-17-1arg".equals(specs[0].displayToken);
+        }
+    }
+
     private static void testApplyModeSpecs() {
         try {
             LegacySpecs legacy = new LegacySpecs();
@@ -106,6 +118,13 @@ public final class TestModes {
             check(viaArray && "disp-17".equals(ArraySc.lastToken) && ArraySc.lastSpecs == arrSpecs
                     && "disp-17".equals(arrSpecs.displayToken),
                     "Android 17 DesiredDisplayModeSpecs[] overload sets displayToken");
+
+            ArraySpecs oneArgSpecs = new ArraySpecs();
+            oneArgSpecs.defaultMode = 0;
+            viaArray = OneiOSDisplay.applyModeSpecs(SingleArgArraySc.class, String.class, "disp-17-1arg", oneArgSpecs);
+            check(viaArray && SingleArgArraySc.lastSpecs == oneArgSpecs
+                    && "disp-17-1arg".equals(oneArgSpecs.displayToken),
+                    "Android 17 single-arg DesiredDisplayModeSpecs[] overload sets displayToken");
 
             boolean refused = false;
             try {

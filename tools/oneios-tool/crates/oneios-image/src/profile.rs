@@ -255,6 +255,11 @@ pub fn load_profile(path: &str) -> Result<Profile, Fail> {
     if data.get("epoch").and_then(py::as_int).is_none() {
         return Err(err!("{path}: [data] epoch (seconds, the time of files the build adds) is missing"));
     }
+    if let Some(gib) = data.get("store_gib") {
+        if !py::as_int(gib).is_some_and(|n| (1..=4096).contains(&n)) {
+            return Err(err!("{path}: [data] store_gib must be a whole number of GiB from 1 to 4096"));
+        }
+    }
     p.set("_sha256", oneios_common::sha256_hex(&raw));
     p.set("_file", py::basename(path));
     Ok(Profile { p, datetime })
@@ -434,6 +439,8 @@ mod tests {
             ("two", good.replace("role = \"restore\"", "role = \"os\""), "two members with role os"),
             ("missing", without("trust-app"), "no member with role trust-app"),
             ("epoch", good.replace("epoch = 1700000000", "epoch = \"soon\""), "[data] epoch (seconds, the time of files the build adds) is missing"),
+            ("store-gib-zero", good.replace("epoch = 1700000000", "epoch = 1700000000\nstore_gib = 0"), "[data] store_gib must be a whole number of GiB from 1 to 4096"),
+            ("store-gib-str", good.replace("epoch = 1700000000", "epoch = 1700000000\nstore_gib = \"big\""), "[data] store_gib must be a whole number of GiB from 1 to 4096"),
             ("sha", good.replace("sha256 = \"00", "sha256 = \"zz"), "[ipsw] sha256 is not 64 hex digits"),
             ("os", good.replace("board = \"t1ap\"", "board = 5"), "[os] board is missing or not a str"),
             ("size", good.replace("size = 12345\nsha256", "size = \"big\"\nsha256"), "[ipsw] size is missing or not a int"),

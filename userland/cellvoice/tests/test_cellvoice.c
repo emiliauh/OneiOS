@@ -262,13 +262,41 @@ test_event_and_ims_decoding_and_callkit_mapping(void)
 	/* Reject wrong proc / empty addr / CallKit controller vs native disconnect helpers */
 	assert(!cellvoice_should_use_call_controller(CELLVOICE_PROCESS_CALLSERVICESD));
 	assert(cellvoice_should_use_call_controller(CELLVOICE_PROCESS_MOBILEPHONE));
+	assert(cellvoice_should_use_call_controller(CELLVOICE_PROCESS_IGNORE));
 	assert(cellvoice_should_forward_native_disconnect());
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_FAILED, 503) == 1L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_FAILED, 408) == 3L);
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_FAILED, 0) == 1L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 408) == 3L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 480) == 3L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 403) == 1L);
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 486) == 1L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 200) == 2L);
+	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 0) == 2L);
+
+	/* Terminal OB_CELL_CALL_ENDED / OB_CELL_CALL_FAILED unpack and hangup op frame */
+	memset(&ev, 0, sizeof(ev));
+	ev.seq = 99u;
+	ev.call_id = 1u;
+	ev.state = OB_CELL_CALL_ENDED;
+	ev.sip_code = 200;
+	memset(&w.frame, 0, sizeof(w.frame));
+	w.frame.msg_type = OB_CELL_VOICE_EVENT;
+	w.frame.payload_len = (uint32_t)sizeof(ev);
+	memcpy(w.frame.payload, &ev, sizeof(ev));
+	assert(cellvoice_unpack_event(&w.frame, &decoded));
+	assert(decoded.state == OB_CELL_CALL_ENDED && decoded.call_id == 1u);
+
+	ev.state = OB_CELL_CALL_FAILED;
+	ev.sip_code = 503;
+	memcpy(w.frame.payload, &ev, sizeof(ev));
+	assert(cellvoice_unpack_event(&w.frame, &decoded));
+	assert(decoded.state == OB_CELL_CALL_FAILED && decoded.sip_code == 503);
+
+	assert(cellvoice_pack_op_frame(&w.frame, 100u, 0u, OB_CELL_VOICE_OP_HANGUP, 1u, 0u, 0u));
+	struct ob_cell_voice_cmd hangup_cmd;
+	memcpy(&hangup_cmd, w.frame.payload, sizeof(hangup_cmd));
+	assert(hangup_cmd.op == OB_CELL_VOICE_OP_HANGUP && hangup_cmd.call_id == 0u);
 
 	/* Audio route mapping for CallKit / TelephonyUtilities speaker routing */
 	assert(OB_CELL_AUDIO_ROUTE_EARPIECE == 0u);

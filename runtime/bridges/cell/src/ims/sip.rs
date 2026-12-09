@@ -731,6 +731,9 @@ pub struct SipCallDialog {
     pub update_sent: bool,
     pub phase: SipCallPhase,
     pub outgoing: bool,
+    pub invite_branch: String,
+    pub invite_uri: String,
+    pub via_tcp: bool,
     pub remote_media: Option<SdpMediaRemote>,
     pub pending_offer_sdp: Option<String>,
 }
@@ -741,6 +744,7 @@ impl fmt::Debug for SipCallDialog {
             .field("call_id", &self.call_id)
             .field("phase", &self.phase)
             .field("outgoing", &self.outgoing)
+            .field("via_tcp", &self.via_tcp)
             .field("local_cseq", &self.local_cseq)
             .field("has_media", &self.remote_media.is_some())
             .finish()
@@ -751,6 +755,7 @@ impl Drop for SipCallDialog {
     fn drop(&mut self) {
         zeroize_string(&mut self.remote_uri);
         zeroize_string(&mut self.sip_call_id);
+        zeroize_string(&mut self.invite_uri);
     }
 }
 
@@ -820,10 +825,12 @@ impl Drop for SipUa {
 
 impl SipUa {
     pub fn new(cfg: SipUaConfig) -> Self {
+        static REG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = REG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let host = format_sip_host(cfg.ue_ip);
         Self {
-            reg_call_id: format!("oneios-reg-{}@{host}", cfg.spi_c),
-            reg_from_tag: format!("reg{}", cfg.spi_c),
+            reg_call_id: format!("oneios-reg-{}-{seq}@{host}", cfg.spi_c),
+            reg_from_tag: format!("reg{}-{seq}", cfg.spi_c),
             reg_cseq: 0,
             next_call_id: 1,
             branch_seq: 1,
@@ -867,19 +874,30 @@ impl SipUa {
         self.associated_uris.first().map(String::as_str).unwrap_or(&self.cfg.impu)
     }
 
-    fn user_part(&self) -> &str {
-        let u = self.preferred_public_uri();
-        u.strip_prefix("sip:").or_else(|| u.strip_prefix("tel:")).unwrap_or(u).split('@').next().unwrap_or("oneios")
+    fn user_part_of(uri: &str) -> &str {
+        uri.strip_prefix("sip:")
+            .or_else(|| uri.strip_prefix("tel:"))
+            .unwrap_or(uri)
+            .split('@')
+            .next()
+            .unwrap_or("oneios")
     }
 
-    fn contact_header(&self, port: u16, include_sms: bool) -> String {
+    fn contact_header_for_user(&self, user: &str, port: u16, include_sms: bool) -> String {
         let host = format_sip_host(self.cfg.ue_ip);
-        let user = self.user_part();
         let tp = self.cfg.transport.uri_param();
         let sms_tag = if include_sms { ";+g.3gpp.smsip" } else { "" };
         format!(
             "<sip:{user}@{host}:{port};transport={tp}>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"{sms_tag}"
         )
+    }
+
+    fn reg_contact_header(&self, port: u16, include_sms: bool) -> String {
+        self.contact_header_for_user(Self::user_part_of(&self.cfg.impu), port, include_sms)
+    }
+
+    fn contact_header(&self, port: u16, include_sms: bool) -> String {
+        self.contact_header_for_user(Self::user_part_of(self.preferred_public_uri()), port, include_sms)
     }
 
     fn security_client_header(&self) -> String {
@@ -949,17 +967,16 @@ impl SipUa {
             ),
         );
         msg.push_header("Max-Forwards", "70");
-        msg.push_header("Route", self.active_pcscf_route_header());
+        msg.push_header("Route", self.pcscf_route_header());
         msg.push_header("From", format!("<{}>;tag={}", self.cfg.impu, self.reg_from_tag));
         msg.push_header("To", format!("<{}>", self.cfg.impu));
         msg.push_header("Call-ID", self.reg_call_id.clone());
         msg.push_header("CSeq", format!("{} REGISTER", self.reg_cseq));
-        msg.push_header("Contact", self.contact_header(self.cfg.port_s, true));
+        msg.push_header("Contact", self.reg_contact_header(self.cfg.port_s, true));
         msg.push_header("Expires", "600000");
         msg.push_header("Supported", "path, sec-agree");
         msg.push_header("Require", "sec-agree");
         msg.push_header("Proxy-Require", "sec-agree");
-        msg.push_header("Security-Client", self.security_client_header());
         if let Some(sv) = &self.security_verify {
             msg.push_header("Security-Verify", sv.clone());
         }
@@ -997,7 +1014,7 @@ impl SipUa {
         msg.push_header("To", format!("<{}>", self.cfg.impu));
         msg.push_header("Call-ID", self.reg_call_id.clone());
         msg.push_header("CSeq", format!("{} REGISTER", self.reg_cseq));
-        msg.push_header("Contact", self.contact_header(self.cfg.port_s, true));
+        msg.push_header("Contact", self.reg_contact_header(self.cfg.port_s, true));
         msg.push_header("Expires", "600000");
         msg.push_header("Supported", "path, sec-agree");
         msg.push_header("Require", "sec-agree");
@@ -1108,7 +1125,7 @@ impl SipUa {
             msg.push_header("To", format!("<{}>", self.cfg.impu));
             msg.push_header("Call-ID", self.reg_call_id.clone());
             msg.push_header("CSeq", format!("{} REGISTER", self.reg_cseq));
-            msg.push_header("Contact", self.contact_header(self.cfg.port_s, true));
+            msg.push_header("Contact", self.reg_contact_header(self.cfg.port_s, true));
             msg.push_header("Expires", "600000");
             msg.push_header("Supported", "path, sec-agree");
             msg.push_header("Require", "sec-agree");
@@ -1186,6 +1203,12 @@ impl SipUa {
         self.dialogs.get(&call_id)
     }
 
+    pub fn set_dialog_via_tcp(&mut self, call_id: u32, via_tcp: bool) {
+        if let Some(dlg) = self.dialogs.get_mut(&call_id) {
+            dlg.via_tcp = via_tcp;
+        }
+    }
+
     /// Starts an outgoing VoLTE/VoNR call (`INVITE` with SDP offer) for `call_id`.
     pub fn start_outgoing_invite(&mut self, call_id: u32, callee: &str, rtp_port: u16) -> SipMessage {
         let target_uri = normalize_callee_uri(callee, &self.cfg.domain);
@@ -1233,7 +1256,7 @@ impl SipUa {
             SipCallDialog {
                 call_id,
                 sip_call_id,
-                remote_uri: target_uri,
+                remote_uri: target_uri.clone(),
                 local_tag,
                 remote_tag: None,
                 route_set: initial_routes,
@@ -1244,6 +1267,9 @@ impl SipUa {
                 update_sent: false,
                 phase: SipCallPhase::Dialing,
                 outgoing: true,
+                invite_branch: branch,
+                invite_uri: target_uri,
+                via_tcp: self.cfg.transport == SipTransportKind::Tcp,
                 remote_media: None,
                 pending_offer_sdp: None,
             },
@@ -1372,7 +1398,6 @@ impl SipUa {
                 push_common_headers(&mut update, &branch_update, format!("{} UPDATE", dlg.local_cseq));
                 update.push_header("Contact", contact);
                 update.push_header("Supported", "100rel, precondition");
-                update.push_header("Require", "sec-agree");
                 update.push_header("Proxy-Require", "sec-agree");
                 update.push_header("P-Access-Network-Info", pani);
                 update.push_header("Content-Type", "application/sdp");
@@ -1426,9 +1451,15 @@ impl SipUa {
 
         // >= 300 failure response
         if cseq_method == "INVITE" {
-            let ack_uri = dlg.remote_target.clone().unwrap_or_else(|| dlg.remote_uri.clone());
+            let ack_uri = if !dlg.invite_uri.is_empty() {
+                dlg.invite_uri.clone()
+            } else {
+                dlg.remote_target.clone().unwrap_or_else(|| dlg.remote_uri.clone())
+            };
             let mut ack = SipMessage::request("ACK", &ack_uri);
-            push_common_headers(&mut ack, &branch_prack, format!("{cseq_num} ACK"));
+            let ack_branch =
+                if !dlg.invite_branch.is_empty() { dlg.invite_branch.as_str() } else { branch_prack.as_str() };
+            push_common_headers(&mut ack, ack_branch, format!("{cseq_num} ACK"));
             actions.push(SipCallAction::SendMessage(ack));
         } else if (cseq_method == "PRACK" || cseq_method == "UPDATE")
             && matches!(*code, 405 | 488 | 501)
@@ -1508,9 +1539,15 @@ impl SipUa {
                 ("BYE", dlg.local_cseq)
             }
         };
-        let req_uri = dlg.remote_target.clone().unwrap_or_else(|| dlg.remote_uri.clone());
+        let (req_uri, via_branch) = if method == "CANCEL" {
+            let uri = if !dlg.invite_uri.is_empty() { dlg.invite_uri.clone() } else { dlg.remote_uri.clone() };
+            let br = if !dlg.invite_branch.is_empty() { dlg.invite_branch.clone() } else { branch };
+            (uri, br)
+        } else {
+            (dlg.remote_target.clone().unwrap_or_else(|| dlg.remote_uri.clone()), branch)
+        };
         let mut msg = SipMessage::request(method, &req_uri);
-        msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={branch}{via_rport}"));
+        msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={via_branch}{via_rport}"));
         msg.push_header("Max-Forwards", "70");
         for r in &dlg.route_set {
             msg.push_header("Route", r.clone());
@@ -1576,6 +1613,13 @@ impl SipUa {
                 let media = (!req.body.is_empty()).then(|| parse_sdp(&String::from_utf8_lossy(&req.body))).flatten();
                 let route_set: Vec<String> =
                     req.headers_all("Record-Route").into_iter().flat_map(split_csv_preserving_angles).collect();
+                let invite_uri = match &req.start {
+                    SipStartLine::Request { uri, .. } => uri.clone(),
+                    SipStartLine::Response { .. } => String::new(),
+                };
+                let invite_branch = vias.first().and_then(|v| extract_uri_param(v, "branch")).unwrap_or("").to_owned();
+                let via_tcp =
+                    vias.first().is_some_and(|v| v.trim_start().to_ascii_uppercase().starts_with("SIP/2.0/TCP "));
 
                 self.dialogs.insert(
                     call_id,
@@ -1593,6 +1637,9 @@ impl SipUa {
                         update_sent: false,
                         phase: SipCallPhase::Incoming,
                         outgoing: false,
+                        invite_branch,
+                        invite_uri,
+                        via_tcp,
                         remote_media: media.clone(),
                         pending_offer_sdp: None,
                     },
@@ -2086,5 +2133,112 @@ mod tests {
         assert!(invite.header("Via").unwrap().starts_with("SIP/2.0/UDP "));
         assert!(invite.header("Via").unwrap().contains(";rport"));
         assert!(invite.header("Contact").unwrap().contains(";transport=udp>"));
+    }
+
+    #[test]
+    fn refresh_register_pins_impu_omits_sec_client_and_dialog_reuses_branch_uri() {
+        let dom = "ims.mnc280.mcc310.3gppnetwork.org";
+        let cfg = SipUaConfig {
+            ue_ip: "2600:387:1:2::5".parse().unwrap(),
+            pcscf_ip: "2001:1890:1001:2::1".parse().unwrap(),
+            pcscf_port: 5060,
+            port_c: 6100,
+            port_s: 6101,
+            spi_c: 0x3001,
+            spi_s: 0x3002,
+            impi: format!("310280123456789@{dom}"),
+            impu: format!("sip:310280123456789@{dom}"),
+            domain: dom.into(),
+            transport: SipTransportKind::Udp,
+        };
+        let ua_a = SipUa::new(cfg.clone());
+        let ua_b = SipUa::new(cfg);
+        assert_ne!(ua_a.reg_call_id(), ua_b.reg_call_id());
+        assert_ne!(ua_a.reg_from_tag, ua_b.reg_from_tag);
+
+        let mut ua = ua_a;
+        let sim = MockSimAka { autn_calls: Mutex::new(0), force_auts_first: false };
+        let mut r401 = SipMessage::response(401, "Unauthorized");
+        r401.push_header("CSeq", "1 REGISTER");
+        r401.push_header(
+            "WWW-Authenticate",
+            format!(
+                "Digest realm=\"{dom}\", nonce=\"{}\", algorithm=AKAv1-MD5, qop=\"auth\"",
+                base64_encode(&[1u8; 32])
+            ),
+        );
+        r401.push_header(
+            "Security-Server",
+            "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=9001;spi-s=9002;port-c=6100;port-s=6001",
+        );
+        ua.handle_register_response(&r401, &sim, Duration::from_secs(1)).unwrap();
+
+        let mut r200 = SipMessage::response(200, "OK");
+        r200.push_header("CSeq", "2 REGISTER");
+        r200.push_header("P-Associated-URI", format!("<sip:+15551234567@{dom}>"));
+        ua.handle_register_response(&r200, &sim, Duration::from_secs(1)).unwrap();
+
+        let refresh = ua.build_refresh_register();
+        assert_eq!(refresh.header("Security-Client"), None);
+        assert!(refresh.header("Security-Verify").is_some());
+        assert_eq!(refresh.header("Route"), Some("<sip:[2001:1890:1001:2::1]:5060;lr>"));
+        assert!(
+            refresh.header("Contact").unwrap().starts_with("<sip:310280123456789@[2600:387:1:2::5]:6101"),
+            "refresh Contact must pin to impu user-part: {:?}",
+            refresh.header("Contact")
+        );
+        assert!(refresh.encode().len() < 1200, "refresh REGISTER should fit unfragmented (<1200 B)");
+
+        // INVITE -> 183 (UPDATE omits Require: sec-agree) -> CANCEL reuses invite_branch + invite_uri.
+        let inv = ua.start_outgoing_invite(1, "611", 40000);
+        let inv_branch = extract_uri_param(inv.header("Via").unwrap(), "branch").unwrap().to_owned();
+        let inv_uri = match &inv.start {
+            SipStartLine::Request { uri, .. } => uri.clone(),
+            _ => unreachable!(),
+        };
+        let mut r183 = SipMessage::response(183, "Session Progress");
+        r183.push_header("CSeq", "1 INVITE");
+        r183.push_header("To", format!("<{inv_uri}>;tag=srv"));
+        r183.push_header("Require", "precondition");
+        r183.push_header("Content-Type", "application/sdp");
+        r183.body = b"v=0\r\no=- 1 1 IN IP6 2001:1890:1001:2::9\r\ns=-\r\nc=IN IP6 2001:1890:1001:2::9\r\nt=0 0\r\nm=audio 50010 RTP/AVP 104\r\na=curr:qos local none\r\n".to_vec();
+        let acts = ua.handle_call_response(1, &r183).unwrap();
+        let upd = acts
+            .iter()
+            .find_map(|a| match a {
+                SipCallAction::SendMessage(m) if matches!(&m.start, SipStartLine::Request { method, .. } if method == "UPDATE") => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(upd.header("Require"), None);
+        assert_eq!(upd.header("Proxy-Require"), Some("sec-agree"));
+        assert!(upd.header("Security-Verify").is_some());
+
+        let cancel = ua.build_hangup_or_cancel(1).unwrap();
+        assert!(
+            matches!(&cancel.start, SipStartLine::Request { method, uri } if method == "CANCEL" && uri == &inv_uri)
+        );
+        assert_eq!(extract_uri_param(cancel.header("Via").unwrap(), "branch"), Some(inv_branch.as_str()));
+
+        // Separate call rejected with 486 -> >=300 ACK reuses invite_branch + invite_uri.
+        let inv2 = ua.start_outgoing_invite(2, "611", 40002);
+        let inv2_branch = extract_uri_param(inv2.header("Via").unwrap(), "branch").unwrap().to_owned();
+        let inv2_uri = match &inv2.start {
+            SipStartLine::Request { uri, .. } => uri.clone(),
+            _ => unreachable!(),
+        };
+        let mut r486 = SipMessage::response(486, "Busy Here");
+        r486.push_header("CSeq", "1 INVITE");
+        r486.push_header("To", format!("<{inv2_uri}>;tag=busy"));
+        let ack_acts = ua.handle_call_response(2, &r486).unwrap();
+        let ack = ack_acts
+            .iter()
+            .find_map(|a| match a {
+                SipCallAction::SendMessage(m) if matches!(&m.start, SipStartLine::Request { method, .. } if method == "ACK") => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(&ack.start, SipStartLine::Request { method, uri } if method == "ACK" && uri == &inv2_uri));
+        assert_eq!(extract_uri_param(ack.header("Via").unwrap(), "branch"), Some(inv2_branch.as_str()));
     }
 }

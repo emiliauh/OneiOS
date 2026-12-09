@@ -504,12 +504,13 @@ pub fn decode_rf_band_info_tlvs(tlvs: &[u8], out: &mut QrtrRfTelemetry) {
                     let ch = u32::from(u16::from_le_bytes([val[off + 3], val[off + 4]]));
                     if let Some(band) = map_qmi_band_to_3gpp(radio_if, raw_band) {
                         out.band = Some(band);
-                        if ch > 0 {
-                            out.arfcn = Some(ch);
-                        }
                         if radio_if == QMI_RADIO_IF_NR5G {
+                            out.arfcn = None;
                             out.is_nr = true;
                             break;
+                        }
+                        if ch > 0 {
+                            out.arfcn = Some(ch);
                         }
                     }
                 }
@@ -699,7 +700,11 @@ pub fn merge_rf_telemetry(snap: &mut CellRfSnapshot, telem: &QrtrRfTelemetry) {
             id.band = Some(b);
         }
         if let Some(a) = telem.arfcn {
-            id.arfcn = Some(a);
+            let keep_existing_nr_arfcn =
+                id.arfcn.is_some_and(|cur| cur > u32::from(u16::MAX)) && a <= u32::from(u16::MAX);
+            if !keep_existing_nr_arfcn {
+                id.arfcn = Some(a);
+            }
         }
         if let Some(bw) = telem.dl_bandwidth_khz {
             id.dl_bandwidth_khz = Some(bw);
@@ -910,5 +915,57 @@ mod tests {
         merge_rf_telemetry(&mut empty_snap, &QrtrRfTelemetry::default());
         assert!(!empty_snap.valid);
         probe_and_merge_rf(&mut empty_snap);
+    }
+
+    #[test]
+    fn tlv_0x01_skips_nr_arfcn_and_merge_preserves_32bit_nr_arfcn() {
+        // TLV 0x01 with NR5G must NOT truncate a 32-bit NR-ARFCN into out.arfcn.
+        let mut nr_01 = Vec::new();
+        let mut entries = vec![1u8];
+        entries.push(QMI_RADIO_IF_NR5G);
+        entries.extend_from_slice(&268u16.to_le_bytes()); // n77
+        entries.extend_from_slice(&43200u16.to_le_bytes()); // truncated 16-bit value
+        push_tlv(&mut nr_01, 0x01, &entries);
+        let mut telem_nr = QrtrRfTelemetry::default();
+        decode_rf_band_info_tlvs(&nr_01, &mut telem_nr);
+        assert_eq!(telem_nr.band, Some(77));
+        assert!(telem_nr.is_nr);
+        assert_eq!(telem_nr.arfcn, None);
+
+        // TLV 0x01 with LTE still populates 16-bit EARFCN.
+        let mut lte_01 = Vec::new();
+        let mut lte_entries = vec![1u8];
+        lte_entries.push(QMI_RADIO_IF_LTE);
+        lte_entries.extend_from_slice(&121u16.to_le_bytes()); // B2
+        lte_entries.extend_from_slice(&900u16.to_le_bytes());
+        push_tlv(&mut lte_01, 0x01, &lte_entries);
+        let mut telem_lte = QrtrRfTelemetry::default();
+        decode_rf_band_info_tlvs(&lte_01, &mut telem_lte);
+        assert_eq!(telem_lte.band, Some(2));
+        assert_eq!(telem_lte.arfcn, Some(900));
+
+        // merge_rf_telemetry preserves existing >65535 NR-ARFCN (633024) against <=65535 QRTR arfcn.
+        let mut snap = CellRfSnapshot {
+            valid: true,
+            slot: 1,
+            rat: OB_CELL_RAT_5G_NR,
+            rf_identity: Some(CellRfIdentity {
+                mcc: "310".into(),
+                mnc: "410".into(),
+                band: Some(77),
+                arfcn: Some(633024),
+                dl_bandwidth_khz: None,
+                is_nr: true,
+            }),
+            ..Default::default()
+        };
+        let truncated_telem = QrtrRfTelemetry { band: Some(2), arfcn: Some(900), ..Default::default() };
+        merge_rf_telemetry(&mut snap, &truncated_telem);
+        assert_eq!(snap.rf_identity.as_ref().unwrap().arfcn, Some(633024));
+
+        // Real 32-bit NR-ARFCN from TLV 0x12 (> 65535) may still update.
+        let real_32bit_telem = QrtrRfTelemetry { arfcn: Some(656736), is_nr: true, ..Default::default() };
+        merge_rf_telemetry(&mut snap, &real_32bit_telem);
+        assert_eq!(snap.rf_identity.as_ref().unwrap().arfcn, Some(656736));
     }
 }

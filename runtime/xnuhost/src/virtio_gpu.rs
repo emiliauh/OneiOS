@@ -123,7 +123,7 @@ fn skip_same_no_gpu_flush() -> bool {
 }
 
 /// Returns `true` only when a blob scanout flush repeats the exact same scanout resource, geometry/format, and GPU/2D
-/// generation within 250 ms after the first guest frame has already appeared.
+/// generation within 1000 ms after the first guest frame has already appeared.
 #[allow(clippy::too_many_arguments)]
 fn should_skip_same_no_gpu_flush(
     enabled: bool,
@@ -146,7 +146,7 @@ fn should_skip_same_no_gpu_flush(
         && scan == last_scan
         && gpu_gen == last_gpu_gen
         && xfer_gen == last_xfer_gen
-        && now_ns.saturating_sub(last_ns) < 250_000_000
+        && now_ns.saturating_sub(last_ns) < 1_000_000_000
 }
 /// The live blobs at most (C: an open-addressed table of 1 << 15 slots, three quarters full at most).
 const MAX_BLOBS: usize = (1 << 15) / 4 * 3;
@@ -1032,6 +1032,7 @@ struct Core {
     last_flushed_2d_gen: u64,
     last_flushed_ns: u64,
     no_gpu_skips: u64,
+    noted_no_gpu_skips: u64,
     flush_note: FlushNote,
     /// Scratch buffers for synchronous 2D `handle()` on queue 0.
     scratch: Scratch,
@@ -1180,6 +1181,15 @@ impl Core {
                 self.blobs_unref - self.noted_unref,
                 BLOB_REFUSED.load(Ordering::Relaxed)
             );
+        }
+        if self.no_gpu_skips != self.noted_no_gpu_skips {
+            logi!(
+                "virtio-gpu: {} s: no_gpu_skips +{} (total {})",
+                (now - self.blob_note_us) / 1_000_000,
+                self.no_gpu_skips - self.noted_no_gpu_skips,
+                self.no_gpu_skips
+            );
+            self.noted_no_gpu_skips = self.no_gpu_skips;
         }
         self.blob_note_us = now;
         self.noted_made = self.blobs_made;
@@ -2166,6 +2176,11 @@ impl Gpu {
         c.scanout_resource = 0;
         c.scan.width = 0;
         c.last_flushed_id = 0;
+        if c.no_gpu_skips > 0 {
+            logi!("virtio-gpu: teardown: no_gpu_skips {}", c.no_gpu_skips);
+            c.no_gpu_skips = 0;
+            c.noted_no_gpu_skips = 0;
+        }
         let Some(blobs) = c.blobs.as_mut() else {
             lock(&self.lanes).fences.clear();
             return;
@@ -2877,6 +2892,7 @@ pub fn create_in(
         last_flushed_2d_gen: 0,
         last_flushed_ns: 0,
         no_gpu_skips: 0,
+        noted_no_gpu_skips: 0,
         flush_note: FlushNote::default(),
         scratch: Scratch::default(),
     };
@@ -3276,10 +3292,24 @@ mod opaque_bgrx_tests {
     fn skip_same_no_gpu_flush_conditions() {
         let scan = Scan { width: 1320, height: 2860, format: FMT_BGRX, stride: 5376, offset: 0 };
         let last_ns = 1_000_000_000u64;
-        let within_ns = last_ns + 249_999_999;
+        let within_ns = last_ns + 999_999_999;
 
-        // Happy path: all conditions match within 250 ms.
+        // Happy path: all conditions match within 1000 ms (including idle 268.4 ms scanout heartbeats).
         assert!(should_skip_same_no_gpu_flush(true, true, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        assert!(should_skip_same_no_gpu_flush(
+            true,
+            true,
+            7,
+            scan,
+            42,
+            3,
+            7,
+            scan,
+            42,
+            3,
+            last_ns + 268_400_000,
+            last_ns
+        ));
 
         // Disabled (S24U default).
         assert!(!should_skip_same_no_gpu_flush(false, true, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
@@ -3297,7 +3327,7 @@ mod opaque_bgrx_tests {
         assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 43, 3, 7, scan, 42, 3, within_ns, last_ns));
         // New 2D transfer.
         assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 42, 4, 7, scan, 42, 3, within_ns, last_ns));
-        // 250 ms safety refresh boundary (>= 250_000_000 ns).
+        // 1000 ms safety refresh boundary (>= 1_000_000_000 ns).
         assert!(!should_skip_same_no_gpu_flush(
             true,
             true,
@@ -3309,7 +3339,7 @@ mod opaque_bgrx_tests {
             scan,
             42,
             3,
-            last_ns + 250_000_000,
+            last_ns + 1_000_000_000,
             last_ns
         ));
     }

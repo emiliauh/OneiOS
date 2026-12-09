@@ -21,7 +21,7 @@ use crate::iradio_voice::{IsimIdentity, SimAkaBackend};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -132,6 +132,12 @@ pub trait SipTransport: Send + Sync {
     }
     fn send_tcp(&mut self, bytes: &[u8], remote: SocketAddr) -> Result<(), String> {
         self.send_to(bytes, remote)
+    }
+    fn send_keepalive(&mut self, remote: SocketAddr) -> Result<(), String> {
+        self.send_to(b"\r\n\r\n", remote)
+    }
+    fn last_rx_transport_tag(&self) -> Option<&'static str> {
+        None
     }
     fn recv_from(&mut self, buf: &mut [u8], timeout: Duration) -> Result<Option<(usize, SocketAddr)>, String>;
 }
@@ -312,13 +318,76 @@ pub struct TcpSipTransport {
     stream: TcpStream,
     pub peer: SocketAddr,
     rx_buf: Vec<u8>,
+    eof: bool,
+}
+
+fn open_bound_tcp_fd(
+    fam: libc::c_int,
+    local_ip: IpAddr,
+    local_port: u16,
+    ifname: Option<&str>,
+    role_tag: &str,
+) -> std::io::Result<std::os::fd::RawFd> {
+    // SAFETY: opens an AF_INET/AF_INET6 stream socket, sets FD_CLOEXEC/SO_REUSEADDR, and binds without port-0 fallback.
+    let fd = unsafe { libc::socket(fam, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is an open socket owned here until transferred on success or closed on error.
+    unsafe {
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    if let Some(ifn) = ifname {
+        bind_fd_to_device(fd, ifn);
+    }
+    let (local_ss, local_len) = to_sockaddr_storage(SocketAddr::new(local_ip, local_port));
+    // SAFETY: `local_ss` is a valid initialized sockaddr of length `local_len`.
+    let bind_rc = unsafe { libc::bind(fd, (&local_ss as *const libc::sockaddr_storage).cast(), local_len) };
+    if bind_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        onebridges::log::log(
+            onebridges::log::Level::Info,
+            &format!("cell: ims: tcp {role_tag} port={local_port} failed errno={errno}: {err}"),
+        );
+        // SAFETY: `fd` has not been wrapped in an owned type yet.
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    Ok(fd)
 }
 
 impl TcpSipTransport {
     pub fn from_stream(stream: TcpStream, peer: SocketAddr) -> std::io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        Ok(Self { stream, peer, rx_buf: Vec::with_capacity(TCP_SIP_BUF_CAP) })
+        Ok(Self { stream, peer, rx_buf: Vec::with_capacity(TCP_SIP_BUF_CAP), eof: false })
+    }
+
+    /// Binds a non-blocking TCP listener strictly to `local_ip:local_port` and `ifname` (never falls back to port 0).
+    pub fn bind_listener(local_ip: IpAddr, local_port: u16, ifname: Option<&str>) -> std::io::Result<TcpListener> {
+        use std::os::fd::FromRawFd;
+        let fam = if local_ip.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+        let fd = open_bound_tcp_fd(fam, local_ip, local_port, ifname, "listener bind")?;
+        // SAFETY: `fd` is a bound stream socket ready for `listen()`.
+        if unsafe { libc::listen(fd, 8) } != 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `fd` has not been wrapped in `TcpListener` yet.
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        // SAFETY: `fd` is a valid listening socket transferred to `TcpListener`.
+        let listener = unsafe { TcpListener::from_raw_fd(fd) };
+        listener.set_nonblocking(true)?;
+        Ok(listener)
     }
 
     /// Connects to `remote` strictly bound to `local_ip:local_port` and `ifname` (never falls back to ephemeral port).
@@ -331,40 +400,7 @@ impl TcpSipTransport {
     ) -> std::io::Result<Self> {
         use std::os::fd::FromRawFd;
         let fam = if remote.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
-        // SAFETY: opens an AF_INET/AF_INET6 stream socket, sets FD_CLOEXEC/SO_REUSEADDR, binds, and connects.
-        let fd = unsafe { libc::socket(fam, libc::SOCK_STREAM, 0) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is an open socket owned here until wrapped in `OwnedFd`/`TcpStream`.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let one: libc::c_int = 1;
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                (&one as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-        if let Some(ifn) = ifname {
-            bind_fd_to_device(fd, ifn);
-        }
-        let (local_ss, local_len) = to_sockaddr_storage(SocketAddr::new(local_ip, local_port));
-        // SAFETY: `local_ss` is a valid initialized sockaddr of length `local_len`.
-        let bind_rc = unsafe { libc::bind(fd, (&local_ss as *const libc::sockaddr_storage).cast(), local_len) };
-        if bind_rc != 0 {
-            let err = std::io::Error::last_os_error();
-            let errno = err.raw_os_error().unwrap_or(0);
-            onebridges::log::log(
-                onebridges::log::Level::Info,
-                &format!("cell: ims: tcp bind port={local_port} failed errno={errno}: {err}"),
-            );
-            // SAFETY: `fd` has not been wrapped in `TcpStream` yet.
-            unsafe { libc::close(fd) };
-            return Err(err);
-        }
+        let fd = open_bound_tcp_fd(fam, local_ip, local_port, ifname, "bind")?;
         // SAFETY: `fd` is an open, valid TCP socket descriptor transferred to `TcpStream`.
         let stream = unsafe { TcpStream::from_raw_fd(fd) };
         stream.set_nonblocking(true)?;
@@ -406,7 +442,7 @@ impl TcpSipTransport {
                 return Err(std::io::Error::from_raw_os_error(so_err));
             }
         }
-        Ok(Self { stream, peer: remote, rx_buf: Vec::with_capacity(TCP_SIP_BUF_CAP) })
+        Ok(Self { stream, peer: remote, rx_buf: Vec::with_capacity(TCP_SIP_BUF_CAP), eof: false })
     }
 
     fn try_extract_buffered(&mut self, out_buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, String> {
@@ -438,10 +474,16 @@ impl TcpSipTransport {
     }
 
     fn read_nonblocking_into_buf(&mut self) -> Result<bool, String> {
+        if self.eof {
+            return Ok(false);
+        }
         let mut tmp = [0u8; 16384];
         loop {
             match self.stream.read(&mut tmp) {
-                Ok(0) => return Err("tcp peer closed".into()),
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(false);
+                }
                 Ok(n) => {
                     self.rx_buf.extend_from_slice(&tmp[..n]);
                     if self.rx_buf.len() >= TCP_SIP_BUF_CAP * 2 {
@@ -493,9 +535,12 @@ impl SipTransport for TcpSipTransport {
         if let Some(pkt) = self.try_extract_buffered(buf)? {
             return Ok(Some(pkt));
         }
-        self.read_nonblocking_into_buf()?;
+        let open = self.read_nonblocking_into_buf()?;
         if let Some(pkt) = self.try_extract_buffered(buf)? {
             return Ok(Some(pkt));
+        }
+        if !open {
+            return Err("tcp peer closed".into());
         }
         let deadline = Instant::now() + timeout;
         loop {
@@ -516,27 +561,185 @@ impl SipTransport for TcpSipTransport {
             if rc == 0 {
                 return Ok(None);
             }
-            self.read_nonblocking_into_buf()?;
+            let open = self.read_nonblocking_into_buf()?;
             if let Some(pkt) = self.try_extract_buffered(buf)? {
                 return Ok(Some(pkt));
+            }
+            if !open {
+                return Err("tcp peer closed".into());
             }
         }
     }
 }
 
-/// Combined live SIP transport using `UdpSipTransport` (ports `c`/`s`) plus lazy `TcpSipTransport` for >1200 B messages.
+enum TcpDrainResult {
+    Packet(usize, SocketAddr),
+    Pending,
+    Closed,
+}
+
+fn log_tcp_closed(role: char, buffered: usize, reason: &str) {
+    onebridges::log::log(
+        onebridges::log::Level::Info,
+        &format!("cell: ims: tcp stream closed/error role={role} buffered={buffered} reason={reason}"),
+    );
+}
+
+fn drain_one_tcp(t: &mut TcpSipTransport, role: char, buf: &mut [u8], do_read: bool) -> TcpDrainResult {
+    match t.try_extract_buffered(buf) {
+        Ok(Some((n, peer))) => return TcpDrainResult::Packet(n, peer),
+        Ok(None) => {}
+        Err(reason) => {
+            log_tcp_closed(role, t.rx_buf.len(), &reason);
+            return TcpDrainResult::Closed;
+        }
+    }
+    if t.eof {
+        log_tcp_closed(role, t.rx_buf.len(), "eof");
+        return TcpDrainResult::Closed;
+    }
+    if !do_read {
+        return TcpDrainResult::Pending;
+    }
+    let read_res = t.read_nonblocking_into_buf();
+    // Always extract any complete message from rx_buf before handling EOF or read errors.
+    match t.try_extract_buffered(buf) {
+        Ok(Some((n, peer))) => {
+            if read_res.is_err() {
+                t.eof = true;
+            }
+            return TcpDrainResult::Packet(n, peer);
+        }
+        Ok(None) => {}
+        Err(parse_err) => {
+            log_tcp_closed(role, t.rx_buf.len(), &parse_err);
+            return TcpDrainResult::Closed;
+        }
+    }
+    match read_res {
+        Ok(true) => TcpDrainResult::Pending,
+        Ok(false) => {
+            log_tcp_closed(role, t.rx_buf.len(), "eof");
+            TcpDrainResult::Closed
+        }
+        Err(reason) => {
+            log_tcp_closed(role, t.rx_buf.len(), &reason);
+            TcpDrainResult::Closed
+        }
+    }
+}
+
+const TCP_SERVER_CAP: usize = 4;
+
+/// Combined live SIP transport using `UdpSipTransport` (ports `c`/`s`), lazy client `TcpSipTransport` (`port_c`),
+/// and a non-blocking TCP server listener on `port_s` for incoming P-CSCF SIP requests.
 pub struct LiveSipTransport {
     udp: UdpSipTransport,
     tcp: Option<TcpSipTransport>,
+    tcp_listener: TcpListener,
+    tcp_servers: Vec<TcpSipTransport>,
     local_ip: IpAddr,
     port_c: u16,
+    port_s: u16,
     ifname: Option<String>,
+    last_rx_tag: Option<&'static str>,
 }
 
 impl LiveSipTransport {
     pub fn bind(local_ip: IpAddr, port_c: u16, port_s: u16, ifname: Option<&str>) -> std::io::Result<Self> {
         let udp = UdpSipTransport::bind_dual(local_ip, port_c, port_s, ifname)?;
-        Ok(Self { udp, tcp: None, local_ip, port_c, ifname: ifname.map(str::to_owned) })
+        let (actual_port_c, bound_ps) = udp.ports()?;
+        let actual_port_s = bound_ps.unwrap_or(port_s);
+        let tcp_listener = TcpSipTransport::bind_listener(local_ip, actual_port_s, ifname)?;
+        Ok(Self {
+            udp,
+            tcp: None,
+            tcp_listener,
+            tcp_servers: Vec::new(),
+            local_ip,
+            port_c: actual_port_c,
+            port_s: actual_port_s,
+            ifname: ifname.map(str::to_owned),
+            last_rx_tag: None,
+        })
+    }
+
+    pub fn ports(&self) -> (u16, u16) {
+        (self.port_c, self.port_s)
+    }
+
+    fn accept_pending_tcp_servers(&mut self) -> bool {
+        let mut accepted_any = false;
+        loop {
+            match self.tcp_listener.accept() {
+                Ok((stream, peer)) => {
+                    onebridges::log::log(onebridges::log::Level::Info, "cell: ims: tcp accept on port_s");
+                    match TcpSipTransport::from_stream(stream, peer) {
+                        Ok(tp) => {
+                            if self.tcp_servers.len() >= TCP_SERVER_CAP {
+                                let evicted = self.tcp_servers.remove(0);
+                                log_tcp_closed('S', evicted.rx_buf.len(), "evicted");
+                            }
+                            self.tcp_servers.push(tp);
+                            accepted_any = true;
+                        }
+                        Err(e) => {
+                            onebridges::log::log(
+                                onebridges::log::Level::Info,
+                                &format!("cell: ims: tcp accept setup error on port_s: {e}"),
+                            );
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!("cell: ims: tcp accept error on port_s: {e}"),
+                    );
+                    break;
+                }
+            }
+        }
+        accepted_any
+    }
+
+    fn drain_tcp_client(&mut self, buf: &mut [u8], do_read: bool) -> Option<(usize, SocketAddr)> {
+        let tcp = self.tcp.as_mut()?;
+        match drain_one_tcp(tcp, 'C', buf, do_read) {
+            TcpDrainResult::Packet(n, peer) => {
+                self.last_rx_tag = Some("TCP-C");
+                Some((n, peer))
+            }
+            TcpDrainResult::Pending => None,
+            TcpDrainResult::Closed => {
+                self.tcp = None;
+                None
+            }
+        }
+    }
+
+    fn drain_tcp_servers(&mut self, buf: &mut [u8], ready_indices: Option<&[usize]>) -> Option<(usize, SocketAddr)> {
+        let mut i = 0usize;
+        let mut orig_idx = 0usize;
+        while i < self.tcp_servers.len() {
+            let do_read = ready_indices.is_none_or(|idxs| idxs.contains(&orig_idx));
+            match drain_one_tcp(&mut self.tcp_servers[i], 'S', buf, do_read) {
+                TcpDrainResult::Packet(n, peer) => {
+                    self.last_rx_tag = Some("TCP-S");
+                    return Some((n, peer));
+                }
+                TcpDrainResult::Pending => {
+                    i += 1;
+                }
+                TcpDrainResult::Closed => {
+                    self.tcp_servers.remove(i);
+                }
+            }
+            orig_idx += 1;
+        }
+        None
     }
 }
 
@@ -546,6 +749,20 @@ impl SipTransport for LiveSipTransport {
     }
 
     fn send_from_server(&mut self, bytes: &[u8], remote: SocketAddr) -> Result<(), String> {
+        if let Some(idx) = self
+            .tcp_servers
+            .iter()
+            .rposition(|s| !s.eof && s.peer == remote)
+            .or_else(|| self.tcp_servers.iter().rposition(|s| !s.eof))
+        {
+            match self.tcp_servers[idx].send_to(bytes, remote) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let evicted = self.tcp_servers.remove(idx);
+                    log_tcp_closed('S', evicted.rx_buf.len(), &e);
+                }
+            }
+        }
         self.udp.send_from_server(bytes, remote)
     }
 
@@ -554,7 +771,7 @@ impl SipTransport for LiveSipTransport {
     }
 
     fn send_tcp(&mut self, bytes: &[u8], remote: SocketAddr) -> Result<(), String> {
-        let need_connect = self.tcp.as_ref().is_none_or(|t| t.peer != remote);
+        let need_connect = self.tcp.as_ref().is_none_or(|t| t.peer != remote || t.eof);
         if need_connect {
             let conn = TcpSipTransport::connect_bound(
                 self.local_ip,
@@ -570,26 +787,49 @@ impl SipTransport for LiveSipTransport {
             return Err("missing tcp stream".into());
         };
         if let Err(e) = tcp.send_to(bytes, remote) {
+            log_tcp_closed('C', tcp.rx_buf.len(), &e);
             self.tcp = None;
             return Err(e);
         }
         Ok(())
     }
 
-    fn recv_from(&mut self, buf: &mut [u8], timeout: Duration) -> Result<Option<(usize, SocketAddr)>, String> {
-        use std::os::fd::AsRawFd;
+    fn send_keepalive(&mut self, remote: SocketAddr) -> Result<(), String> {
         if let Some(tcp) = self.tcp.as_mut() {
-            match tcp.try_extract_buffered(buf) {
-                Ok(Some(pkt)) => return Ok(Some(pkt)),
-                Ok(None) => match tcp.read_nonblocking_into_buf().and_then(|_| tcp.try_extract_buffered(buf)) {
-                    Ok(Some(pkt)) => return Ok(Some(pkt)),
-                    Ok(None) => {}
-                    Err(_) => self.tcp = None,
-                },
-                Err(_) => self.tcp = None,
+            if !tcp.eof && tcp.peer == remote {
+                match tcp.send_to(b"\r\n\r\n", remote) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        log_tcp_closed('C', tcp.rx_buf.len(), &e);
+                        self.tcp = None;
+                    }
+                }
             }
         }
-        if let Some(pkt) = self.udp.try_drain_nonblocking(buf)? {
+        self.udp.send_to(b"\r\n\r\n", remote)
+    }
+
+    fn last_rx_transport_tag(&self) -> Option<&'static str> {
+        self.last_rx_tag
+    }
+
+    fn recv_from(&mut self, buf: &mut [u8], timeout: Duration) -> Result<Option<(usize, SocketAddr)>, String> {
+        use std::os::fd::AsRawFd;
+        self.accept_pending_tcp_servers();
+        if let Some(pkt) = self.drain_tcp_client(buf, true) {
+            return Ok(Some(pkt));
+        }
+        if let Some(pkt) = self.drain_tcp_servers(buf, None) {
+            return Ok(Some(pkt));
+        }
+        if let Some(s) = &self.udp.sock_s {
+            if let Some(pkt) = try_recv_nonblocking(s, buf)? {
+                self.last_rx_tag = Some("UDP-S");
+                return Ok(Some(pkt));
+            }
+        }
+        if let Some(pkt) = try_recv_nonblocking(&self.udp.sock_c, buf)? {
+            self.last_rx_tag = Some("UDP-C");
             return Ok(Some(pkt));
         }
 
@@ -599,21 +839,25 @@ impl SipTransport for LiveSipTransport {
                 return Ok(None);
             };
             let timeout_ms = rem.as_millis().min(i32::MAX as u128).max(1) as i32;
-            let mut fds = [
-                libc::pollfd { fd: self.udp.sock_c.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd {
-                    fd: self.udp.sock_s.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.tcp.as_ref().map_or(-1, |t| t.stream.as_raw_fd()),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let nfds: libc::nfds_t = 3;
-            // SAFETY: `fds` contains valid `pollfd` entries (unused entries have fd == -1 which poll ignores).
+            let mut fds = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 4 + TCP_SERVER_CAP];
+            fds[0] = libc::pollfd { fd: self.udp.sock_c.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            fds[1] = libc::pollfd {
+                fd: self.udp.sock_s.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            fds[2] = libc::pollfd {
+                fd: self.tcp.as_ref().map_or(-1, |t| t.stream.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            fds[3] = libc::pollfd { fd: self.tcp_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let srv_count = self.tcp_servers.len().min(TCP_SERVER_CAP);
+            for (idx, srv) in self.tcp_servers.iter().take(srv_count).enumerate() {
+                fds[4 + idx] = libc::pollfd { fd: srv.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            }
+            let nfds: libc::nfds_t = (4 + srv_count) as libc::nfds_t;
+            // SAFETY: `fds[..nfds]` contains valid `pollfd` entries (unused slots have fd == -1).
             let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
@@ -625,24 +869,37 @@ impl SipTransport for LiveSipTransport {
             if rc == 0 {
                 return Ok(None);
             }
+            let ready_srvs: Vec<usize> = (0..srv_count)
+                .filter(|&idx| (fds[4 + idx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0)
+                .collect();
+            if !ready_srvs.is_empty() {
+                if let Some(pkt) = self.drain_tcp_servers(buf, Some(&ready_srvs)) {
+                    return Ok(Some(pkt));
+                }
+            }
+            if (fds[3].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+                && self.accept_pending_tcp_servers()
+            {
+                if let Some(pkt) = self.drain_tcp_servers(buf, None) {
+                    return Ok(Some(pkt));
+                }
+            }
             if (fds[2].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
-                if let Some(tcp) = self.tcp.as_mut() {
-                    match tcp.read_nonblocking_into_buf().and_then(|_| tcp.try_extract_buffered(buf)) {
-                        Ok(Some(pkt)) => return Ok(Some(pkt)),
-                        Ok(None) => {}
-                        Err(_) => self.tcp = None,
-                    }
+                if let Some(pkt) = self.drain_tcp_client(buf, true) {
+                    return Ok(Some(pkt));
                 }
             }
             if let Some(s) = &self.udp.sock_s {
                 if (fds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
                     if let Some(pkt) = try_recv_nonblocking(s, buf)? {
+                        self.last_rx_tag = Some("UDP-S");
                         return Ok(Some(pkt));
                     }
                 }
             }
             if (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
                 if let Some(pkt) = try_recv_nonblocking(&self.udp.sock_c, buf)? {
+                    self.last_rx_tag = Some("UDP-C");
                     return Ok(Some(pkt));
                 }
             }
@@ -714,6 +971,13 @@ fn log_nonzero_xfrm_stats(reason: &str) {
     }
 }
 
+fn format_via_tag(base: &str, rx_tag: Option<&'static str>) -> String {
+    match rx_tag {
+        Some(tag) => format!("{base}/{tag}"),
+        None => base.to_owned(),
+    }
+}
+
 fn log_sip_summary(dir: &str, msg: &SipMessage, local_call_id: Option<u32>, via: &str, bytes: usize) {
     let cseq = msg.header("CSeq").unwrap_or("-");
     let call_tag = match local_call_id {
@@ -755,16 +1019,19 @@ pub struct ImsEngine {
     pub invite_timeout: Duration,
     pub refresh_timeout: Duration,
     pub sa_max_age: Duration,
+    pub keepalive_interval: Duration,
     pub port_c: u16,
     pub port_s: u16,
     pub spi_c: u32,
     pub spi_s: u32,
     pending_invites: BTreeMap<u32, PendingInviteTx>,
     pub last_registered_at: Option<Instant>,
+    pub last_keepalive_at: Option<Instant>,
     pub reg_status_dirty: bool,
     refresh_in_flight: bool,
     refresh_started_at: Option<Instant>,
     uses_live_transport: bool,
+    configured_once: bool,
     active_sec: Option<SecurityAgreement>,
     sim_aka: Option<Arc<dyn SimAkaBackend>>,
     xfrm_factory: Option<XfrmFactory>,
@@ -803,18 +1070,21 @@ impl ImsEngine {
             silent_test_default: false,
             active_rat: RadioTech::Lte,
             invite_timeout: Duration::from_secs(16),
-            refresh_timeout: Duration::from_secs(8),
-            sa_max_age: Duration::from_secs(240),
+            refresh_timeout: Duration::from_secs(4),
+            sa_max_age: Duration::from_secs(120),
+            keepalive_interval: Duration::from_secs(45),
             port_c,
             port_s,
             spi_c,
             spi_s,
             pending_invites: BTreeMap::new(),
             last_registered_at: None,
+            last_keepalive_at: None,
             reg_status_dirty: false,
             refresh_in_flight: false,
             refresh_started_at: None,
             uses_live_transport: false,
+            configured_once: false,
             active_sec: None,
             sim_aka: None,
             xfrm_factory: None,
@@ -876,6 +1146,13 @@ impl ImsEngine {
     ) -> Result<(), ImsEngineError> {
         let pcscf_ip = probe.primary_pcscf().ok_or(ImsEngineError::NoPdnOrPcscf)?;
         let ue_ip = probe.primary_local_ip_for(pcscf_ip).ok_or(ImsEngineError::NoPdnOrPcscf)?;
+        if let Some(mut guard) = self.ipsec_guard.take() {
+            guard.teardown();
+        }
+        if self.configured_once {
+            self.rotate_ports_and_spis();
+        }
+        self.configured_once = true;
         let impu = id.impu.first().cloned().unwrap_or_else(|| format!("sip:{}", id.impi));
         let cfg = SipUaConfig {
             ue_ip,
@@ -899,6 +1176,7 @@ impl ImsEngine {
         self.transport = transport;
         self.pending_invites.clear();
         self.last_registered_at = None;
+        self.last_keepalive_at = None;
         self.refresh_in_flight = false;
         self.refresh_started_at = None;
         self.uses_live_transport = false;
@@ -906,8 +1184,9 @@ impl ImsEngine {
         Ok(())
     }
 
-    fn on_register_200_ok(&mut self, now: Instant) {
+    fn on_register_200_ok(&mut self, now: Instant, resp: &SipMessage) {
         self.last_registered_at = Some(now);
+        self.last_keepalive_at = Some(now);
         self.refresh_in_flight = false;
         self.refresh_started_at = None;
         self.reg_status_dirty = true;
@@ -916,12 +1195,14 @@ impl ImsEngine {
                 .negotiated_sec
                 .as_ref()
                 .map_or(("none", "none", ua.cfg.pcscf_port), |s| (s.alg.sip_name(), s.ealg.sip_name(), s.port_s));
+            let hdr_names = resp.headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(",");
             onebridges::log::log(
                 onebridges::log::Level::Info,
                 &format!(
-                    "cell: ims: REGISTER 200 OK expires={} service_route_count={} alg={alg} ealg={ealg} port_s={} pcscf_port_s={pcscf_port_s}",
+                    "cell: ims: REGISTER 200 OK expires={} service_route_count={} pau_count={} alg={alg} ealg={ealg} port_s={} pcscf_port_s={pcscf_port_s} headers={hdr_names}",
                     ua.reg_expires_secs,
                     ua.service_routes.len(),
+                    ua.associated_uris.len(),
                     ua.cfg.port_s,
                 ),
             );
@@ -951,6 +1232,7 @@ impl ImsEngine {
             guard.teardown();
         }
         self.active_sec = None;
+        self.last_keepalive_at = None;
         self.refresh_in_flight = false;
         self.refresh_started_at = None;
 
@@ -1008,10 +1290,10 @@ impl ImsEngine {
         remote: SocketAddr,
         local_call_id: Option<u32>,
         force_tcp: bool,
+        allow_auto_tcp: bool,
     ) -> Result<bool, ImsEngineError> {
         let udp_bytes = msg.encode();
-        let is_register = matches!(&msg.start, SipStartLine::Request { method, .. } if method == "REGISTER");
-        if (force_tcp || (!is_register && udp_bytes.len() > 1200)) && tp.supports_tcp() {
+        if (force_tcp || (allow_auto_tcp && udp_bytes.len() > 1200)) && tp.supports_tcp() {
             msg.set_top_via_transport(SipTransportKind::Tcp);
             let tcp_bytes = msg.encode();
             match tp.send_tcp(&tcp_bytes, remote) {
@@ -1045,7 +1327,7 @@ impl ImsEngine {
         let mut current_remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.cfg.pcscf_port);
 
         let mut init_msg = ua.build_initial_register();
-        Self::send_sip_msg(&mut **tp, &mut init_msg, current_remote, None, false)?;
+        Self::send_sip_msg(&mut **tp, &mut init_msg, current_remote, None, false, false)?;
 
         let mut buf = [0u8; 16384];
         for _step in 0..8 {
@@ -1055,11 +1337,12 @@ impl ImsEngine {
             let Some(resp) = SipMessage::parse(&buf[..n]) else {
                 continue;
             };
-            log_sip_summary("rx", &resp, None, "REG", n);
+            let via_tag = format_via_tag("REG", tp.last_rx_transport_tag());
+            log_sip_summary("rx", &resp, None, &via_tag, n);
             match ua.handle_register_response(&resp, sim_aka, timeout).map_err(ImsEngineError::Sip)? {
                 RegisterStep::Provisional { .. } => {}
                 RegisterStep::SendAuthRetry { mut register_msg } => {
-                    Self::send_sip_msg(&mut **tp, &mut register_msg, current_remote, None, false)?;
+                    Self::send_sip_msg(&mut **tp, &mut register_msg, current_remote, None, false, false)?;
                 }
                 RegisterStep::NeedIpsecAndAuth { bundle, pcscf_port_s, mut register_msg } => {
                     self.ipsec_guard = None;
@@ -1067,10 +1350,10 @@ impl ImsEngine {
                     self.ipsec_guard = Some(guard);
                     self.active_sec = ua.negotiated_sec.clone();
                     current_remote = SocketAddr::new(ua.cfg.pcscf_ip, pcscf_port_s);
-                    Self::send_sip_msg(&mut **tp, &mut register_msg, current_remote, None, false)?;
+                    Self::send_sip_msg(&mut **tp, &mut register_msg, current_remote, None, false, true)?;
                 }
                 RegisterStep::Registered { sip_code } => {
-                    self.on_register_200_ok(Instant::now());
+                    self.on_register_200_ok(Instant::now(), &resp);
                     return Ok(sip_code);
                 }
                 RegisterStep::Failed { sip_code } => {
@@ -1100,7 +1383,30 @@ impl ImsEngine {
         }
     }
 
-    /// Sends a periodic re-`REGISTER` at `min(reg_expires_secs / 2, 240)` seconds when due,
+    /// Sends a lightweight 4-byte RFC 5626 §3.5.1 CRLF keepalive every `45 s` over SA 0 while `Registered`.
+    pub fn maybe_send_keepalive(&mut self, now: Instant) -> Result<bool, ImsEngineError> {
+        let Some(ua) = &self.ua else {
+            return Ok(false);
+        };
+        if ua.reg_state != ImsRegState::Registered {
+            return Ok(false);
+        }
+        let Some(last_ka) = self.last_keepalive_at else {
+            return Ok(false);
+        };
+        if now.saturating_duration_since(last_ka) < self.keepalive_interval {
+            return Ok(false);
+        }
+        let remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port());
+        let Some(tp) = self.transport.as_mut() else {
+            return Ok(false);
+        };
+        tp.send_keepalive(remote).map_err(ImsEngineError::Io)?;
+        self.last_keepalive_at = Some(now);
+        Ok(true)
+    }
+
+    /// Sends a periodic re-`REGISTER` at `min(reg_expires_secs / 2, 120)` seconds when due,
     /// and recovers/rotates stale SAs if an in-flight refresh times out (`refresh_timeout`).
     pub fn maybe_refresh_register(&mut self, now: Instant) -> Result<bool, ImsEngineError> {
         let Some(reg_state) = self.ua.as_ref().map(|u| u.reg_state) else {
@@ -1131,7 +1437,7 @@ impl ImsEngine {
             return Ok(false);
         };
         let reg_expires = self.ua.as_ref().map_or(3600, |u| u.reg_expires_secs);
-        let half_ttl = Duration::from_secs((reg_expires / 2).clamp(30, 240));
+        let half_ttl = Duration::from_secs((reg_expires / 2).clamp(30, 120));
         if now.saturating_duration_since(last) < half_ttl {
             return Ok(false);
         }
@@ -1140,7 +1446,7 @@ impl ImsEngine {
         let mut msg = ua.build_refresh_register();
         let tp = self.transport.as_mut().ok_or_else(|| ImsEngineError::Io("missing SIP transport".into()))?;
         let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
-        Self::send_sip_msg(&mut **tp, &mut msg, remote, None, force_tcp)?;
+        Self::send_sip_msg(&mut **tp, &mut msg, remote, None, force_tcp, true)?;
         self.refresh_in_flight = true;
         self.refresh_started_at = Some(now);
         Ok(true)
@@ -1163,7 +1469,10 @@ impl ImsEngine {
         let mut msg = ua.start_outgoing_invite(call_id, callee, rtp_port);
         let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
         let tp = self.transport.as_mut().ok_or_else(|| ImsEngineError::Io("missing SIP transport".into()))?;
-        let via_tcp = Self::send_sip_msg(&mut **tp, &mut msg, remote, Some(call_id), force_tcp)?;
+        let via_tcp = Self::send_sip_msg(&mut **tp, &mut msg, remote, Some(call_id), force_tcp, true)?;
+        if let Some(ua) = &mut self.ua {
+            ua.set_dialog_via_tcp(call_id, via_tcp);
+        }
 
         let initial_t1 = Duration::from_millis(500);
         self.pending_invites.insert(
@@ -1234,8 +1543,10 @@ impl ImsEngine {
         Ok(())
     }
 
-    /// Drives RFC 3261 Timer A (`500ms -> 1s -> 2s -> 4s`) retransmits and Timer B timeout (`OB_CELL_CALL_FAILED`).
+    /// Drives RFC 3261 Timer A (`500ms -> 1s -> 2s -> 4s`) retransmits, Timer B timeout (`OB_CELL_CALL_FAILED`),
+    /// and periodic 45 s SIP CRLF keepalives.
     pub fn tick_timers(&mut self, now: Instant) -> Vec<SipCallAction> {
+        let _ = self.maybe_send_keepalive(now);
         let mut actions = Vec::new();
         let mut expired = Vec::new();
         for (&call_id, tx) in &mut self.pending_invites {
@@ -1348,10 +1659,11 @@ impl ImsEngine {
         }
         let ua = self.ua.as_mut().ok_or(ImsEngineError::NotRegistered)?;
         let remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port());
+        let dlg_via_tcp = ua.dialog(call_id).is_some_and(|d| d.via_tcp);
         let mut msg = ua.build_hangup_or_cancel(call_id).map_err(ImsEngineError::Sip)?;
-        let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
+        let force_tcp = ua.cfg.transport == SipTransportKind::Tcp || dlg_via_tcp;
         let tp = self.transport.as_mut().ok_or_else(|| ImsEngineError::Io("missing SIP transport".into()))?;
-        Self::send_sip_msg(&mut **tp, &mut msg, remote, Some(call_id), force_tcp).map(|_| ())
+        Self::send_sip_msg(&mut **tp, &mut msg, remote, Some(call_id), force_tcp, true).map(|_| ())
     }
 
     pub fn set_hold(&mut self, call_id: u32, hold: bool, rtp_port: u16) -> Result<(), ImsEngineError> {
@@ -1360,10 +1672,11 @@ impl ImsEngine {
         }
         let ua = self.ua.as_mut().ok_or(ImsEngineError::NotRegistered)?;
         let remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port());
+        let dlg_via_tcp = ua.dialog(call_id).is_some_and(|d| d.via_tcp);
         let mut msg = ua.build_hold_reinvite(call_id, hold, rtp_port).map_err(ImsEngineError::Sip)?;
-        let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
+        let force_tcp = ua.cfg.transport == SipTransportKind::Tcp || dlg_via_tcp;
         let tp = self.transport.as_mut().ok_or_else(|| ImsEngineError::Io("missing SIP transport".into()))?;
-        Self::send_sip_msg(&mut **tp, &mut msg, remote, Some(call_id), force_tcp).map(|_| ())
+        Self::send_sip_msg(&mut **tp, &mut msg, remote, Some(call_id), force_tcp, true).map(|_| ())
     }
 
     pub fn set_mute(&mut self, call_id: u32, muted: bool) {
@@ -1383,10 +1696,11 @@ impl ImsEngine {
         &mut self,
         bytes: &[u8],
     ) -> Result<(Vec<SipCallAction>, Option<SipIncomingEvent>), ImsEngineError> {
+        let rx_tag = self.transport.as_deref().and_then(SipTransport::last_rx_transport_tag);
         let Some(msg) = SipMessage::parse(bytes) else {
             onebridges::log::log(
                 onebridges::log::Level::Info,
-                &format!("cell: ims: sip rx parse failed bytes={}", bytes.len()),
+                &format!("cell: ims: sip rx parse failed via={} bytes={}", rx_tag.unwrap_or("NONE"), bytes.len()),
             );
             return Err(ImsEngineError::Sip(SipError::InvalidState));
         };
@@ -1397,7 +1711,8 @@ impl ImsEngine {
             SipStartLine::Response { code, .. } => {
                 let sip_cid = msg.header("Call-ID").unwrap_or("").to_owned();
                 if sip_cid == ua.reg_call_id() || msg.cseq().is_some_and(|(_, m)| m == "REGISTER") {
-                    log_sip_summary("rx", &msg, None, "REG", bytes.len());
+                    let via_tag = format_via_tag("REG", rx_tag);
+                    log_sip_summary("rx", &msg, None, &via_tag, bytes.len());
                     let Some(sim_aka) = self.sim_aka.as_deref() else {
                         self.refresh_in_flight = false;
                         return Ok((Vec::new(), None));
@@ -1412,7 +1727,7 @@ impl ImsEngine {
                                 self.refresh_started_at = Some(Instant::now());
                             }
                             if let Some(tp) = self.transport.as_mut() {
-                                Self::send_sip_msg(&mut **tp, &mut register_msg, remote, None, false)?;
+                                Self::send_sip_msg(&mut **tp, &mut register_msg, remote, None, false, false)?;
                             }
                         }
                         RegisterStep::NeedIpsecAndAuth { bundle, pcscf_port_s, mut register_msg } => {
@@ -1433,11 +1748,11 @@ impl ImsEngine {
                             }
                             let reg_remote = SocketAddr::new(ua.cfg.pcscf_ip, pcscf_port_s);
                             if let Some(tp) = self.transport.as_mut() {
-                                Self::send_sip_msg(&mut **tp, &mut register_msg, reg_remote, None, false)?;
+                                Self::send_sip_msg(&mut **tp, &mut register_msg, reg_remote, None, false, true)?;
                             }
                         }
                         RegisterStep::Registered { .. } => {
-                            self.on_register_200_ok(Instant::now());
+                            self.on_register_200_ok(Instant::now(), &msg);
                         }
                         RegisterStep::Failed { .. } => {
                             self.refresh_in_flight = false;
@@ -1449,10 +1764,12 @@ impl ImsEngine {
                 }
 
                 let Some(call_id) = ua.find_call_by_sip_id(&sip_cid) else {
-                    log_sip_summary("rx", &msg, None, "UNK", bytes.len());
+                    let via_tag = format_via_tag("UNK", rx_tag);
+                    log_sip_summary("rx", &msg, None, &via_tag, bytes.len());
                     return Ok((Vec::new(), None));
                 };
-                log_sip_summary("rx", &msg, Some(call_id), "DLG", bytes.len());
+                let via_tag = format_via_tag("DLG", rx_tag);
+                log_sip_summary("rx", &msg, Some(call_id), &via_tag, bytes.len());
                 let mut dead_sa_retry_tx: Option<PendingInviteTx> = None;
                 if msg.cseq().is_some_and(|(_, m)| m == "INVITE") {
                     if (100..200).contains(code) {
@@ -1470,14 +1787,15 @@ impl ImsEngine {
                         }
                     }
                 }
-                let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
+                let dlg_via_tcp = ua.dialog(call_id).is_some_and(|d| d.via_tcp);
+                let force_tcp = ua.cfg.transport == SipTransportKind::Tcp || dlg_via_tcp;
                 let actions = ua.handle_call_response(call_id, &msg).map_err(ImsEngineError::Sip)?;
                 for act in &actions {
                     match act {
                         SipCallAction::SendMessage(out_msg) => {
                             if let Some(tp) = self.transport.as_mut() {
                                 let mut cloned = out_msg.clone();
-                                Self::send_sip_msg(&mut **tp, &mut cloned, remote, Some(call_id), force_tcp)?;
+                                Self::send_sip_msg(&mut **tp, &mut cloned, remote, Some(call_id), force_tcp, true)?;
                             }
                         }
                         SipCallAction::StateChanged { call_id, phase, media, .. } => {
@@ -1491,6 +1809,7 @@ impl ImsEngine {
                                             sess.dtmf_pt = dt;
                                         }
                                         sess.remote_addr = Some(SocketAddr::new(m.remote_ip, m.rtp_port));
+                                        sess.remote_from_sdp = true;
                                         sess.hold = *phase == SipCallPhase::Holding;
                                     }
                                 }
@@ -1522,7 +1841,8 @@ impl ImsEngine {
                 Ok((actions, None))
             }
             SipStartLine::Request { .. } => {
-                log_sip_summary("rx", &msg, None, "REQ", bytes.len());
+                let via_tag = format_via_tag("REQ", rx_tag);
+                log_sip_summary("rx", &msg, None, &via_tag, bytes.len());
                 let reply_remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port_c());
                 let (replies, ev) = ua.handle_incoming_request(&msg, 40000).map_err(ImsEngineError::Sip)?;
                 if let Some(tp) = self.transport.as_mut() {
@@ -1562,7 +1882,7 @@ impl ImsEngine {
         let expected_cid = msg.header("Call-ID").unwrap_or("").to_owned();
         let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
         let tp = self.transport.as_mut().ok_or_else(|| ImsEngineError::Io("missing SIP transport".into()))?;
-        Self::send_sip_msg(&mut **tp, &mut msg, remote, None, force_tcp)?;
+        Self::send_sip_msg(&mut **tp, &mut msg, remote, None, force_tcp, true)?;
 
         let mut buf = [0u8; 16384];
         for _ in 0..4 {
@@ -1880,7 +2200,8 @@ mod tests {
             from_isim: true,
         };
 
-        // 1. Auto-TCP for >1200 B INVITE
+        // 1. Unprotected 1 REGISTER uses UDP; protected 2 REGISTER (>1200 B) and INVITE (>1200 B) use TCP;
+        //    small CANCEL/BYE inherits dlg.via_tcp == true and stays on TCP.
         let udp_sent = Arc::new(Mutex::new(Vec::new()));
         let tcp_sent = Arc::new(Mutex::new(Vec::new()));
         let mut eng = ImsEngine::new();
@@ -1896,10 +2217,20 @@ mod tests {
         )
         .unwrap();
         eng.register(&TestSim, &|| Box::new(MockXfrmBackend(Arc::default())), Duration::from_secs(1)).unwrap();
+        assert_eq!(udp_sent.lock().unwrap().len(), 1, "unprotected 1 REGISTER must stay on UDP");
+        assert_eq!(tcp_sent.lock().unwrap().len(), 1, "protected 2 REGISTER (>1200 B) should auto-select TCP");
+        let reg2_tcp = SipMessage::parse(&tcp_sent.lock().unwrap()[0].0).unwrap();
+        assert!(reg2_tcp.header("Via").unwrap().starts_with("SIP/2.0/TCP "));
+
         eng.dial(1, "611", 40000, true).unwrap();
-        assert_eq!(tcp_sent.lock().unwrap().len(), 1, "large INVITE (>1200 B) should use TCP");
-        let inv_tcp = SipMessage::parse(&tcp_sent.lock().unwrap()[0].0).unwrap();
+        assert_eq!(tcp_sent.lock().unwrap().len(), 2, "large INVITE (>1200 B) should use TCP");
+        let inv_tcp = SipMessage::parse(&tcp_sent.lock().unwrap()[1].0).unwrap();
         assert!(inv_tcp.header("Via").unwrap().starts_with("SIP/2.0/TCP "));
+
+        eng.hangup(1).unwrap();
+        assert_eq!(tcp_sent.lock().unwrap().len(), 3, "CANCEL on a via_tcp dialog must reuse TCP");
+        let cancel_tcp = SipMessage::parse(&tcp_sent.lock().unwrap()[2].0).unwrap();
+        assert!(matches!(&cancel_tcp.start, SipStartLine::Request { method, .. } if method == "CANCEL"));
 
         // Periodic re-REGISTER due at 50% TTL (60s for Expires: 120)
         let reg_at = eng.last_registered_at.unwrap();
@@ -2024,7 +2355,7 @@ mod tests {
     }
 
     #[test]
-    fn capped_240s_refresh_and_timeout_triggers_sa_rotation_and_5060_register() {
+    fn capped_120s_refresh_and_4s_timeout_triggers_sa_rotation_and_5060_register() {
         let (probe, id, pcscf) = make_test_probe_and_id();
         let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
 
@@ -2053,23 +2384,23 @@ mod tests {
         let initial_ports_spis = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
         assert_eq!(eng.register_live(&TestSim, Duration::from_secs(1)).unwrap(), 200);
 
-        // Even with Expires: 3600 (half=1800s), periodic refresh is capped at 240s.
+        // Even with Expires: 3600 (half=1800s), periodic refresh is capped at 120s.
         let reg_at = eng.last_registered_at.unwrap();
-        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(239)).unwrap());
-        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(240)).unwrap());
+        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(119)).unwrap());
+        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(120)).unwrap());
         assert!(eng.refresh_in_flight);
 
-        // Before 8s timeout, refresh remains in flight without rotation.
-        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(247)).unwrap());
+        // Before 4s timeout, refresh remains in flight without rotation.
+        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(123)).unwrap());
         assert_eq!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), initial_ports_spis);
 
-        // Enqueue fresh 401 + 200 for the recovery :5060 REGISTER, then cross the 8s refresh timeout.
+        // Enqueue fresh 401 + 200 for the recovery :5060 REGISTER, then cross the 4s refresh timeout.
         {
             let mut q = rx.lock().unwrap();
             q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
             q.push_back((r200.encode(), SocketAddr::new(pcscf, 6101)));
         }
-        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(248)).unwrap());
+        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(124)).unwrap());
         assert!(!eng.refresh_in_flight);
         assert_eq!(eng.reg_state(), ImsRegState::Registered);
 
@@ -2156,7 +2487,7 @@ mod tests {
             vec![SipCallAction::StateChanged { call_id: 1, phase: SipCallPhase::Failed, sip_code: 408, media: None }]
         );
 
-        // Stale SA (> 240s) at dial() time triggers rotation + :5060 re-REGISTER proactively before INVITE.
+        // Stale SA (> 120s) at dial() time triggers rotation + :5060 re-REGISTER proactively before INVITE.
         eng.sa_max_age = Duration::from_millis(1);
         eng.last_registered_at = Instant::now().checked_sub(Duration::from_secs(1));
         let pre_stale_tuple = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
@@ -2168,5 +2499,96 @@ mod tests {
         eng.dial(2, "611", 40002, true).unwrap();
         assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), pre_stale_tuple);
         assert!(eng.pending_invites.get(&2).is_some_and(|tx| tx.sa_retried));
+    }
+
+    #[test]
+    fn live_sip_transport_tcp_listener_accepts_drains_eof_and_replies_from_server() {
+        use std::net::Shutdown;
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut tp = LiveSipTransport::bind(lo, 0, 0, None).unwrap();
+        let (_port_c, port_s) = tp.ports();
+        let srv_addr = SocketAddr::new(lo, port_s);
+
+        // 1. Accept incoming TCP connection on port_s, read INVITE, and reply via send_from_server over TCP.
+        let mut client1 = TcpStream::connect(srv_addr).unwrap();
+        client1.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let peer1_addr = client1.local_addr().unwrap();
+        let mut inv = SipMessage::request("INVITE", "sip:ue@[127.0.0.1]");
+        inv.push_header("CSeq", "1 INVITE");
+        client1.write_all(&inv.encode()).unwrap();
+        client1.flush().unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (n1, src1) = tp.recv_from(&mut buf, Duration::from_millis(500)).unwrap().unwrap();
+        assert_eq!(src1, peer1_addr);
+        assert_eq!(tp.last_rx_transport_tag(), Some("TCP-S"));
+        assert!(SipMessage::parse(&buf[..n1]).is_some());
+
+        let mut r180 = SipMessage::response(180, "Ringing");
+        r180.push_header("CSeq", "1 INVITE");
+        tp.send_from_server(&r180.encode(), peer1_addr).unwrap();
+        let mut reply_buf = [0u8; 512];
+        let rn = client1.read(&mut reply_buf).unwrap();
+        assert!(reply_buf[..rn].starts_with(b"SIP/2.0 180 Ringing"));
+
+        // 2. Peer writes complete message and immediately closes (FIN) -> non-discarding drain still extracts it!
+        let mut client2 = TcpStream::connect(srv_addr).unwrap();
+        let peer2_addr = client2.local_addr().unwrap();
+        let mut msg2 = SipMessage::request("MESSAGE", "sip:ue@[127.0.0.1]");
+        msg2.push_header("CSeq", "2 MESSAGE");
+        msg2.body = b"hi".to_vec();
+        client2.write_all(&msg2.encode()).unwrap();
+        client2.flush().unwrap();
+        client2.shutdown(Shutdown::Write).unwrap();
+
+        let (n2, src2) = tp.recv_from(&mut buf, Duration::from_millis(500)).unwrap().unwrap();
+        assert_eq!(src2, peer2_addr);
+        assert_eq!(tp.last_rx_transport_tag(), Some("TCP-S"));
+        let parsed2 = SipMessage::parse(&buf[..n2]).unwrap();
+        assert_eq!(parsed2.body, b"hi");
+
+        // Subsequent poll drains/drops EOF stream cleanly without error.
+        assert!(tp.recv_from(&mut buf, Duration::from_millis(20)).unwrap().is_none());
+        assert_eq!(tp.tcp_servers.len(), 1);
+    }
+
+    #[test]
+    fn configure_tears_down_ipsec_rotates_tuple_and_sends_45s_keepalive() {
+        let (probe, id, pcscf) = make_test_probe_and_id();
+        let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let xfrm_log = Arc::new(Mutex::new(Vec::new()));
+        let rx: RxQueue = Arc::new(Mutex::new(VecDeque::from(vec![
+            (r401.encode(), SocketAddr::new(pcscf, 5060)),
+            (r200.encode(), SocketAddr::new(pcscf, 6101)),
+        ])));
+
+        let mut eng = ImsEngine::new();
+        eng.configure(
+            probe.clone(),
+            id.clone(),
+            Some(Box::new(SharedMockTransport { sent: Arc::clone(&sent), rx: Arc::clone(&rx) })),
+        )
+        .unwrap();
+        let xf1 = Arc::clone(&xfrm_log);
+        eng.register(&TestSim, &|| Box::new(MockXfrmBackend(Arc::clone(&xf1))), Duration::from_secs(1)).unwrap();
+
+        let reg_at = eng.last_registered_at.unwrap();
+        assert!(eng.tick_timers(reg_at + Duration::from_secs(44)).is_empty());
+        assert!(!sent.lock().unwrap().iter().any(|(b, _)| b == b"\r\n\r\n"));
+
+        assert!(eng.tick_timers(reg_at + Duration::from_secs(45)).is_empty());
+        assert!(sent.lock().unwrap().iter().any(|(b, addr)| b == b"\r\n\r\n" && addr.port() == 6101));
+
+        let prev_tuple = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
+        let prev_cid = eng.ua.as_ref().unwrap().reg_call_id().to_owned();
+
+        // Re-configuring after a prior attempt tears down old XFRM guard and rotates ports/SPIs/Call-ID.
+        eng.configure(probe, id, Some(Box::new(SharedMockTransport { sent: Arc::clone(&sent), rx }))).unwrap();
+        assert!(eng.ipsec_guard.is_none());
+        assert!(xfrm_log.lock().unwrap().iter().any(|op| op.starts_with("del_sa:")));
+        assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), prev_tuple);
+        assert_ne!(eng.ua.as_ref().unwrap().reg_call_id(), prev_cid);
     }
 }

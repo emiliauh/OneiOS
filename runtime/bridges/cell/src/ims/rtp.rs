@@ -327,6 +327,7 @@ pub struct RtpMediaSession {
     pub muted: bool,
     pub hold: bool,
     pub remote_addr: Option<SocketAddr>,
+    pub remote_from_sdp: bool,
     pub jitter_enabled: bool,
     jitter: JitterBuffer,
     socket: Option<UdpSocket>,
@@ -334,6 +335,8 @@ pub struct RtpMediaSession {
     pub tx_packets: u64,
     pub rx_packets: u64,
     pub rx_suppressed_audio_packets: u64,
+    rx_diag_logged: bool,
+    last_rx_pt: Option<u8>,
 }
 
 impl std::fmt::Debug for RtpMediaSession {
@@ -341,6 +344,7 @@ impl std::fmt::Debug for RtpMediaSession {
         f.debug_struct("RtpMediaSession")
             .field("codec", &self.codec)
             .field("payload_type", &self.payload_type)
+            .field("remote_from_sdp", &self.remote_from_sdp)
             .field("silent_test", &self.silent_test)
             .field("muted", &self.muted)
             .field("hold", &self.hold)
@@ -365,6 +369,7 @@ impl RtpMediaSession {
             muted: false,
             hold: false,
             remote_addr: None,
+            remote_from_sdp: false,
             jitter_enabled: false,
             jitter: JitterBuffer::default(),
             socket: None,
@@ -372,6 +377,8 @@ impl RtpMediaSession {
             tx_packets: 0,
             rx_packets: 0,
             rx_suppressed_audio_packets: 0,
+            rx_diag_logged: false,
+            last_rx_pt: None,
         }
     }
 
@@ -401,6 +408,7 @@ impl RtpMediaSession {
         let bound_port = sock.local_addr()?.port();
         self.socket = Some(sock);
         self.remote_addr = remote_addr;
+        self.remote_from_sdp = remote_addr.is_some();
         self.jitter_enabled = true;
         Ok(bound_port)
     }
@@ -494,18 +502,56 @@ impl RtpMediaSession {
         sent
     }
 
-    fn deliver_rx_packet(&self, pkt: &RtpPacket) {
+    fn deliver_rx_packet(&mut self, pkt: &RtpPacket) {
         if self.silent_test {
             return;
         }
-        let Some(hook) = &self.audio_hook else { return };
+        let src_tag = if self.remote_from_sdp { "sdp" } else { "sym" };
+        let mut flipped_align = false;
+        let mut unpacked_count = 0usize;
         if pkt.payload_type == PT_PCMU || self.codec == ImsCodec::Pcmu {
-            let pcm: Vec<i16> = pkt.payload.iter().copied().map(pcmu_decode_sample).collect();
-            hook.on_rx_pcm(&pcm, 8000);
-        } else if matches!(self.codec, ImsCodec::AmrWb | ImsCodec::Amr) && hook.supports_codec(self.codec) {
-            for frame in unpack_rfc4867(self.codec == ImsCodec::AmrWb, self.amr_octet_aligned, &pkt.payload) {
-                let _ = hook.on_rx_codec_frame(self.codec, &frame);
+            unpacked_count = usize::from(!pkt.payload.is_empty());
+            if let Some(hook) = &self.audio_hook {
+                let pcm: Vec<i16> = pkt.payload.iter().copied().map(pcmu_decode_sample).collect();
+                hook.on_rx_pcm(&pcm, 8000);
             }
+        } else if matches!(self.codec, ImsCodec::AmrWb | ImsCodec::Amr) {
+            let is_wb = self.codec == ImsCodec::AmrWb;
+            let mut frames = unpack_rfc4867(is_wb, self.amr_octet_aligned, &pkt.payload);
+            if frames.is_empty() && !self.remote_from_sdp && pkt.payload.len() >= 10 {
+                let alt_align = !self.amr_octet_aligned;
+                let alt = unpack_rfc4867(is_wb, alt_align, &pkt.payload);
+                if !alt.is_empty() {
+                    self.amr_octet_aligned = alt_align;
+                    flipped_align = true;
+                    frames = alt;
+                }
+            }
+            unpacked_count = frames.len();
+            if let Some(hook) = &self.audio_hook {
+                if hook.supports_codec(self.codec) {
+                    for frame in &frames {
+                        let _ = hook.on_rx_codec_frame(self.codec, frame);
+                    }
+                }
+            }
+        }
+        let pt_changed = self.last_rx_pt != Some(pkt.payload_type);
+        if !self.rx_diag_logged || pt_changed || flipped_align {
+            self.rx_diag_logged = true;
+            self.last_rx_pt = Some(pkt.payload_type);
+            onebridges::log::log(
+                onebridges::log::Level::Info,
+                &format!(
+                    "cell: ims: rtp rx-media pt={} bytes={} codec={:?} octet_align={} unpacked={} src={}",
+                    pkt.payload_type,
+                    pkt.payload.len(),
+                    self.codec,
+                    self.amr_octet_aligned,
+                    unpacked_count,
+                    src_tag
+                ),
+            );
         }
     }
 
@@ -566,7 +612,29 @@ impl RtpMediaSession {
         let mut buf = [0u8; 2048];
         while let Some(sock) = &self.socket {
             match sock.recv_from(&mut buf) {
-                Ok((n, _)) => {
+                Ok((n, src)) => {
+                    if let Some(pkt) = RtpPacket::decode(&buf[..n]) {
+                        if self.remote_addr.is_none() {
+                            self.remote_addr = Some(src);
+                        }
+                        if !self.remote_from_sdp && pkt.payload_type != self.dtmf_pt {
+                            match pkt.payload_type {
+                                PT_AMR_WB => {
+                                    self.codec = ImsCodec::AmrWb;
+                                    self.payload_type = PT_AMR_WB;
+                                }
+                                PT_AMR => {
+                                    self.codec = ImsCodec::Amr;
+                                    self.payload_type = PT_AMR;
+                                }
+                                PT_PCMU => {
+                                    self.codec = ImsCodec::Pcmu;
+                                    self.payload_type = PT_PCMU;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Some(ev) = self.handle_rx_packet(&buf[..n]) {
                         out.push(ev);
                     }
@@ -737,5 +805,67 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], storage);
         assert_eq!(frames[1], storage);
+    }
+
+    #[test]
+    fn symmetric_rtp_latches_remote_infers_codec_and_probes_amr_alignment() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let peer = UdpSocket::bind(SocketAddr::new(lo, 0)).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        let hook = Arc::new(SpyHook::new());
+        let mut sess = RtpMediaSession::new(ImsCodec::AmrWb, PT_AMR_WB, PT_DTMF, 0x4444, false);
+        sess.amr_octet_aligned = false;
+        let bound_port = sess.bind_udp_on_ifname(lo, 0, None, None).unwrap();
+        assert!(sess.remote_addr.is_none());
+        assert!(!sess.remote_from_sdp);
+        sess.set_jitter_frames(1, 4);
+        sess.set_audio_hook(Some(hook.clone()));
+
+        // DTMF packet arrives first: latches remote_addr via symmetric RTP, keeps codec AmrWb.
+        let dtmf_pkt = RtpPacket {
+            marker: false,
+            payload_type: PT_DTMF,
+            seq: 1,
+            timestamp: 160,
+            ssrc: 0x5555,
+            payload: build_dtmf_event(1, true, 10, 160).to_vec(),
+        };
+        peer.send_to(&dtmf_pkt.encode(), SocketAddr::new(lo, bound_port)).unwrap();
+        let evs = sess.poll_rx();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(sess.remote_addr, Some(peer_addr));
+        assert!(!sess.remote_from_sdp);
+        assert_eq!(sess.codec, ImsCodec::AmrWb);
+
+        // Next, octet-aligned AMR-NB speech (>= 10 B) arrives on PT 97 -> infers AMR and flips octet_aligned.
+        let mut nb_storage = vec![0x3cu8]; // FT=7 (244 bits -> 31 bytes), Q=1
+        nb_storage.extend((0..31).map(|i| (i * 7) as u8));
+        nb_storage[31] &= 0xf0;
+        let oa_payload = pack_rfc4867(false, true, 15, &nb_storage).unwrap();
+        assert!(oa_payload.len() >= 10);
+        let amr_pkt =
+            RtpPacket { marker: true, payload_type: PT_AMR, seq: 2, timestamp: 320, ssrc: 0x5555, payload: oa_payload };
+        peer.send_to(&amr_pkt.encode(), SocketAddr::new(lo, bound_port)).unwrap();
+        let _ = sess.poll_rx();
+        assert_eq!(sess.codec, ImsCodec::Amr);
+        assert_eq!(sess.payload_type, PT_AMR);
+        assert!(sess.step_rx_playout());
+        assert!(sess.amr_octet_aligned, "should auto-flip amr_octet_aligned when !remote_from_sdp");
+        assert_eq!(hook.rx_codec_frames.lock().unwrap().as_slice(), &[nb_storage]);
+
+        // Once remote_from_sdp is true, poll_rx must not override negotiated SDP codec.
+        sess.remote_from_sdp = true;
+        let pcmu_pkt = RtpPacket {
+            marker: false,
+            payload_type: PT_PCMU,
+            seq: 3,
+            timestamp: 480,
+            ssrc: 0x5555,
+            payload: vec![0xFF; 160],
+        };
+        peer.send_to(&pcmu_pkt.encode(), SocketAddr::new(lo, bound_port)).unwrap();
+        let _ = sess.poll_rx();
+        assert_eq!(sess.codec, ImsCodec::Amr);
     }
 }

@@ -885,10 +885,21 @@ impl VoiceBridge {
 
     /// Drives one 20 ms RTP media tick (RX poll + jitter playout + TX frame) across active sessions.
     pub fn step_rtp_20ms(&mut self) -> (u64, u64) {
+        let mut audio_state_changed = false;
+        for sess in self.ims.rtp_sessions.values_mut() {
+            let had_remote = sess.remote_addr.is_some();
+            let prev_codec = sess.codec;
+            let _ = sess.poll_rx();
+            if (!had_remote && sess.remote_addr.is_some()) || sess.codec != prev_codec {
+                audio_state_changed = true;
+            }
+        }
+        if audio_state_changed {
+            self.sync_voice_audio_state();
+        }
         let mut tx_total = 0u64;
         let mut rx_total = 0u64;
         for sess in self.ims.rtp_sessions.values_mut() {
-            let _ = sess.poll_rx();
             let _ = sess.step_rx_playout();
             if sess.remote_addr.is_some() {
                 let _ = sess.step_tx_frame();
@@ -1351,5 +1362,84 @@ mod tests {
             .unwrap();
         assert_eq!(cs_dial.transport, OB_CELL_VOICE_TRANSPORT_CS);
         assert_eq!(cs_dial.state, OB_CELL_CALL_DIALING);
+    }
+
+    #[test]
+    fn early_media_symmetric_rtp_starts_voice_and_tx_on_first_packet() {
+        use crate::ims::rtp::{RtpPacket, PT_PCMU};
+        use std::net::UdpSocket;
+
+        struct EarlyMediaHook {
+            started: Mutex<Vec<(ImsCodec, u8)>>,
+            rx_pcm_calls: AtomicUsize,
+            tx_pcm_calls: AtomicUsize,
+        }
+        impl RtpAudioHook for EarlyMediaHook {
+            fn on_rx_pcm(&self, _: &[i16], _: u32) {
+                self.rx_pcm_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            fn read_tx_pcm(&self, out: &mut [i16], _: u32) -> usize {
+                self.tx_pcm_calls.fetch_add(1, Ordering::Relaxed);
+                out.fill(100);
+                out.len()
+            }
+            fn start_voice(&self, codec: ImsCodec, route: u8) {
+                self.started.lock().unwrap().push((codec, route));
+            }
+        }
+
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let peer = UdpSocket::bind(SocketAddr::new(lo, 0)).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        let hook = Arc::new(EarlyMediaHook {
+            started: Mutex::new(Vec::new()),
+            rx_pcm_calls: AtomicUsize::new(0),
+            tx_pcm_calls: AtomicUsize::new(0),
+        });
+        let mut bridge = VoiceBridge::new(RadioSlot::Slot1);
+        bridge.ims.audio_hook = Some(hook.clone());
+        bridge.calls.insert(
+            1,
+            BridgeCall {
+                call_id: 1,
+                cs_index: None,
+                state: OB_CELL_CALL_DIALING,
+                direction: OB_CELL_DIR_OUT,
+                transport: OB_CELL_VOICE_TRANSPORT_VOLTE_IMS,
+                sip_code: 0,
+                silent_test: false,
+                muted: false,
+                addr: "611".into(),
+            },
+        );
+        let mut sess = crate::ims::rtp::RtpMediaSession::new(ImsCodec::AmrWb, 104, 101, 0x7777, false);
+        let bound_port = sess.bind_udp_on_ifname(lo, 0, None, None).unwrap();
+        sess.set_jitter_frames(1, 4);
+        sess.set_audio_hook(Some(hook.clone()));
+        bridge.ims.rtp_sessions.insert(1, sess);
+
+        // Before any RTP arrives, remote_addr is None -> step_rtp_20ms transmits nothing.
+        assert_eq!(bridge.step_rtp_20ms(), (0, 0));
+        assert!(hook.started.lock().unwrap().is_empty());
+
+        // Carrier sends early-media PCMU packet before SDP 183/200 -> packet #1 spawns voice and starts TX immediately.
+        let pkt = RtpPacket {
+            marker: true,
+            payload_type: PT_PCMU,
+            seq: 1,
+            timestamp: 160,
+            ssrc: 0x8888,
+            payload: vec![0xFF; 160],
+        };
+        peer.send_to(&pkt.encode(), SocketAddr::new(lo, bound_port)).unwrap();
+
+        let (tx, rx) = bridge.step_rtp_20ms();
+        assert_eq!(rx, 1);
+        assert_eq!(tx, 1);
+        assert_eq!(bridge.ims.rtp_sessions[&1].remote_addr, Some(peer_addr));
+        assert_eq!(hook.started.lock().unwrap().as_slice(), &[(ImsCodec::Pcmu, 0)]);
+        assert_eq!(hook.rx_pcm_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(hook.tx_pcm_calls.load(Ordering::Relaxed), 1);
     }
 }

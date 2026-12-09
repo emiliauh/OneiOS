@@ -78,6 +78,7 @@ pub struct XfrmSelectorSpec {
     pub sport: u16,
     pub sport_mask: u16,
     pub dport: u16,
+    pub dport_mask: u16,
     pub proto: u8,
 }
 
@@ -91,7 +92,7 @@ impl XfrmSelectorSpec {
         out[0..16].copy_from_slice(&daddr_b);
         out[16..32].copy_from_slice(&saddr_b);
         out[32..34].copy_from_slice(&self.dport.to_be_bytes());
-        out[34..36].copy_from_slice(&0xffffu16.to_be_bytes());
+        out[34..36].copy_from_slice(&self.dport_mask.to_be_bytes());
         out[36..38].copy_from_slice(&self.sport.to_be_bytes());
         out[38..40].copy_from_slice(&self.sport_mask.to_be_bytes());
         out[40..42].copy_from_slice(&family.to_ne_bytes());
@@ -118,6 +119,7 @@ pub struct IpsecSaSpec {
     pub sport: u16,
     pub sport_mask: u16,
     pub dport: u16,
+    pub dport_mask: u16,
     pub spi: u32,
     pub reqid: u32,
     pub auth_alg: IpsecIntegrityAlg,
@@ -143,6 +145,7 @@ impl fmt::Debug for IpsecSaSpec {
             .field("sport", &self.sport)
             .field("sport_mask", &format_args!("0x{:04x}", self.sport_mask))
             .field("dport", &self.dport)
+            .field("dport_mask", &format_args!("0x{:04x}", self.dport_mask))
             .field("spi", &format_args!("0x{:08x}", self.spi))
             .field("reqid", &self.reqid)
             .field("auth_alg", &self.auth_alg)
@@ -167,6 +170,7 @@ pub struct IpsecPolicySpec {
     pub sport: u16,
     pub sport_mask: u16,
     pub dport: u16,
+    pub dport_mask: u16,
     pub dir: u8, // XFRM_POLICY_IN or XFRM_POLICY_OUT
     pub spi: u32,
     pub reqid: u32,
@@ -181,6 +185,7 @@ impl fmt::Debug for IpsecPolicySpec {
             .field("sport", &self.sport)
             .field("sport_mask", &format_args!("0x{:04x}", self.sport_mask))
             .field("dport", &self.dport)
+            .field("dport_mask", &format_args!("0x{:04x}", self.dport_mask))
             .field("dir", &self.dir)
             .field("spi", &format_args!("0x{:08x}", self.spi))
             .field("reqid", &self.reqid)
@@ -215,15 +220,17 @@ impl ImsIpsecBundle {
         ck: &[u8],
         reqid_base: u32,
     ) -> Self {
+        let _ = pcscf_port_c;
         let auth_key = auth_alg.derive_esp_key(ik);
         let enc_key = enc_alg.derive_esp_key(ck);
 
-        let make_sa = |saddr, daddr, sport, sport_mask, dport, spi, reqid| IpsecSaSpec {
+        let make_sa = |saddr, daddr, sport, sport_mask, dport, dport_mask, spi, reqid| IpsecSaSpec {
             saddr,
             daddr,
             sport,
             sport_mask,
             dport,
+            dport_mask,
             spi,
             reqid,
             auth_alg,
@@ -232,34 +239,48 @@ impl ImsIpsecBundle {
             enc_key: enc_key.clone(),
             replay_window: 32,
         };
-        let make_pol = |saddr, daddr, sport, sport_mask, dport, dir, spi, reqid| IpsecPolicySpec {
+        let make_pol = |saddr, daddr, sport, sport_mask, dport, dport_mask, dir, spi, reqid| IpsecPolicySpec {
             saddr,
             daddr,
             sport,
             sport_mask,
             dport,
+            dport_mask,
             dir,
             spi,
             reqid,
             priority: 1000,
         };
 
-        // TS 33.203 Section 7.1 Table 1 — 4 unidirectional SAs (inbound SAs/policies use sport_any):
+        // TS 33.203 Section 7.1 Table 1 — 4 unidirectional SAs:
+        // Inbound SA1/SA2 use sport_any (sport=0, sport_mask=0).
+        // Outbound SA3 uses dport_any (dport=0, dport_mask=0) so TCP SYN-ACKs from UE:port_s
+        // to ephemeral P-CSCF ports are encrypted by SA3 instead of leaking/dropping.
         // 0. OUT: UE port_c -> P-CSCF port_s (SPI = pcscf_spi_s)
         // 1. IN:  P-CSCF any -> UE port_c (SPI = ue_spi_c)
         // 2. IN:  P-CSCF any -> UE port_s (SPI = ue_spi_s)
-        // 3. OUT: UE port_s -> P-CSCF port_c (SPI = pcscf_spi_c)
+        // 3. OUT: UE port_s -> P-CSCF any (SPI = pcscf_spi_c)
         let sas = [
-            make_sa(ue_ip, pcscf_ip, ue_port_c, 0xffff, pcscf_port_s, pcscf_spi_s, reqid_base),
-            make_sa(pcscf_ip, ue_ip, 0, 0, ue_port_c, ue_spi_c, reqid_base + 1),
-            make_sa(pcscf_ip, ue_ip, 0, 0, ue_port_s, ue_spi_s, reqid_base + 2),
-            make_sa(ue_ip, pcscf_ip, ue_port_s, 0xffff, pcscf_port_c, pcscf_spi_c, reqid_base + 3),
+            make_sa(ue_ip, pcscf_ip, ue_port_c, 0xffff, pcscf_port_s, 0xffff, pcscf_spi_s, reqid_base),
+            make_sa(pcscf_ip, ue_ip, 0, 0, ue_port_c, 0xffff, ue_spi_c, reqid_base + 1),
+            make_sa(pcscf_ip, ue_ip, 0, 0, ue_port_s, 0xffff, ue_spi_s, reqid_base + 2),
+            make_sa(ue_ip, pcscf_ip, ue_port_s, 0xffff, 0, 0, pcscf_spi_c, reqid_base + 3),
         ];
         let policies = [
-            make_pol(ue_ip, pcscf_ip, ue_port_c, 0xffff, pcscf_port_s, XFRM_POLICY_OUT, pcscf_spi_s, reqid_base),
-            make_pol(pcscf_ip, ue_ip, 0, 0, ue_port_c, XFRM_POLICY_IN, ue_spi_c, reqid_base + 1),
-            make_pol(pcscf_ip, ue_ip, 0, 0, ue_port_s, XFRM_POLICY_IN, ue_spi_s, reqid_base + 2),
-            make_pol(ue_ip, pcscf_ip, ue_port_s, 0xffff, pcscf_port_c, XFRM_POLICY_OUT, pcscf_spi_c, reqid_base + 3),
+            make_pol(
+                ue_ip,
+                pcscf_ip,
+                ue_port_c,
+                0xffff,
+                pcscf_port_s,
+                0xffff,
+                XFRM_POLICY_OUT,
+                pcscf_spi_s,
+                reqid_base,
+            ),
+            make_pol(pcscf_ip, ue_ip, 0, 0, ue_port_c, 0xffff, XFRM_POLICY_IN, ue_spi_c, reqid_base + 1),
+            make_pol(pcscf_ip, ue_ip, 0, 0, ue_port_s, 0xffff, XFRM_POLICY_IN, ue_spi_s, reqid_base + 2),
+            make_pol(ue_ip, pcscf_ip, ue_port_s, 0xffff, 0, 0, XFRM_POLICY_OUT, pcscf_spi_c, reqid_base + 3),
         ];
         Self { sas, policies }
     }
@@ -323,6 +344,7 @@ fn build_sa_msg_with(msg_type: u16, flags: u16, seq: u32, sa: &IpsecSaSpec) -> V
         sport: sa.sport,
         sport_mask: sa.sport_mask,
         dport: sa.dport,
+        dport_mask: sa.dport_mask,
         proto: 0,
     }
     .to_bytes();
@@ -390,6 +412,7 @@ fn build_policy_msg_with(msg_type: u16, flags: u16, seq: u32, pol: &IpsecPolicyS
         sport: pol.sport,
         sport_mask: pol.sport_mask,
         dport: pol.dport,
+        dport_mask: pol.dport_mask,
         proto: 0,
     }
     .to_bytes();
@@ -441,6 +464,7 @@ pub fn build_delpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
         sport: pol.sport,
         sport_mask: pol.sport_mask,
         dport: pol.dport,
+        dport_mask: pol.dport_mask,
         proto: 0,
     }
     .to_bytes();
@@ -738,23 +762,51 @@ mod tests {
         let dbg = format!("{bundle:?}");
         assert!(!dbg.contains("121212") && !dbg.contains("2600:387") && !dbg.contains("1890:1001"), "{dbg}");
 
-        // TS 33.203 §7.1 Table 1: inbound SA1/POL1 and SA2/POL2 use sport = 0, sport_mask = 0 (sport_any)
+        // TS 33.203 §7.1 Table 1:
+        // - SA0/POL0: sport=6100/0xffff, dport=31101/0xffff
+        // - inbound SA1/POL1 and SA2/POL2: sport=0/0 (sport_any), dport=port_c|port_s/0xffff
+        // - outbound SA3/POL3: sport=6101/0xffff, dport=0/0 (dport_any so TCP SYN-ACKs to ephemeral P-CSCF ports match)
         assert_eq!(bundle.sas[0].sport, 6100);
         assert_eq!(bundle.sas[0].sport_mask, 0xffff);
+        assert_eq!(bundle.sas[0].dport, 31101);
+        assert_eq!(bundle.sas[0].dport_mask, 0xffff);
+        assert_eq!(bundle.policies[0].dport_mask, 0xffff);
         assert_eq!(bundle.sas[3].sport, 6101);
         assert_eq!(bundle.sas[3].sport_mask, 0xffff);
+        assert_eq!(bundle.sas[3].dport, 0);
+        assert_eq!(bundle.sas[3].dport_mask, 0);
+        assert_eq!(bundle.policies[3].dport, 0);
+        assert_eq!(bundle.policies[3].dport_mask, 0);
+        let sa3_msg = build_newsa_msg(14, &bundle.sas[3]);
+        assert_eq!(&sa3_msg[48..52], &[0, 0, 0, 0]);
+        assert_eq!(&sa3_msg[52..54], &6101u16.to_be_bytes());
+        assert_eq!(&sa3_msg[54..56], &[0xff, 0xff]);
+        let pol3_msg = build_newpolicy_msg(15, &bundle.policies[3]);
+        assert_eq!(&pol3_msg[48..52], &[0, 0, 0, 0]);
+        let delpol3_msg = build_delpolicy_msg(16, &bundle.policies[3]);
+        assert_eq!(&delpol3_msg[48..52], &[0, 0, 0, 0]);
         for (idx, exp_dport, exp_spi, exp_reqid) in
             [(1usize, 6100u16, 0x1122_3344u32, 101u32), (2usize, 6101u16, 0x5566_7788u32, 102u32)]
         {
             let sa = &bundle.sas[idx];
             let pol = &bundle.policies[idx];
             assert_eq!(
-                (sa.saddr, sa.daddr, sa.sport, sa.sport_mask, sa.dport, sa.spi, sa.reqid),
-                (pcscf, ue, 0, 0, exp_dport, exp_spi, exp_reqid)
+                (sa.saddr, sa.daddr, sa.sport, sa.sport_mask, sa.dport, sa.dport_mask, sa.spi, sa.reqid),
+                (pcscf, ue, 0, 0, exp_dport, 0xffff, exp_spi, exp_reqid)
             );
             assert_eq!(
-                (pol.saddr, pol.daddr, pol.sport, pol.sport_mask, pol.dport, pol.dir, pol.spi, pol.reqid),
-                (pcscf, ue, 0, 0, exp_dport, XFRM_POLICY_IN, exp_spi, exp_reqid)
+                (
+                    pol.saddr,
+                    pol.daddr,
+                    pol.sport,
+                    pol.sport_mask,
+                    pol.dport,
+                    pol.dport_mask,
+                    pol.dir,
+                    pol.spi,
+                    pol.reqid
+                ),
+                (pcscf, ue, 0, 0, exp_dport, 0xffff, XFRM_POLICY_IN, exp_spi, exp_reqid)
             );
             let in_sa_msg = build_newsa_msg(11, sa);
             // Selector sport at payload 36..38 (msg 52..54), sport_mask at payload 38..40 (msg 54..56).
@@ -764,8 +816,10 @@ mod tests {
             assert_eq!(&in_sa_msg[54..56], &[0, 0]);
             let in_pol_msg = build_newpolicy_msg(12, pol);
             assert_eq!(&in_pol_msg[48..50], &exp_dport.to_be_bytes());
+            assert_eq!(&in_pol_msg[50..52], &[0xff, 0xff]);
             assert_eq!(&in_pol_msg[52..56], &[0, 0, 0, 0]);
             let in_delpol_msg = build_delpolicy_msg(13, pol);
+            assert_eq!(&in_delpol_msg[48..52], &[exp_dport.to_be_bytes()[0], exp_dport.to_be_bytes()[1], 0xff, 0xff]);
             assert_eq!(&in_delpol_msg[52..56], &[0, 0, 0, 0]);
         }
     }

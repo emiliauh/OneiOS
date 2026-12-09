@@ -190,6 +190,7 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 
 @implementation OneiOSCallVoiceBridge {
 	pthread_mutex_t _fdLock;
+	BOOL _started;
 	BOOL _readerStarted;
 	BOOL _stopping;
 }
@@ -213,6 +214,7 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 		_callsById = [NSMutableDictionary dictionary];
 		_callsByUUID = [NSMutableDictionary dictionary];
 		_devFd = -1;
+		_started = NO;
 		_readerStarted = NO;
 		_stopping = NO;
 		_nextSeq = 1;
@@ -232,7 +234,9 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 		_devFd = -1;
 	}
 	pthread_mutex_unlock(&_fdLock);
-	[_provider invalidate];
+	if (_provider) {
+		[_provider invalidate];
+	}
 }
 
 - (int)ensureDeviceOpenLocked
@@ -400,21 +404,14 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 		return;
 	}
 	dispatch_async(_queue, ^{
-		if (self.provider) {
+		if (self->_started) {
 			return;
 		}
-		CXProviderConfiguration *cfg = [[CXProviderConfiguration alloc] init];
-		cfg.supportedHandleTypes = [NSSet setWithObject:@(CXHandleTypePhoneNumber)];
-		cfg.supportsVideo = NO;
-		cfg.maximumCallGroups = 2;
-		cfg.maximumCallsPerCallGroup = 5;
-		cfg.includesCallsInRecents = YES;
-
-		self.provider = [[CXProvider alloc] initWithConfiguration:cfg];
-		[self.provider setDelegate:self queue:self.queue];
-		/* Never allocate/invoke CXCallController inside callservicesd (Seatbelt denies
-		 * com.apple.callkit.callcontrollerhost mach-lookup, error 159). All daemon-side
-		 * call actions go directly to /dev/oneios-cell-voice on self.queue. */
+		self->_started = YES;
+		/* Never allocate/invoke CXProvider or CXCallController inside callservicesd (Seatbelt denies
+		 * com.apple.callkit.callsourcehost / callcontrollerhost mach-lookup, errno 159). All
+		 * daemon-side call actions go directly to /dev/oneios-cell-voice on self.queue and notify
+		 * native TelephonyUtilities / CSDCallStateController clients directly. */
 
 		pthread_mutex_lock(&self->_fdLock);
 		int fd = [self ensureDeviceOpenLocked];
@@ -429,7 +426,7 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 		(void)[self sendWireCommand:&probeCmd];
 
 		os_log(OS_LOG_DEFAULT,
-		       "oneios-cellvoice: CallKit CXProvider ready (proc=%d dev_fd=%d silent=%d)",
+		       "oneios-cellvoice: daemon voice bridge ready (proc=%d dev_fd=%d silent=%d)",
 		       g_proc_kind,
 		       fd,
 		       g_silent_test_flag ? 1 : 0);
@@ -477,32 +474,39 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 		rec.uuid = [NSUUID UUID];
 		rec.lastState = OB_CELL_CALL_INCOMING;
 		rec.outgoing = NO;
-		rec.hasProviderCall = YES;
+		rec.hasProviderCall = (_provider != nil);
 		_callsById[key] = rec;
 		_callsByUUID[rec.uuid] = rec;
 
-		NSString *handleStr = ev->addr[0] ? [NSString stringWithUTF8String:(const char *)ev->addr] : @"Unknown";
-		if (!handleStr || handleStr.length == 0) {
-			handleStr = @"Unknown";
+		if (_provider) {
+			NSString *handleStr =
+			    ev->addr[0] ? [NSString stringWithUTF8String:(const char *)ev->addr] : @"Unknown";
+			if (!handleStr || handleStr.length == 0) {
+				handleStr = @"Unknown";
+			}
+			CXCallUpdate *update = [[CXCallUpdate alloc] init];
+			update.remoteHandle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:handleStr];
+			update.supportsHolding = YES;
+			update.supportsDTMF = YES;
+			update.hasVideo = NO;
+			[_provider reportNewIncomingCallWithUUID:rec.uuid
+			                                  update:update
+			                              completion:^(NSError * _Nullable error) {
+				                              if (error) {
+					                              os_log(OS_LOG_DEFAULT,
+					                                     "oneios-cellvoice: reportNewIncomingCall error=%{public}s",
+					                                     error.localizedDescription.UTF8String);
+				                              }
+			                              }];
 		}
-		CXCallUpdate *update = [[CXCallUpdate alloc] init];
-		update.remoteHandle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:handleStr];
-		update.supportsHolding = YES;
-		update.supportsDTMF = YES;
-		update.hasVideo = NO;
-		[_provider reportNewIncomingCallWithUUID:rec.uuid
-		                                  update:update
-		                              completion:^(NSError * _Nullable error) {
-			                              if (error) {
-				                              os_log(OS_LOG_DEFAULT,
-				                                     "oneios-cellvoice: reportNewIncomingCall error=%{public}s",
-				                                     error.localizedDescription.UTF8String);
-			                              }
-		                              }];
 		return;
 	}
 
 	if (!rec) {
+		if ((ev->state == OB_CELL_CALL_ENDED || ev->state == OB_CELL_CALL_FAILED) &&
+		    _callsById.count == 0) {
+			[self dismissNativeCallsOnRemoteEnd];
+		}
 		return;
 	}
 	rec.lastState = ev->state;
@@ -515,10 +519,12 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 			    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, _activeSlot, 0u, OB_CELL_AUDIO_ROUTE_EARPIECE);
 			(void)[self sendWireCommand:&routeCmd];
 		}
-		if (ev->state == OB_CELL_CALL_ALERTING && rec.outgoing && rec.hasProviderCall && !rec.reportedConnecting) {
+		if (ev->state == OB_CELL_CALL_ALERTING && rec.outgoing && _provider && rec.hasProviderCall &&
+		    !rec.reportedConnecting) {
 			rec.reportedConnecting = YES;
 			[_provider reportOutgoingCallWithUUID:rec.uuid startedConnectingAtDate:[NSDate date]];
-		} else if (ev->state == OB_CELL_CALL_ACTIVE && rec.outgoing && rec.hasProviderCall && !rec.reportedConnected) {
+		} else if (ev->state == OB_CELL_CALL_ACTIVE && rec.outgoing && _provider && rec.hasProviderCall &&
+		           !rec.reportedConnected) {
 			if (!rec.reportedConnecting) {
 				rec.reportedConnecting = YES;
 				[_provider reportOutgoingCallWithUUID:rec.uuid startedConnectingAtDate:[NSDate date]];
@@ -527,7 +533,7 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 			[_provider reportOutgoingCallWithUUID:rec.uuid connectedAtDate:[NSDate date]];
 		}
 	} else if (ev->state == OB_CELL_CALL_ENDED || ev->state == OB_CELL_CALL_FAILED) {
-		if (rec.hasProviderCall) {
+		if (_provider && rec.hasProviderCall) {
 			CXCallEndedReason reason = (CXCallEndedReason)cellvoice_cx_ended_reason(ev->state, ev->sip_code);
 			[_provider reportCallWithUUID:rec.uuid endedAtDate:[NSDate date] reason:reason];
 		}
@@ -597,7 +603,7 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 		rec.uuid = [NSUUID UUID];
 		rec.lastState = OB_CELL_CALL_DIALING;
 		rec.outgoing = YES;
-		rec.hasProviderCall = YES;
+		rec.hasProviderCall = (self.provider != nil);
 		rec.dialSent = NO;
 		rec.audioRouted = NO;
 		self.callsById[@(callId)] = rec;
@@ -612,50 +618,53 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 			return;
 		}
 
-		CXHandle *handle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:cleanStr];
-		CXStartCallAction *startAction = [[CXStartCallAction alloc] initWithCallUUID:rec.uuid handle:handle];
-		CXTransaction *tx = [[CXTransaction alloc] initWithAction:startAction];
-		SEL reqTxSel = NSSelectorFromString(@"requestTransaction:completion:");
-		if (self.provider && tx && [self.provider respondsToSelector:reqTxSel]) {
-			__weak typeof(self) weakSelf = self;
-			NSUUID *callUUID = rec.uuid;
-			((void (*)(id, SEL, id, id))objc_msgSend)(
-			    self.provider,
-			    reqTxSel,
-			    tx,
-			    ^(NSError * _Nullable err) {
-				    if (!err) {
-					    return;
-				    }
-				    os_log(OS_LOG_DEFAULT,
-				           "oneios-cellvoice: CXProvider requestTransaction(start) call=%u err=%{public}s",
-				           callId,
-				           err.localizedDescription.UTF8String);
-				    __strong typeof(weakSelf) strongSelf = weakSelf;
-				    if (!strongSelf) {
-					    return;
-				    }
-				    dispatch_async(strongSelf.queue, ^{
-					    SEL repOutSel = NSSelectorFromString(@"reportNewOutgoingCallWithUUID:update:");
-					    if (strongSelf.provider && [strongSelf.provider respondsToSelector:repOutSel]) {
-						    CXCallUpdate *upd = [[CXCallUpdate alloc] init];
-						    upd.remoteHandle = handle;
-						    upd.supportsHolding = YES;
-						    upd.supportsDTMF = YES;
-						    upd.hasVideo = NO;
-						    ((void (*)(id, SEL, id, id))objc_msgSend)(strongSelf.provider, repOutSel, callUUID, upd);
+		if (self.provider) {
+			CXHandle *handle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:cleanStr];
+			CXStartCallAction *startAction = [[CXStartCallAction alloc] initWithCallUUID:rec.uuid handle:handle];
+			CXTransaction *tx = [[CXTransaction alloc] initWithAction:startAction];
+			SEL reqTxSel = NSSelectorFromString(@"requestTransaction:completion:");
+			if (tx && [self.provider respondsToSelector:reqTxSel]) {
+				__weak typeof(self) weakSelf = self;
+				NSUUID *callUUID = rec.uuid;
+				((void (*)(id, SEL, id, id))objc_msgSend)(
+				    self.provider,
+				    reqTxSel,
+				    tx,
+				    ^(NSError * _Nullable err) {
+					    if (!err) {
+						    return;
 					    }
+					    os_log(OS_LOG_DEFAULT,
+					           "oneios-cellvoice: CXProvider requestTransaction(start) call=%u err=%{public}s",
+					           callId,
+					           err.localizedDescription.UTF8String);
+					    __strong typeof(weakSelf) strongSelf = weakSelf;
+					    if (!strongSelf) {
+						    return;
+					    }
+					    dispatch_async(strongSelf.queue, ^{
+						    SEL repOutSel = NSSelectorFromString(@"reportNewOutgoingCallWithUUID:update:");
+						    if (strongSelf.provider && [strongSelf.provider respondsToSelector:repOutSel]) {
+							    CXCallUpdate *upd = [[CXCallUpdate alloc] init];
+							    upd.remoteHandle = handle;
+							    upd.supportsHolding = YES;
+							    upd.supportsDTMF = YES;
+							    upd.hasVideo = NO;
+							    ((void (*)(id, SEL, id, id))objc_msgSend)(
+							        strongSelf.provider, repOutSel, callUUID, upd);
+						    }
+					    });
 				    });
-			    });
-		} else {
-			SEL repOutSel = NSSelectorFromString(@"reportNewOutgoingCallWithUUID:update:");
-			if (self.provider && [self.provider respondsToSelector:repOutSel]) {
-				CXCallUpdate *upd = [[CXCallUpdate alloc] init];
-				upd.remoteHandle = handle;
-				upd.supportsHolding = YES;
-				upd.supportsDTMF = YES;
-				upd.hasVideo = NO;
-				((void (*)(id, SEL, id, id))objc_msgSend)(self.provider, repOutSel, rec.uuid, upd);
+			} else {
+				SEL repOutSel = NSSelectorFromString(@"reportNewOutgoingCallWithUUID:update:");
+				if ([self.provider respondsToSelector:repOutSel]) {
+					CXCallUpdate *upd = [[CXCallUpdate alloc] init];
+					upd.remoteHandle = handle;
+					upd.supportsHolding = YES;
+					upd.supportsDTMF = YES;
+					upd.hasVideo = NO;
+					((void (*)(id, SEL, id, id))objc_msgSend)(self.provider, repOutSel, rec.uuid, upd);
+				}
 			}
 		}
 	});
@@ -706,7 +715,7 @@ static void csd_dismiss_native_calls_on_remote_end(void);
 			cellvoice_cmd_init_op(
 			    &cmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_HANGUP, self.activeSlot, [self defaultCmdFlags], 0);
 			(void)[self sendWireCommand:&cmd];
-			if (rec.hasProviderCall && rec.uuid) {
+			if (self.provider && rec.hasProviderCall && rec.uuid) {
 				[self.provider reportCallWithUUID:rec.uuid
 				                      endedAtDate:[NSDate date]
 				                           reason:CXCallEndedReasonRemoteEnded];
@@ -1119,22 +1128,52 @@ hook_csdmgr_pick_route_err(id self_obj, SEL _cmd, id route, id *errOut)
 	return NO;
 }
 
-static dispatch_queue_t
-csd_controller_serial_queue(id ctrl)
+static id
+csd_read_ivar_obj(id obj, const char *ivarName)
 {
-	if (!ctrl) {
+	if (!obj || !ivarName) {
 		return nil;
 	}
-	static const char *const kQueueSelectors[] = { "queue", "callServicesQueue", "serialQueue" };
-	Class queueCls = NSClassFromString(@"OS_dispatch_queue");
 	@try {
-		for (size_t i = 0; i < sizeof(kQueueSelectors) / sizeof(kQueueSelectors[0]); i++) {
-			SEL sel = sel_registerName(kQueueSelectors[i]);
-			if ([ctrl respondsToSelector:sel]) {
-				id obj = ((id(*)(id, SEL))objc_msgSend)(ctrl, sel);
-				if (obj && (!queueCls || [obj isKindOfClass:queueCls])) {
-					return (dispatch_queue_t)obj;
+		Ivar iv = class_getInstanceVariable([obj class], ivarName);
+		if (!iv) {
+			return nil;
+		}
+		const char *enc = ivar_getTypeEncoding(iv);
+		if (!enc || enc[0] != '@') {
+			return nil;
+		}
+		return object_getIvar(obj, iv);
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return nil;
+}
+
+static id
+csd_read_prop_or_ivar_obj(id obj, const char *const *sels, size_t nSels, const char *const *ivars, size_t nIvars)
+{
+	if (!obj) {
+		return nil;
+	}
+	@try {
+		for (size_t i = 0; i < nSels; i++) {
+			SEL sel = sel_registerName(sels[i]);
+			if ([obj respondsToSelector:sel]) {
+				NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+				const char *ret = sig ? [sig methodReturnType] : NULL;
+				if (sig && sig.numberOfArguments == 2 && ret && ret[0] == '@') {
+					id val = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+					if (val) {
+						return val;
+					}
 				}
+			}
+		}
+		for (size_t i = 0; i < nIvars; i++) {
+			id val = csd_read_ivar_obj(obj, ivars[i]);
+			if (val) {
+				return val;
 			}
 		}
 	} @catch (NSException *ex) {
@@ -1143,10 +1182,316 @@ csd_controller_serial_queue(id ctrl)
 	return nil;
 }
 
+static dispatch_queue_t
+csd_extract_queue_from_object(id obj)
+{
+	if (!obj) {
+		return nil;
+	}
+	static const char *const kQueueSelectors[] = { "queue", "callServicesQueue", "serialQueue" };
+	static const char *const kQueueIvars[] = { "_queue", "queue", "_callServicesQueue", "_serialQueue" };
+	Class queueCls = NSClassFromString(@"OS_dispatch_queue");
+	@try {
+		for (size_t i = 0; i < sizeof(kQueueSelectors) / sizeof(kQueueSelectors[0]); i++) {
+			SEL sel = sel_registerName(kQueueSelectors[i]);
+			if ([obj respondsToSelector:sel]) {
+				NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+				const char *ret = sig ? [sig methodReturnType] : NULL;
+				if (sig && sig.numberOfArguments == 2 && ret && ret[0] == '@') {
+					id q = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+					if (q && (!queueCls || [q isKindOfClass:queueCls])) {
+						return (dispatch_queue_t)q;
+					}
+				}
+			}
+		}
+		for (size_t i = 0; i < sizeof(kQueueIvars) / sizeof(kQueueIvars[0]); i++) {
+			id q = csd_read_ivar_obj(obj, kQueueIvars[i]);
+			if (q && (!queueCls || [q isKindOfClass:queueCls])) {
+				return (dispatch_queue_t)q;
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return nil;
+}
+
+static dispatch_queue_t
+csd_controller_serial_queue(id ctrl)
+{
+	if (!ctrl) {
+		return nil;
+	}
+	dispatch_queue_t direct = csd_extract_queue_from_object(ctrl);
+	if (direct) {
+		return direct;
+	}
+	static const char *const kSubSels[] = { "callController", "clientManager", "callServicesClientManager" };
+	static const char *const kSubIvars[] = {
+		"_callController", "callController", "_clientManager", "clientManager",
+		"_callServicesClientManager", "callServicesClientManager",
+	};
+	@try {
+		for (size_t i = 0; i < sizeof(kSubSels) / sizeof(kSubSels[0]); i++) {
+			SEL sel = sel_registerName(kSubSels[i]);
+			if ([ctrl respondsToSelector:sel]) {
+				NSMethodSignature *sig = [ctrl methodSignatureForSelector:sel];
+				const char *ret = sig ? [sig methodReturnType] : NULL;
+				if (sig && sig.numberOfArguments == 2 && ret && ret[0] == '@') {
+					id sub = ((id (*)(id, SEL))objc_msgSend)(ctrl, sel);
+					dispatch_queue_t q = csd_extract_queue_from_object(sub);
+					if (q) {
+						return q;
+					}
+				}
+			}
+		}
+		for (size_t i = 0; i < sizeof(kSubIvars) / sizeof(kSubIvars[0]); i++) {
+			id sub = csd_read_ivar_obj(ctrl, kSubIvars[i]);
+			dispatch_queue_t q = csd_extract_queue_from_object(sub);
+			if (q) {
+				return q;
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return nil;
+}
+
+enum {
+	CSD_BCAST_CTRL_HANDLE_CALLS      = 1u << 0,
+	CSD_BCAST_CTRL_HANDLE_CALLS_PRIV = 1u << 1,
+	CSD_BCAST_CTRL_RESET_PROV        = 1u << 2,
+	CSD_BCAST_CLIENT_HANDLE_CALLS    = 1u << 3,
+	CSD_BCAST_CLIENT_RESET_PROV      = 1u << 4,
+	CSD_BCAST_MGR_PERFORM_BLOCK      = 1u << 5,
+	CSD_BCAST_MGR_CLIENTS_LIST       = 1u << 6,
+};
+
+static void
+csd_log_broadcast_mask(unsigned int mask)
+{
+	if (mask == 0u) {
+		return;
+	}
+	static atomic_uint g_broadcast_logged_mask = 0;
+	unsigned int prev = atomic_fetch_or(&g_broadcast_logged_mask, mask);
+	if ((prev & mask) != mask) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellvoice: broadcast empty calls fired mask=0x%x",
+		       mask);
+	}
+}
+
+static void
+csd_notify_client_empty_calls(id target, unsigned int *maskOut)
+{
+	if (!target) {
+		return;
+	}
+	@try {
+		SEL changedSel = NSSelectorFromString(@"handleCurrentCallsChanged:");
+		if ([target respondsToSelector:changedSel]) {
+			NSMethodSignature *sig = [target methodSignatureForSelector:changedSel];
+			const char *arg2 = (sig && sig.numberOfArguments == 3) ? [sig getArgumentTypeAtIndex:2] : NULL;
+			if (arg2 && arg2[0] == '@') {
+				((void (*)(id, SEL, id))objc_msgSend)(target, changedSel, @[]);
+				if (maskOut) {
+					*maskOut |= CSD_BCAST_CLIENT_HANDLE_CALLS;
+				}
+			}
+		}
+		SEL resetSel = NSSelectorFromString(@"resetCallProvisionalStates");
+		if ([target respondsToSelector:resetSel]) {
+			NSMethodSignature *sig = [target methodSignatureForSelector:resetSel];
+			if (sig && sig.numberOfArguments == 2) {
+				((void (*)(id, SEL))objc_msgSend)(target, resetSel);
+				if (maskOut) {
+					*maskOut |= CSD_BCAST_CLIENT_RESET_PROV;
+				}
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+}
+
+static void
+csd_notify_client_wrapper_or_proxy(id client, unsigned int *maskOut)
+{
+	if (!client) {
+		return;
+	}
+	csd_notify_client_empty_calls(client, maskOut);
+	@try {
+		SEL objSel = NSSelectorFromString(@"object");
+		if ([client respondsToSelector:objSel]) {
+			NSMethodSignature *sig = [client methodSignatureForSelector:objSel];
+			const char *ret = sig ? [sig methodReturnType] : NULL;
+			if (sig && sig.numberOfArguments == 2 && ret && ret[0] == '@') {
+				id inner = ((id (*)(id, SEL))objc_msgSend)(client, objSel);
+				if (inner && inner != client) {
+					csd_notify_client_empty_calls(inner, maskOut);
+				}
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+}
+
+static void
+csd_broadcast_empty_calls(id ctrl)
+{
+	if (!ctrl) {
+		return;
+	}
+	unsigned int mask = 0u;
+	@try {
+		SEL handleSel = NSSelectorFromString(@"handleCurrentCallsChanged");
+		if ([ctrl respondsToSelector:handleSel]) {
+			NSMethodSignature *sig = [ctrl methodSignatureForSelector:handleSel];
+			if (sig && sig.numberOfArguments == 2) {
+				((void (*)(id, SEL))objc_msgSend)(ctrl, handleSel);
+				mask |= CSD_BCAST_CTRL_HANDLE_CALLS;
+			}
+		}
+		SEL privHandleSel = NSSelectorFromString(@"_handleCurrentCallsChanged");
+		if ([ctrl respondsToSelector:privHandleSel]) {
+			NSMethodSignature *sig = [ctrl methodSignatureForSelector:privHandleSel];
+			if (sig && sig.numberOfArguments == 2) {
+				((void (*)(id, SEL))objc_msgSend)(ctrl, privHandleSel);
+				mask |= CSD_BCAST_CTRL_HANDLE_CALLS_PRIV;
+			}
+		}
+		SEL resetSel = NSSelectorFromString(@"resetCallProvisionalStates");
+		if ([ctrl respondsToSelector:resetSel]) {
+			NSMethodSignature *sig = [ctrl methodSignatureForSelector:resetSel];
+			if (sig && sig.numberOfArguments == 2) {
+				((void (*)(id, SEL))objc_msgSend)(ctrl, resetSel);
+				mask |= CSD_BCAST_CTRL_RESET_PROV;
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+
+	static const char *const kMgrSels[] = { "callServicesClientManager", "clientManager", "xpcServer" };
+	static const char *const kMgrIvars[] = {
+		"_callServicesClientManager", "callServicesClientManager",
+		"_clientManager", "clientManager", "_xpcServer", "xpcServer",
+	};
+	id mgrs[9];
+	size_t mgrCount = 0;
+
+	@try {
+		for (size_t i = 0; i < sizeof(kMgrSels) / sizeof(kMgrSels[0]); i++) {
+			SEL sel = sel_registerName(kMgrSels[i]);
+			if ([ctrl respondsToSelector:sel]) {
+				NSMethodSignature *sig = [ctrl methodSignatureForSelector:sel];
+				const char *ret = sig ? [sig methodReturnType] : NULL;
+				if (sig && sig.numberOfArguments == 2 && ret && ret[0] == '@') {
+					id m = ((id (*)(id, SEL))objc_msgSend)(ctrl, sel);
+					if (m && mgrCount < 9) {
+						BOOL seen = NO;
+						for (size_t k = 0; k < mgrCount; k++) {
+							if (mgrs[k] == m) {
+								seen = YES;
+								break;
+							}
+						}
+						if (!seen) {
+							mgrs[mgrCount++] = m;
+						}
+					}
+				}
+			}
+		}
+		for (size_t i = 0; i < sizeof(kMgrIvars) / sizeof(kMgrIvars[0]); i++) {
+			id m = csd_read_ivar_obj(ctrl, kMgrIvars[i]);
+			if (m && mgrCount < 9) {
+				BOOL seen = NO;
+				for (size_t k = 0; k < mgrCount; k++) {
+					if (mgrs[k] == m) {
+						seen = YES;
+						break;
+					}
+				}
+				if (!seen) {
+					mgrs[mgrCount++] = m;
+				}
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+
+	static const char *const kClientsSels[] = { "clients" };
+	static const char *const kClientsIvars[] = { "_clients", "clients" };
+	for (size_t i = 0; i < mgrCount; i++) {
+		id mgr = mgrs[i];
+		csd_notify_client_empty_calls(mgr, &mask);
+		@try {
+			SEL perfSel = NSSelectorFromString(@"performBlockOnClients:");
+			if ([mgr respondsToSelector:perfSel]) {
+				NSMethodSignature *sig = [mgr methodSignatureForSelector:perfSel];
+				const char *arg2 = (sig && sig.numberOfArguments == 3) ? [sig getArgumentTypeAtIndex:2] : NULL;
+				if (arg2 && arg2[0] == '@') {
+					void (^blk)(id) = ^(id client) {
+						unsigned int bMask = CSD_BCAST_MGR_PERFORM_BLOCK;
+						csd_notify_client_wrapper_or_proxy(client, &bMask);
+						csd_log_broadcast_mask(bMask);
+					};
+					((void (*)(id, SEL, id))objc_msgSend)(mgr, perfSel, blk);
+					mask |= CSD_BCAST_MGR_PERFORM_BLOCK;
+				}
+			}
+			id clientsObj = csd_read_prop_or_ivar_obj(
+			    mgr, kClientsSels, 1, kClientsIvars, 2);
+			if (clientsObj) {
+				NSArray *snapshot = nil;
+				if ([clientsObj respondsToSelector:@selector(allObjects)]) {
+					snapshot = ((id (*)(id, SEL))objc_msgSend)(clientsObj, @selector(allObjects));
+				} else if ([clientsObj isKindOfClass:[NSArray class]]) {
+					snapshot = [(NSArray *)clientsObj copy];
+				} else if ([clientsObj respondsToSelector:@selector(objectEnumerator)]) {
+					NSMutableArray *tmp = [NSMutableArray array];
+					NSEnumerator *en = ((id (*)(id, SEL))objc_msgSend)(clientsObj, @selector(objectEnumerator));
+					for (id c in en) {
+						[tmp addObject:c];
+					}
+					snapshot = tmp;
+				}
+				for (id client in snapshot) {
+					csd_notify_client_wrapper_or_proxy(client, &mask);
+					mask |= CSD_BCAST_MGR_CLIENTS_LIST;
+				}
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+
+	csd_log_broadcast_mask(mask);
+}
+
 static void
 csd_dismiss_native_calls_on_remote_end(void)
 {
 	id ctrl = g_csd_controller;
+	if (!ctrl) {
+		@try {
+			Class csdCls = NSClassFromString(@"CSDCallStateController");
+			SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+			if (csdCls && [csdCls respondsToSelector:sharedSel]) {
+				ctrl = ((id (*)(id, SEL))objc_msgSend)(csdCls, sharedSel);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
 	dispatch_queue_t csdQueue = csd_controller_serial_queue(ctrl);
 	if (ctrl && csdQueue) {
 		dispatch_async(csdQueue, ^{
@@ -1162,7 +1507,10 @@ csd_dismiss_native_calls_on_remote_end(void)
 			} @catch (NSException *ex) {
 				(void)ex;
 			}
+			csd_broadcast_empty_calls(ctrl);
 		});
+	} else if (ctrl) {
+		csd_broadcast_empty_calls(ctrl);
 	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		[[NSNotificationCenter defaultCenter] postNotificationName:@"OneiOSCallEndedNotification" object:nil];
@@ -1477,6 +1825,7 @@ hook_csd_disconnect(id self_obj, SEL _cmd, id upi)
 	if (orig_csd_disconnect) {
 		orig_csd_disconnect(self_obj, _cmd, upi);
 	}
+	csd_broadcast_empty_calls(self_obj);
 }
 
 static void
@@ -1488,6 +1837,7 @@ hook_csd_disconnect_reason(id self_obj, SEL _cmd, id upi, NSInteger reason)
 	if (orig_csd_disconnect_reason) {
 		orig_csd_disconnect_reason(self_obj, _cmd, upi, reason);
 	}
+	csd_broadcast_empty_calls(self_obj);
 }
 
 static void
@@ -1499,6 +1849,7 @@ hook_csd_disconnect_cur(id self_obj, SEL _cmd)
 	if (orig_csd_disconnect_cur) {
 		orig_csd_disconnect_cur(self_obj, _cmd);
 	}
+	csd_broadcast_empty_calls(self_obj);
 }
 
 static void
@@ -1510,6 +1861,7 @@ hook_csd_disconnect_cur_held(id self_obj, SEL _cmd)
 	if (orig_csd_disconnect_cur_held) {
 		orig_csd_disconnect_cur_held(self_obj, _cmd);
 	}
+	csd_broadcast_empty_calls(self_obj);
 }
 
 static void
@@ -1521,6 +1873,7 @@ hook_csd_disconnect_all(id self_obj, SEL _cmd)
 	if (orig_csd_disconnect_all) {
 		orig_csd_disconnect_all(self_obj, _cmd);
 	}
+	csd_broadcast_empty_calls(self_obj);
 }
 
 static void

@@ -2640,16 +2640,30 @@ impl Bridges {
                                 vb.ims.set_active_rat(rat);
                             }
                             for _ in 0..16 {
-                                let rx = vb
-                                    .ims
-                                    .transport
-                                    .as_mut()
-                                    .and_then(|tp| tp.recv_from(&mut sip_buf, Duration::from_millis(0)).ok().flatten());
-                                let Some((n, _)) = rx else { break };
-                                if let Ok(onecell::voice_bridge::VoiceBridgeRxEffect::SmsOverIms { rp_data }) =
-                                    vb.on_sip_rx(&sip_buf[..n])
-                                {
-                                    sms_over_ims.push(rp_data);
+                                let rx = match vb.ims.transport.as_mut() {
+                                    Some(tp) => match tp.recv_from(&mut sip_buf, Duration::from_millis(0)) {
+                                        Ok(Some(pkt)) => pkt,
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            if !e.contains("WouldBlock")
+                                                && !e.contains("Resource temporarily unavailable")
+                                            {
+                                                logi!("cell: ims: sip transport recv error: {e}");
+                                            }
+                                            break;
+                                        }
+                                    },
+                                    None => break,
+                                };
+                                let (n, _) = rx;
+                                match vb.on_sip_rx(&sip_buf[..n]) {
+                                    Ok(onecell::voice_bridge::VoiceBridgeRxEffect::SmsOverIms { rp_data }) => {
+                                        sms_over_ims.push(rp_data);
+                                    }
+                                    Ok(onecell::voice_bridge::VoiceBridgeRxEffect::None) => {}
+                                    Err(e) => {
+                                        logi!("cell: ims: sip rx dispatch error bytes={n}: {e}");
+                                    }
                                 }
                             }
                             vb.tick_timers(Instant::now());

@@ -878,14 +878,32 @@ test_native_ct_band_sim_and_radio_helpers(void)
 	st.flags |= OB_CELL_FLAG_DUAL_SIM;
 	assert(cellui_ct_dual_sim_capability(&st, NULL) == 2);
 
-	/* Registration display status mapping across states. */
+	/* Registration display status & integer status mapping across states. */
+	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY; /* radio off */
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	assert(!cellui_is_registered(&st));
+	assert(cellui_st_reg_status(&st) == 1u);
+
+	st.flags |= OB_CELL_FLAG_RADIO_ON;
+	assert(cellui_is_registered(&st));
+	assert(cellui_st_reg_status(&st) == 2u);
+
 	st.reg_state = OB_CELL_REG_ROAMING;
+	assert(cellui_is_registered(&st));
+	assert(cellui_st_reg_status(&st) == 5u);
 	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusRegisteredRoaming") == 0);
 	st.reg_state = OB_CELL_REG_SEARCHING;
+	assert(!cellui_is_registered(&st));
+	assert(cellui_st_reg_status(&st) == 3u);
 	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusSearching") == 0);
 	st.reg_state = OB_CELL_REG_DENIED;
+	assert(!cellui_is_registered(&st));
+	assert(cellui_st_reg_status(&st) == 4u);
 	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusDenied") == 0);
 	st.reg_state = OB_CELL_REG_EMERGENCY;
+	assert(!cellui_is_registered(&st));
+	assert(cellui_st_reg_status(&st) == 1u);
 	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusEmergencyOnly") == 0);
 
 	/* Band info key symbols for 5G NR / LTE / 3G / GSM. */

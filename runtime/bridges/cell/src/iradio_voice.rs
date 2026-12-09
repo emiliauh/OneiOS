@@ -1110,17 +1110,19 @@ fn read_linear_isim_impu<T: SimAkaRpc + ?Sized>(rpc: &T, aid: &str, timeout: Dur
     out
 }
 
-fn select_auth_aid<T: SimAkaRpc + ?Sized>(rpc: &T, timeout: Duration) -> Result<String, RadioClientError> {
+fn select_auth_aids<T: SimAkaRpc + ?Sized>(
+    rpc: &T,
+    timeout: Duration,
+) -> Result<(Option<String>, Option<String>), RadioClientError> {
     let card = rpc.sim_card_status(timeout)?;
-    if let Some(isim) = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)) {
-        return Ok(isim.aid.clone());
-    }
-    if let Some(usim) =
-        card.primary_app().or_else(|| card.applications.iter().find(|a| a.aid.starts_with(USIM_AID_PREFIX)))
-    {
-        return Ok(usim.aid.clone());
-    }
-    Ok(String::new())
+    let isim = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)).map(|a| a.aid.clone());
+    let usim = card
+        .applications
+        .iter()
+        .find(|a| a.aid.starts_with(USIM_AID_PREFIX))
+        .or_else(|| card.primary_app().filter(|a| !a.aid.starts_with(ISIM_AID_PREFIX)))
+        .map(|a| a.aid.clone());
+    Ok((isim, usim))
 }
 
 pub(crate) fn isim_resolve_identity<T: SimAkaRpc + ?Sized>(
@@ -1144,16 +1146,82 @@ pub(crate) fn isim_resolve_identity<T: SimAkaRpc + ?Sized>(
     rpc.sim_imsi_fallback_identity(&usim_aid, timeout)
 }
 
+fn format_radio_err(err: &RadioClientError) -> String {
+    match err {
+        RadioClientError::RadioError(code) => code.to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn isim_authenticate_aka<T: SimAkaRpc + ?Sized>(
     rpc: &T,
     rand: &[u8; 16],
     autn: &[u8; 16],
     timeout: Duration,
 ) -> Result<SimAuthResult, RadioClientError> {
-    let aid = select_auth_aid(rpc, timeout)?;
+    let (isim_aid, usim_aid) = select_auth_aids(rpc, timeout)?;
+    let (aid_kind, primary_aid) = match isim_aid {
+        Some(aid) => ("isim", aid),
+        None => ("usim", usim_aid.clone().unwrap_or_default()),
+    };
     let auth_data = encode_aka_auth_data(rand, autn);
-    let res = rpc.sim_request_icc_auth(AUTH_CONTEXT_EAP_AKA, &auth_data, &aid, timeout)?;
-    decode_sim_auth_response(&res.sim_response).map_err(|_| RadioClientError::UnexpectedPayload)
+    let res = match rpc.sim_request_icc_auth(AUTH_CONTEXT_EAP_AKA, &auth_data, &primary_aid, timeout) {
+        Ok(ok) => ok,
+        Err(err) => {
+            onebridges::log::log(
+                onebridges::log::Level::Info,
+                &format!(
+                    "cell: ims: sim aka auth failed aid_kind={aid_kind} auth_context={AUTH_CONTEXT_EAP_AKA} radio_err={}",
+                    format_radio_err(&err)
+                ),
+            );
+            if aid_kind == "isim" && matches!(err, RadioClientError::RadioError(38 | 6)) {
+                if let Some(usim) = usim_aid.filter(|u| !u.is_empty() && u != &primary_aid) {
+                    match rpc.sim_request_icc_auth(AUTH_CONTEXT_EAP_AKA, &auth_data, &usim, timeout) {
+                        Ok(ok2) => {
+                            onebridges::log::log(
+                                onebridges::log::Level::Info,
+                                &format!(
+                                    "cell: ims: sim aka auth fallback succeeded aid_kind=usim auth_context={AUTH_CONTEXT_EAP_AKA}"
+                                ),
+                            );
+                            return decode_sim_auth_response(&ok2.sim_response).map_err(|rc| {
+                                onebridges::log::log(
+                                    onebridges::log::Level::Info,
+                                    &format!(
+                                        "cell: ims: sim aka decode failed aid_kind=usim auth_context={AUTH_CONTEXT_EAP_AKA} sw1=0x{:02x} sw2=0x{:02x} rc={rc}",
+                                        ok2.sw1, ok2.sw2
+                                    ),
+                                );
+                                RadioClientError::UnexpectedPayload
+                            });
+                        }
+                        Err(err2) => {
+                            onebridges::log::log(
+                                onebridges::log::Level::Info,
+                                &format!(
+                                    "cell: ims: sim aka auth fallback failed aid_kind=usim auth_context={AUTH_CONTEXT_EAP_AKA} radio_err={}",
+                                    format_radio_err(&err2)
+                                ),
+                            );
+                            return Err(err2);
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+    decode_sim_auth_response(&res.sim_response).map_err(|rc| {
+        onebridges::log::log(
+            onebridges::log::Level::Info,
+            &format!(
+                "cell: ims: sim aka decode failed aid_kind={aid_kind} auth_context={AUTH_CONTEXT_EAP_AKA} sw1=0x{:02x} sw2=0x{:02x} rc={rc}",
+                res.sw1, res.sw2
+            ),
+        );
+        RadioClientError::UnexpectedPayload
+    })
 }
 
 // ---- Voice Dispatcher & Live Binder Client ------------------------------------------------------------------------
@@ -2088,5 +2156,88 @@ mod tests {
         released.clear();
         release_handle_on_close(&handle, |h| released.push(h));
         assert!(released.is_empty());
+    }
+
+    #[test]
+    fn isim_aka_retries_usim_once_on_radio_error_38_and_6() {
+        use crate::iradio::{AppState, AppStatus, AppType, CardState, PinState};
+        struct MockAkaRpc {
+            isim_err: i32,
+            attempts: Mutex<Vec<String>>,
+        }
+        impl SimAkaRpc for MockAkaRpc {
+            fn sim_card_status(&self, _timeout: Duration) -> Result<CardStatus, RadioClientError> {
+                Ok(CardStatus {
+                    card_state: CardState::Present,
+                    gsm_umts_app_index: 0,
+                    ims_app_index: 1,
+                    applications: vec![
+                        AppStatus {
+                            app_type: AppType::Usim,
+                            app_state: AppState::Ready,
+                            perso_substate: 0,
+                            aid: format!("{USIM_AID_PREFIX}0001"),
+                            pin1_replaced: false,
+                            pin1: PinState::Disabled,
+                            pin2: PinState::Disabled,
+                        },
+                        AppStatus {
+                            app_type: AppType::Isim,
+                            app_state: AppState::Ready,
+                            perso_substate: 0,
+                            aid: format!("{ISIM_AID_PREFIX}0001"),
+                            pin1_replaced: false,
+                            pin1: PinState::Disabled,
+                            pin2: PinState::Disabled,
+                        },
+                    ],
+                    ..Default::default()
+                })
+            }
+            fn sim_icc_io_for_app(&self, _io: &IccIo, _timeout: Duration) -> Result<IccIoResult, RadioClientError> {
+                unreachable!()
+            }
+            fn sim_request_icc_auth(
+                &self,
+                _auth_context: i32,
+                _auth_data: &str,
+                aid: &str,
+                _timeout: Duration,
+            ) -> Result<IccIoResult, RadioClientError> {
+                self.attempts.lock().unwrap().push(aid.to_owned());
+                if aid.starts_with(ISIM_AID_PREFIX) {
+                    return Err(RadioClientError::RadioError(self.isim_err));
+                }
+                let mut ok_bytes = vec![0xDB, 4, 1, 2, 3, 4, 4, 5, 6, 7, 8, 4, 9, 10, 11, 12];
+                let sim_response = base64_encode(&ok_bytes);
+                zeroize_bytes(&mut ok_bytes);
+                Ok(IccIoResult { sw1: 0x90, sw2: 0x00, sim_response })
+            }
+            fn sim_imsi_fallback_identity(
+                &self,
+                _aid: &str,
+                _timeout: Duration,
+            ) -> Result<IsimIdentity, RadioClientError> {
+                unreachable!()
+            }
+        }
+
+        let rand = [0x11u8; 16];
+        let autn = [0x22u8; 16];
+        for err_code in [38, 6] {
+            let rpc = MockAkaRpc { isim_err: err_code, attempts: Mutex::new(Vec::new()) };
+            let res = isim_authenticate_aka(&rpc, &rand, &autn, Duration::from_secs(1)).unwrap();
+            assert!(matches!(res, SimAuthResult::Success(_)));
+            let attempts = rpc.attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert!(attempts[0].starts_with(ISIM_AID_PREFIX));
+            assert!(attempts[1].starts_with(USIM_AID_PREFIX));
+        }
+
+        // Other radio errors (e.g. 1) must not retry USIM.
+        let rpc_other = MockAkaRpc { isim_err: 1, attempts: Mutex::new(Vec::new()) };
+        let err = isim_authenticate_aka(&rpc_other, &rand, &autn, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err, RadioClientError::RadioError(1));
+        assert_eq!(rpc_other.attempts.lock().unwrap().len(), 1);
     }
 }

@@ -178,13 +178,16 @@ static TABLE: [HostDevice; 10] = [
     // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log): maps up to 8 adjacent
     //   resident pages on a fill, cutting page-fault churn on SM8750 (dropping it in 2e9613dc doubled table-fill faults
     //   2.20x).
-    // GPU, clock, and thermal tuning (Boot 10..21+, 2026-12-08..09):
-    // - gpu-level=hold + gpu-anim-hold-ms=1200: keeps Adreno 830 at PWR_MAX across frames (1.5-3.3 ms retirements vs
-    //   `deadline`'s Mid/Governor clock-drop spiral up to 141.5 ms fence retirements in Boot 11A).
+    // GPU, clock, and thermal tuning (Boot 10..22+, 2026-12-08..09):
+    // - gpu-level=deadline + gpu-anim-hold-ms=1200: touch and app launches jump immediately to Top 1200 MHz (with
+    //   touch_wake=on), steady 120 Hz compositing runs at Interactive Mid 734 MHz, and idle drops cleanly to Governor
+    //   160 MHz instead of burning 105 C continuously at PWR_MAX (`gpu-level=hold`).
+    // - display-ack=done: acks frame completion synchronously with ~1.1 ms `StripPool` snapshot updates, eliminating
+    //   the Settings left-edge tear seen with `display-ack=send`.
     // - clocks-top=oneui: mirrors One UI's SSRM `scaling_max_freq` / `cpufreq_max_limit` ceilings (floored >=60%),
     //   eliminating the 4.473 GHz / 105 C single-spot SoC spikes seen with `clocks-top=hardware` under active
-    //   Safari/Web load in Boot 21; `ONEIOS_THERMAL_SKIN=39,42,44,46,48` + `thermal-cap-uclamp-max=448` +
-    //   `thermal-cap-dwell-ms=120000` + `cpu-ui-hold-ms=200` step thermal throttling in earlier and cap at 43.75% uclamp.
+    //   Safari/Web load in Boot 21; `ONEIOS_THERMAL_SKIN=40,43,45,47,49` + `thermal-cap-uclamp-max=576` +
+    //   `thermal-cap-dwell-ms=60000` + `cpu-ui-hold-ms=200` balance sustained 120 Hz throughput with 60 s dwell.
     // - ONEIOS_DISPLAY_MIN_HZ=120: lock Samsung LTPO refresh range to 120..120 Hz so the panel stays at 120 Hz
     //   between bursty UI frames (propagated to `oneios-display` / `OneiOSDisplay` by `oneios_switch.sh`).
     // - ONEIOS_CPU_UI_HOLD_THREAD=1: carries the active `cpu-ui-hold-ms` floor onto running non-background iOS threads
@@ -210,9 +213,9 @@ static TABLE: [HostDevice; 10] = [
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
-            "display-ack=send",
+            "display-ack=done",
             "display-zero-copy=0",
-            "gpu-level=hold",
+            "gpu-level=deadline",
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=200",
             "sensors-hz=20",
@@ -241,14 +244,14 @@ static TABLE: [HostDevice; 10] = [
             "s25u-ui=1",
             "cell-ui=1",
             "container-fix=1",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=576",
+            "thermal-cap-dwell-ms=60000",
             "clocks-top=oneui",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
-            "ONEIOS_THERMAL_SKIN=39,42,44,46,48",
+            "ONEIOS_THERMAL_SKIN=40,43,45,47,49",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",

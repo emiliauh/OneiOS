@@ -33,9 +33,9 @@ extern "C" {
 #define ONEIOS_ANISETTE_JSON_MAX 16384u
 
 #define ONEIOS_ANISETTE_AUTO_CLIENT_INFO \
-	"<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+	"<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>"
 #define ONEIOS_ANISETTE_AUTO_USER_AGENT \
-	"AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+	"akd/1.0 CFNetwork/808.1.4"
 
 /* ---- Parsed URL ---- */
 
@@ -297,6 +297,16 @@ oneios_anisette_format_headers_path(const struct oneios_anisette_url *u, char *o
 }
 
 static inline bool
+oneios_anisette_format_client_info_path(const struct oneios_anisette_url *u, char *out, size_t cap)
+{
+	if (!u || !out || cap == 0) {
+		return false;
+	}
+	int n = snprintf(out, cap, "%s/v3/client_info", u->base_path);
+	return n > 0 && (size_t)n < cap;
+}
+
+static inline bool
 oneios_anisette_format_v1_path(const struct oneios_anisette_url *u, char *out, size_t cap)
 {
 	if (!u || !out || cap == 0) {
@@ -327,6 +337,19 @@ oneios_anisette_format_headers_url(const struct oneios_anisette_url *u, char *ou
 	char path[ONEIOS_ANISETTE_PATH_MAX + 32u];
 	if (!oneios_anisette_format_host_port(u, hp, sizeof(hp)) ||
 	    !oneios_anisette_format_headers_path(u, path, sizeof(path))) {
+		return false;
+	}
+	int n = snprintf(out, cap, "%s://%s%s", u->is_tls ? "https" : "http", hp, path);
+	return n > 0 && (size_t)n < cap;
+}
+
+static inline bool
+oneios_anisette_format_client_info_url(const struct oneios_anisette_url *u, char *out, size_t cap)
+{
+	char hp[ONEIOS_ANISETTE_HOST_MAX + 16u];
+	char path[ONEIOS_ANISETTE_PATH_MAX + 32u];
+	if (!oneios_anisette_format_host_port(u, hp, sizeof(hp)) ||
+	    !oneios_anisette_format_client_info_path(u, path, sizeof(path))) {
 		return false;
 	}
 	int n = snprintf(out, cap, "%s://%s%s", u->is_tls ? "https" : "http", hp, path);
@@ -768,17 +791,30 @@ oneios_anisette_compute_md_lu(const uint8_t id[16], char out_hex[65])
 }
 
 static inline void
+oneios_anisette_normalize_uuidv4(uint8_t id[16])
+{
+	if (!id) {
+		return;
+	}
+	id[6] = (uint8_t)((id[6] & 0x0fu) | 0x40u);
+	id[8] = (uint8_t)((id[8] & 0x3fu) | 0x80u);
+}
+
+static inline void
 oneios_anisette_format_uuid(const uint8_t id[16], char out_uuid[37])
 {
-	uint8_t b[16];
-	memcpy(b, id, 16u);
-	b[6] = (uint8_t)((b[6] & 0x0fu) | 0x40u);
-	b[8] = (uint8_t)((b[8] & 0x3fu) | 0x80u);
+	if (!out_uuid) {
+		return;
+	}
+	if (!id) {
+		out_uuid[0] = '\0';
+		return;
+	}
 	(void)snprintf(
 	    out_uuid, 37u,
-	    "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-	    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-	    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+	    "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+	    id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+	    id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]);
 }
 
 /* ---- Bounded JSON Helpers ---- */
@@ -1328,6 +1364,53 @@ oneios_anisette_parse_headers_json(const char *json,
 	if (oneios_json_get_string(json, json_len, "X-Mme-Device-Id", out->device_id, sizeof(out->device_id)) &&
 	    out->device_id[0] != '\0') {
 		out->has_device_id = true;
+	}
+	return true;
+}
+
+static inline bool
+oneios_anisette_is_header_value_safe(const char *s)
+{
+	if (!s || s[0] == '\0') {
+		return false;
+	}
+	for (size_t i = 0; s[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c < 0x20u || c >= 0x7fu) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline bool
+oneios_anisette_parse_client_info_json(const char *json,
+                                       size_t json_len,
+                                       char *ci_out,
+                                       size_t ci_cap,
+                                       char *ua_out,
+                                       size_t ua_cap)
+{
+	if (ci_out && ci_cap > 0u) {
+		ci_out[0] = '\0';
+	}
+	if (ua_out && ua_cap > 0u) {
+		ua_out[0] = '\0';
+	}
+	if (!json || json_len == 0 || !ci_out || ci_cap == 0u || !ua_out || ua_cap == 0u) {
+		return false;
+	}
+	if (!oneios_json_get_string(json, json_len, "client_info", ci_out, ci_cap) ||
+	    !oneios_anisette_is_header_value_safe(ci_out)) {
+		ci_out[0] = '\0';
+		ua_out[0] = '\0';
+		return false;
+	}
+	if (!oneios_json_get_string(json, json_len, "user_agent", ua_out, ua_cap) ||
+	    !oneios_anisette_is_header_value_safe(ua_out)) {
+		ci_out[0] = '\0';
+		ua_out[0] = '\0';
+		return false;
 	}
 	return true;
 }

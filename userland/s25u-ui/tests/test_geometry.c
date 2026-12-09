@@ -73,6 +73,7 @@ static void test_process_roles(void) {
     assert(s25u_ui_process_role("MobileSMS") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("Maps") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("MobilePhone") == S25U_ROLE_UI_APP);
+    assert(s25u_ui_process_role("MobileSlideShow") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("FTMInternal") == S25U_ROLE_UI_APP);
 
     // Keyboard dock hooks must attach in SpringBoard, UI apps (MobileSafari/Preferences/etc.),
@@ -436,11 +437,11 @@ static void test_dock_item_clamping(void) {
     s25u_edge_insets_t in_land = s25u_ui_dock_insets(&pm_land);
     assert(approx(in_land.left, 42.0) && approx(in_land.right, 42.0) && approx(in_land.bottom, 21.0));
     s25u_edge_insets_t in_pm = s25u_ui_dock_insets(&pm_port);
-    assert(approx(in_pm.left, 18.0) && approx(in_pm.right, 18.0) && approx(in_pm.bottom, 24.0));
+    assert(approx(in_pm.left, 22.0) && approx(in_pm.right, 22.0) && approx(in_pm.bottom, 24.0));
     s25u_edge_insets_t in_qhd = s25u_ui_dock_insets(&qhd_port);
-    assert(approx(in_qhd.left, 19.0) && approx(in_qhd.right, 19.0) && approx(in_qhd.bottom, 26.0));
+    assert(approx(in_qhd.left, 23.0) && approx(in_qhd.right, 23.0) && approx(in_qhd.bottom, 26.0));
     s25u_edge_insets_t in_fhd = s25u_ui_dock_insets(&fhd_port);
-    assert(approx(in_fhd.left, 16.0) && approx(in_fhd.right, 16.0) && approx(in_fhd.bottom, 22.0));
+    assert(approx(in_fhd.left, 20.0) && approx(in_fhd.right, 20.0) && approx(in_fhd.bottom, 22.0));
 
     // Landscape: left emoji/globe dock button gets clamped inside {left:42, bottom:21}.
     s25u_rect_t left_emoji = { 8.0, 20.0, 44.0, 44.0 };
@@ -461,18 +462,18 @@ static void test_dock_item_clamping(void) {
     assert(approx(clamped_c.x, 450.0) && approx(clamped_c.y, 5.0));
 
     // Portrait (440 pt): clipped left Emoji icon at x=-12 or x=0 gets clamped cleanly inside
-    // {left:18, bottom:24}, and clipped right Dictation icon inside {right:18, bottom:24}.
+    // {left:22, bottom:24}, and clipped right Dictation icon inside {right:22, bottom:24}.
     s25u_rect_t port_clipped_l = { -12.0, 20.0, 44.0, 44.0 };
     s25u_rect_t port_clamped_l = s25u_ui_clamp_dock_item_frame(port_clipped_l, 440.0, 75.0, &pm_port);
-    assert(approx(port_clamped_l.x, 18.0) && approx(port_clamped_l.y, 7.0));
+    assert(approx(port_clamped_l.x, 22.0) && approx(port_clamped_l.y, 7.0));
 
     s25u_rect_t port_edge_l = { 0.0, 15.0, 44.0, 44.0 };
     s25u_rect_t port_clamped_edge_l = s25u_ui_clamp_dock_item_frame(port_edge_l, 440.0, 75.0, &pm_port);
-    assert(approx(port_clamped_edge_l.x, 18.0) && approx(port_clamped_edge_l.y, 7.0));
+    assert(approx(port_clamped_edge_l.x, 22.0) && approx(port_clamped_edge_l.y, 7.0));
 
     s25u_rect_t port_clipped_r = { 404.0, 18.0, 44.0, 44.0 };
     s25u_rect_t port_clamped_r = s25u_ui_clamp_dock_item_frame(port_clipped_r, 440.0, 75.0, &pm_port);
-    assert(approx(port_clamped_r.x, 440.0 - 18.0 - 44.0) && approx(port_clamped_r.y, 7.0));
+    assert(approx(port_clamped_r.x, 440.0 - 22.0 - 44.0) && approx(port_clamped_r.y, 7.0));
 
     // Portrait: already-safe center or inset item stays untouched.
     s25u_rect_t port_safe = { 24.0, 4.0, 44.0, 44.0 };
@@ -507,26 +508,26 @@ static void test_dock_item_clamping(void) {
     s25u_rect_t empty_glyph = { 0.0, 0.0, 0.0, 0.0 };
     s25u_rect_t adj_fallback = s25u_ui_adjust_dock_item_for_glyph(
         port_edge_l, empty_glyph, 440.0, 75.0, in_pm);
-    assert(approx(adj_fallback.x, 18.0) && approx(adj_fallback.y, 7.0));
+    assert(approx(adj_fallback.x, 22.0) && approx(adj_fallback.y, 7.0));
 
     s25u_rect_t centered_glyph = { 10.0, 10.0, 24.0, 24.0 };
     s25u_rect_t adj_centered = s25u_ui_adjust_dock_item_for_glyph(port_edge_l, centered_glyph, 440.0, 75.0, in_pm);
-    assert(approx(adj_centered.x, 8.0) && approx(adj_centered.y, 15.0));
-    assert(adj_centered.x + centered_glyph.x >= 18.0);
+    assert(approx(adj_centered.x, 12.0) && approx(adj_centered.y, 15.0));
+    assert(adj_centered.x + centered_glyph.x >= 22.0);
     assert(adj_centered.y + centered_glyph.y + centered_glyph.h <= 75.0 - 24.0 + 1e-6);
 
     s25u_rect_t small_left_btn = { 4.0, 22.0, 28.0, 28.0 };
     s25u_rect_t neg_left_glyph = { -4.0, 2.0, 30.0, 30.0 };
     s25u_rect_t adj_left = s25u_ui_adjust_dock_item_for_glyph(small_left_btn, neg_left_glyph, 440.0, 75.0, in_pm);
-    assert(approx(adj_left.x, 22.0) && approx(adj_left.y, 19.0));
-    assert(approx(adj_left.x + neg_left_glyph.x, 18.0));
+    assert(approx(adj_left.x, 26.0) && approx(adj_left.y, 19.0));
+    assert(approx(adj_left.x + neg_left_glyph.x, 22.0));
     assert(approx(adj_left.y + neg_left_glyph.y + neg_left_glyph.h, 75.0 - 24.0));
 
     s25u_rect_t small_right_btn = { 408.0, 22.0, 28.0, 28.0 };
     s25u_rect_t neg_right_glyph = { 2.0, 2.0, 30.0, 30.0 };
     s25u_rect_t adj_right = s25u_ui_adjust_dock_item_for_glyph(small_right_btn, neg_right_glyph, 440.0, 75.0, in_pm);
-    assert(approx(adj_right.x, 390.0) && approx(adj_right.y, 19.0));
-    assert(approx(adj_right.x + neg_right_glyph.x + neg_right_glyph.w, 440.0 - 18.0));
+    assert(approx(adj_right.x, 386.0) && approx(adj_right.y, 19.0));
+    assert(approx(adj_right.x + neg_right_glyph.x + neg_right_glyph.w, 440.0 - 22.0));
     assert(approx(adj_right.y + neg_right_glyph.y + neg_right_glyph.h, 75.0 - 24.0));
 
     // Landscape glyph overhang clears 42 pt bezel cutout and 21 pt bottom margin.

@@ -278,16 +278,26 @@ fn spawn_with_fd3_args(path: &str, mode_arg: Option<&CStr>, fd: &OwnedFd) -> Res
     // pointer in bionic and 80 bytes in glibc: 128 bytes, aligned, hold either.
     #[repr(C, align(8))]
     struct FileActions([u8; 128]);
+    // posix_spawnattr_t is a pointer in bionic and 336 bytes in glibc: 384 bytes, aligned, hold either.
+    #[repr(C, align(8))]
+    struct SpawnAttr([u8; 384]);
+    const POSIX_SPAWN_SETSIGDEF: libc::c_short = 0x04;
+    const POSIX_SPAWN_SETSIGMASK: libc::c_short = 0x08;
     extern "C" {
         static environ: *const *mut libc::c_char;
         fn posix_spawn_file_actions_init(a: *mut FileActions) -> i32;
         fn posix_spawn_file_actions_adddup2(a: *mut FileActions, fd: i32, to: i32) -> i32;
         fn posix_spawn_file_actions_destroy(a: *mut FileActions) -> i32;
+        fn posix_spawnattr_init(attr: *mut SpawnAttr) -> i32;
+        fn posix_spawnattr_setflags(attr: *mut SpawnAttr, flags: libc::c_short) -> i32;
+        fn posix_spawnattr_setsigmask(attr: *mut SpawnAttr, sigmask: *const libc::sigset_t) -> i32;
+        fn posix_spawnattr_setsigdefault(attr: *mut SpawnAttr, sigdefault: *const libc::sigset_t) -> i32;
+        fn posix_spawnattr_destroy(attr: *mut SpawnAttr) -> i32;
         fn posix_spawn(
             pid: *mut libc::pid_t,
             path: *const libc::c_char,
             actions: *const FileActions,
-            attr: *const libc::c_void,
+            attr: *const SpawnAttr,
             argv: *const *mut libc::c_char,
             envp: *const *mut libc::c_char,
         ) -> i32;
@@ -303,14 +313,36 @@ fn spawn_with_fd3_args(path: &str, mode_arg: Option<&CStr>, fd: &OwnedFd) -> Res
         argv[1] = three.as_ptr().cast_mut();
     }
     let mut pid = 0;
-    // A zeroed file-actions object for posix_spawn_file_actions_init to set up.
+    // Zeroed file-actions and spawn-attr objects for POSIX init routines to populate.
     let mut actions = FileActions([0; 128]);
-    // SAFETY: init then adddup2 on our actions object; argv is NULL-terminated and lives across the call; environ is
-    // the process's environment; destroy after.
+    let mut attr = SpawnAttr([0; 384]);
+    // SAFETY: `actions` and `attr` stay on the stack across init, setup, `posix_spawn`, and destroy; `argv` is
+    // NULL-terminated over live CStrings; `environ` is the process environment; `empty_mask` clears inherited blocked
+    // signals and `def_sigs` restores `SIG_DFL` for termination signals.
     let rc = unsafe {
+        let mut empty_mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty_mask);
+        let mut def_sigs: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut def_sigs);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+            libc::sigaddset(&mut def_sigs, sig);
+        }
         posix_spawn_file_actions_init(&mut actions);
         posix_spawn_file_actions_adddup2(&mut actions, fd.as_raw_fd(), 3); // the helper's end is its fd 3
-        let rc = posix_spawn(&mut pid, cpath.as_ptr(), &actions, std::ptr::null(), argv.as_ptr(), environ);
+        let mut rc = posix_spawnattr_init(&mut attr);
+        if rc == 0 {
+            rc = posix_spawnattr_setflags(&mut attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+        }
+        if rc == 0 {
+            rc = posix_spawnattr_setsigmask(&mut attr, &empty_mask);
+        }
+        if rc == 0 {
+            rc = posix_spawnattr_setsigdefault(&mut attr, &def_sigs);
+        }
+        if rc == 0 {
+            rc = posix_spawn(&mut pid, cpath.as_ptr(), &actions, &attr, argv.as_ptr(), environ);
+        }
+        posix_spawnattr_destroy(&mut attr);
         posix_spawn_file_actions_destroy(&mut actions);
         rc
     };

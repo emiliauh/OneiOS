@@ -154,10 +154,11 @@ fn host_device() {
             && t[0].takeover
     );
     // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 with
-    // oneios-fault-around=8; Boot 21+ iPhone 17 Pro Max @3x geometry (1320x2860 @3x subtype 2868 corner-radius 17 at
-    // 120 Hz, gpu-level=hold + gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200, ram-session-reserve=2048M,
-    // task-trim-idle=60, clocks-top=oneui, thermal-cap-uclamp-max=448, ONEIOS_THERMAL_SKIN=39,42,44,46,48,
-    // ONEIOS_DISPLAY_MIN_HZ=120, ONEIOS_CPU_UI_HOLD_THREAD=1, ONEIOS_MLOCK_SELF=1, ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1).
+    // oneios-fault-around=8; Boot 22+ iPhone 17 Pro Max @3x geometry (1320x2860 @3x subtype 2868 corner-radius 17 at
+    // 120 Hz, display-ack=done, gpu-level=deadline + gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200,
+    // ram-session-reserve=2048M, task-trim-idle=60, clocks-top=oneui, thermal-cap-uclamp-max=576,
+    // thermal-cap-dwell-ms=60000, ONEIOS_THERMAL_SKIN=40,43,45,47,49, ONEIOS_DISPLAY_MIN_HZ=120,
+    // ONEIOS_CPU_UI_HOLD_THREAD=1, ONEIOS_MLOCK_SELF=1, ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1).
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")
@@ -168,18 +169,23 @@ fn host_device() {
                 "artwork-subtype=2868",
                 "corner-radius=17",
                 "hz=120",
-                "gpu-level=hold",
+                "display-ack=done",
+                "gpu-level=deadline",
                 "gpu-anim-hold-ms=1200",
                 "cpu-ui-hold-ms=200",
                 "ram-session-reserve=2048M",
                 "task-trim-idle=60",
-                "thermal-cap-uclamp-max=448",
+                "thermal-cap-uclamp-max=576",
+                "thermal-cap-dwell-ms=60000",
                 "clocks-top=oneui",
             ]
             .iter()
             .all(|k| s25u.config.contains(k))
-            && !s25u.config.iter().any(|c| *c == "clocks-top=hardware" || *c == "gpu-level=deadline")
-            && s25u.env.contains(&"ONEIOS_THERMAL_SKIN=39,42,44,46,48")
+            && !s25u
+                .config
+                .iter()
+                .any(|c| *c == "clocks-top=hardware" || *c == "gpu-level=hold" || *c == "display-ack=send")
+            && s25u.env.contains(&"ONEIOS_THERMAL_SKIN=40,43,45,47,49")
             && s25u.env.contains(&"ONEIOS_CPU_UI_HOLD_THREAD=1")
             && s25u.env.contains(&"ONEIOS_MLOCK_SELF=1")
             && s25u.env.contains(&"ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1")

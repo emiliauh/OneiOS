@@ -9,7 +9,7 @@
 use super::*;
 use crate::cam_log;
 use crate::convert::Yuv;
-use crate::core::{system_server_running, Backend, FrameSink, TorchControl};
+use crate::core::{cameraserver_running, system_server_running, Backend, FrameSink, TorchControl};
 use crate::meta::{
     set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
     FLASH_MODE_OFF, FLASH_MODE_TORCH,
@@ -17,9 +17,12 @@ use crate::meta::{
 use crate::util::verbose;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+static LOGGED_AIDL_DARK: AtomicBool = AtomicBool::new(false);
 
 macro_rules! opaque {
     ($($name:ident),*) => { $( #[repr(C)] pub struct $name { _p: [u8; 0] } )* };
@@ -660,6 +663,8 @@ pub struct HalBackend {
     torch_device_id: Option<String>,
     /// Sysfs fallback path if used (so Drop always restores it to 0 cleanly).
     torch_sysfs: Option<String>,
+    /// Last discrete `(torch_id, strength_or_0)` applied so repeated 120 Hz ramp ticks skip Binder IPCs.
+    last_applied: Option<(String, i32)>,
 }
 
 impl HalBackend {
@@ -745,8 +750,9 @@ impl HalBackend {
             vintf(provider_callback);
             // Inside takeover sessions (no system_server/cameraserver running), replace One UI cameraserver's stale
             // provider callback so torch/device notifications never target a stopped cameraserver; leave it untouched
-            // when invoked manually via camctl under One UI.
-            if (!system_server_running() || std::env::var_os("ONEIOS_CAMERA_SET_CALLBACK").is_some())
+            // when running alongside Android cameraserver (session-mode=hosted or manual camctl under One UI).
+            if ((!system_server_running() && !cameraserver_running())
+                || std::env::var_os("ONEIOS_CAMERA_SET_CALLBACK").is_some())
                 && call(provider, PROVIDER_SET_CALLBACK, "setCallback", |p| p.write_binder(provider_callback)).is_none()
             {
                 cam_log!("hal: ICameraProvider::setCallback failed (continuing)");
@@ -782,6 +788,13 @@ impl HalBackend {
         st.torch_level = 0;
     }
 
+    fn log_stage_time(camera_id: &str, stage: &str, started: Instant, failed: bool) {
+        let ms = started.elapsed().as_millis();
+        if failed || ms > 200 {
+            cam_log!("hal: camera {camera_id}: {stage} {} in {ms} ms", if failed { "failed" } else { "slow" });
+        }
+    }
+
     /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
     fn open(
         &mut self,
@@ -791,23 +804,40 @@ impl HalBackend {
         fps: [i32; 2],
     ) -> Result<(), &'static str> {
         let callback = self.callback as *mut AIBinder;
-        let reply = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).ok_or("")?;
-        let session = AParcelRef(reply.0 .0).read_binder().ok_or("open")?;
+        let t_open = Instant::now();
+        let Some(reply) = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)) else {
+            Self::log_stage_time(&camera.id, "DEVICE_OPEN", t_open, true);
+            return Err("");
+        };
+        let Some(session) = AParcelRef(reply.0 .0).read_binder() else {
+            Self::log_stage_time(&camera.id, "DEVICE_OPEN", t_open, true);
+            return Err("open");
+        };
         stream().session = session;
         drop(reply);
         // SAFETY: a live binder and our class.
         if !unsafe { AIBinder_associateClass(session, self.session_class as *const AIBinderClass) } {
+            Self::log_stage_time(&camera.id, "DEVICE_OPEN", t_open, true);
             return Err("open");
         }
+        Self::log_stage_time(&camera.id, "DEVICE_OPEN", t_open, false);
         // cameraserver takes both metadata queues before anything else; a HAL may expect them made. They are not
         // used: settings go in the request, and a result's metadata is not needed.
         drop(call(session, SESSION_REQUEST_QUEUE, "getCaptureRequestMetadataQueue", |_| {}));
         drop(call(session, SESSION_RESULT_QUEUE, "getCaptureResultMetadataQueue", |_| {}));
 
         let step = "constructDefaultRequestSettings";
-        let reply = call(session, SESSION_DEFAULT_SETTINGS, step, |p| p.write_i32(1)).ok_or(step)?; // PREVIEW
-        let mut settings = get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or(step)?;
+        let t_req = Instant::now();
+        let Some(reply) = call(session, SESSION_DEFAULT_SETTINGS, step, |p| p.write_i32(1)) else {
+            Self::log_stage_time(&camera.id, step, t_req, true);
+            return Err(step);
+        };
+        let Some(mut settings) = get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48) else {
+            Self::log_stage_time(&camera.id, step, t_req, true);
+            return Err(step);
+        };
         drop(reply);
+        Self::log_stage_time(&camera.id, step, t_req, false);
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
             cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
         }
@@ -821,29 +851,38 @@ impl HalBackend {
         }
 
         let step = "configureStreams";
+        let t_cfg = Instant::now();
         let (width, height) = {
             let st = stream();
             (st.width as i32, st.height as i32)
         };
-        let reply =
+        let Some(reply) =
             call(session, SESSION_CONFIGURE_STREAMS, step, |p| write_configuration_for(p, width, height, physical_id))
-                .ok_or(step)?;
+        else {
+            Self::log_stage_time(&camera.id, step, t_cfg, true);
+            return Err(step);
+        };
         let Some(hal) = read_hal_stream(&mut AParcelRef(reply.0 .0)) else {
+            Self::log_stage_time(&camera.id, step, t_cfg, true);
             cam_log!("hal: configureStreams: the answer could not be read");
             return Err(step);
         };
         drop(reply);
-        let mut st = stream();
-        st.hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
-        st.max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
-        let count = st.max_inflight + 1;
+        Self::log_stage_time(&camera.id, step, t_cfg, false);
+
+        let (count, hal_buffers) = {
+            let mut st = stream();
+            st.hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
+            st.max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
+            (st.max_inflight + 1, st.hal_buffers)
+        };
         if verbose() != 0 {
             let format = if hal.format == 0 { "0".into() } else { format!("{:#x}", hal.format) };
             let producer = if hal.producer == 0 { "0".into() } else { format!("{:#x}", hal.producer) };
             cam_log!(
                 "hal: stream format {format}, producer usage {producer}, at most {} buffers, HAL buffer management {}",
                 hal.max_buffers,
-                i32::from(st.hal_buffers)
+                i32::from(hal_buffers)
             );
         }
         let mut desc = HardwareBufferDesc {
@@ -856,9 +895,11 @@ impl HalBackend {
             rfu0: 0,
             rfu1: 0,
         };
+        let t_alloc = Instant::now();
+        let mut allocated: Vec<Buffer> = Vec::with_capacity(count);
         for i in 0..count {
             let mut buffer = null_mut();
-            // SAFETY: a buffer description; the buffer is released at the teardown.
+            // SAFETY: a buffer description; the buffer is released below on failure or at teardown.
             let mut rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
             // Some vendor HALs (e.g. QTI/Samsung) report a private overrideFormat or vendor usage bit that
             // AHardwareBuffer_allocate refuses; fall back cleanly to standard YCbCr_420_888 / CAMERA_OUTPUT.
@@ -894,13 +935,25 @@ impl HalBackend {
                     desc.format,
                     desc.usage
                 );
+                Self::log_stage_time(&camera.id, "AHardwareBuffer_allocate", t_alloc, true);
+                for b in allocated {
+                    // SAFETY: each locally allocated buffer released once before returning error.
+                    unsafe { AHardwareBuffer_release(b.buffer) };
+                }
                 return Err("AHardwareBuffer_allocate");
             }
-            st.buffers.push(Buffer { buffer, state: BufferState::default() });
+            allocated.push(Buffer { buffer, state: BufferState::default() });
             if handle_of(buffer).is_none() {
+                Self::log_stage_time(&camera.id, "AHardwareBuffer_allocate", t_alloc, true);
+                for b in allocated {
+                    // SAFETY: each locally allocated buffer released once before returning error.
+                    unsafe { AHardwareBuffer_release(b.buffer) };
+                }
                 return Err("AHardwareBuffer_allocate");
             }
         }
+        Self::log_stage_time(&camera.id, "AHardwareBuffer_allocate", t_alloc, false);
+        stream().buffers.extend(allocated);
         Ok(())
     }
 }
@@ -1071,7 +1124,14 @@ impl Backend for HalBackend {
 
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
         self.init()?;
-        set_torch_with(&self.devices, &mut self.torch_device_id, &mut self.torch_sysfs, camera, level_milli)
+        set_torch_with(
+            &self.devices,
+            &mut self.torch_device_id,
+            &mut self.torch_sysfs,
+            &mut self.last_applied,
+            camera,
+            level_milli,
+        )
     }
 
     fn torch_control(&mut self) -> Option<Box<dyn TorchControl>> {
@@ -1088,7 +1148,7 @@ impl Backend for HalBackend {
                 (id.clone(), *ptr)
             })
             .collect();
-        Some(Box::new(HalTorchControl { devices, torch_device_id: None, torch_sysfs: None }))
+        Some(Box::new(HalTorchControl { devices, torch_device_id: None, torch_sysfs: None, last_applied: None }))
     }
 }
 
@@ -1096,11 +1156,13 @@ fn set_torch_with(
     devices: &[(String, usize)],
     torch_device_id: &mut Option<String>,
     torch_sysfs: &mut Option<String>,
+    last_applied: &mut Option<(String, i32)>,
     camera: &CamInfo,
     level_milli: u32,
 ) -> Result<(), i32> {
     let level = level_milli.min(1000);
     let torch_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
+    let target_strength = if level == 0 { 0 } else { torch_strength_level(level, camera.flash_max_level) };
     // If this camera (or its parent logical camera) is currently streaming, patch CAM_TAG_FLASH_MODE in the
     // capture request settings (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
     {
@@ -1113,11 +1175,17 @@ fn set_torch_with(
                 if set_u8(&mut patched, CAM_TAG_FLASH_MODE, &[mode]).is_ok() {
                     st.settings = patched;
                     WAKE.notify_all();
+                    *last_applied = Some((torch_id.to_owned(), target_strength));
                     cam_log!("hal: camera {} torch {level}/1000 via capture request", camera.id);
                     return Ok(());
                 }
             }
         }
+    }
+    if last_applied.as_ref().is_some_and(|(id, s)| id == torch_id && *s == target_strength)
+        && ((level == 0 && !sysfs_torch_lit()) || (level > 0 && sysfs_torch_lit()))
+    {
+        return Ok(());
     }
     let device = devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder);
     if level == 0 {
@@ -1126,22 +1194,25 @@ fn set_torch_with(
         });
         *torch_device_id = None;
         let prev_sysfs = torch_sysfs.take();
-        // Failsafe: if AIDL setTorchMode(off) failed (or sysfs was used), sweep all LED/switch/rear_flash
-        // sysfs nodes so the physical flashlight is never left permanently stuck ON (while keeping
-        // switch-gated `led:torch_N` current intact).
-        let sysfs_ok =
-            if !aidl_ok || prev_sysfs.is_some() { force_sysfs_torch_off(prev_sysfs.as_deref()) } else { false };
+        // Failsafe: if AIDL setTorchMode(off) failed, sysfs was used, or any LED switch/rear_flash node is still lit,
+        // sweep all LED/switch/rear_flash sysfs nodes so the physical flashlight is never left stuck ON (while
+        // keeping switch-gated `led:torch_N` current intact).
+        let sysfs_ok = if prev_sysfs.is_some() || !aidl_ok || sysfs_torch_lit() {
+            force_sysfs_torch_off(prev_sysfs.as_deref())
+        } else {
+            false
+        };
         if aidl_ok || prev_sysfs.is_some() || sysfs_ok {
+            *last_applied = Some((torch_id.to_owned(), 0));
             cam_log!("hal: camera {torch_id} torch off{}", if !aidl_ok && sysfs_ok { " (sysfs failsafe)" } else { "" });
             return Ok(());
         }
         return Err(if device.is_none() { libc::ENODEV } else { libc::EIO });
     }
-    let strength = torch_strength_level(level, camera.flash_max_level);
     let aidl_ok = match device {
         Some(dev) if camera.flash_max_level > 1 => {
             call(dev, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
-                write_torch_strength(p, strength)
+                write_torch_strength(p, target_strength)
             })
             .is_some()
                 || call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
@@ -1151,8 +1222,21 @@ fn set_torch_with(
     };
     if aidl_ok {
         *torch_device_id = Some(torch_id.to_owned());
+        let lit = sysfs_torch_lit();
+        if !lit || torch_sysfs.is_some() {
+            if !lit && !LOGGED_AIDL_DARK.swap(true, Ordering::Relaxed) {
+                cam_log!(
+                    "hal: camera {} AIDL torch returned ok but sysfs LED remained dark; latching sysfs torch",
+                    camera.id
+                );
+            }
+            if let Some(path) = set_sysfs_torch(level, torch_sysfs.as_deref()) {
+                *torch_sysfs = Some(path);
+            }
+        }
+        *last_applied = Some((torch_id.to_owned(), target_strength));
         cam_log!(
-            "hal: camera {} torch {level}/1000 (strength {strength}/{})",
+            "hal: camera {} torch {level}/1000 (strength {target_strength}/{})",
             camera.id,
             camera.flash_max_level.max(1)
         );
@@ -1161,6 +1245,7 @@ fn set_torch_with(
     if let Some(path) = set_sysfs_torch(level, torch_sysfs.as_deref()) {
         cam_log!("hal: camera {} torch {level}/1000 via sysfs {path}", camera.id);
         *torch_sysfs = Some(path);
+        *last_applied = Some((torch_id.to_owned(), target_strength));
         return Ok(());
     }
     Err(if device.is_none() { libc::ENODEV } else { libc::EIO })
@@ -1178,7 +1263,7 @@ fn torch_drop_cleanup(
         });
     }
     let prev_sysfs = torch_sysfs.take();
-    if !aidl_ok || prev_sysfs.is_some() {
+    if !aidl_ok || prev_sysfs.is_some() || sysfs_torch_lit() {
         let _ = force_sysfs_torch_off(prev_sysfs.as_deref());
     }
     for (_, ptr) in devices.drain(..) {
@@ -1193,11 +1278,19 @@ struct HalTorchControl {
     devices: Vec<(String, usize)>,
     torch_device_id: Option<String>,
     torch_sysfs: Option<String>,
+    last_applied: Option<(String, i32)>,
 }
 
 impl TorchControl for HalTorchControl {
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
-        set_torch_with(&self.devices, &mut self.torch_device_id, &mut self.torch_sysfs, camera, level_milli)
+        set_torch_with(
+            &self.devices,
+            &mut self.torch_device_id,
+            &mut self.torch_sysfs,
+            &mut self.last_applied,
+            camera,
+            level_milli,
+        )
     }
 
     fn emergency_off(&self) -> Arc<dyn Fn() + Send + Sync> {

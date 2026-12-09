@@ -1158,6 +1158,55 @@ test_ims_registration_and_voice_vs_sms_caps(void)
 	assert(strcmp(dash.rows[5].value, "Unavailable") == 0);
 }
 
+static void
+test_local_info_rat_pref_usage_throttle_and_msisdn_format(void)
+{
+	struct ob_cell_local_info raw;
+	struct ob_cell_local_info dec;
+	char disp[48];
+
+	ob_cell_local_info_init(&raw);
+	raw.flags = OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC | OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI;
+	raw.tac = 54321u;
+	raw.pci = 317u;
+	raw.cell_id = 987654321ULL;
+	memcpy(raw.msisdn, "+15551234567", 12u);
+	raw.slot_id = 1u;
+	raw.rat_pref = OB_CELL_RAT_PREF_5G_ON;
+	raw.nr_sa_enabled = 1u;
+
+	assert(cellui_decode_local_info((const uint8_t *)&raw, sizeof(raw), &dec));
+	assert(dec.flags == raw.flags);
+	assert(dec.tac == 54321u && dec.pci == 317u && dec.cell_id == 987654321ULL);
+	assert(strcmp(dec.msisdn, "+15551234567") == 0);
+	assert(dec.rat_pref == OB_CELL_RAT_PREF_5G_ON && dec.nr_sa_enabled == 1u);
+
+	assert(cellui_rat_pref_to_max_data_rate(OB_CELL_RAT_PREF_5G_AUTO) == 4L);
+	assert(cellui_rat_pref_to_max_data_rate(OB_CELL_RAT_PREF_5G_ON) == 4L);
+	assert(cellui_rat_pref_to_max_data_rate(OB_CELL_RAT_PREF_LTE) == 3L);
+	assert(cellui_rat_pref_is_smart_data_mode(OB_CELL_RAT_PREF_5G_AUTO));
+	assert(!cellui_rat_pref_is_smart_data_mode(OB_CELL_RAT_PREF_5G_ON));
+	assert(cellui_rat_pref_from_ct_selection(3L, true) == OB_CELL_RAT_PREF_LTE);
+	assert(cellui_rat_pref_from_ct_selection(4L, true) == OB_CELL_RAT_PREF_5G_AUTO);
+	assert(cellui_rat_pref_from_ct_selection(4L, false) == OB_CELL_RAT_PREF_5G_ON);
+
+	assert(cellui_rat_pref_encode_sysctl(OB_CELL_RAT_PREF_LTE, OB_CELL_NR_SA_UNCHANGED) == 2);
+	assert(cellui_rat_pref_encode_sysctl(OB_CELL_RAT_PREF_5G_ON, 1u) == 0x101);
+	assert(cellui_rat_pref_encode_sysctl(OB_CELL_RAT_PREF_5G_AUTO, 0u) == 0x200);
+
+	assert(!cellui_usage_refresh_should_suppress(1000ULL, 0ULL, 1500ULL));
+	assert(cellui_usage_refresh_should_suppress(2000ULL, 1000ULL, 1500ULL));
+	assert(!cellui_usage_refresh_should_suppress(2500ULL, 1000ULL, 1500ULL));
+
+	assert(cellui_format_display_phone_number("+15551234567", disp, sizeof(disp)));
+	assert(strcmp(disp, "+1 (555) 123-4567") == 0);
+	assert(cellui_format_display_phone_number("5551234567", disp, sizeof(disp)));
+	assert(strcmp(disp, "(555) 123-4567") == 0);
+	assert(cellui_format_display_phone_number("+442079460958", disp, sizeof(disp)));
+	assert(strcmp(disp, "+442079460958") == 0);
+	assert(!cellui_format_display_phone_number("", disp, sizeof(disp)));
+}
+
 int
 main(void)
 {
@@ -1177,6 +1226,7 @@ main(void)
 	test_native_ct_band_sim_and_radio_helpers();
 	test_plmn_and_ctplan_dynamic_helpers();
 	test_ims_registration_and_voice_vs_sms_caps();
+	test_local_info_rat_pref_usage_throttle_and_msisdn_format();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

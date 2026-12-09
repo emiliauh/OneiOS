@@ -119,6 +119,7 @@ s25u_process_role_t s25u_ui_process_role(const char *progname) {
         strcmp(progname, "MobileSMS") == 0 ||
         strcmp(progname, "Maps") == 0 ||
         strcmp(progname, "MobilePhone") == 0 ||
+        strcmp(progname, "MobileSlideShow") == 0 ||
         strcmp(progname, "FTMInternal") == 0) {
         return S25U_ROLE_UI_APP;
     }
@@ -364,7 +365,7 @@ s25u_edge_insets_t s25u_ui_dock_insets(const s25u_ui_layout_t *layout) {
         insets.bottom = fmax(0.0, layout->safe_area.bottom);
         return insets;
     }
-    double horiz = fmax(16.0, ceil(layout->corner_radius));
+    double horiz = fmax(20.0, ceil(layout->corner_radius) + 4.0);
     insets.left = horiz;
     insets.right = horiz;
     insets.bottom = fmax(0.0, layout->safe_area.bottom);

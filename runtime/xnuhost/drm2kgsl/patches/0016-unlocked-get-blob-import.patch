@@ -1,16 +1,17 @@
 --- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
 +++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
-@@ -534,5 +534,9 @@
+@@ -534,5 +534,10 @@
      * seeing 0 there. */
     bool report_resets;
 +   uint32_t refs;
++   uint64_t shmem_arena_size;
 +   bool dead;
 +   bool teardown_active;
 +   bool teardown_done;
  
     struct drm_timeline timelines[];
  };
-@@ -1400,33 +1404,118 @@
+@@ -1400,33 +1405,118 @@
     return dobj ? to_kgsl_object(dobj) : NULL;
  }
  
@@ -130,7 +131,7 @@
           /* ONEIOS (0012): unbind all chunks in one BIND_RANGES ioctl instead of one per chunk. */
           struct kgsl_gpumem_bind_range *ranges = calloc(obj->nr_chunks, sizeof(*ranges));
           if (ranges) {
-@@ -1456,40 +1545,40 @@
+@@ -1456,40 +1546,40 @@
           }
        }
        for (uint32_t i = 0; i < obj->nr_chunks; i++) {
@@ -175,7 +176,7 @@
  
     free(obj);
  }
-@@ -3357,49 +3446,190 @@
+@@ -3357,49 +3447,190 @@
   * with GEM_SET_IOVA. The fds stay the caller's. Nothing to do when the context has the resource. */
  int drm2kgsl_renderer_attach_chunks(struct virgl_context *vctx, uint32_t res_id, const int *fds,
                                      const uint64_t *sizes, unsigned n);
@@ -399,7 +400,7 @@
     if ((blob_id >> 32) != 0) {
        drm_err("invalid blob_id: %" PRIu64, blob_id);
        kgsl_drop_pending_guest(kctx);
-@@ -3457,74 +3687,67 @@
+@@ -3457,74 +3688,67 @@
      * Failing here is worth being loud about: the guest has committed to this iova and cannot
      * retry with different pages, so a silent -ENOENT would surface much later as a GPU fault.
      */
@@ -532,7 +533,7 @@
     drm_context_object_set_res_id(dctx, &obj->base, res_id);
  
     /* Paged arena BOs have no backing fd of their own, but the guest still
-@@ -3596,4 +3819,173 @@
+@@ -3596,4 +3820,173 @@
        p_atomic_inc(&g_kgsl_diag.stats.dmabuf_blob_exports);
  
 +   return 0;
@@ -706,7 +707,7 @@
 +
     return 0;
  }
-@@ -3682,8 +4074,61 @@
+@@ -3682,8 +4075,73 @@
  kgsl_renderer_destroy(struct virgl_context *vctx)
  {
     struct drm_context *dctx = to_drm_context(vctx);
@@ -745,6 +746,18 @@
 +         kctx->unbind_freed = false;
 +   }
 +   kgsl_drop_pending_guest(kctx);
++   if (kctx->shmem_arena_backed) {
++      if (dctx->blob_size)
++         kctx->shmem_arena_size = dctx->blob_size;
++      /* Detach arena-backed shmem before drm_context_deinit() so
++       * drm_context_unmap_shmem_blob() does not munmap() a hole into
++       * g_blob_arena.host_va (SIGSEGV once the offset is reused). */
++      dctx->shmem = NULL;
++      dctx->rsp_mem = NULL;
++      dctx->rsp_mem_sz = 0;
++      dctx->blob_size = 0;
++      kctx->shmem = NULL;
++   }
 +   drm_context_deinit(dctx);
 +   kctx->teardown_active = false;
 +   kctx->teardown_done = true;
@@ -768,7 +781,18 @@
     kgsl_diag_report("context-destroy");
  
     for (unsigned i = 0; i < g_nr_timelines; i++)
-@@ -3705,26 +4150,28 @@
+@@ -3694,34 +4152,38 @@
+     * arena mapping (SIGSEGV once the offset is reused by a later BO). */
+    if (kctx->shmem_arena_backed) {
+-      kgsl_blob_arena_free(kctx->shmem_arena_offset, dctx->blob_size);
++      uint64_t arena_sz = kctx->shmem_arena_size ? kctx->shmem_arena_size : dctx->blob_size;
++      kgsl_blob_arena_free(kctx->shmem_arena_offset, arena_sz);
+       dctx->shmem = NULL;
+       dctx->rsp_mem = NULL;
+       dctx->rsp_mem_sz = 0;
+       dctx->blob_size = 0;
+       kctx->shmem = NULL;
++      kctx->shmem_arena_size = 0;
        kctx->shmem_arena_backed = false;
     }
  
@@ -817,11 +841,12 @@
  
     drm_context_deinit(dctx); /* frees remaining objects via free_object */
  
-@@ -3830,6 +4277,8 @@
+@@ -3830,6 +4292,9 @@
     if (!kctx)
        return NULL;
  
 +   kctx->refs = 1;
++   kctx->shmem_arena_size = 0;
 +   kctx->dead = false;
     kctx->use_wait_timestamp = kgsl_use_wait_timestamp();
     kctx->pending_guest_fd = -1;   /* calloc gives 0, which is a valid fd */

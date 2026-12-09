@@ -279,6 +279,21 @@ pub const OB_CELL_RF_STATE: u16 = 15;
 pub const OB_CELL_PDP_CONFIG: u16 = 16;
 pub const OB_CELL_QMUX_TX: u16 = 17;
 pub const OB_CELL_QMUX_RX: u16 = 18;
+pub const OB_CELL_LOCAL_INFO: u16 = 19;
+pub const OB_CELL_SET_RAT: u16 = 20;
+
+pub const OB_CELL_LOCAL_INFO_VERSION: u32 = 1;
+pub const OB_CELL_LOCAL_MSISDN_MAX: usize = 32;
+pub const OB_CELL_LOCAL_FLAG_MSISDN: u32 = 1 << 0;
+pub const OB_CELL_LOCAL_FLAG_TAC: u32 = 1 << 1;
+pub const OB_CELL_LOCAL_FLAG_CELL_ID: u32 = 1 << 2;
+pub const OB_CELL_LOCAL_FLAG_PCI: u32 = 1 << 3;
+pub const OB_CELL_RAT_PREF_5G_AUTO: u8 = 0;
+pub const OB_CELL_RAT_PREF_5G_ON: u8 = 1;
+pub const OB_CELL_RAT_PREF_LTE: u8 = 2;
+pub const OB_CELL_NR_SA_UNCHANGED: u8 = 0xFF;
+pub const OB_CELL_LOCAL_INFO_SIZE: usize = 80;
+pub const OB_CELL_SET_RAT_SIZE: usize = 8;
 
 pub const OB_CELL_PDP_CFG_VERSION: u32 = 1;
 pub const OB_CELL_PDP_FLAG_LINK_UP: u32 = 1 << 0;
@@ -348,6 +363,7 @@ pub const OB_CELL_FLAG_DUAL_SIM: u32 = 1 << 6;
 pub const OB_CELL_FLAG_XLAT464: u32 = 1 << 7;
 pub const OB_CELL_FLAG_DATA_ENABLED: u32 = 1 << 8;
 pub const OB_CELL_IOC_SET_DATA: u32 = 0x8000_0000 | (4 << 16) | ((b'C' as u32) << 8) | 1;
+pub const OB_CELL_IOC_SET_RAT: u32 = 0x8000_0000 | (8 << 16) | ((b'C' as u32) << 8) | 5;
 
 pub const OB_CELL_SIM_ABSENT: u8 = 0;
 pub const OB_CELL_SIM_NOT_READY: u8 = 1;
@@ -627,6 +643,128 @@ wire_struct! {
     }
 }
 
+/// Host -> guest in-memory local identity and RAT preference (`ob_cell_local_info`, 80 bytes little-endian).
+///
+/// Privacy invariant: `fmt::Debug` ALWAYS redacts `msisdn`, `tac`, `pci`, and `cell_id` to booleans only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ObCellLocalInfo {
+    pub version: u32,
+    pub seq: u32,
+    pub flags: u32,
+    pub tac: u32,
+    pub pci: u32,
+    pub reserved0: u32,
+    pub cell_id: u64,
+    pub msisdn: [u8; OB_CELL_LOCAL_MSISDN_MAX],
+    pub slot_id: u8,
+    pub rat_pref: u8,
+    pub nr_sa_enabled: u8,
+    pub reserved: [u8; 13],
+}
+
+impl Default for ObCellLocalInfo {
+    fn default() -> Self {
+        Self {
+            version: OB_CELL_LOCAL_INFO_VERSION,
+            seq: 0,
+            flags: 0,
+            tac: 0,
+            pci: 0,
+            reserved0: 0,
+            cell_id: 0,
+            msisdn: [0u8; OB_CELL_LOCAL_MSISDN_MAX],
+            slot_id: 1,
+            rat_pref: OB_CELL_RAT_PREF_5G_AUTO,
+            nr_sa_enabled: 1,
+            reserved: [0u8; 13],
+        }
+    }
+}
+
+impl ::core::fmt::Debug for ObCellLocalInfo {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ObCellLocalInfo")
+            .field("version", &self.version)
+            .field("seq", &self.seq)
+            .field("flags", &format_args!("{:#x}", self.flags))
+            .field("slot_id", &self.slot_id)
+            .field("rat_pref", &self.rat_pref)
+            .field("nr_sa_enabled", &self.nr_sa_enabled)
+            .field("has_msisdn", &((self.flags & OB_CELL_LOCAL_FLAG_MSISDN) != 0 && self.msisdn[0] != 0))
+            .field("has_tac", &((self.flags & OB_CELL_LOCAL_FLAG_TAC) != 0))
+            .field("has_cid", &((self.flags & OB_CELL_LOCAL_FLAG_CELL_ID) != 0))
+            .field("has_pci", &((self.flags & OB_CELL_LOCAL_FLAG_PCI) != 0))
+            .finish()
+    }
+}
+
+impl Wire for ObCellLocalInfo {
+    const SIZE: usize = OB_CELL_LOCAL_INFO_SIZE;
+
+    fn layout() -> Vec<(&'static str, usize, usize)> {
+        vec![
+            ("version", 0, 4),
+            ("seq", 4, 4),
+            ("flags", 8, 4),
+            ("tac", 12, 4),
+            ("pci", 16, 4),
+            ("reserved0", 20, 4),
+            ("cell_id", 24, 8),
+            ("msisdn", 32, OB_CELL_LOCAL_MSISDN_MAX),
+            ("slot_id", 64, 1),
+            ("rat_pref", 65, 1),
+            ("nr_sa_enabled", 66, 1),
+            ("reserved", 67, 13),
+        ]
+    }
+
+    fn write_to(&self, out: &mut [u8]) {
+        assert!(out.len() >= Self::SIZE);
+        out[0..4].copy_from_slice(&self.version.to_le_bytes());
+        out[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[12..16].copy_from_slice(&self.tac.to_le_bytes());
+        out[16..20].copy_from_slice(&self.pci.to_le_bytes());
+        out[20..24].copy_from_slice(&self.reserved0.to_le_bytes());
+        out[24..32].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[32..64].copy_from_slice(&self.msisdn);
+        out[64] = self.slot_id;
+        out[65] = self.rat_pref;
+        out[66] = self.nr_sa_enabled;
+        out[67..80].copy_from_slice(&self.reserved);
+    }
+
+    fn read_from(bytes: &[u8]) -> Self {
+        assert!(bytes.len() >= Self::SIZE);
+        let g4 = |off: usize| -> [u8; 4] { bytes[off..off + 4].try_into().expect("4 bytes") };
+        let g8 = |off: usize| -> [u8; 8] { bytes[off..off + 8].try_into().expect("8 bytes") };
+        Self {
+            version: u32::from_le_bytes(g4(0)),
+            seq: u32::from_le_bytes(g4(4)),
+            flags: u32::from_le_bytes(g4(8)),
+            tac: u32::from_le_bytes(g4(12)),
+            pci: u32::from_le_bytes(g4(16)),
+            reserved0: u32::from_le_bytes(g4(20)),
+            cell_id: u64::from_le_bytes(g8(24)),
+            msisdn: bytes[32..64].try_into().expect("32 bytes"),
+            slot_id: bytes[64],
+            rat_pref: bytes[65],
+            nr_sa_enabled: bytes[66],
+            reserved: bytes[67..80].try_into().expect("13 bytes"),
+        }
+    }
+}
+
+wire_struct! {
+    /// Guest -> host cellular RAT preference / NR SA control (`ob_cell_set_rat`, 8 bytes little-endian).
+    pub struct ObCellSetRat {
+        pub slot_id: u8,
+        pub rat_pref: u8,
+        pub nr_sa_enabled: u8,
+        pub reserved: [u8; 5],
+    }
+}
+
 /// Returns whether `kind` is a guest -> host SMS/voice/SIM-manager/QMUX IPC message routed through
 /// `CellStatus::set_ipc_handler`.
 pub const fn is_cell_guest_ipc_kind(kind: u16) -> bool {
@@ -639,10 +777,11 @@ pub const fn is_cell_guest_ipc_kind(kind: u16) -> bool {
             | OB_CELL_SET_DATA_SLOT
             | OB_CELL_SET_ROAMING
             | OB_CELL_QMUX_TX
+            | OB_CELL_SET_RAT
     )
 }
 
-/// Returns whether `kind` is a host -> guest SMS/voice/SIM-manager/RF/PDP/QMUX IPC message emitted through
+/// Returns whether `kind` is a host -> guest SMS/voice/SIM-manager/RF/PDP/QMUX/local-info IPC message emitted through
 /// `CellStatus::send_ipc`.
 pub const fn is_cell_host_ipc_kind(kind: u16) -> bool {
     matches!(
@@ -655,6 +794,7 @@ pub const fn is_cell_host_ipc_kind(kind: u16) -> bool {
             | OB_CELL_RF_STATE
             | OB_CELL_PDP_CONFIG
             | OB_CELL_QMUX_RX
+            | OB_CELL_LOCAL_INFO
     )
 }
 

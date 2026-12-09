@@ -18,6 +18,8 @@ const WIDE_TILES: u32 = 24;
 const WIDE_WIDTH: u32 = 256;
 const PARALLEL_MIN_SIDE: u32 = 256;
 const STRIP_WORKERS: usize = 3;
+/// Skip parallel `StripPool` worker wakeups when frame updates arrive at `<= 20 Hz` (`>= 50 ms` gap).
+const PARALLEL_MAX_GAP_NS: u64 = 50_000_000;
 
 #[derive(Clone, Copy)]
 struct StripGeom {
@@ -235,6 +237,8 @@ pub struct Snapshot {
     /// Tiles overwritten by `put()` whose hashes were cleared to 0; forces a full scan on the next `update()` so
     /// `put` regions outside the next frame's `changed()` are still restored from guest RAM.
     put_dirty: Rect,
+    /// Monotonic timestamp (ns) of the previous `update()` call (`0` before the first frame).
+    last_update_ns: u64,
 }
 
 /// A zeroed vector of n items, or ENOMEM (the snapshot is 18 MB at 1440x3120: no memory is a case the helper handles).
@@ -269,6 +273,7 @@ impl Snapshot {
             full: false,
             last_seq: None,
             put_dirty: Rect::EMPTY,
+            last_update_ns: 0,
         })
     }
 
@@ -292,6 +297,10 @@ impl Snapshot {
             Ok(k) => k,
             Err(e) => return (Rect::EMPTY, Err(e)),
         };
+        let now_ns = crate::sys::monotonic_ns();
+        let prev_ns = self.last_update_ns;
+        self.last_update_ns = now_ns;
+        let active_cadence = prev_ns == 0 || now_ns.saturating_sub(prev_ns) < PARALLEL_MAX_GAP_NS;
         let width = k.s.width.min(self.width);
         let height = k.s.height.min(self.height);
         let dirty = k.s.changed();
@@ -328,7 +337,7 @@ impl Snapshot {
             &mut self.row,
         );
         let mut ran_parallel = false;
-        if scan_rows >= PARALLEL_MIN_SIDE && width >= PARALLEL_MIN_SIDE {
+        if active_cadence && scan_rows >= PARALLEL_MIN_SIDE && width >= PARALLEL_MIN_SIDE {
             if let Some(pool) = pool {
                 let bands = STRIP_WORKERS as u32 + 1;
                 let base = scan_rows / bands;
@@ -586,6 +595,83 @@ unsafe fn aes_keys() -> AesKeys {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,aes")]
 #[inline]
+unsafe fn hash_tile_aes_finalize(
+    s0: core::arch::aarch64::uint8x16_t,
+    s1: core::arch::aarch64::uint8x16_t,
+    s2: core::arch::aarch64::uint8x16_t,
+    s3: core::arch::aarch64::uint8x16_t,
+    k_mix: core::arch::aarch64::uint8x16_t,
+) -> u64 {
+    use core::arch::aarch64::*;
+    // SAFETY: `neon,aes` are enabled on this function and all arguments are register values.
+    unsafe {
+        // Shift lanes by distinct byte offsets before one final AES MixColumns step so equal deltas across
+        // lanes never cancel while avoiding serial multi-round chains at the end of every tile.
+        let s1r = vextq_u8::<3>(s1, s1);
+        let s2r = vextq_u8::<5>(s2, s2);
+        let s3r = vextq_u8::<7>(s3, s3);
+        let left = veorq_u8(s0, s1r);
+        let right = veorq_u8(veorq_u8(s2r, s3r), k_mix);
+        let m = vaesmcq_u8(vaeseq_u8(left, right));
+        let u = vreinterpretq_u64_u8(m);
+        (vgetq_lane_u64::<0>(u) ^ vgetq_lane_u64::<1>(u)) | 1
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+#[inline]
+unsafe fn hash_tile_aes_generic(p: *const u8, pixels: u32, keys: AesKeys) -> u64 {
+    use core::arch::aarch64::*;
+    // SAFETY: callers guarantee `p` is valid for reading `pixels * 4` bytes and `neon,aes` are enabled.
+    unsafe {
+        let mask = keys.mask;
+        let len_vec = vreinterpretq_u8_u32(vdupq_n_u32(pixels));
+        let mut s0 = veorq_u8(keys.k0, len_vec);
+        let mut s1 = keys.k1;
+        let mut s2 = keys.k2;
+        let mut s3 = keys.k3;
+
+        let n = pixels as usize;
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let ptr = p.add(i * 4);
+            let d0 = vandq_u8(vld1q_u8(ptr), mask);
+            let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
+            let d2 = vandq_u8(vld1q_u8(ptr.add(32)), mask);
+            let d3 = vandq_u8(vld1q_u8(ptr.add(48)), mask);
+            s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
+            s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
+            s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
+            s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
+            i += 16;
+        }
+        if i + 8 <= n {
+            let ptr = p.add(i * 4);
+            let d0 = vandq_u8(vld1q_u8(ptr), mask);
+            let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
+            s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
+            s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
+            i += 8;
+        }
+        if i + 4 <= n {
+            let d2 = vandq_u8(vld1q_u8(p.add(i * 4)), mask);
+            s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
+            i += 4;
+        }
+        if i < n {
+            let mut tail = [0u8; 16];
+            core::ptr::copy_nonoverlapping(p.add(i * 4), tail.as_mut_ptr(), (n - i) * 4);
+            let d3 = vandq_u8(vld1q_u8(tail.as_ptr()), mask);
+            s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
+        }
+        hash_tile_aes_finalize(s0, s1, s2, s3, keys.k_mix)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+#[inline]
 unsafe fn hash_tile_aes_with(p: *const u8, pixels: u32, keys: AesKeys) -> u64 {
     use core::arch::aarch64::*;
     // SAFETY: callers guarantee `p` is valid for reading `pixels * 4` bytes and `neon,aes` are enabled.
@@ -617,11 +703,13 @@ unsafe fn hash_tile_aes_with(p: *const u8, pixels: u32, keys: AesKeys) -> u64 {
             s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
             s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
             s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
-        } else {
-            let n = pixels as usize;
-            let mut i = 0usize;
-            while i + 16 <= n {
-                let ptr = p.add(i * 4);
+            hash_tile_aes_finalize(s0, s1, s2, s3, keys.k_mix)
+        } else if pixels == 55 {
+            // Fast path for S25U 1320px-wide 24-tile rows (`1320 / 24 = 55` px = 220 bytes):
+            // 3x 64B (192B) + 16B into s2 (bytes 192..208) + 12B zero-padded into s3 (bytes 208..220),
+            // matching `hash_tile_aes_generic`'s exact lane assignments without a stack copy.
+            for chunk in 0..3 {
+                let ptr = p.add(chunk * 64);
                 let d0 = vandq_u8(vld1q_u8(ptr), mask);
                 let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
                 let d2 = vandq_u8(vld1q_u8(ptr.add(32)), mask);
@@ -630,38 +718,17 @@ unsafe fn hash_tile_aes_with(p: *const u8, pixels: u32, keys: AesKeys) -> u64 {
                 s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
                 s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
                 s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
-                i += 16;
             }
-            if i + 8 <= n {
-                let ptr = p.add(i * 4);
-                let d0 = vandq_u8(vld1q_u8(ptr), mask);
-                let d1 = vandq_u8(vld1q_u8(ptr.add(16)), mask);
-                s0 = vaesmcq_u8(vaeseq_u8(s0, d0));
-                s1 = vaesmcq_u8(vaeseq_u8(s1, d1));
-                i += 8;
-            }
-            if i + 4 <= n {
-                let d2 = vandq_u8(vld1q_u8(p.add(i * 4)), mask);
-                s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
-                i += 4;
-            }
-            if i < n {
-                let mut tail = [0u8; 16];
-                core::ptr::copy_nonoverlapping(p.add(i * 4), tail.as_mut_ptr(), (n - i) * 4);
-                let d3 = vandq_u8(vld1q_u8(tail.as_ptr()), mask);
-                s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
-            }
+            let d2 = vandq_u8(vld1q_u8(p.add(192)), mask);
+            // Overlapping 16B load at bytes 204..220 shifted right 4B with 0s yields [p[208..220], 0, 0, 0, 0].
+            let tail = vextq_u8::<4>(vld1q_u8(p.add(204)), vdupq_n_u8(0));
+            let d3 = vandq_u8(tail, mask);
+            s2 = vaesmcq_u8(vaeseq_u8(s2, d2));
+            s3 = vaesmcq_u8(vaeseq_u8(s3, d3));
+            hash_tile_aes_finalize(s0, s1, s2, s3, keys.k_mix)
+        } else {
+            hash_tile_aes_generic(p, pixels, keys)
         }
-        // Shift lanes by distinct byte offsets before one final AES MixColumns step so equal deltas across
-        // lanes never cancel while avoiding serial multi-round chains at the end of every tile.
-        let s1r = vextq_u8::<3>(s1, s1);
-        let s2r = vextq_u8::<5>(s2, s2);
-        let s3r = vextq_u8::<7>(s3, s3);
-        let left = veorq_u8(s0, s1r);
-        let right = veorq_u8(veorq_u8(s2r, s3r), keys.k_mix);
-        let m = vaesmcq_u8(vaeseq_u8(left, right));
-        let u = vreinterpretq_u64_u8(m);
-        (vgetq_lane_u64::<0>(u) ^ vgetq_lane_u64::<1>(u)) | 1
     }
 }
 
@@ -962,7 +1029,7 @@ mod tests {
 
     #[test]
     fn hash_invariants_across_tile_widths() {
-        for &w in &[1u32, 3, 4, 7, 15, 16, 45, 60, 64, 120] {
+        for &w in &[1u32, 3, 4, 7, 15, 16, 45, 55, 60, 64, 120] {
             let mut p: Vec<u8> = (0..w as usize * 4).map(|i| (i * 11 + 5) as u8).collect();
             let h = hash_tile(&p, w);
             assert_ne!(h, 0);
@@ -1194,5 +1261,124 @@ mod tests {
         // 5. Unchanged pass after parallel update returns empty rect.
         let (r5, res5) = snap.update(&direct);
         assert!(res5.is_ok() && r5.is_empty(), "got {r5:?}");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn hash_tile_aes_55_and_60_match_generic() {
+        if !std::arch::is_aarch64_feature_detected!("aes") {
+            return;
+        }
+        // SAFETY: `aes` support was verified by `is_aarch64_feature_detected!("aes")` above.
+        let keys = unsafe { super::aes_keys() };
+        for &w in &[55u32, 60] {
+            let bytes = w as usize * 4;
+            let zero = vec![0u8; bytes];
+            let seq: Vec<u8> = (0..bytes).map(|i| (i.wrapping_mul(17) ^ (i >> 3)) as u8).collect();
+            let mut rand_buf: Vec<u8> = (0..bytes).map(|i| ((i as u32).wrapping_mul(2654435761) >> 24) as u8).collect();
+            for buf in [&zero, &seq, &rand_buf] {
+                // SAFETY: `buf.len() == w * 4` and `aes`/`neon` support was verified above.
+                let fast = unsafe { super::hash_tile_aes_with(buf.as_ptr(), w, keys) };
+                // SAFETY: `buf.len() == w * 4` and `aes`/`neon` support was verified above.
+                let generic = unsafe { super::hash_tile_aes_generic(buf.as_ptr(), w, keys) };
+                assert_eq!(fast, generic, "fast path mismatch for width {w}");
+            }
+            for i in (3..bytes).step_by(4) {
+                rand_buf[i] ^= 0xa5;
+            }
+            // SAFETY: `rand_buf.len() == w * 4` and `aes`/`neon` support was verified above.
+            let h_x = unsafe { super::hash_tile_aes_with(rand_buf.as_ptr(), w, keys) };
+            // SAFETY: `rand_buf.len() == w * 4` and `aes`/`neon` support was verified above.
+            let g_x = unsafe { super::hash_tile_aes_generic(rand_buf.as_ptr(), w, keys) };
+            assert_eq!(h_x, g_x, "X-byte flip mismatch for width {w}");
+            for px in [52usize, 53, 54] {
+                rand_buf[px * 4 + 1] ^= 0x3c;
+                // SAFETY: `rand_buf.len() == w * 4` and `aes`/`neon` support was verified above.
+                let h_t = unsafe { super::hash_tile_aes_with(rand_buf.as_ptr(), w, keys) };
+                // SAFETY: `rand_buf.len() == w * 4` and `aes`/`neon` support was verified above.
+                let g_t = unsafe { super::hash_tile_aes_generic(rand_buf.as_ptr(), w, keys) };
+                assert_eq!(h_t, g_t, "tail px {px} mismatch for width {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn idle_cadence_gates_parallel_strip_pool() {
+        const W: u32 = 320;
+        const H: u32 = 320;
+        const STRIDE: usize = W as usize * 4;
+        const FRAME_BYTES: usize = STRIDE * H as usize;
+        const SLOT_BYTES: usize = 4096;
+
+        let ram_fd = memfd("test-idle-ram", FRAME_BYTES).unwrap();
+        let tab_fd = memfd("test-idle-tab", SLOT_BYTES).unwrap();
+        let mut ram_map = Map::new(ram_fd.as_fd(), FRAME_BYTES, true).unwrap();
+        let mut tab_map = Map::new(tab_fd.as_fd(), SLOT_BYTES, true).unwrap();
+        for (i, b) in ram_map.bytes_mut().iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(13) ^ (i >> 4)) & 0xff) as u8;
+        }
+        let seg = Seg { offset: 0, length: FRAME_BYTES as u64 };
+        tab_map.bytes_mut()[Slot::BYTES..Slot::BYTES + Seg::BYTES].copy_from_slice(&seg.encode());
+
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        Message::new(Kind::Memory, FRAME_BYTES as u32, 0, 1, SLOT_BYTES as u32)
+            .send(x.as_fd(), &[ram_fd.as_fd(), tab_fd.as_fd()], 0)
+            .unwrap();
+
+        let send_slot = |tab: &mut Map, seq: u64| {
+            let slot = Slot {
+                seq,
+                offset: 0,
+                stride: STRIDE as u32,
+                width: W,
+                height: H,
+                nsegs: 1,
+                x: 0,
+                y: 0,
+                w: W,
+                h: H,
+                format: 1,
+            };
+            tab.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
+            Message::new(Kind::Frame, 0, seq as u32, (seq >> 32) as u32, 0).send(x.as_fd(), &[], 0).unwrap();
+        };
+
+        let mut direct = Direct::new();
+        let mut damage = Rect::EMPTY;
+        let mut snap = Snapshot::new(W, H).unwrap();
+        let pool_gen = |s: &Snapshot| s.pool.as_ref().unwrap().shared.state.lock().unwrap().gen;
+        assert_eq!(pool_gen(&snap), 0);
+
+        // First frame (last_update_ns == 0) dispatches parallel workers.
+        send_slot(&mut tab_map, 1);
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        assert!(snap.update(&direct).1.is_ok());
+        assert_eq!(pool_gen(&snap), 1);
+
+        // Immediate second frame (< 50 ms) keeps parallel workers active.
+        ram_map.bytes_mut()[0] ^= 0x55;
+        send_slot(&mut tab_map, 2);
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        assert!(snap.update(&direct).1.is_ok());
+        assert_eq!(pool_gen(&snap), 2);
+
+        // Gap >= 50 ms (<= 20 Hz idle redraw) skips StripPool wakeup and stays single-threaded.
+        snap.last_update_ns = crate::sys::monotonic_ns().saturating_sub(PARALLEL_MAX_GAP_NS + 5_000_000);
+        ram_map.bytes_mut()[100 * STRIDE + 40] ^= 0x77;
+        send_slot(&mut tab_map, 3);
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r_idle, res_idle) = snap.update(&direct);
+        assert!(res_idle.is_ok() && !r_idle.is_empty());
+        assert_eq!(pool_gen(&snap), 2, "idle >= 50 ms update must not wake StripPool workers");
+        let mut expected = vec![0u8; FRAME_BYTES];
+        direct.copy_direct(&mut expected, STRIDE, W, H, false, None).unwrap();
+        assert_eq!(snap.pixels(), &expected);
+
+        // Subsequent active-cadence update (< 50 ms) resumes parallel dispatch.
+        ram_map.bytes_mut()[200 * STRIDE + 80] ^= 0x33;
+        send_slot(&mut tab_map, 4);
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        assert!(snap.update(&direct).1.is_ok());
+        assert_eq!(pool_gen(&snap), 3);
     }
 }

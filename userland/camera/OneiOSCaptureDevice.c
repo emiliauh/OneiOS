@@ -1125,6 +1125,10 @@ static _Atomic uint32_t global_torch_milli;
 static _Atomic uint32_t pending_torch_role;
 static _Atomic uint32_t pending_torch_milli;
 static _Atomic bool pending_torch_dirty;
+static pthread_mutex_t torch_apply_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool last_torch_valid;
+static uint32_t last_torch_role;
+static uint32_t last_torch_level;
 
 static struct stream *
 stream_of(CMBaseObjRef o)
@@ -1580,11 +1584,25 @@ send_torch_transient(uint32_t role, uint32_t level_milli, bool iokit_only)
 	return e;
 }
 
+static uint32_t
+torch_quantize_milli(uint32_t level_milli)
+{
+	if (level_milli == 0u) {
+		return 0u;
+	}
+	if (level_milli >= 1000u) {
+		return 1000u;
+	}
+	return ((level_milli + 199u) / 200u) * 200u;
+}
+
 /*
  * Applies a torch brightness request (0 = off, 1..=1000 = on) to the host bridge via the kernel camera driver.
- * First attempts a lock-free IOKit torch call WITHOUT taking lifecycle_lock: AppleH9CamInUserClient handles
- * ONEIOS_CAMERA_TORCH via oneios_camera_session_torch() without d.open, preventing a cameracaptured /
- * Control Center deadlock when another stream is open or stuck stopping in stream_stop_locked -> pthread_join.
+ * Quantizes 120 Hz AVFlashlight ramps into 5 discrete 20% steps (0, 200, 400, 600, 800, 1000) and skips
+ * unchanged role/bucket pairs with zero IOKit traps. First attempts a zero-alloc persistent IOKit torch call
+ * WITHOUT taking lifecycle_lock: AppleH9CamInUserClient handles ONEIOS_CAMERA_TORCH via
+ * oneios_camera_session_torch() without d.open, preventing a cameracaptured / Control Center deadlock when
+ * another stream is open or stuck stopping in stream_stop_locked -> pthread_join.
  * Only falls back to lifecycle_lock (queuing onto active_stream or using a non-IOKit transient reader) on -EBUSY.
  */
 static void
@@ -1592,34 +1610,51 @@ stream_apply_torch(struct stream *s, uint32_t level_milli)
 {
 	static bool said_unsupported;
 	uint32_t role = s->camera->role;
+	uint32_t bucket;
 	int e;
 
 	if (level_milli > 1000u) {
 		level_milli = 1000u;
 	}
 	atomic_store(&global_torch_milli, level_milli);
-	e = send_torch_transient(role, level_milli, true);
+	bucket = torch_quantize_milli(level_milli);
+	pthread_mutex_lock(&torch_apply_lock);
+	if (last_torch_valid && last_torch_role == role && last_torch_level == bucket) {
+		pthread_mutex_unlock(&torch_apply_lock);
+		return;
+	}
+	e = oneios_camera_send_torch_iokit(role, bucket);
 	if (e == -EBUSY) {
 		pthread_mutex_lock(&lifecycle_lock);
 		if (active_stream != NULL && atomic_load(&stream_of(active_stream)->running)) {
 			atomic_store(&pending_torch_role, role);
-			atomic_store(&pending_torch_milli, level_milli);
+			atomic_store(&pending_torch_milli, bucket);
 			atomic_store(&pending_torch_dirty, true);
+			last_torch_valid = true;
+			last_torch_role = role;
+			last_torch_level = bucket;
 			pthread_mutex_unlock(&lifecycle_lock);
+			pthread_mutex_unlock(&torch_apply_lock);
 			return;
 		}
-		e = send_torch_transient(role, level_milli, false);
+		e = send_torch_transient(role, bucket, false);
 		pthread_mutex_unlock(&lifecycle_lock);
 	}
 	if (e == 0) {
-		oneios_camera_say("stream %s: torch %u/1000", s->camera->name, level_milli);
+		last_torch_valid = true;
+		last_torch_role = role;
+		last_torch_level = bucket;
+	}
+	pthread_mutex_unlock(&torch_apply_lock);
+	if (e == 0) {
+		oneios_camera_say("stream %s: torch %u/1000", s->camera->name, bucket);
 	} else if (e == -EINVAL) {
 		if (!said_unsupported) {
 			said_unsupported = true;
 			oneios_camera_say("stream %s: torch command not supported by running kernel (EINVAL)", s->camera->name);
 		}
 	} else {
-		oneios_camera_say("stream %s: torch %u/1000 failed: %s", s->camera->name, level_milli, strerror(-e));
+		oneios_camera_say("stream %s: torch %u/1000 failed: %s", s->camera->name, bucket, strerror(-e));
 	}
 }
 
@@ -2498,7 +2533,7 @@ worker(void *context)
 		}
 		pthread_mutex_unlock(&s->lock);
 		if (init_torch > 0u) {
-			(void)oneios_camera_reader_set_torch(&reader, s->camera->role, init_torch);
+			(void)oneios_camera_reader_set_torch(&reader, s->camera->role, torch_quantize_milli(init_torch));
 		}
 	}
 	flush_pending_torch(&reader, s->camera->name, "queued");

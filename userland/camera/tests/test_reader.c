@@ -58,6 +58,7 @@ int main(void)
   oneios_camera_reader_close(&r);
 
   // The commands reach the node as the ABI's 24 bytes (including ONEIOS_CAMERA_TORCH with clamping to 1000).
+  CHECK(oneios_camera_send_torch_iokit(ONEIOS_CAMERA_WIDE, 500) == -EBUSY);
   put(path, "", 0, NULL, 0);
   CHECK(oneios_camera_reader_open(&r, path) == 0 && oneios_camera_reader_select(&r, ONEIOS_CAMERA_FRONT, 1280, 720, 0) == 0 &&
         oneios_camera_reader_set_torch(&r, ONEIOS_CAMERA_WIDE, 1500) == 0 &&

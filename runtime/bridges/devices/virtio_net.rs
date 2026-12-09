@@ -158,9 +158,9 @@ impl Device for NetDevice {
         }
     }
 
-    /// Queue 0 honors the guest's `VIRTQ_AVAIL_F_NO_INTERRUPT` flag so active guest RX polling avoids redundant SPIs.
+    /// Queues 0 (RX) and 1 (TX) honor `VIRTQ_AVAIL_F_NO_INTERRUPT` so active RX/TX paths avoid redundant SPIs.
     fn quiet_queues(&self) -> u32 {
-        1
+        3
     }
 }
 

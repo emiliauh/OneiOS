@@ -7,6 +7,7 @@
 #include "oneios_camera_proto.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -26,6 +27,8 @@
  * structure buffer, scalar 0 the bytes given).
  */
 #include <IOKit/IOKitLib.h>
+#include <mach/message.h>
+#include <pthread.h>
 
 struct uc_info {
 	uint32_t count, reserved;
@@ -48,8 +51,11 @@ uc_errno(kern_return_t k)
 	}
 }
 
+static pthread_mutex_t torch_iokit_lock = PTHREAD_MUTEX_INITIALIZER;
+static io_connect_t torch_iokit_connect;
+
 static int
-uc_open(oneios_camera_reader *r)
+uc_open_connect(io_connect_t *out)
 {
 	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleH9CamIn"));
 	io_connect_t connect = 0;
@@ -63,8 +69,26 @@ uc_open(oneios_camera_reader *r)
 	if (k != KERN_SUCCESS) {
 		return -(uc_errno(k) == EIO ? EPERM : uc_errno(k));
 	}
-	r->connect = connect;
+	*out = connect;
 	return 0;
+}
+
+static int
+uc_open(oneios_camera_reader *r)
+{
+	io_connect_t connect = 0;
+	int e = uc_open_connect(&connect);
+
+	if (e == 0) {
+		r->connect = connect;
+	}
+	return e;
+}
+
+static bool
+uc_stale_port_return(kern_return_t k)
+{
+	return k == MACH_SEND_INVALID_DEST || k == kIOReturnNotOpen || k == kIOReturnIPCError;
 }
 #endif
 
@@ -143,6 +167,45 @@ oneios_camera_reader_set_torch(oneios_camera_reader *r, uint32_t role, uint32_t 
 		level_milli = 1000u;
 	}
 	return command(r, ONEIOS_CAMERA_TORCH, role, level_milli, 0);
+}
+
+int
+oneios_camera_send_torch_iokit(uint32_t role, uint32_t level_milli)
+{
+#ifdef ONEIOS_CAMERA_IOKIT
+	if (level_milli > 1000u) {
+		level_milli = 1000u;
+	}
+	struct oneios_camera_command cmd = { .command = ONEIOS_CAMERA_TORCH, .a = role, .b = level_milli, .c = 0 };
+	kern_return_t k;
+
+	pthread_mutex_lock(&torch_iokit_lock);
+	if (torch_iokit_connect == 0 && uc_open_connect(&torch_iokit_connect) != 0) {
+		pthread_mutex_unlock(&torch_iokit_lock);
+		return -EBUSY;
+	}
+	k = IOConnectCallStructMethod(torch_iokit_connect, 1, &cmd, sizeof(cmd), NULL, NULL);
+	if (uc_stale_port_return(k) || uc_errno(k) == EIO) {
+		IOServiceClose(torch_iokit_connect);
+		torch_iokit_connect = 0;
+		if (uc_open_connect(&torch_iokit_connect) == 0) {
+			k = IOConnectCallStructMethod(torch_iokit_connect, 1, &cmd, sizeof(cmd), NULL, NULL);
+			if (uc_stale_port_return(k)) {
+				IOServiceClose(torch_iokit_connect);
+				torch_iokit_connect = 0;
+			}
+		} else {
+			pthread_mutex_unlock(&torch_iokit_lock);
+			return -EBUSY;
+		}
+	}
+	pthread_mutex_unlock(&torch_iokit_lock);
+	return -uc_errno(k);
+#else
+	(void)role;
+	(void)level_milli;
+	return -EBUSY;
+#endif
 }
 
 unsigned

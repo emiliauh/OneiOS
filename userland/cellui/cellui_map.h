@@ -1888,4 +1888,103 @@ cellui_ctplan_dyn_classify(const char *sel_name,
 	return CELLUI_CTPLAN_DYN_SKIP;
 }
 
+static inline bool
+cellui_decode_local_info(const uint8_t *buf, size_t len, struct ob_cell_local_info *out)
+{
+	return ob_cell_local_info_from_payload(buf, len, out);
+}
+
+static inline long
+cellui_rat_pref_to_max_data_rate(uint8_t rat_pref)
+{
+	/* CTDataRate4G = 3, CTDataRate5G = 4 */
+	return (rat_pref == OB_CELL_RAT_PREF_LTE) ? 3L : 4L;
+}
+
+static inline bool
+cellui_rat_pref_is_smart_data_mode(uint8_t rat_pref)
+{
+	return rat_pref == OB_CELL_RAT_PREF_5G_AUTO;
+}
+
+static inline uint8_t
+cellui_rat_pref_from_ct_selection(long max_data_rate, bool smart_data_mode)
+{
+	if (max_data_rate <= 3L) {
+		return OB_CELL_RAT_PREF_LTE;
+	}
+	return smart_data_mode ? OB_CELL_RAT_PREF_5G_AUTO : OB_CELL_RAT_PREF_5G_ON;
+}
+
+static inline int
+cellui_rat_pref_encode_sysctl(uint8_t rat_pref, uint8_t nr_sa_enabled)
+{
+	uint8_t rp = (rat_pref <= OB_CELL_RAT_PREF_LTE) ? rat_pref : OB_CELL_RAT_PREF_5G_AUTO;
+	int sa_bits = (nr_sa_enabled == OB_CELL_NR_SA_UNCHANGED) ? 0 : (nr_sa_enabled ? 1 : 2);
+	return (int)rp | (sa_bits << 8);
+}
+
+static inline bool
+cellui_usage_refresh_should_suppress(uint64_t now_ns, uint64_t last_ns, uint64_t window_ns)
+{
+	if (last_ns == 0u || now_ns < last_ns) {
+		return false;
+	}
+	return (now_ns - last_ns) < window_ns;
+}
+
+/* Pure MSISDN display formatter; caller MUST NEVER log the output string. */
+static inline bool
+cellui_format_display_phone_number(const char *msisdn, char *out, size_t cap)
+{
+	size_t len;
+	size_t i;
+
+	if (!out || cap == 0u) {
+		return false;
+	}
+	out[0] = '\0';
+	if (!msisdn || msisdn[0] == '\0') {
+		return false;
+	}
+	len = strlen(msisdn);
+	if (len == 12u && msisdn[0] == '+' && msisdn[1] == '1') {
+		bool all_digits = true;
+		for (i = 2u; i < 12u; i++) {
+			if (msisdn[i] < '0' || msisdn[i] > '9') {
+				all_digits = false;
+				break;
+			}
+		}
+		if (all_digits) {
+			(void)snprintf(out, cap, "+1 (%c%c%c) %c%c%c-%c%c%c%c",
+			    msisdn[2], msisdn[3], msisdn[4],
+			    msisdn[5], msisdn[6], msisdn[7],
+			    msisdn[8], msisdn[9], msisdn[10], msisdn[11]);
+			return true;
+		}
+	} else if (len == 10u) {
+		bool all_digits = true;
+		for (i = 0u; i < 10u; i++) {
+			if (msisdn[i] < '0' || msisdn[i] > '9') {
+				all_digits = false;
+				break;
+			}
+		}
+		if (all_digits) {
+			(void)snprintf(out, cap, "(%c%c%c) %c%c%c-%c%c%c%c",
+			    msisdn[0], msisdn[1], msisdn[2],
+			    msisdn[3], msisdn[4], msisdn[5],
+			    msisdn[6], msisdn[7], msisdn[8], msisdn[9]);
+			return true;
+		}
+	}
+	if (len >= cap) {
+		len = cap - 1u;
+	}
+	memcpy(out, msisdn, len);
+	out[len] = '\0';
+	return len > 0u;
+}
+
 #endif

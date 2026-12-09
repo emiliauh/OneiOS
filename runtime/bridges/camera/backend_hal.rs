@@ -122,9 +122,34 @@ fn sysfs_path(root: &str, path: &str) -> String {
     }
 }
 
+fn read_sysfs_u32(path: &str) -> Option<u32> {
+    std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok())
+}
+
 fn zero_if_nonzero(path: &str) -> bool {
-    let nonzero = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|v| v > 0);
+    let nonzero = read_sysfs_u32(path).is_some_and(|v| v > 0);
     nonzero && std::fs::write(path, "0\n").is_ok()
+}
+
+/// Returns `true` when a hardware torch LED is physically lit under `root`: any [`SYSFS_TORCH_SWITCHES`] or
+/// [`SYSFS_SAMSUNG_REAR_FLASH`] reads `> 0`, or (only when no switch node exists) any [`SYSFS_TORCH_LEDS`] reads `> 0`.
+pub fn sysfs_torch_lit_at(root: &str) -> bool {
+    let has_switch =
+        SYSFS_TORCH_SWITCHES.iter().any(|dir| std::path::Path::new(&format!("{root}{dir}/brightness")).is_file());
+    if SYSFS_TORCH_SWITCHES.iter().any(|dir| read_sysfs_u32(&format!("{root}{dir}/brightness")).is_some_and(|v| v > 0))
+    {
+        return true;
+    }
+    if read_sysfs_u32(&format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}")).is_some_and(|v| v > 0) {
+        return true;
+    }
+    !has_switch
+        && SYSFS_TORCH_LEDS.iter().any(|dir| read_sysfs_u32(&format!("{root}{dir}/brightness")).is_some_and(|v| v > 0))
+}
+
+/// Returns `true` when a hardware torch LED is physically lit on the live sysfs tree.
+pub fn sysfs_torch_lit() -> bool {
+    sysfs_torch_lit_at("")
 }
 
 /// Resets `active_path` (if any) and every nonzero torch sysfs node under `dirs` / `rear_flash` back to `0`.
@@ -184,30 +209,62 @@ pub fn clear_sysfs_torch(active_path: Option<&str>) {
     let _ = force_sysfs_torch_off(active_path);
 }
 
-/// Best-effort sysfs torch fallback when AIDL/NDK torch control is unavailable. Returns the sysfs path written
-/// (`Some(path)`) so callers can always restore it to `0` on turn-off or exit.
-pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<String> {
+/// Best-effort sysfs torch fallback under `root` (`""` on device, temp dir in tests) when AIDL/NDK torch control
+/// does not physically light the LED. On switch-gated Qualcomm `pm8550` flash nodes, sets capped torch current on the
+/// first writable [`SYSFS_TORCH_LEDS`] node and latches `"1\n"` on [`SYSFS_TORCH_SWITCHES`], returning the switch path
+/// so [`force_sysfs_torch_off_at`] zeroes the switch while preserving `led:torch_N/brightness` per issue #121.
+pub fn set_sysfs_torch_at(root: &str, level_milli: u32, active_path: Option<&str>) -> Option<String> {
     if level_milli == 0 {
-        let _ = force_sysfs_torch_off(active_path);
+        let _ = force_sysfs_torch_off_at(root, active_path);
         return None;
     }
-    for dir in SYSFS_TORCH_LEDS {
-        let brightness = format!("{dir}/brightness");
-        let max_path = format!("{dir}/max_brightness");
-        let max = std::fs::read_to_string(&max_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&m| m > 0)
-            .unwrap_or(100);
-        let val = sysfs_torch_brightness(level_milli, max);
-        if std::fs::write(&brightness, format!("{val}\n")).is_ok() {
-            return Some(brightness);
+    let switches: Vec<&str> = SYSFS_TORCH_SWITCHES
+        .iter()
+        .copied()
+        .filter(|dir| std::path::Path::new(&format!("{root}{dir}/brightness")).is_file())
+        .collect();
+    if !switches.is_empty() {
+        for dir in SYSFS_TORCH_LEDS {
+            let brightness = format!("{root}{dir}/brightness");
+            if !std::path::Path::new(&brightness).is_file() {
+                continue;
+            }
+            let max = read_sysfs_u32(&format!("{root}{dir}/max_brightness")).filter(|&m| m > 0).unwrap_or(100);
+            let safe_max = max.clamp(1, 250);
+            let val = sysfs_torch_brightness(level_milli, safe_max);
+            if std::fs::write(&brightness, format!("{val}\n")).is_ok() {
+                for sw_dir in &switches {
+                    let sw_brightness = format!("{root}{sw_dir}/brightness");
+                    if std::fs::write(&sw_brightness, "1\n").is_ok() {
+                        return Some(sysfs_path("", &format!("{sw_dir}/brightness")));
+                    }
+                }
+            }
+        }
+    } else {
+        for dir in SYSFS_TORCH_LEDS {
+            let brightness = format!("{root}{dir}/brightness");
+            if !std::path::Path::new(&brightness).is_file() {
+                continue;
+            }
+            let max = read_sysfs_u32(&format!("{root}{dir}/max_brightness")).filter(|&m| m > 0).unwrap_or(100);
+            let val = sysfs_torch_brightness(level_milli, max);
+            if std::fs::write(&brightness, format!("{val}\n")).is_ok() {
+                return Some(sysfs_path("", &format!("{dir}/brightness")));
+            }
         }
     }
-    if std::fs::write(SYSFS_SAMSUNG_REAR_FLASH, "1\n").is_ok() {
+    let rear_flash = format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}");
+    if std::path::Path::new(&rear_flash).is_file() && std::fs::write(&rear_flash, "1\n").is_ok() {
         return Some(SYSFS_SAMSUNG_REAR_FLASH.to_owned());
     }
     None
+}
+
+/// Best-effort sysfs torch fallback when AIDL/NDK torch control is unavailable. Returns the sysfs path written
+/// (`Some(path)`) so callers can always restore it to `0` on turn-off or exit.
+pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<String> {
+    set_sysfs_torch_at("", level_milli, active_path)
 }
 
 /// Reads an `ICameraProviderCallback::cameraDeviceStatusChange(id, status)` / `torchModeStatusChange(id, status)` payload.
@@ -1248,6 +1305,96 @@ pub(crate) mod tests {
         assert!(force_sysfs_torch_off_at(&root, None));
         assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "0");
         assert!(!force_sysfs_torch_off_at(&root, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_sysfs_torch_at_latches_switch_and_preserves_torch_current() {
+        let dir = std::env::temp_dir().join(format!("oneios-cam-torch-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.display().to_string();
+
+        let t0 = dir.join("sys/class/leds/led:torch_0/brightness");
+        let t0_max = dir.join("sys/class/leds/led:torch_0/max_brightness");
+        let sw0 = dir.join("sys/class/leds/led:switch_0/brightness");
+        let rear = dir.join("sys/class/camera/flash/rear_flash");
+        for p in [&t0, &t0_max, &sw0, &rear] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&t0, "0\n").unwrap();
+        std::fs::write(&t0_max, "500\n").unwrap();
+        std::fs::write(&sw0, "0\n").unwrap();
+        std::fs::write(&rear, "0\n").unwrap();
+
+        let active = set_sysfs_torch_at(&root, 1000, None);
+        assert_eq!(active.as_deref(), Some("/sys/class/leds/led:switch_0/brightness"));
+        assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "250");
+        assert_eq!(std::fs::read_to_string(&sw0).unwrap().trim(), "1");
+        assert!(sysfs_torch_lit_at(&root));
+
+        let active2 = set_sysfs_torch_at(&root, 200, active.as_deref());
+        assert_eq!(active2.as_deref(), Some("/sys/class/leds/led:switch_0/brightness"));
+        assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "50");
+        assert_eq!(std::fs::read_to_string(&sw0).unwrap().trim(), "1");
+
+        assert!(force_sysfs_torch_off_at(&root, active2.as_deref()));
+        assert_eq!(std::fs::read_to_string(&sw0).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "50");
+        assert!(!sysfs_torch_lit_at(&root));
+
+        // Without switches, writes scaled level directly to led:torch_0/brightness.
+        std::fs::remove_dir_all(dir.join("sys/class/leds/led:switch_0")).unwrap();
+        let active3 = set_sysfs_torch_at(&root, 500, None);
+        assert_eq!(active3.as_deref(), Some("/sys/class/leds/led:torch_0/brightness"));
+        assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "250");
+        assert!(sysfs_torch_lit_at(&root));
+        assert_eq!(set_sysfs_torch_at(&root, 0, active3.as_deref()), None);
+        assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "0");
+        assert!(!sysfs_torch_lit_at(&root));
+
+        // Without led:torch_* nodes, falls back to rear_flash.
+        std::fs::remove_dir_all(dir.join("sys/class/leds/led:torch_0")).unwrap();
+        let active4 = set_sysfs_torch_at(&root, 800, None);
+        assert_eq!(active4.as_deref(), Some(SYSFS_SAMSUNG_REAR_FLASH));
+        assert_eq!(std::fs::read_to_string(&rear).unwrap().trim(), "1");
+        assert!(sysfs_torch_lit_at(&root));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sysfs_torch_lit_at_tracks_switch_and_rear_flash() {
+        let dir = std::env::temp_dir().join(format!("oneios-cam-torch-lit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.display().to_string();
+
+        let t0 = dir.join("sys/class/leds/led:torch_0/brightness");
+        let sw0 = dir.join("sys/class/leds/led:switch_0/brightness");
+        let rear = dir.join("sys/class/camera/flash/rear_flash");
+        for p in [&t0, &sw0, &rear] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&t0, "150\n").unwrap();
+        std::fs::write(&sw0, "0\n").unwrap();
+        std::fs::write(&rear, "0\n").unwrap();
+
+        // Non-zero led:torch_0 alone does not light a switch-gated LED.
+        assert!(!sysfs_torch_lit_at(&root));
+
+        std::fs::write(&sw0, "1\n").unwrap();
+        assert!(sysfs_torch_lit_at(&root));
+
+        std::fs::write(&sw0, "0\n").unwrap();
+        std::fs::write(&rear, "1\n").unwrap();
+        assert!(sysfs_torch_lit_at(&root));
+
+        // Removing the switch node treats non-zero led:torch_0 as lit.
+        std::fs::write(&rear, "0\n").unwrap();
+        std::fs::remove_dir_all(dir.join("sys/class/leds/led:switch_0")).unwrap();
+        assert!(sysfs_torch_lit_at(&root));
+
+        std::fs::write(&t0, "0\n").unwrap();
+        assert!(!sysfs_torch_lit_at(&root));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

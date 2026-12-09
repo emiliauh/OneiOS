@@ -147,6 +147,25 @@ up() {
     ip link set "$TAP" mtu "$TAP_MTU" 2>/dev/null || true
   fi
   ip link set "$TAP" up || exit 1
+  ip link set dev "$TAP" txqueuelen 1000 2>/dev/null || true
+  ETHTOOL=
+  if [ -x /system/bin/ethtool ]; then
+    ETHTOOL=/system/bin/ethtool
+  elif command -v ethtool >/dev/null 2>&1; then
+    ETHTOOL=ethtool
+  fi
+  if [ -n "$ETHTOOL" ]; then
+    for feat in gro rx-gro-hw rx-lro gso tso tx-udp-segmentation; do
+      "$ETHTOOL" -K "$UP" "$feat" off >/dev/null 2>&1 || true
+    done
+    case "$UP" in
+      v4-*)
+        for feat in gro rx-gro-hw rx-lro gso tso tx-udp-segmentation; do
+          "$ETHTOOL" -K "${UP#v4-}" "$feat" off >/dev/null 2>&1 || true
+        done
+        ;;
+    esac
+  fi
   echo 1 > "$PROC/sys/net/ipv4/ip_forward"
   if [ -w "$PROC/sys/net/ipv4/conf/$TAP/rp_filter" ]; then
     echo 0 > "$PROC/sys/net/ipv4/conf/$TAP/rp_filter" 2>/dev/null || true
@@ -167,6 +186,7 @@ up() {
   if [ "$TAP_MTU" -lt 1500 ]; then
     (iptables -w -t mangle -N $CHAIN 2>/dev/null || iptables -w -t mangle -F $CHAIN) 2>/dev/null || true
     iptables -w -t mangle -A $CHAIN -i "$TAP" -o "$UP" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    iptables -w -t mangle -A $CHAIN -i "$UP" -o "$TAP" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
     iptables -w -t mangle -C FORWARD -j $CHAIN 2>/dev/null || iptables -w -t mangle -I FORWARD 1 -j $CHAIN 2>/dev/null || true
   else
     iptables -w -t mangle -D FORWARD -j $CHAIN 2>/dev/null || true

@@ -20,6 +20,7 @@
 #import <mach-o/dyld.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #import <os/log.h>
 #import <pthread.h>
 #import <stdatomic.h>
@@ -31,6 +32,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "cellui_map.h"
@@ -41,6 +43,14 @@
 
 _Static_assert((uint32_t)_IOW('C', 1, uint32_t) == (uint32_t)OB_CELL_IOC_SET_DATA,
                "OB_CELL_IOC_SET_DATA must match _IOW('C', 1, uint32_t)");
+_Static_assert((uint32_t)_IOW('C', 5, struct ob_cell_set_rat) == (uint32_t)OB_CELL_IOC_SET_RAT,
+               "OB_CELL_IOC_SET_RAT must match _IOW('C', 5, struct ob_cell_set_rat)");
+
+static os_unfair_lock g_local_info_lock = OS_UNFAIR_LOCK_INIT;
+static struct ob_cell_local_info g_local_info;
+static bool g_local_info_valid = false;
+static atomic_bool g_local_info_logged = false;
+static atomic_bool g_low_data_mode = false;
 
 static bool
 read_bootargs(char *buf, size_t cap)
@@ -80,6 +90,109 @@ read_cell_rf_state(struct ob_cell_rf_state *out)
 		return false;
 	}
 	return cellui_decode_rf_state(raw, len, out);
+}
+
+/* Reads local subscriber/cell identity strictly into memory; NEVER logs msisdn, tac, cell_id, or pci. */
+static bool
+read_cell_local_info(struct ob_cell_local_info *out)
+{
+	if (!out) {
+		return false;
+	}
+	uint8_t raw[sizeof(struct ob_cell_local_info)];
+	size_t len = sizeof(raw);
+	struct ob_cell_local_info decoded;
+	if (sysctlbyname("kern.oneios_cell_local_info", raw, &len, NULL, 0) == 0 &&
+	    cellui_decode_local_info(raw, len, &decoded)) {
+		os_unfair_lock_lock(&g_local_info_lock);
+		g_local_info = decoded;
+		g_local_info_valid = true;
+		os_unfair_lock_unlock(&g_local_info_lock);
+		*out = decoded;
+		if (!atomic_exchange(&g_local_info_logged, true)) {
+			os_log(OS_LOG_DEFAULT,
+			       "oneios-cellui: local_info ready has_msisdn=%d has_tac=%d has_cid=%d has_pci=%d rat_pref=%u nr_sa=%u",
+			       (decoded.flags & OB_CELL_LOCAL_FLAG_MSISDN) ? 1 : 0,
+			       (decoded.flags & OB_CELL_LOCAL_FLAG_TAC) ? 1 : 0,
+			       (decoded.flags & OB_CELL_LOCAL_FLAG_CELL_ID) ? 1 : 0,
+			       (decoded.flags & OB_CELL_LOCAL_FLAG_PCI) ? 1 : 0,
+			       (unsigned)decoded.rat_pref,
+			       (unsigned)decoded.nr_sa_enabled);
+		}
+		return true;
+	}
+	os_unfair_lock_lock(&g_local_info_lock);
+	bool ok = g_local_info_valid;
+	if (ok) {
+		*out = g_local_info;
+	}
+	os_unfair_lock_unlock(&g_local_info_lock);
+	return ok;
+}
+
+static bool
+write_cell_rat_pref(uint8_t rat_pref, uint8_t nr_sa_enabled)
+{
+	if (rat_pref > OB_CELL_RAT_PREF_LTE) {
+		return false;
+	}
+	if (nr_sa_enabled > 1u && nr_sa_enabled != OB_CELL_NR_SA_UNCHANGED) {
+		return false;
+	}
+	bool wrote = false;
+	int val = cellui_rat_pref_encode_sysctl(rat_pref, nr_sa_enabled);
+	if (sysctlbyname("kern.oneios_cell_rat_pref", NULL, NULL, &val, sizeof(val)) == 0) {
+		wrote = true;
+	} else {
+		int fd = open("/dev/oneios-cell", O_RDONLY);
+		if (fd >= 0) {
+			struct ob_cell_set_rat req;
+			memset(&req, 0, sizeof(req));
+			req.slot_id = 0u;
+			req.rat_pref = rat_pref;
+			req.nr_sa_enabled = nr_sa_enabled;
+			if (ioctl(fd, (unsigned long)OB_CELL_IOC_SET_RAT, &req) == 0) {
+				wrote = true;
+			}
+			close(fd);
+		}
+	}
+	if (wrote) {
+		os_unfair_lock_lock(&g_local_info_lock);
+		if (!g_local_info_valid) {
+			ob_cell_local_info_init(&g_local_info);
+			g_local_info_valid = true;
+		}
+		g_local_info.rat_pref = rat_pref;
+		if (nr_sa_enabled <= 1u) {
+			g_local_info.nr_sa_enabled = nr_sa_enabled;
+		}
+		os_unfair_lock_unlock(&g_local_info_lock);
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: updated rat_pref=%u nr_sa=%u",
+		       (unsigned)rat_pref,
+		       (unsigned)nr_sa_enabled);
+	}
+	return wrote;
+}
+
+static NSString *
+cellui_local_msisdn_string(BOOL formatted)
+{
+	struct ob_cell_local_info local;
+	if (!read_cell_local_info(&local) ||
+	    (local.flags & OB_CELL_LOCAL_FLAG_MSISDN) == 0u ||
+	    local.msisdn[0] == '\0') {
+		return nil;
+	}
+	if (!formatted) {
+		return [NSString stringWithUTF8String:local.msisdn];
+	}
+	char disp[48];
+	if (cellui_format_display_phone_number(local.msisdn, disp, sizeof(disp))) {
+		return [NSString stringWithUTF8String:disp];
+	}
+	return [NSString stringWithUTF8String:local.msisdn];
 }
 
 static bool
@@ -3026,7 +3139,33 @@ enum {
 	PREF_HOOK_CT_PLAN_MGR       = 1u << 13,
 	PREF_HOOK_CT_CLIENT         = 1u << 14,
 	PREF_HOOK_DATA_OPTIONS      = 1u << 15,
+	PREF_HOOK_NOTIF_CENTER      = 1u << 16,
+	PREF_HOOK_CB_CACHE          = 1u << 17,
+	PREF_HOOK_PHONEBOOK         = 1u << 18,
 };
+
+static IMP orig_notifCenter_postNameObjUserInfo = NULL;
+static id ct_synthetic_carrier_bundle_value(NSString *keyStr, id orig, NSError *__autoreleasing *err);
+static id build_ftm_phone_number_info(void);
+
+static void
+hook_notifCenter_postNameObjUserInfo(id self, SEL _cmd, NSString *name, id obj, id userInfo)
+{
+	if (name && [name isKindOfClass:[NSString class]] &&
+	    [name isEqualToString:@"PSWirelessDataUsageCacheRefreshedNotification"]) {
+		static atomic_uint_fast64_t g_last_usage_notif_ns = 0;
+		uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		uint64_t prev_ns = atomic_load(&g_last_usage_notif_ns);
+		if (cellui_usage_refresh_should_suppress(now_ns, prev_ns, 1500000000ULL)) {
+			return;
+		}
+		atomic_store(&g_last_usage_notif_ns, now_ns);
+	}
+	if (orig_notifCenter_postNameObjUserInfo) {
+		((void (*)(id, SEL, NSString *, id, id))orig_notifCenter_postNameObjUserInfo)(
+		    self, _cmd, name, obj, userInfo);
+	}
+}
 
 static id
 cellui_override_carrier_value_if_needed(
@@ -3302,10 +3441,11 @@ build_synthetic_plan_items(NSInteger *selectedIdxOut, NSInteger *dataIdxOut)
 				g_synthetic_plans[idx] = backingPlan;
 			}
 		}
+		NSString *slotPhone = (isSelected || isData || idx == 0u) ? cellui_local_msisdn_string(YES) : nil;
 		if (backingPlan) {
 			cellui_safe_set_obj_field(backingPlan, "setCarrierName:", "carrierName", "_carrierName", carrier);
 			cellui_safe_set_obj_field(backingPlan, "setIccid:", "iccid", "_iccid", nil);
-			cellui_safe_set_obj_field(backingPlan, "setPhoneNumber:", "phoneNumber", "_phoneNumber", nil);
+			cellui_safe_set_obj_field(backingPlan, "setPhoneNumber:", "phoneNumber", "_phoneNumber", slotPhone);
 			cellui_safe_set_bool_field(
 			    backingPlan, "setIsHomePlan:", "isHomePlan", "_isHomePlan", st.reg_state != OB_CELL_REG_ROAMING);
 			cellui_safe_set_bool_field(backingPlan, "setIsSelected:", "isSelected", "_isSelected", isSelected);
@@ -3330,7 +3470,7 @@ build_synthetic_plan_items(NSInteger *selectedIdxOut, NSInteger *dataIdxOut)
 		cellui_safe_set_obj_field(item, "setLabel:", "label", "_label", labelVal);
 		cellui_safe_set_obj_field(item, "setUuid:", "uuid", "_uuid", uuidVal);
 		cellui_safe_set_obj_field(item, "setIccid:", "iccid", "_iccid", nil);
-		cellui_safe_set_obj_field(item, "setPhoneNumber:", "phoneNumber", "_phoneNumber", nil);
+		cellui_safe_set_obj_field(item, "setPhoneNumber:", "phoneNumber", "_phoneNumber", slotPhone);
 		if (backingPlan) {
 			cellui_safe_set_obj_field(item, "setPlan:", "plan", "_plan", backingPlan);
 		}
@@ -3469,7 +3609,16 @@ hook_planItem_iccid(id self, SEL _cmd)
 static id
 hook_planItem_phoneNumber(id self, SEL _cmd)
 {
-	if (synthetic_plan_slot_for_item(self) > 0u) {
+	uint8_t slotNum = synthetic_plan_slot_for_item(self);
+	if (slotNum > 0u) {
+		struct ob_cell_manager_state mgr;
+		uint8_t activeSlot = read_cell_manager_state(&mgr) ? mgr.active_voice_slot : 1u;
+		if (slotNum == activeSlot || slotNum == 1u) {
+			NSString *num = cellui_local_msisdn_string(YES);
+			if (num) {
+				return num;
+			}
+		}
 		return nil;
 	}
 	return orig_planItem_phoneNumber ? ((id(*)(id, SEL))orig_planItem_phoneNumber)(self, _cmd) : nil;
@@ -5124,6 +5273,76 @@ hook_regCache_isInHomeCountry_ctx(id self, SEL _cmd, id ctx)
 	return orig ? ((BOOL (*)(id, SEL, id))orig)(self, _cmd, ctx) : NO;
 }
 
+static id
+hook_cbCache_keyCtx(id self, SEL _cmd, id keyOrHier, id ctx)
+{
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	id origVal = orig ? ((id (*)(id, SEL, id, id))orig)(self, _cmd, keyOrHier, ctx) : nil;
+	NSString *leafKey = nil;
+	if ([keyOrHier isKindOfClass:[NSArray class]] && [(NSArray *)keyOrHier count] > 0) {
+		id last = [(NSArray *)keyOrHier lastObject];
+		if ([last isKindOfClass:[NSString class]]) {
+			leafKey = (NSString *)last;
+		}
+	} else if ([keyOrHier isKindOfClass:[NSString class]]) {
+		leafKey = (NSString *)keyOrHier;
+	}
+	return ct_synthetic_carrier_bundle_value(leafKey, origVal, NULL);
+}
+
+static id
+hook_cbCache_ctxKey(id self, SEL _cmd, id ctx, id keyOrHier)
+{
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	id origVal = orig ? ((id (*)(id, SEL, id, id))orig)(self, _cmd, ctx, keyOrHier) : nil;
+	NSString *leafKey = nil;
+	if ([keyOrHier isKindOfClass:[NSArray class]] && [(NSArray *)keyOrHier count] > 0) {
+		id last = [(NSArray *)keyOrHier lastObject];
+		if ([last isKindOfClass:[NSString class]]) {
+			leafKey = (NSString *)last;
+		}
+	} else if ([keyOrHier isKindOfClass:[NSString class]]) {
+		leafKey = (NSString *)keyOrHier;
+	}
+	return ct_synthetic_carrier_bundle_value(leafKey, origVal, NULL);
+}
+
+static id
+hook_tps_myNumberInfo(id self, SEL _cmd)
+{
+	id info = build_ftm_phone_number_info();
+	if (info) {
+		return info;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
+}
+
+static id
+hook_tps_phoneNumber(id self, SEL _cmd)
+{
+	NSString *num = cellui_local_msisdn_string(YES);
+	if (num) {
+		return num;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
+}
+
+static void
+hook_tps_fetchMyNumberComp(id self, SEL _cmd, id completion)
+{
+	id info = build_ftm_phone_number_info();
+	if (info && completion) {
+		((void (^)(id, NSError *))completion)(info, nil);
+		return;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	if (orig) {
+		((void (*)(id, SEL, id))orig)(self, _cmd, completion);
+	}
+}
+
 static void
 install_preferences_cellular_native_hooks(void)
 {
@@ -5324,6 +5543,46 @@ install_preferences_cellular_native_hooks(void)
 			       "oneios-cellui: cellular-native installed PSUICoreTelephonyRegistrationCache (hooks=%u mask=0x%x)",
 			       cnt,
 			       mask);
+		}
+	}
+
+	Class notifCls = [NSNotificationCenter class];
+	if (notifCls && (atomic_load(&g_prefs_hooks_mask) & PREF_HOOK_NOTIF_CENTER) == 0u) {
+		if (cellui_hook_matching_sig(
+		        notifCls,
+		        NSSelectorFromString(@"postNotificationName:object:userInfo:"),
+		        5u,
+		        'v',
+		        (IMP)hook_notifCenter_postNameObjUserInfo,
+		        &orig_notifCenter_postNameObjUserInfo)) {
+			atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_NOTIF_CENTER);
+		}
+	}
+
+	Class cbCacheCls = NSClassFromString(@"PSUICoreTelephonyCarrierBundleCache");
+	if (cbCacheCls) {
+		unsigned int cnt = 0u;
+		if (cellui_install_variant_hook(cbCacheCls, "objectForKeyHierarchy:subscriptionContext:", CELLUI_VAR_SIG, 4u, '@', "@", "@", (IMP)hook_cbCache_keyCtx)) cnt++;
+		if (cellui_install_variant_hook(cbCacheCls, "carrierBundleValueForKeyHierarchy:subscriptionContext:", CELLUI_VAR_SIG, 4u, '@', "@", "@", (IMP)hook_cbCache_keyCtx)) cnt++;
+		if (cellui_install_variant_hook(cbCacheCls, "carrierBundleValue:forContext:", CELLUI_VAR_SIG, 4u, '@', "@", "@", (IMP)hook_cbCache_keyCtx)) cnt++;
+		if (cellui_install_variant_hook(cbCacheCls, "carrierBundleValue:context:", CELLUI_VAR_SIG, 4u, '@', "@", "@", (IMP)hook_cbCache_keyCtx)) cnt++;
+		if (cellui_install_variant_hook(cbCacheCls, "carrierBundleValueForKey:context:", CELLUI_VAR_SIG, 4u, '@', "@", "@", (IMP)hook_cbCache_keyCtx)) cnt++;
+		if (cellui_install_variant_hook(cbCacheCls, "carrierBundleValueForContext:key:", CELLUI_VAR_SIG, 4u, '@', "@", "@", (IMP)hook_cbCache_ctxKey)) cnt++;
+		if (cellui_install_variant_hook(cbCacheCls, "carrierBundleValue:key:", CELLUI_VAR_SIG, 4u, '@', "@", "@", (IMP)hook_cbCache_ctxKey)) cnt++;
+		if (cnt > 0u && (atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_CB_CACHE) & PREF_HOOK_CB_CACHE) == 0u) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellui: cellular-native installed PSUICoreTelephonyCarrierBundleCache (hooks=%u)", cnt);
+		}
+	}
+
+	Class tpsCls = NSClassFromString(@"TPSPhonebookTelephonyController");
+	if (tpsCls) {
+		unsigned int cnt = 0u;
+		if (cellui_install_variant_hook(tpsCls, "myNumberInfo", CELLUI_VAR_SIG, 2u, '@', NULL, NULL, (IMP)hook_tps_myNumberInfo)) cnt++;
+		if (cellui_install_variant_hook(tpsCls, "phonebookEntry", CELLUI_VAR_SIG, 2u, '@', NULL, NULL, (IMP)hook_tps_myNumberInfo)) cnt++;
+		if (cellui_install_variant_hook(tpsCls, "phoneNumber", CELLUI_VAR_SIG, 2u, '@', NULL, NULL, (IMP)hook_tps_phoneNumber)) cnt++;
+		if (cellui_install_variant_hook(tpsCls, "fetchMyNumberWithCompletion:", CELLUI_VAR_SIG, 3u, 'v', "@?", "@?", (IMP)hook_tps_fetchMyNumberComp)) cnt++;
+		if (cnt > 0u && (atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_PHONEBOOK) & PREF_HOOK_PHONEBOOK) == 0u) {
+			os_log(OS_LOG_DEFAULT, "oneios-cellui: cellular-native installed TPSPhonebookTelephonyController (hooks=%u)", cnt);
 		}
 	}
 }
@@ -5800,6 +6059,19 @@ build_ftm_cell_info(void)
 		if (cellui_parse_plmn_component(rf.mnc, &mncNum)) {
 			cell[ct_const_str("kCTCellMonitorMNC", @"kCTCellMonitorMNC")] = @(mncNum);
 		}
+		struct ob_cell_local_info local;
+		if (read_cell_local_info(&local)) {
+			if ((local.flags & OB_CELL_LOCAL_FLAG_TAC) != 0u) {
+				cell[ct_const_str("kCTCellMonitorTAC", @"kCTCellMonitorTAC")] = @(local.tac);
+			}
+			if ((local.flags & OB_CELL_LOCAL_FLAG_CELL_ID) != 0u) {
+				cell[ct_const_str("kCTCellMonitorCellId", @"kCTCellMonitorCellId")] =
+				    @((unsigned long long)local.cell_id);
+			}
+			if ((local.flags & OB_CELL_LOCAL_FLAG_PCI) != 0u) {
+				cell[ct_const_str("kCTCellMonitorPID", @"kCTCellMonitorPID")] = @(local.pci);
+			}
+		}
 		if (rf.band > 0u) {
 			cell[ct_const_str("kCTCellMonitorBandInfo", @"kCTCellMonitorBandInfo")] = @(rf.band);
 		}
@@ -5956,7 +6228,12 @@ build_ftm_subscription_info(void)
 		cellui_safe_set_obj_field(
 		    ctx, "setLabel:", "label", "_label", ns_string_or_empty(cellui_sub_slot_label(slotNum)));
 		cellui_safe_set_obj_field(ctx, "setLabelID:", "labelID", "_labelID", uuidStr);
-		cellui_safe_set_obj_field(ctx, "setPhoneNumber:", "phoneNumber", "_phoneNumber", nil);
+		cellui_safe_set_obj_field(
+		    ctx,
+		    "setPhoneNumber:",
+		    "phoneNumber",
+		    "_phoneNumber",
+		    (isVoice || isData || idx == 0u) ? cellui_local_msisdn_string(NO) : nil);
 		cellui_safe_set_obj_field(
 		    ctx, "setUserDataPreferred:", "userDataPreferred", "_userDataPreferred", @(isData));
 		cellui_safe_set_obj_field(
@@ -6215,6 +6492,10 @@ build_ftm_rat_selection(void)
 	}
 	struct ob_cell_state st;
 	ftm_read_snapshot(NULL, &st, NULL);
+	struct ob_cell_local_info local;
+	BOOL prefer5g = read_cell_local_info(&local)
+	    ? (local.rat_pref != OB_CELL_RAT_PREF_LTE)
+	    : (st.rat == OB_CELL_RAT_5G_NR);
 
 	id rat = nil;
 	@try {
@@ -6226,11 +6507,11 @@ build_ftm_rat_selection(void)
 	if (!rat) {
 		return nil;
 	}
-	const char *ratSym = (st.rat == OB_CELL_RAT_5G_NR)
+	const char *ratSym = prefer5g
 	    ? "kCTRegistrationRATSelection10"
 	    : "kCTRegistrationRATSelection6";
 	NSString *ratStr = ct_const_str(ratSym, [NSString stringWithUTF8String:ratSym]);
-	cellui_safe_set_int_field(rat, "setMask:", "mask", "_mask", (st.rat == OB_CELL_RAT_5G_NR) ? 10L : 6L);
+	cellui_safe_set_int_field(rat, "setMask:", "mask", "_mask", prefer5g ? 10L : 6L);
 	if (cellui_prop_has_type(cls, "selection", "NSString")) {
 		cellui_safe_set_obj_field(rat, "setSelection:", "selection", "_selection", ratStr);
 	}
@@ -6408,6 +6689,7 @@ static IMP orig_ct_copy_reg_disp_err = NULL;
 static IMP orig_ct_copy_reg_disp_comp = NULL;
 static IMP orig_ct_copy_cb_val = NULL;
 static IMP orig_ct_copy_cb_val_hier = NULL;
+static IMP orig_ct_copy_cb_val_def = NULL;
 static IMP orig_ct_conn_state_comp = NULL;
 static IMP orig_ct_roam_comp = NULL;
 static IMP orig_ct_ims_err = NULL;
@@ -6438,6 +6720,37 @@ static IMP orig_ct_set_intl_data_bool_id = NULL;
 static IMP orig_ct_get_rat_sel_err = NULL;
 static IMP orig_ct_get_rat_sel_comp = NULL;
 static IMP orig_ct_set_rat_sel_comp = NULL;
+static IMP orig_ct_get_phone_err = NULL;
+static IMP orig_ct_get_phone_comp = NULL;
+static IMP orig_ct_get_phone_noarg_err = NULL;
+static IMP orig_ct_get_phone_noarg_comp = NULL;
+static IMP orig_ct_supp_rates_err = NULL;
+static IMP orig_ct_supp_rates_comp = NULL;
+static IMP orig_ct_max_rate_err_int = NULL;
+static IMP orig_ct_max_rate_err_id = NULL;
+static IMP orig_ct_max_rate_comp = NULL;
+static IMP orig_ct_set_max_rate_comp_int = NULL;
+static IMP orig_ct_set_max_rate_comp_id = NULL;
+static IMP orig_ct_set_max_rate_err_int = NULL;
+static IMP orig_ct_set_max_rate_err_id = NULL;
+static IMP orig_ct_smart_data_err_bool = NULL;
+static IMP orig_ct_smart_data_err_id = NULL;
+static IMP orig_ct_smart_data_comp = NULL;
+static IMP orig_ct_set_smart_data_comp_bool = NULL;
+static IMP orig_ct_set_smart_data_comp_id = NULL;
+static IMP orig_ct_nr_status_err = NULL;
+static IMP orig_ct_nr_status_comp = NULL;
+static IMP orig_ct_set_nrsa_comp_bool = NULL;
+static IMP orig_ct_set_nrsa_comp_id = NULL;
+static IMP orig_ct_low_data_err_bool = NULL;
+static IMP orig_ct_low_data_err_id = NULL;
+static IMP orig_ct_low_data_comp = NULL;
+static IMP orig_ct_set_low_data_comp_bool = NULL;
+static IMP orig_ct_set_low_data_comp_id = NULL;
+static IMP orig_ct_data_usage_4 = NULL;
+static IMP orig_ct_data_usage_5 = NULL;
+static IMP orig_ct_data_ws_3 = NULL;
+static IMP orig_ct_data_ws_4 = NULL;
 static IMP orig_ftm_vc_viewDidAppear = NULL;
 
 static id
@@ -7136,7 +7449,10 @@ ct_synthetic_carrier_bundle_value(NSString *keyStr, id orig, NSError *__autorele
 	}
 	if ([keyStr isEqualToString:@"AllowEDGEEditing"] ||
 	    [keyStr isEqualToString:@"ShowAPNEditor"] ||
-	    [keyStr isEqualToString:@"Supports5G"]) {
+	    [keyStr isEqualToString:@"Supports5G"] ||
+	    [keyStr isEqualToString:@"Enable5GStandaloneByDefault"] ||
+	    [keyStr isEqualToString:@"Show5GStandaloneSwitch"] ||
+	    [keyStr isEqualToString:@"ShowVoiceRoamingSwitch"]) {
 		if (err) {
 			*err = nil;
 		}
@@ -7183,6 +7499,34 @@ hook_ct_copy_cb_val_hier(
 		leafKey = (NSString *)keyHier;
 	}
 	return ct_synthetic_carrier_bundle_value(leafKey, orig, err);
+}
+
+static id __attribute__((ns_returns_retained))
+hook_ct_copy_cb_val_def(
+    id self, SEL _cmd, id defaultVal, id keyHier, id bundleType, NSError *__autoreleasing *err)
+{
+	id orig = orig_ct_copy_cb_val_def
+	    ? CFBridgingRelease(
+	          ((CFTypeRef (*)(id, SEL, id, id, id, NSError * __autoreleasing *))orig_ct_copy_cb_val_def)(
+	              self, _cmd, defaultVal, keyHier, bundleType, err))
+	    : nil;
+	NSString *leafKey = nil;
+	if ([keyHier isKindOfClass:[NSArray class]] && [(NSArray *)keyHier count] > 0) {
+		id last = [(NSArray *)keyHier lastObject];
+		if ([last isKindOfClass:[NSString class]]) {
+			leafKey = (NSString *)last;
+		}
+	} else if ([keyHier isKindOfClass:[NSString class]]) {
+		leafKey = (NSString *)keyHier;
+	}
+	id syn = ct_synthetic_carrier_bundle_value(leafKey, orig, err);
+	if (!syn && defaultVal) {
+		if (err) {
+			*err = nil;
+		}
+		return defaultVal;
+	}
+	return syn;
 }
 
 static void
@@ -7564,13 +7908,591 @@ hook_ct_get_rat_sel_comp(id self, SEL _cmd, id ctx, id completion)
 	}
 }
 
+static uint8_t
+ct_rat_pref_current(void)
+{
+	struct ob_cell_local_info local;
+	if (read_cell_local_info(&local) && local.rat_pref <= OB_CELL_RAT_PREF_LTE) {
+		return local.rat_pref;
+	}
+	struct ob_cell_state st;
+	if (read_cell_state(&st) && st.rat != OB_CELL_RAT_5G_NR) {
+		return OB_CELL_RAT_PREF_LTE;
+	}
+	return OB_CELL_RAT_PREF_5G_AUTO;
+}
+
+static id
+build_ftm_phone_number_info(void)
+{
+	Class cls = NSClassFromString(@"CTPhoneNumberInfo");
+	if (!cls) {
+		return nil;
+	}
+	NSString *raw = cellui_local_msisdn_string(NO);
+	NSString *disp = cellui_local_msisdn_string(YES);
+	struct ob_cell_state st;
+	BOOL hasCell = read_cell_state(&st) ? YES : NO;
+	if (!raw && !hasCell) {
+		return nil;
+	}
+	id info = nil;
+	@try {
+		info = [[cls alloc] init];
+	} @catch (NSException *ex) {
+		(void)ex;
+		return nil;
+	}
+	if (!info) {
+		return nil;
+	}
+	struct ob_cell_manager_state mgr;
+	uint8_t slotNum = read_cell_manager_state(&mgr) ? mgr.active_voice_slot : 1u;
+	cellui_safe_set_obj_field(
+	    info, "setLabel:", "label", "_label", ns_string_or_empty(cellui_sub_slot_label(slotNum)));
+	cellui_safe_set_obj_field(info, "setNumber:", "number", "_number", raw);
+	cellui_safe_set_obj_field(
+	    info, "setDisplayPhoneNumber:", "displayPhoneNumber", "_displayPhoneNumber", disp ? disp : raw);
+	cellui_safe_set_bool_field(info, "setIsPresent:", "isPresent", "_isPresent", raw != nil);
+	cellui_safe_set_bool_field(info, "setIsEditable:", "isEditable", "_isEditable", NO);
+	cellui_safe_set_bool_field(info, "setIsRead:", "isRead", "_isRead", YES);
+	return info;
+}
+
+static id
+build_supported_max_data_rates(void)
+{
+	Class cls = NSClassFromString(@"CTSupportedMaxDataRates");
+	if (!cls) {
+		return nil;
+	}
+	NSArray *rates = @[@3, @4];
+	id obj = nil;
+	SEL initRatesSel = NSSelectorFromString(@"initWithRates:");
+	@try {
+		if ([cls instancesRespondToSelector:initRatesSel]) {
+			obj = ((id(*)(id, SEL, id))objc_msgSend)([cls alloc], initRatesSel, rates);
+		} else {
+			obj = [[cls alloc] init];
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+		obj = nil;
+	}
+	if (obj) {
+		cellui_safe_set_obj_field(obj, "setRates:", "rates", "_rates", rates);
+	}
+	return obj;
+}
+
+static id
+build_nr_status(void)
+{
+	Class cls = NSClassFromString(@"CTNRStatus");
+	if (!cls) {
+		return nil;
+	}
+	struct ob_cell_local_info local;
+	BOOL saDisabled = NO;
+	if (read_cell_local_info(&local)) {
+		saDisabled = (local.nr_sa_enabled == 0u) ? YES : NO;
+	}
+	id st = nil;
+	@try {
+		SEL initFull = NSSelectorFromString(@"initWithSADisabled:nsaDisabled:saReasonMask:nsaReasonMask:");
+		if ([cls instancesRespondToSelector:initFull]) {
+			st = ((id(*)(id, SEL, BOOL, BOOL, NSUInteger, NSUInteger))objc_msgSend)(
+			    [cls alloc], initFull, saDisabled, NO, 0UL, 0UL);
+		} else {
+			st = [[cls alloc] init];
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+		st = nil;
+	}
+	if (st) {
+		cellui_safe_set_bool_field(st, "setIsSADisabled:", "isSADisabled", "_isSADisabled", saDisabled);
+		cellui_safe_set_bool_field(st, "setIsNSADisabled:", "isNSADisabled", "_isNSADisabled", NO);
+		cellui_safe_set_bool_field(st, "setIsSASwitchVisible:", "isSASwitchVisible", "_isSASwitchVisible", YES);
+		cellui_safe_set_bool_field(
+		    st, "setIsSASwitchConfigurable:", "isSASwitchConfigurable", "_isSASwitchConfigurable", YES);
+	}
+	return st;
+}
+
+static id
+build_empty_device_data_usage(void)
+{
+	Class cls = NSClassFromString(@"CTDeviceDataUsage");
+	if (!cls) {
+		return nil;
+	}
+	id obj = nil;
+	@try {
+		obj = [[cls alloc] init];
+	} @catch (NSException *ex) {
+		(void)ex;
+		return nil;
+	}
+	if (obj) {
+		cellui_safe_set_obj_field(obj, "setPeriods:", "periods", "_periods", @[]);
+	}
+	return obj;
+}
+
+static id
+build_empty_data_usage_workspace(void)
+{
+	Class cls = NSClassFromString(@"CTDataUsageWorkspaceInfo");
+	if (!cls) {
+		return nil;
+	}
+	id obj = nil;
+	@try {
+		obj = [[cls alloc] init];
+	} @catch (NSException *ex) {
+		(void)ex;
+		return nil;
+	}
+	return obj;
+}
+
+static id
+hook_ct_get_phone_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	(void)ctx;
+	id info = build_ftm_phone_number_info();
+	if (info) {
+		if (err) {
+			*err = nil;
+		}
+		return info;
+	}
+	return orig_ct_get_phone_err
+	    ? ((id(*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_get_phone_err)(self, _cmd, ctx, err)
+	    : nil;
+}
+
+static void
+hook_ct_get_phone_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id info = build_ftm_phone_number_info();
+	if (info && completion) {
+		((void (^)(id, NSError *))completion)(info, nil);
+		return;
+	}
+	if (orig_ct_get_phone_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_get_phone_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static id
+hook_ct_get_phone_noarg_err(id self, SEL _cmd, NSError *__autoreleasing *err)
+{
+	id info = build_ftm_phone_number_info();
+	if (info) {
+		if (err) {
+			*err = nil;
+		}
+		return info;
+	}
+	return orig_ct_get_phone_noarg_err
+	    ? ((id(*)(id, SEL, NSError * __autoreleasing *))orig_ct_get_phone_noarg_err)(self, _cmd, err)
+	    : nil;
+}
+
+static void
+hook_ct_get_phone_noarg_comp(id self, SEL _cmd, id completion)
+{
+	id info = build_ftm_phone_number_info();
+	if (info && completion) {
+		((void (^)(id, NSError *))completion)(info, nil);
+		return;
+	}
+	if (orig_ct_get_phone_noarg_comp) {
+		((void (*)(id, SEL, id))orig_ct_get_phone_noarg_comp)(self, _cmd, completion);
+	}
+}
+
+static id
+hook_ct_supp_rates_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	(void)ctx;
+	id rates = build_supported_max_data_rates();
+	if (rates) {
+		if (err) {
+			*err = nil;
+		}
+		return rates;
+	}
+	return orig_ct_supp_rates_err
+	    ? ((id(*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_supp_rates_err)(self, _cmd, ctx, err)
+	    : nil;
+}
+
+static void
+hook_ct_supp_rates_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id rates = build_supported_max_data_rates();
+	if (rates && completion) {
+		((void (^)(id, NSError *))completion)(rates, nil);
+		return;
+	}
+	if (orig_ct_supp_rates_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_supp_rates_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static long
+hook_ct_max_rate_err_int(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (err) {
+		*err = nil;
+	}
+	return cellui_rat_pref_to_max_data_rate(ct_rat_pref_current());
+}
+
+static id
+hook_ct_max_rate_err_id(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (err) {
+		*err = nil;
+	}
+	return @(cellui_rat_pref_to_max_data_rate(ct_rat_pref_current()));
+}
+
+static void
+hook_ct_max_rate_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (completion) {
+		((void (^)(long, NSError *))completion)(cellui_rat_pref_to_max_data_rate(ct_rat_pref_current()), nil);
+		return;
+	}
+	if (orig_ct_max_rate_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_max_rate_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static void
+hook_ct_set_max_rate_comp_int(id self, SEL _cmd, id ctx, long rate, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	uint8_t cur = ct_rat_pref_current();
+	bool smart = (cur == OB_CELL_RAT_PREF_LTE) ? true : cellui_rat_pref_is_smart_data_mode(cur);
+	uint8_t nextPref = cellui_rat_pref_from_ct_selection(rate, smart);
+	(void)write_cell_rat_pref(nextPref, OB_CELL_NR_SA_UNCHANGED);
+	if (completion) {
+		((void (^)(NSError *))completion)(nil);
+		return;
+	}
+	if (orig_ct_set_max_rate_comp_int) {
+		((void (*)(id, SEL, id, long, id))orig_ct_set_max_rate_comp_int)(self, _cmd, ctx, rate, completion);
+	}
+}
+
+static void
+hook_ct_set_max_rate_comp_id(id self, SEL _cmd, id ctx, id rateObj, id completion)
+{
+	long rate = [rateObj respondsToSelector:@selector(longValue)] ? [rateObj longValue] : 4L;
+	hook_ct_set_max_rate_comp_int(self, _cmd, ctx, rate, completion);
+}
+
+static BOOL
+hook_ct_set_max_rate_err_int(id self, SEL _cmd, id ctx, long rate, NSError *__autoreleasing *err)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	uint8_t cur = ct_rat_pref_current();
+	bool smart = (cur == OB_CELL_RAT_PREF_LTE) ? true : cellui_rat_pref_is_smart_data_mode(cur);
+	uint8_t nextPref = cellui_rat_pref_from_ct_selection(rate, smart);
+	bool ok = write_cell_rat_pref(nextPref, OB_CELL_NR_SA_UNCHANGED);
+	if (err) {
+		*err = nil;
+	}
+	return ok ? YES : NO;
+}
+
+static id
+hook_ct_set_max_rate_err_id(id self, SEL _cmd, id ctx, id rateObj, NSError *__autoreleasing *err)
+{
+	long rate = [rateObj respondsToSelector:@selector(longValue)] ? [rateObj longValue] : 4L;
+	return @(hook_ct_set_max_rate_err_int(self, _cmd, ctx, rate, err));
+}
+
+static BOOL
+hook_ct_smart_data_err_bool(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (err) {
+		*err = nil;
+	}
+	return cellui_rat_pref_is_smart_data_mode(ct_rat_pref_current()) ? YES : NO;
+}
+
+static id
+hook_ct_smart_data_err_id(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	return @(hook_ct_smart_data_err_bool(self, _cmd, ctx, err));
+}
+
+static void
+hook_ct_smart_data_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (completion) {
+		BOOL smart = cellui_rat_pref_is_smart_data_mode(ct_rat_pref_current()) ? YES : NO;
+		((void (^)(BOOL, NSError *))completion)(smart, nil);
+		return;
+	}
+	if (orig_ct_smart_data_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_smart_data_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static void
+hook_ct_set_smart_data_comp_bool(id self, SEL _cmd, id ctx, BOOL enabled, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	uint8_t nextPref = enabled ? OB_CELL_RAT_PREF_5G_AUTO : OB_CELL_RAT_PREF_5G_ON;
+	(void)write_cell_rat_pref(nextPref, OB_CELL_NR_SA_UNCHANGED);
+	if (completion) {
+		((void (^)(NSError *))completion)(nil);
+		return;
+	}
+	if (orig_ct_set_smart_data_comp_bool) {
+		((void (*)(id, SEL, id, BOOL, id))orig_ct_set_smart_data_comp_bool)(self, _cmd, ctx, enabled, completion);
+	}
+}
+
+static void
+hook_ct_set_smart_data_comp_id(id self, SEL _cmd, id ctx, id enabledObj, id completion)
+{
+	BOOL enabled = [enabledObj respondsToSelector:@selector(boolValue)] ? [enabledObj boolValue] : YES;
+	hook_ct_set_smart_data_comp_bool(self, _cmd, ctx, enabled, completion);
+}
+
+static id
+hook_ct_nr_status_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	(void)ctx;
+	id nr = build_nr_status();
+	if (nr) {
+		if (err) {
+			*err = nil;
+		}
+		return nr;
+	}
+	return orig_ct_nr_status_err
+	    ? ((id(*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_nr_status_err)(self, _cmd, ctx, err)
+	    : nil;
+}
+
+static void
+hook_ct_nr_status_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	id nr = build_nr_status();
+	if (nr && completion) {
+		((void (^)(id, NSError *))completion)(nr, nil);
+		return;
+	}
+	if (orig_ct_nr_status_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_nr_status_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static void
+hook_ct_set_nrsa_comp_bool(id self, SEL _cmd, id ctx, BOOL enabled, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	(void)write_cell_rat_pref(ct_rat_pref_current(), enabled ? 1u : 0u);
+	if (completion) {
+		((void (^)(NSError *))completion)(nil);
+		return;
+	}
+	if (orig_ct_set_nrsa_comp_bool) {
+		((void (*)(id, SEL, id, BOOL, id))orig_ct_set_nrsa_comp_bool)(self, _cmd, ctx, enabled, completion);
+	}
+}
+
+static void
+hook_ct_set_nrsa_comp_id(id self, SEL _cmd, id ctx, id enabledObj, id completion)
+{
+	BOOL enabled = [enabledObj respondsToSelector:@selector(boolValue)] ? [enabledObj boolValue] : YES;
+	hook_ct_set_nrsa_comp_bool(self, _cmd, ctx, enabled, completion);
+}
+
+static BOOL
+hook_ct_low_data_err_bool(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (err) {
+		*err = nil;
+	}
+	return atomic_load(&g_low_data_mode) ? YES : NO;
+}
+
+static id
+hook_ct_low_data_err_id(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	return @(hook_ct_low_data_err_bool(self, _cmd, ctx, err));
+}
+
+static void
+hook_ct_low_data_comp(id self, SEL _cmd, id ctx, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	if (completion) {
+		((void (^)(BOOL, NSError *))completion)(atomic_load(&g_low_data_mode) ? YES : NO, nil);
+		return;
+	}
+	if (orig_ct_low_data_comp) {
+		((void (*)(id, SEL, id, id))orig_ct_low_data_comp)(self, _cmd, ctx, completion);
+	}
+}
+
+static void
+hook_ct_set_low_data_comp_bool(id self, SEL _cmd, id ctx, BOOL enabled, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	atomic_store(&g_low_data_mode, enabled ? true : false);
+	if (completion) {
+		((void (^)(NSError *))completion)(nil);
+		return;
+	}
+	if (orig_ct_set_low_data_comp_bool) {
+		((void (*)(id, SEL, id, BOOL, id))orig_ct_set_low_data_comp_bool)(self, _cmd, ctx, enabled, completion);
+	}
+}
+
+static void
+hook_ct_set_low_data_comp_id(id self, SEL _cmd, id ctx, id enabledObj, id completion)
+{
+	BOOL enabled = [enabledObj respondsToSelector:@selector(boolValue)] ? [enabledObj boolValue] : NO;
+	hook_ct_set_low_data_comp_bool(self, _cmd, ctx, enabled, completion);
+}
+
+static void
+hook_ct_data_usage_4(id self, SEL _cmd, uintptr_t arg2, id completion)
+{
+	id usage = build_empty_device_data_usage();
+	if (usage && completion) {
+		((void (^)(id, NSError *))completion)(usage, nil);
+		return;
+	}
+	if (orig_ct_data_usage_4) {
+		((void (*)(id, SEL, uintptr_t, id))orig_ct_data_usage_4)(self, _cmd, arg2, completion);
+	}
+}
+
+static void
+hook_ct_data_usage_5(id self, SEL _cmd, uintptr_t arg2, uintptr_t arg3, id completion)
+{
+	id usage = build_empty_device_data_usage();
+	if (usage && completion) {
+		((void (^)(id, NSError *))completion)(usage, nil);
+		return;
+	}
+	if (orig_ct_data_usage_5) {
+		((void (*)(id, SEL, uintptr_t, uintptr_t, id))orig_ct_data_usage_5)(self, _cmd, arg2, arg3, completion);
+	}
+}
+
+static void
+hook_ct_data_ws_3(id self, SEL _cmd, id completion)
+{
+	id ws = build_empty_data_usage_workspace();
+	if (ws && completion) {
+		((void (^)(id, NSError *))completion)(ws, nil);
+		return;
+	}
+	if (orig_ct_data_ws_3) {
+		((void (*)(id, SEL, id))orig_ct_data_ws_3)(self, _cmd, completion);
+	}
+}
+
+static void
+hook_ct_data_ws_4(id self, SEL _cmd, id arg2, id completion)
+{
+	id ws = build_empty_data_usage_workspace();
+	if (ws && completion) {
+		((void (^)(id, NSError *))completion)(ws, nil);
+		return;
+	}
+	if (orig_ct_data_ws_4) {
+		((void (*)(id, SEL, id, id))orig_ct_data_ws_4)(self, _cmd, arg2, completion);
+	}
+}
+
 static void
 hook_ct_set_rat_sel_comp(id self, SEL _cmd, id ctx, id selection, id completion)
 {
 	(void)self;
 	(void)_cmd;
 	(void)ctx;
-	(void)selection;
+	if (selection) {
+		long mask = -1L;
+		SEL maskSel = NSSelectorFromString(@"mask");
+		if ([selection respondsToSelector:maskSel]) {
+			Method mm = class_getInstanceMethod([selection class], maskSel);
+			if (mm) {
+				char rt[16] = { 0 };
+				method_getReturnType(mm, rt, sizeof(rt));
+				if (rt[0] == '@') {
+					id v = ((id(*)(id, SEL))objc_msgSend)(selection, maskSel);
+					if ([v respondsToSelector:@selector(longValue)]) {
+						mask = [v longValue];
+					}
+				} else {
+					mask = ((long (*)(id, SEL))objc_msgSend)(selection, maskSel);
+				}
+			}
+		}
+		if (mask >= 10L) {
+			(void)write_cell_rat_pref(OB_CELL_RAT_PREF_5G_AUTO, OB_CELL_NR_SA_UNCHANGED);
+		} else if (mask > 0L) {
+			(void)write_cell_rat_pref(OB_CELL_RAT_PREF_LTE, OB_CELL_NR_SA_UNCHANGED);
+		} else {
+			NSString *s = nil;
+			SEL selProp = NSSelectorFromString(@"selection");
+			if ([selection respondsToSelector:selProp]) {
+				id v = ((id(*)(id, SEL))objc_msgSend)(selection, selProp);
+				if ([v isKindOfClass:[NSString class]]) {
+					s = (NSString *)v;
+				}
+			}
+			if (s && ([s containsString:@"10"] || [s containsString:@"5G"] || [s containsString:@"NR"])) {
+				(void)write_cell_rat_pref(OB_CELL_RAT_PREF_5G_AUTO, OB_CELL_NR_SA_UNCHANGED);
+			} else if (s && s.length > 0u) {
+				(void)write_cell_rat_pref(OB_CELL_RAT_PREF_LTE, OB_CELL_NR_SA_UNCHANGED);
+			}
+		}
+	}
 	if (completion) {
 		((void (^)(NSError *))completion)(nil);
 		return;
@@ -8538,6 +9460,75 @@ install_coretelephony_client_hooks(void)
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyRegistrationDisplayStatus:completion:"), 4u, 'v', "@?", (IMP)hook_ct_copy_reg_disp_comp, &orig_ct_copy_reg_disp_comp)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyCarrierBundleValue:key:bundleType:error:"), 6u, '@', "^", (IMP)hook_ct_copy_cb_val, &orig_ct_copy_cb_val)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyCarrierBundleValue:keyHierarchy:bundleType:error:"), 6u, '@', "^", (IMP)hook_ct_copy_cb_val_hier, &orig_ct_copy_cb_val_hier)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyCarrierBundleValueWithDefault:keyHierarchy:bundleType:error:"), 6u, '@', "^", (IMP)hook_ct_copy_cb_val_def, &orig_ct_copy_cb_val_def)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getPhoneNumber:error:"), 4u, '@', "^", (IMP)hook_ct_get_phone_err, &orig_ct_get_phone_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getPhoneNumber:completion:"), 4u, 'v', "@?", (IMP)hook_ct_get_phone_comp, &orig_ct_get_phone_comp)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getPhoneNumberWithError:"), 3u, '@', "^", (IMP)hook_ct_get_phone_noarg_err, &orig_ct_get_phone_noarg_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getPhoneNumberWithCompletion:"), 3u, 'v', "@?", (IMP)hook_ct_get_phone_noarg_comp, &orig_ct_get_phone_noarg_comp)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getSupportedDataRates:error:"), 4u, '@', "^", (IMP)hook_ct_supp_rates_err, &orig_ct_supp_rates_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getSupportedDataRates:completion:"), 4u, 'v', "@?", (IMP)hook_ct_supp_rates_comp, &orig_ct_supp_rates_comp)) cnt++;
+	if (cellui_hook_matching_int_arg(ctCls, NSSelectorFromString(@"getMaxDataRate:error:"), 4u, "^", (IMP)hook_ct_max_rate_err_int, &orig_ct_max_rate_err_int)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getMaxDataRate:error:"), 4u, '@', "^", (IMP)hook_ct_max_rate_err_id, &orig_ct_max_rate_err_id)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getMaxDataRate:completion:"), 4u, 'v', "@?", (IMP)hook_ct_max_rate_comp, &orig_ct_max_rate_comp)) cnt++;
+	SEL setMaxRateCompSel = NSSelectorFromString(@"setMaxDataRate:rate:completion:");
+	Method setMaxRateCompM = class_getInstanceMethod(ctCls, setMaxRateCompSel);
+	if (setMaxRateCompM && method_getNumberOfArguments(setMaxRateCompM) == 5u &&
+	    cellui_method_matches_last_arg(setMaxRateCompM, 5u, "@?")) {
+		char argType[16] = { 0 };
+		method_getArgumentType(setMaxRateCompM, 3u, argType, sizeof(argType));
+		if (argType[0] == '@' && cellui_hook_method_own(ctCls, setMaxRateCompSel, (IMP)hook_ct_set_max_rate_comp_id, &orig_ct_set_max_rate_comp_id)) cnt++;
+		else if (argType[0] != '@' && cellui_hook_method_own(ctCls, setMaxRateCompSel, (IMP)hook_ct_set_max_rate_comp_int, &orig_ct_set_max_rate_comp_int)) cnt++;
+	}
+	SEL setMaxRateErrSel = NSSelectorFromString(@"setMaxDataRate:rate:error:");
+	Method setMaxRateErrM = class_getInstanceMethod(ctCls, setMaxRateErrSel);
+	if (setMaxRateErrM && method_getNumberOfArguments(setMaxRateErrM) == 5u &&
+	    cellui_method_matches_last_arg(setMaxRateErrM, 5u, "^")) {
+		char argType[16] = { 0 };
+		char retType[16] = { 0 };
+		method_getReturnType(setMaxRateErrM, retType, sizeof(retType));
+		method_getArgumentType(setMaxRateErrM, 3u, argType, sizeof(argType));
+		if (argType[0] == '@' && retType[0] == '@' && cellui_hook_method_own(ctCls, setMaxRateErrSel, (IMP)hook_ct_set_max_rate_err_id, &orig_ct_set_max_rate_err_id)) cnt++;
+		else if (argType[0] != '@' && (retType[0] == 'B' || retType[0] == 'c') && cellui_hook_method_own(ctCls, setMaxRateErrSel, (IMP)hook_ct_set_max_rate_err_int, &orig_ct_set_max_rate_err_int)) cnt++;
+	}
+	if (cellui_hook_matching_bool_arg(ctCls, NSSelectorFromString(@"getSmartDataMode:error:"), 4u, "^", (IMP)hook_ct_smart_data_err_bool, &orig_ct_smart_data_err_bool)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getSmartDataMode:error:"), 4u, '@', "^", (IMP)hook_ct_smart_data_err_id, &orig_ct_smart_data_err_id)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getSmartDataMode:completion:"), 4u, 'v', "@?", (IMP)hook_ct_smart_data_comp, &orig_ct_smart_data_comp)) cnt++;
+	SEL setSmartSel = NSSelectorFromString(@"setSmartDataMode:enable:completion:");
+	Method setSmartM = class_getInstanceMethod(ctCls, setSmartSel);
+	if (setSmartM && method_getNumberOfArguments(setSmartM) == 5u &&
+	    cellui_method_matches_last_arg(setSmartM, 5u, "@?")) {
+		char argType[16] = { 0 };
+		method_getArgumentType(setSmartM, 3u, argType, sizeof(argType));
+		if (argType[0] == '@' && cellui_hook_method_own(ctCls, setSmartSel, (IMP)hook_ct_set_smart_data_comp_id, &orig_ct_set_smart_data_comp_id)) cnt++;
+		else if (argType[0] != '@' && cellui_hook_method_own(ctCls, setSmartSel, (IMP)hook_ct_set_smart_data_comp_bool, &orig_ct_set_smart_data_comp_bool)) cnt++;
+	}
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getNRStatus:error:"), 4u, '@', "^", (IMP)hook_ct_nr_status_err, &orig_ct_nr_status_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getNRStatus:completion:"), 4u, 'v', "@?", (IMP)hook_ct_nr_status_comp, &orig_ct_nr_status_comp)) cnt++;
+	SEL setNrsaSel = NSSelectorFromString(@"setNRStandaloneMode:enabled:completion:");
+	Method setNrsaM = class_getInstanceMethod(ctCls, setNrsaSel);
+	if (setNrsaM && method_getNumberOfArguments(setNrsaM) == 5u &&
+	    cellui_method_matches_last_arg(setNrsaM, 5u, "@?")) {
+		char argType[16] = { 0 };
+		method_getArgumentType(setNrsaM, 3u, argType, sizeof(argType));
+		if (argType[0] == '@' && cellui_hook_method_own(ctCls, setNrsaSel, (IMP)hook_ct_set_nrsa_comp_id, &orig_ct_set_nrsa_comp_id)) cnt++;
+		else if (argType[0] != '@' && cellui_hook_method_own(ctCls, setNrsaSel, (IMP)hook_ct_set_nrsa_comp_bool, &orig_ct_set_nrsa_comp_bool)) cnt++;
+	}
+	if (cellui_hook_matching_bool_arg(ctCls, NSSelectorFromString(@"getLowDataMode:error:"), 4u, "^", (IMP)hook_ct_low_data_err_bool, &orig_ct_low_data_err_bool)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getLowDataMode:error:"), 4u, '@', "^", (IMP)hook_ct_low_data_err_id, &orig_ct_low_data_err_id)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getLowDataMode:completion:"), 4u, 'v', "@?", (IMP)hook_ct_low_data_comp, &orig_ct_low_data_comp)) cnt++;
+	SEL setLowSel = NSSelectorFromString(@"setLowDataMode:enable:completion:");
+	Method setLowM = class_getInstanceMethod(ctCls, setLowSel);
+	if (setLowM && method_getNumberOfArguments(setLowM) == 5u &&
+	    cellui_method_matches_last_arg(setLowM, 5u, "@?")) {
+		char argType[16] = { 0 };
+		method_getArgumentType(setLowM, 3u, argType, sizeof(argType));
+		if (argType[0] == '@' && cellui_hook_method_own(ctCls, setLowSel, (IMP)hook_ct_set_low_data_comp_id, &orig_ct_set_low_data_comp_id)) cnt++;
+		else if (argType[0] != '@' && cellui_hook_method_own(ctCls, setLowSel, (IMP)hook_ct_set_low_data_comp_bool, &orig_ct_set_low_data_comp_bool)) cnt++;
+	}
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getDataUsageForLastPeriods:completion:"), 4u, 'v', "@?", (IMP)hook_ct_data_usage_4, &orig_ct_data_usage_4)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getDataUsageForLastPeriods:cache:completion:"), 5u, 'v', "@?", (IMP)hook_ct_data_usage_5, &orig_ct_data_usage_5)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getDataUsageWorkspaceInfoWithCompletion:"), 3u, 'v', "@?", (IMP)hook_ct_data_ws_3, &orig_ct_data_ws_3)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getDataUsageWorkspaceInfo:completion:"), 4u, 'v', "@?", (IMP)hook_ct_data_ws_4, &orig_ct_data_ws_4)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getConnectionState:connectionType:completion:"), 5u, 'v', "@?", (IMP)hook_ct_conn_state_comp, &orig_ct_conn_state_comp)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getRoamingStatus:completion:"), 4u, 'v', "@?", (IMP)hook_ct_roam_comp, &orig_ct_roam_comp)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getIMSRegistrationStatus:error:"), 4u, '@', "^", (IMP)hook_ct_ims_err, &orig_ct_ims_err)) cnt++;

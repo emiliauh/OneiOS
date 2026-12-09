@@ -27,6 +27,10 @@ test_url_parser_and_format(void)
 	assert(strcmp(buf, "ws://192.168.77.1:6969/v3/provisioning_session") == 0);
 	assert(oneios_anisette_format_headers_url(&u, buf, sizeof(buf)));
 	assert(strcmp(buf, "http://192.168.77.1:6969/v3/get_headers") == 0);
+	assert(oneios_anisette_format_client_info_path(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "/v3/client_info") == 0);
+	assert(oneios_anisette_format_client_info_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "http://192.168.77.1:6969/v3/client_info") == 0);
 	assert(oneios_anisette_format_v1_url(&u, buf, sizeof(buf)));
 	assert(strcmp(buf, "http://192.168.77.1:6969/") == 0);
 	assert(oneios_anisette_format_host_header(&u, buf, sizeof(buf)));
@@ -48,6 +52,10 @@ test_url_parser_and_format(void)
 	assert(strcmp(buf, "wss://ani.example.com:443/v3root/v3/provisioning_session") == 0);
 	assert(oneios_anisette_format_headers_url(&u, buf, sizeof(buf)));
 	assert(strcmp(buf, "https://ani.example.com:443/v3root/v3/get_headers") == 0);
+	assert(oneios_anisette_format_client_info_path(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "/v3root/v3/client_info") == 0);
+	assert(oneios_anisette_format_client_info_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "https://ani.example.com:443/v3root/v3/client_info") == 0);
 	assert(oneios_anisette_format_v1_url(&u, buf, sizeof(buf)));
 	assert(strcmp(buf, "https://ani.example.com:443/v3root") == 0);
 	assert(oneios_anisette_format_v1_path(&u, buf, sizeof(buf)));
@@ -63,6 +71,8 @@ test_url_parser_and_format(void)
 	assert(strcmp(u.base_path, "/sub") == 0);
 	assert(oneios_anisette_format_ws_url(&u, buf, sizeof(buf)));
 	assert(strcmp(buf, "ws://[fe80::1]:8080/sub/v3/provisioning_session") == 0);
+	assert(oneios_anisette_format_client_info_url(&u, buf, sizeof(buf)));
+	assert(strcmp(buf, "http://[fe80::1]:8080/sub/v3/client_info") == 0);
 
 	/* Reject malformed/unsafe URLs. */
 	assert(!oneios_anisette_parse_url(NULL, &u));
@@ -143,7 +153,7 @@ test_base64_and_crypto(void)
 	};
 	assert(memcmp(digest, abc_sha256, 32u) == 0);
 
-	/* mdLu & UUID from 16 zero bytes. */
+	/* mdLu & non-mutating uppercase UUID + in-place UUIDv4 normalization. */
 	uint8_t zero16[16];
 	memset(zero16, 0, sizeof(zero16));
 	char md_lu[65];
@@ -152,7 +162,38 @@ test_base64_and_crypto(void)
 
 	char uuid[37];
 	oneios_anisette_format_uuid(zero16, uuid);
+	assert(strcmp(uuid, "00000000-0000-0000-0000-000000000000") == 0);
+
+	uint8_t sample16[16] = {
+	    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0xab, 0xcd,
+	    0xef, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde,
+	};
+	oneios_anisette_format_uuid(sample16, uuid);
+	assert(strcmp(uuid, "00112233-4455-ABCD-EF12-3456789ABCDE") == 0);
+	assert(sample16[6] == 0xabu && sample16[8] == 0xefu);
+
+	oneios_anisette_normalize_uuidv4(zero16);
+	assert(zero16[6] == 0x40u && zero16[8] == 0x80u);
+	oneios_anisette_format_uuid(zero16, uuid);
 	assert(strcmp(uuid, "00000000-0000-4000-8000-000000000000") == 0);
+
+	uint8_t norm_digest[32];
+	char norm_hex[65];
+	static const char hex_upper[17] = "0123456789ABCDEF";
+	oneios_sha256(zero16, 16u, norm_digest);
+	for (size_t i = 0; i < 32u; i++) {
+		norm_hex[i * 2u] = hex_upper[(norm_digest[i] >> 4u) & 0x0fu];
+		norm_hex[i * 2u + 1u] = hex_upper[norm_digest[i] & 0x0fu];
+	}
+	norm_hex[64] = '\0';
+	oneios_anisette_compute_md_lu(zero16, md_lu);
+	assert(strcmp(md_lu, norm_hex) == 0);
+
+	/* Idempotent on already-normalized UUIDv4 bytes. */
+	uint8_t norm_copy[16];
+	memcpy(norm_copy, zero16, sizeof(norm_copy));
+	oneios_anisette_normalize_uuidv4(norm_copy);
+	assert(memcmp(norm_copy, zero16, sizeof(norm_copy)) == 0);
 
 	/* RFC 6455 Sec-WebSocket-Accept test vector. */
 	char accept[29];
@@ -209,6 +250,47 @@ test_json_and_anisette_messages(void)
 	assert(oneios_anisette_needs_reprovision(err1, strlen(err1)));
 	assert(oneios_anisette_needs_reprovision(err2, strlen(err2)));
 	assert(!oneios_anisette_needs_reprovision(hdr_json, strlen(hdr_json)));
+
+	/* /v3/client_info JSON parser + header-safety rejections. */
+	char ci_out[ONEIOS_ANISETTE_CLIENT_INFO_MAX];
+	char ua_out[ONEIOS_ANISETTE_USER_AGENT_MAX];
+	const char *ci_ok =
+	    "{\"client_info\":\"<MacBookPro13,2> <macOS;13.1;22C65> "
+	    "<com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>\","
+	    "\"user_agent\":\"akd/1.0 CFNetwork/808.1.4\"}";
+	assert(oneios_anisette_parse_client_info_json(
+	    ci_ok, strlen(ci_ok), ci_out, sizeof(ci_out), ua_out, sizeof(ua_out)));
+	assert(strcmp(ci_out,
+	              "<MacBookPro13,2> <macOS;13.1;22C65> "
+	              "<com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>") == 0);
+	assert(strcmp(ua_out, "akd/1.0 CFNetwork/808.1.4") == 0);
+
+	const char *ci_missing_ua = "{\"client_info\":\"<MacBookPro13,2>\"}";
+	assert(!oneios_anisette_parse_client_info_json(
+	    ci_missing_ua, strlen(ci_missing_ua), ci_out, sizeof(ci_out), ua_out, sizeof(ua_out)));
+	assert(ci_out[0] == '\0' && ua_out[0] == '\0');
+
+	const char *ci_empty = "{\"client_info\":\"\",\"user_agent\":\"akd/1.0 CFNetwork/808.1.4\"}";
+	assert(!oneios_anisette_parse_client_info_json(
+	    ci_empty, strlen(ci_empty), ci_out, sizeof(ci_out), ua_out, sizeof(ua_out)));
+	assert(ci_out[0] == '\0' && ua_out[0] == '\0');
+
+	const char *ci_crlf = "{\"client_info\":\"<MacBookPro13,2>\",\"user_agent\":\"akd/1.0\\r\\nX-Evil: 1\"}";
+	assert(!oneios_anisette_parse_client_info_json(
+	    ci_crlf, strlen(ci_crlf), ci_out, sizeof(ci_out), ua_out, sizeof(ua_out)));
+	assert(ci_out[0] == '\0' && ua_out[0] == '\0');
+
+	const char *ci_nonascii = "{\"client_info\":\"<Mac\\u00e9>\",\"user_agent\":\"akd/1.0 CFNetwork/808.1.4\"}";
+	assert(!oneios_anisette_parse_client_info_json(
+	    ci_nonascii, strlen(ci_nonascii), ci_out, sizeof(ci_out), ua_out, sizeof(ua_out)));
+	assert(ci_out[0] == '\0' && ua_out[0] == '\0');
+
+	char tiny_ci[8];
+	char tiny_ua[8];
+	assert(!oneios_anisette_parse_client_info_json(
+	    ci_ok, strlen(ci_ok), tiny_ci, sizeof(tiny_ci), ua_out, sizeof(ua_out)));
+	assert(!oneios_anisette_parse_client_info_json(
+	    ci_ok, strlen(ci_ok), ci_out, sizeof(ci_out), tiny_ua, sizeof(tiny_ua)));
 }
 
 static void
@@ -306,6 +388,11 @@ test_http_head_and_chunked(void)
 static void
 test_gsa_helpers(void)
 {
+	assert(strcmp(ONEIOS_ANISETTE_AUTO_CLIENT_INFO,
+	              "<MacBookPro13,2> <macOS;13.1;22C65> "
+	              "<com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>") == 0);
+	assert(strcmp(ONEIOS_ANISETTE_AUTO_USER_AGENT, "akd/1.0 CFNetwork/808.1.4") == 0);
+
 	assert(strcmp(oneios_anisette_effective_client_info(NULL), ONEIOS_ANISETTE_AUTO_CLIENT_INFO) == 0);
 	assert(strcmp(oneios_anisette_effective_client_info(""), ONEIOS_ANISETTE_AUTO_CLIENT_INFO) == 0);
 	assert(strcmp(oneios_anisette_effective_client_info("<Mac15,3>"), "<Mac15,3>") == 0);

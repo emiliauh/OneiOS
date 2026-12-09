@@ -1333,6 +1333,9 @@ pub struct ImsEngine {
     sim_aka: Option<Arc<dyn SimAkaBackend>>,
     xfrm_factory: Option<XfrmFactory>,
     transport_factory: Option<TransportFactory>,
+    cell_plmn: Option<String>,
+    cell_tac: Option<u32>,
+    cell_id: Option<u64>,
 }
 
 impl fmt::Debug for ImsEngine {
@@ -1393,6 +1396,22 @@ impl ImsEngine {
             sim_aka: None,
             xfrm_factory: None,
             transport_factory: None,
+            cell_plmn: None,
+            cell_tac: None,
+            cell_id: None,
+        }
+    }
+
+    /// Stores non-logged serving cell identity in memory for `P-Access-Network-Info` and NANP inference.
+    pub fn set_cell_identity(&mut self, plmn: Option<&str>, tac: Option<u32>, cell_id: Option<u64>) {
+        if let Some(old) = &mut self.cell_plmn {
+            zeroize_string(old);
+        }
+        self.cell_plmn = plmn.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        self.cell_tac = tac;
+        self.cell_id = cell_id;
+        if let Some(ua) = &mut self.ua {
+            ua.set_cell_identity(self.cell_plmn.as_deref(), self.cell_tac, self.cell_id);
         }
     }
 
@@ -1482,6 +1501,7 @@ impl ImsEngine {
         self.probe = Some(probe_saved);
         let mut ua = SipUa::new(cfg);
         ua.set_active_rat(self.active_rat);
+        ua.set_cell_identity(self.cell_plmn.as_deref(), self.cell_tac, self.cell_id);
         self.ua = Some(ua);
         self.transport = transport;
         self.pending_invites.clear();
@@ -1627,6 +1647,7 @@ impl ImsEngine {
 
         let mut new_ua = SipUa::new(new_cfg.clone());
         new_ua.set_active_rat(self.active_rat);
+        new_ua.set_cell_identity(self.cell_plmn.as_deref(), self.cell_tac, self.cell_id);
         self.ua = Some(new_ua);
 
         if let Some(factory) = &self.transport_factory {
@@ -2479,6 +2500,11 @@ impl ImsEngine {
 impl Drop for ImsEngine {
     fn drop(&mut self) {
         self.shutdown();
+        if let Some(plmn) = &mut self.cell_plmn {
+            zeroize_string(plmn);
+        }
+        self.cell_tac = None;
+        self.cell_id = None;
     }
 }
 
@@ -3661,5 +3687,29 @@ mod tests {
 
         let _ = done_tx.send(());
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn set_cell_identity_propagates_across_configure_and_stays_redacted() {
+        let (probe, id, _pcscf) = make_test_probe_and_id();
+        let mut eng = ImsEngine::new();
+        eng.set_active_rat(RadioTech::Nr);
+        eng.set_cell_identity(Some("310410"), Some(0x001a_2b3c), Some(0x0001_2345_6789));
+        eng.configure(probe, id, None).unwrap();
+
+        let pani = eng.ua.as_ref().unwrap().p_access_network_info();
+        assert_eq!(pani, "3GPP-NR-FDD;utran-cell-id-3gpp=3104101a2b3c123456789");
+
+        eng.set_active_rat(RadioTech::Lte);
+        assert_eq!(
+            eng.ua.as_ref().unwrap().p_access_network_info(),
+            "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=3104102b3c3456789"
+        );
+
+        let eng_dbg = format!("{eng:?}");
+        assert!(!eng_dbg.contains("310410") && !eng_dbg.contains("2b3c") && !eng_dbg.contains("3456789"), "{eng_dbg}");
+
+        eng.set_cell_identity(None, None, None);
+        assert_eq!(eng.ua.as_ref().unwrap().p_access_network_info(), "3GPP-E-UTRAN-FDD");
     }
 }

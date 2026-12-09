@@ -13,9 +13,10 @@
 
 use crate::iradio::*;
 use crate::iradio_voice::{
-    derive_imsi_fallback_and_zeroize, encode_icc_io_for_app, encode_request_icc_sim_authentication,
-    isim_authenticate_aka, isim_resolve_identity, IccIo, IccIoResult, IsimIdentity, SimAkaBackend, SimAkaRpc,
-    SimAuthResult, SIM_ICC_IO_FOR_APP, SIM_REQUEST_ICC_SIM_AUTHENTICATION, SIM_RESP_ICC_IO_FOR_APP,
+    derive_imsi_fallback_and_zeroize, encode_icc_io_for_app, encode_request_icc_sim_authentication, hex_decode,
+    isim_authenticate_aka, isim_resolve_identity, parse_icc_file_size_from_get_response, zeroize_bytes, IccIo,
+    IccIoResult, IsimIdentity, SimAkaBackend, SimAkaRpc, SimAuthResult, ICC_CMD_GET_RESPONSE, ICC_CMD_READ_RECORD,
+    SIM_ICC_IO_FOR_APP, SIM_REQUEST_ICC_SIM_AUTHENTICATION, SIM_RESP_ICC_IO_FOR_APP,
     SIM_RESP_REQUEST_ICC_SIM_AUTHENTICATION,
 };
 use onebridges::hal::aidl::{self, Connection, Parcel, Reader};
@@ -200,6 +201,134 @@ pub fn probe_config(device: Option<&str>) -> Result<ServiceProbe, String> {
     probe_service(&conn, RADIO_CONFIG_INSTANCE, RADIO_CONFIG, RADIO_CONFIG_HASH)
 }
 
+const EF_MSISDN: i32 = 0x6F40;
+
+/// Redacted subscriber MSISDN wrapper: `Debug` prints only length and `Drop` volatile-zeroizes memory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedMsisdn(String);
+
+impl RedactedMsisdn {
+    /// Normalizes a phone string (optional leading `+`, 7..=15 ASCII digits, <= 31 bytes) into a [`RedactedMsisdn`].
+    pub fn new(mut raw: String) -> Option<Self> {
+        let mut clean = String::new();
+        let trimmed = raw.trim();
+        for (idx, ch) in trimmed.chars().enumerate() {
+            if idx == 0 && ch == '+' {
+                clean.push('+');
+            } else if ch.is_ascii_digit() {
+                clean.push(ch);
+            } else if matches!(ch, ' ' | '-' | '(' | ')' | '.') {
+                continue;
+            } else {
+                zeroize_string(&mut clean);
+                zeroize_string(&mut raw);
+                return None;
+            }
+        }
+        zeroize_string(&mut raw);
+        let digits = clean.bytes().filter(u8::is_ascii_digit).count();
+        if !(7..=15).contains(&digits) || clean.len() > 31 {
+            zeroize_string(&mut clean);
+            return None;
+        }
+        Some(Self(clean))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedMsisdn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted len={}>", self.0.len())
+    }
+}
+
+impl Drop for RedactedMsisdn {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+/// Decodes 3GPP TS 31.102 `EF_MSISDN` (`0x6F40`) record bytes (optional alpha tag + 14-byte BCD footer).
+pub fn decode_ef_msisdn_record(record: &[u8]) -> Option<RedactedMsisdn> {
+    if record.len() < 14 {
+        return None;
+    }
+    let tail = &record[record.len() - 14..];
+    let bcd_len = usize::from(tail[0]);
+    if !(2..=11).contains(&bcd_len) {
+        return None;
+    }
+    let ton_npi = tail[1];
+    if ton_npi == 0xFF {
+        return None;
+    }
+    let num_octets = bcd_len - 1;
+    if 2 + num_octets > tail.len() {
+        return None;
+    }
+    let mut digits = String::with_capacity(22);
+    if (ton_npi & 0x70) == 0x10 {
+        digits.push('+');
+    }
+    for &b in &tail[2..2 + num_octets] {
+        let lo = b & 0x0F;
+        if lo == 0x0F {
+            break;
+        }
+        if lo > 9 {
+            zeroize_string(&mut digits);
+            return None;
+        }
+        digits.push(char::from(b'0' + lo));
+
+        let hi = (b >> 4) & 0x0F;
+        if hi == 0x0F {
+            break;
+        }
+        if hi > 9 {
+            zeroize_string(&mut digits);
+            return None;
+        }
+        digits.push(char::from(b'0' + hi));
+    }
+    RedactedMsisdn::new(digits)
+}
+
+/// Extracts an E.164/numeric MSISDN from IMS `P-Associated-URI` headers (`tel:` preferred over `sip:` user part).
+pub fn extract_msisdn_from_pau(uris: &[String]) -> Option<RedactedMsisdn> {
+    let clean_uri = |raw: &str| -> String {
+        let s = raw.trim().trim_start_matches('<').trim_end_matches('>');
+        s.split(';').next().unwrap_or("").trim().to_owned()
+    };
+    for uri in uris {
+        let base = clean_uri(uri);
+        if base.len() >= 4 && base[..4].eq_ignore_ascii_case("tel:") {
+            if let Some(msisdn) = RedactedMsisdn::new(base[4..].to_owned()) {
+                return Some(msisdn);
+            }
+        }
+    }
+    for uri in uris {
+        let base = clean_uri(uri);
+        let after_scheme = if base.len() >= 4 && base[..4].eq_ignore_ascii_case("sip:") {
+            &base[4..]
+        } else if base.len() >= 5 && base[..5].eq_ignore_ascii_case("sips:") {
+            &base[5..]
+        } else {
+            continue;
+        };
+        if let Some(user) = after_scheme.split('@').next() {
+            if let Some(msisdn) = RedactedMsisdn::new(user.to_owned()) {
+                return Some(msisdn);
+            }
+        }
+    }
+    None
+}
+
 // ---- Solicited response payloads & live slot state ----------------------------------------------------------------
 
 #[derive(Clone, PartialEq, Eq)]
@@ -214,6 +343,9 @@ pub enum ResponsePayload {
     Operator(OperatorInfo),
     DataRegState(RegStateResult),
     SignalStrength(SignalStrength),
+    AllowedNetworkTypesBitmap(i32),
+    CellInfoList(Option<LocalCellIdentity>),
+    NrDualConnectivity(bool),
     DataCallList(Vec<SetupDataCallResult>),
     SetupDataCall(SetupDataCallResult),
     SendSms(SendSmsResult),
@@ -235,6 +367,11 @@ impl std::fmt::Debug for ResponsePayload {
             ResponsePayload::Operator(o) => f.debug_tuple("Operator").field(o).finish(),
             ResponsePayload::DataRegState(r) => f.debug_tuple("DataRegState").field(r).finish(),
             ResponsePayload::SignalStrength(s) => f.debug_tuple("SignalStrength").field(s).finish(),
+            ResponsePayload::AllowedNetworkTypesBitmap(b) => {
+                f.debug_tuple("AllowedNetworkTypesBitmap").field(&format_args!("0x{b:x}")).finish()
+            }
+            ResponsePayload::CellInfoList(loc) => f.debug_tuple("CellInfoList").field(loc).finish(),
+            ResponsePayload::NrDualConnectivity(en) => f.debug_tuple("NrDualConnectivity").field(en).finish(),
             ResponsePayload::DataCallList(l) => f.debug_tuple("DataCallList").field(l).finish(),
             ResponsePayload::SetupDataCall(dc) => f.debug_tuple("SetupDataCall").field(dc).finish(),
             ResponsePayload::SendSms(s) => f.debug_tuple("SendSms").field(s).finish(),
@@ -262,7 +399,12 @@ pub struct RadioSlotState {
     pub operator: Option<OperatorInfo>,
     pub data_reg: Option<RegStateResult>,
     pub rf_identity: Option<CellRfIdentity>,
+    pub local_identity: Option<LocalCellIdentity>,
     pub signal: Option<SignalStrength>,
+    pub allowed_network_types_bitmap: Option<i32>,
+    pub base_network_types_bitmap: Option<i32>,
+    pub nr_dual_connectivity_enabled: Option<bool>,
+    pub sim_msisdn: Option<RedactedMsisdn>,
     pub data_calls: Vec<SetupDataCallResult>,
     pub sim_status_changes: u32,
     pub network_state_changes: u32,
@@ -340,6 +482,7 @@ pub struct RadioDispatcher {
 struct DispatcherInner {
     state: RadioSlotState,
     card_dirty: bool,
+    sim_msisdn_probed: bool,
     replies: BTreeMap<i32, SolicitedReply>,
     acks_sent: u64,
     domain_versions: [i32; 6],
@@ -361,6 +504,7 @@ impl RadioDispatcher {
             inner: Mutex::new(DispatcherInner {
                 state: RadioSlotState { slot: Some(slot), ..Default::default() },
                 card_dirty: false,
+                sim_msisdn_probed: false,
                 replies: BTreeMap::new(),
                 acks_sent: 0,
                 domain_versions: [ver; 6],
@@ -371,6 +515,43 @@ impl RadioDispatcher {
             }),
             wake: Condvar::new(),
         })
+    }
+
+    fn set_sim_msisdn(&self, msisdn: Option<RedactedMsisdn>) {
+        let changed = {
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            g.sim_msisdn_probed = true;
+            let changed = g.state.sim_msisdn != msisdn;
+            g.state.sim_msisdn = msisdn;
+            changed
+        };
+        if changed {
+            self.notify_state_change();
+        }
+    }
+
+    fn needs_sim_msisdn_probe(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        !g.sim_msisdn_probed
+            && g.state.sim_msisdn.is_none()
+            && g.state.card.as_ref().is_some_and(|c| {
+                c.card_state == CardState::Present && c.primary_app().is_some_and(|a| a.app_state == AppState::Ready)
+            })
+    }
+
+    fn set_allowed_network_types_bitmap_cached(&self, bitmap: i32) {
+        let changed = {
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.state.base_network_types_bitmap.is_none() && bitmap != 0 {
+                g.state.base_network_types_bitmap = Some(bitmap);
+            }
+            let changed = g.state.allowed_network_types_bitmap != Some(bitmap);
+            g.state.allowed_network_types_bitmap = Some(bitmap);
+            changed
+        };
+        if changed {
+            self.notify_state_change();
+        }
     }
 
     pub(crate) fn cached_card_status(&self) -> Option<CardStatus> {
@@ -609,6 +790,11 @@ impl RadioDispatcher {
                         if changed {
                             g.state.card = Some(card.clone());
                         }
+                        if card.card_state != CardState::Present {
+                            g.state.sim_msisdn = None;
+                            g.state.local_identity = None;
+                            g.sim_msisdn_probed = false;
+                        }
                         g.card_dirty = false;
                         state_changed = changed;
                     } else {
@@ -669,15 +855,66 @@ impl RadioDispatcher {
                 let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 g.state.sim_status_changes += 1;
                 g.card_dirty = true;
+                g.sim_msisdn_probed = false;
             }
         } else if object == obj_net_resp {
             match code {
                 NET_RESP_ACK_REQUEST => {
                     let _serial = r.i32();
+                    state_changed = false;
+                }
+                NET_RESP_GET_ALLOWED_NETWORK_TYPES_BITMAP => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let bitmap = if info.error == 0 { r.i32() } else { 0 };
+                    if info.error == 0 && r.is_bad() {
+                        return Err(aidl::BAD_TYPE);
+                    }
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Network);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if info.error == 0 {
+                        if g.state.base_network_types_bitmap.is_none() && bitmap != 0 {
+                            g.state.base_network_types_bitmap = Some(bitmap);
+                        }
+                        state_changed = g.state.allowed_network_types_bitmap != Some(bitmap);
+                        g.state.allowed_network_types_bitmap = Some(bitmap);
+                    } else {
+                        state_changed = false;
+                    }
+                    g.replies.insert(
+                        info.serial,
+                        SolicitedReply { info, payload: ResponsePayload::AllowedNetworkTypesBitmap(bitmap) },
+                    );
+                    self.wake.notify_all();
+                }
+                NET_RESP_GET_CELL_INFO_LIST => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let local_id = if info.error == 0 { decode_cell_info_list(r)? } else { None };
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Network);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if info.error == 0 {
+                        if let Some(mut loc) = local_id {
+                            if let Some(prev) = g.state.local_identity {
+                                loc.merge_missing(&prev);
+                            }
+                            state_changed = g.state.local_identity != Some(loc);
+                            g.state.local_identity = Some(loc);
+                        } else {
+                            state_changed = false;
+                        }
+                    } else {
+                        state_changed = false;
+                    }
+                    g.replies
+                        .insert(info.serial, SolicitedReply { info, payload: ResponsePayload::CellInfoList(local_id) });
+                    self.wake.notify_all();
                 }
                 NET_RESP_GET_DATA_REG_STATE => {
                     let info = RadioResponseInfo::decode(r)?;
-                    let (reg, rf_id) = RegStateResult::decode_with_rf(r)?;
+                    let (reg, rf_id, local_id) = RegStateResult::decode_with_rf_and_local(r)?;
                     if info.response_type.needs_ack() {
                         ack_domain = Some(RadioDomain::Network);
                     }
@@ -687,6 +924,16 @@ impl RadioDispatcher {
                             g.state.rf_identity = rf_id;
                         } else if !reg.reg_state.is_registered() {
                             g.state.rf_identity = None;
+                        }
+                        if !reg.reg_state.is_registered() {
+                            g.state.local_identity = None;
+                        } else if let Some(mut loc) = local_id {
+                            if let Some(prev) = g.state.local_identity {
+                                if prev.cell_id == loc.cell_id && loc.pci.is_none() {
+                                    loc.pci = prev.pci;
+                                }
+                            }
+                            g.state.local_identity = Some(loc);
                         }
                         g.state.data_reg = Some(reg.clone());
                     }
@@ -721,6 +968,38 @@ impl RadioDispatcher {
                     }
                     g.replies
                         .insert(info.serial, SolicitedReply { info, payload: ResponsePayload::SignalStrength(sig) });
+                    self.wake.notify_all();
+                }
+                NET_RESP_IS_NR_DUAL_CONNECTIVITY_ENABLED => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    let enabled = if info.error == 0 { r.i32() != 0 } else { false };
+                    if info.error == 0 && r.is_bad() {
+                        return Err(aidl::BAD_TYPE);
+                    }
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Network);
+                    }
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if info.error == 0 {
+                        state_changed = g.state.nr_dual_connectivity_enabled != Some(enabled);
+                        g.state.nr_dual_connectivity_enabled = Some(enabled);
+                    } else {
+                        state_changed = false;
+                    }
+                    g.replies.insert(
+                        info.serial,
+                        SolicitedReply { info, payload: ResponsePayload::NrDualConnectivity(enabled) },
+                    );
+                    self.wake.notify_all();
+                }
+                NET_RESP_SET_ALLOWED_NETWORK_TYPES_BITMAP | NET_RESP_SET_NR_DUAL_CONNECTIVITY_STATE => {
+                    let info = RadioResponseInfo::decode(r)?;
+                    if info.response_type.needs_ack() {
+                        ack_domain = Some(RadioDomain::Network);
+                    }
+                    state_changed = false;
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::Void });
                     self.wake.notify_all();
                 }
                 _ => return Err(aidl::UNKNOWN_TRANSACTION),
@@ -1232,6 +1511,156 @@ impl RadioClient {
         }
     }
 
+    pub fn get_allowed_network_types_bitmap(&self, timeout: Duration) -> Result<i32, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_serial_request(RADIO_NETWORK, s);
+        match self.request(RadioDomain::Network, NET_GET_ALLOWED_NETWORK_TYPES_BITMAP, &p, s, timeout)? {
+            ResponsePayload::AllowedNetworkTypesBitmap(bitmap) => Ok(bitmap),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn set_allowed_network_types_bitmap(&self, bitmap: i32, timeout: Duration) -> Result<(), RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_set_allowed_network_types_bitmap(s, bitmap);
+        match self.request(RadioDomain::Network, NET_SET_ALLOWED_NETWORK_TYPES_BITMAP, &p, s, timeout)? {
+            ResponsePayload::Void => {
+                self.dispatcher.set_allowed_network_types_bitmap_cached(bitmap);
+                Ok(())
+            }
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn get_cell_info_list(&self, timeout: Duration) -> Result<Option<LocalCellIdentity>, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_serial_request(RADIO_NETWORK, s);
+        match self.request(RadioDomain::Network, NET_GET_CELL_INFO_LIST, &p, s, timeout)? {
+            ResponsePayload::CellInfoList(loc) => Ok(loc),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn is_nr_dual_connectivity_enabled(&self, timeout: Duration) -> Result<bool, RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_serial_request(RADIO_NETWORK, s);
+        match self.request(RadioDomain::Network, NET_IS_NR_DUAL_CONNECTIVITY_ENABLED, &p, s, timeout)? {
+            ResponsePayload::NrDualConnectivity(en) => Ok(en),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    pub fn set_nr_dual_connectivity_state(&self, state: i8, timeout: Duration) -> Result<(), RadioClientError> {
+        let s = self.next_serial();
+        let p = encode_set_nr_dual_connectivity_state(s, state);
+        match self.request(RadioDomain::Network, NET_SET_NR_DUAL_CONNECTIVITY_STATE, &p, s, timeout)? {
+            ResponsePayload::Void => Ok(()),
+            _ => Err(RadioClientError::UnexpectedPayload),
+        }
+    }
+
+    /// Reads subscriber MSISDN from USIM `EF_MSISDN` (`0x6F40`) into redacted memory without logging raw digits.
+    pub fn read_sim_msisdn(&self, timeout: Duration) -> Option<RedactedMsisdn> {
+        let usim_aid = self
+            .get_icc_card_status(timeout)
+            .ok()
+            .and_then(|c| {
+                c.applications
+                    .iter()
+                    .find(|a| a.app_type == AppType::Usim && a.app_state == AppState::Ready)
+                    .or_else(|| c.primary_app())
+                    .map(|a| a.aid.clone())
+            })
+            .unwrap_or_default();
+
+        for (path, aid) in [("3F007FFF", usim_aid.as_str()), ("3F007F10", "")] {
+            if aid.is_empty() && path == "3F007FFF" {
+                continue;
+            }
+            let get_resp = IccIo::read_cmd(ICC_CMD_GET_RESPONSE, EF_MSISDN, path, 0, 0, 15, aid);
+            let mut rec_len = 28usize;
+            let mut num_recs = 2usize;
+            if let Ok(resp) = self.icc_io_for_app(&get_resp, timeout) {
+                if let Ok(mut raw) = hex_decode(&resp.sim_response) {
+                    if let Some((total, rec)) = parse_icc_file_size_from_get_response(&raw) {
+                        if (14..=255).contains(&rec) {
+                            rec_len = rec;
+                            num_recs = (total / rec).clamp(1, 4);
+                        }
+                    }
+                    zeroize_bytes(&mut raw);
+                }
+            }
+            for rec_idx in 1..=num_recs {
+                let cmd = IccIo::read_cmd(ICC_CMD_READ_RECORD, EF_MSISDN, path, rec_idx as i32, 4, rec_len as i32, aid);
+                let res = match self.icc_io_for_app(&cmd, timeout) {
+                    Ok(r) if r.sw1 == 0x6C && r.sw2 >= 14 => {
+                        let retry =
+                            IccIo::read_cmd(ICC_CMD_READ_RECORD, EF_MSISDN, path, rec_idx as i32, 4, r.sw2, aid);
+                        match self.icc_io_for_app(&retry, timeout) {
+                            Ok(rr) => rr,
+                            Err(_) => break,
+                        }
+                    }
+                    Ok(r) => r,
+                    Err(_) => break,
+                };
+                if res.sim_response.is_empty() {
+                    continue;
+                }
+                let Ok(mut bytes) = hex_decode(&res.sim_response) else {
+                    continue;
+                };
+                let parsed = decode_ef_msisdn_record(&bytes);
+                zeroize_bytes(&mut bytes);
+                if let Some(msisdn) = parsed {
+                    self.dispatcher.set_sim_msisdn(Some(msisdn.clone()));
+                    return Some(msisdn);
+                }
+            }
+        }
+        self.dispatcher.set_sim_msisdn(None);
+        None
+    }
+
+    /// Applies guest RAT mode (`OB_CELL_RAT_PREF_*`) via `IRadioNetwork.setAllowedNetworkTypesBitmap`
+    /// and best-effort `setNrDualConnectivityState`, preserving initial modem capability bits.
+    pub fn apply_rat_preference(
+        &self,
+        rat_pref: u8,
+        nr_sa_enabled: u8,
+        timeout: Duration,
+    ) -> Result<i32, RadioClientError> {
+        let mut st = self.state();
+        if st.base_network_types_bitmap.is_none() {
+            let _ = self.get_allowed_network_types_bitmap(timeout);
+            st = self.state();
+        }
+        const DEFAULT_BASE_RAF: i32 = (1 << 16) | (1 << 3) | (1 << 11) | (1 << 15) | RAF_LTE | RAF_LTE_CA | RAF_NR;
+        let base = st.base_network_types_bitmap.filter(|&b| b != 0).unwrap_or(DEFAULT_BASE_RAF);
+        let target = if rat_pref == crate::sim_manager::OB_CELL_RAT_PREF_LTE {
+            let mut b = base & !RAF_NR;
+            if (b & RAF_LTE) == 0 {
+                b |= RAF_LTE;
+            }
+            b
+        } else {
+            base | RAF_NR | RAF_LTE | RAF_LTE_CA
+        };
+        self.set_allowed_network_types_bitmap(target, timeout)?;
+        let _ = nr_sa_enabled;
+        let dc_state = if rat_pref == crate::sim_manager::OB_CELL_RAT_PREF_LTE {
+            NR_DUAL_CONNECTIVITY_DISABLE_IMMEDIATE
+        } else {
+            NR_DUAL_CONNECTIVITY_ENABLE
+        };
+        let _ = self.set_nr_dual_connectivity_state(dc_state, timeout);
+        let _ = self.get_data_registration_state(timeout);
+        let _ = self.get_signal_strength(timeout);
+        let _ = self.get_cell_info_list(timeout);
+        Ok(target)
+    }
+
     pub fn get_data_call_list(&self, timeout: Duration) -> Result<Vec<SetupDataCallResult>, RadioClientError> {
         let s = self.next_serial();
         let p = encode_serial_request(RADIO_DATA, s);
@@ -1504,12 +1933,21 @@ impl RadioClient {
         res.map(|_| ())
     }
 
-    /// Queries all read-only slot state (`baseband`, `card`, `operator`, `data_reg`, `signal`, `data_calls`).
+    /// Queries all read-only slot state (`baseband`, `card`, `operator`, `data_reg`, `cell_info`, `signal`, `data_calls`).
     pub fn refresh_all(&self, timeout: Duration) -> RadioSlotState {
         let _ = self.get_baseband_version(timeout);
         let _ = self.get_icc_card_status(timeout);
         let _ = self.get_operator(timeout);
         let _ = self.get_data_registration_state(timeout);
+        let st_mid = self.state();
+        let reg_active = st_mid.data_reg.as_ref().is_some_and(|r| r.reg_state.is_registered());
+        let id_incomplete = st_mid
+            .local_identity
+            .as_ref()
+            .is_none_or(|loc| loc.tac.is_none() || loc.cell_id.is_none() || loc.pci.is_none());
+        if reg_active && id_incomplete {
+            let _ = self.get_cell_info_list(timeout);
+        }
         if let Err(e) = self.get_signal_strength(timeout) {
             if !self.signal_err_logged.swap(true, Ordering::AcqRel) {
                 onebridges::log::log(
@@ -1519,6 +1957,12 @@ impl RadioClient {
             }
         }
         let _ = self.get_data_call_list(timeout);
+        if self.state().base_network_types_bitmap.is_none() {
+            let _ = self.get_allowed_network_types_bitmap(timeout);
+        }
+        if self.dispatcher.needs_sim_msisdn_probe() {
+            let _ = self.read_sim_msisdn(timeout);
+        }
         self.state()
     }
 
@@ -1893,5 +2337,77 @@ mod tests {
         assert_eq!(notify_count.load(Ordering::Relaxed), 3);
         assert!(disp.cached_card_status().is_none());
         assert_eq!(disp.snapshot().card, Some(populated));
+    }
+
+    #[test]
+    fn redacted_msisdn_ef_msisdn_pau_and_network_dispatch() {
+        // 1. EF_MSISDN BCD record (TS 31.102): 4B alpha + 14B footer (international 0x91 + 15551234567).
+        let rec = [
+            0xFF, 0xFF, 0xFF, 0xFF, // alpha
+            0x07, // bcd_len = 7 (1 TON/NPI + 6 octets = 11 digits + F)
+            0x91, // international TON/ISDN NPI
+            0x51, 0x55, 0x21, 0x43, 0x65, 0xF7, // "15551234567"
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let sim_num = decode_ef_msisdn_record(&rec).expect("EF_MSISDN");
+        assert_eq!(sim_num.as_str(), "+15551234567");
+        let dbg = format!("{sim_num:?}");
+        assert!(dbg.contains("<redacted len=12>"), "{dbg}");
+        assert!(!dbg.contains("5551234567"), "{dbg}");
+
+        // Empty EF_MSISDN returns None.
+        assert!(decode_ef_msisdn_record(&[0xFF; 18]).is_none());
+
+        // 2. P-Associated-URI prefers tel: over sip: and strips visual separators.
+        let pau = vec![
+            "<sip:310410999999999@ims.mnc410.mcc310.3gppnetwork.org>".to_owned(),
+            "<tel:+1-555-867-5309>;expires=3600".to_owned(),
+        ];
+        let ims_num = extract_msisdn_from_pau(&pau).expect("PAU tel");
+        assert_eq!(ims_num.as_str(), "+15558675309");
+
+        // 3. Dispatch NET_RESP_GET_ALLOWED_NETWORK_TYPES_BITMAP and NET_RESP_GET_CELL_INFO_LIST.
+        let disp = RadioDispatcher::new(RadioSlot::Slot1);
+        let obj_net_resp = slot_obj(RadioSlot::Slot1, OBJ_NET_RESP);
+        let mut p_bmp = Parcel::with_token(RADIO_NETWORK_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 11, error: 0 }.encode(&mut p_bmp);
+        p_bmp.put_i32(RAF_LTE | RAF_LTE_CA | RAF_NR);
+        disp.dispatch(obj_net_resp, NET_RESP_GET_ALLOWED_NETWORK_TYPES_BITMAP, &mut p_bmp.reader()).unwrap();
+        let rep_bmp = disp.wait_reply(11, Duration::from_millis(50)).unwrap();
+        assert_eq!(rep_bmp.payload, ResponsePayload::AllowedNetworkTypesBitmap(RAF_LTE | RAF_LTE_CA | RAF_NR));
+        assert_eq!(disp.snapshot().allowed_network_types_bitmap, Some(RAF_LTE | RAF_LTE_CA | RAF_NR));
+        assert_eq!(disp.snapshot().base_network_types_bitmap, Some(RAF_LTE | RAF_LTE_CA | RAF_NR));
+
+        let mut p_ci = Parcel::with_token(RADIO_NETWORK_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 12, error: 0 }.encode(&mut p_ci);
+        p_ci.put_i32(1); // 1 CellInfo
+        p_ci.put_parcelable(|ci| {
+            ci.put_i32(1); // registered
+            ci.put_i32(1); // PRIMARY_SERVING
+            ci.put_i32(1); // union present
+            ci.put_i32(4); // NR
+            ci.put_parcelable(|arm| {
+                arm.put_parcelable(|nr| {
+                    nr.put_str("310");
+                    nr.put_str("410");
+                    nr.put_i64(123_456_789);
+                    nr.put_i32(612);
+                    nr.put_i32(44321);
+                    nr.put_i32(656736);
+                    nr.put_i32(0); // operatorNames
+                });
+            });
+        });
+        disp.dispatch(obj_net_resp, NET_RESP_GET_CELL_INFO_LIST, &mut p_ci.reader()).unwrap();
+        let _ = disp.wait_reply(12, Duration::from_millis(50)).unwrap();
+        let loc = disp.snapshot().local_identity.expect("local_identity");
+        assert_eq!(loc.tac, Some(44321));
+        assert_eq!(loc.pci, Some(612));
+        assert_eq!(loc.cell_id, Some(123_456_789));
+        let slot_dbg = format!("{:?}", disp.snapshot());
+        assert!(
+            !slot_dbg.contains("44321") && !slot_dbg.contains("612") && !slot_dbg.contains("123456789"),
+            "{slot_dbg}"
+        );
     }
 }

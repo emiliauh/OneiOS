@@ -218,3 +218,233 @@ pdp_flags=(-std=c11 -O1 -g -Wall -Wextra $werror -I"$CELL" -I"$CELL/test-include
   "$t/test_cell_pdp_qmux.c" "$CELL/OneiOSCell.c" -o "$t/test_cell_pdp_qmux")
 "${CC:-cc}" -fsanitize=address,undefined "${pdp_flags[@]}" 2>/dev/null || "${CC:-cc}" "${pdp_flags[@]}"
 "$t/test_cell_pdp_qmux"
+
+cat > "$t/test_cell_local_info_rat.c" << 'EOF'
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <sys/param.h>
+#include <sys/conf.h>
+#include <sys/sysctl.h>
+#include <sys/uio.h>
+#include <kern/locks.h>
+#include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
+
+#include "oneios_bridge.h"
+#include "oneios_cell_proto.h"
+
+void oneios_cell_start(void);
+void oneios_cell_shutdown(void);
+void oneios_cell_rx(void *context, uint16_t type, const uint8_t *payload, uint32_t length);
+bool oneios_cell_copy_local_info(struct ob_cell_local_info *out);
+bool oneios_cell_copy_manager_state(struct ob_cell_manager_state *out);
+int oneios_cell_set_rat(const struct ob_cell_set_rat *in);
+extern int (*oneios_test_sysctl_oneios_cell_local_info)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+extern int (*oneios_test_sysctl_oneios_cell_rat_pref)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+
+static uint32_t mock_boot_enabled = 1;
+static int mock_tx_count = 0;
+static uint16_t mock_last_type = 0;
+static uint32_t mock_last_len = 0;
+static uint8_t mock_last_payload[OB_CELL_IPC_MAX_PAYLOAD];
+static bool mock_fail_send = false;
+
+bool PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len) {
+	if (strcmp(arg_string, "oneios-cell") == 0 && max_len >= (int)sizeof(uint32_t)) {
+		*(uint32_t *)arg_ptr = mock_boot_enabled;
+		return true;
+	}
+	return false;
+}
+bool oneios_bridge_ready(void) { return true; }
+uint32_t oneios_bridge_channels(void) { return (1u << ONEIOS_CH_CELL); }
+int oneios_bridge_send(uint16_t channel, uint16_t type, const void *payload, uint32_t length) {
+	if (channel == ONEIOS_CH_CELL && type == OB_CELL_QUERY && length == 0) {
+		return 0;
+	}
+	if (mock_fail_send) {
+		return -1;
+	}
+	if (channel == ONEIOS_CH_CELL && payload != NULL && length <= sizeof(mock_last_payload)) {
+		mock_tx_count++;
+		mock_last_type = type;
+		mock_last_len = length;
+		memcpy(mock_last_payload, payload, length);
+		return 0;
+	}
+	return -1;
+}
+void oneios_bridge_listen(uint16_t channel, oneios_bridge_handler fn, void *context) {
+	(void)channel; (void)fn; (void)context;
+}
+int cdevsw_add(int index, const struct cdevsw *csw) { (void)index; (void)csw; return 42; }
+void *devfs_make_node(dev_t dev, int chrblk, uint32_t uid, uint32_t gid, int perms, const char *fmt, ...) {
+	(void)dev; (void)chrblk; (void)uid; (void)gid; (void)perms; (void)fmt;
+	return (void *)1;
+}
+int oneios_test_msleep(void *chan, lck_mtx_t *mtx, int pri, const char *wmesg, void *ts) {
+	(void)chan; (void)mtx; (void)pri; (void)wmesg; (void)ts;
+	return EWOULDBLOCK;
+}
+void oneios_test_selrecord(struct proc *p, void *si, void *wql) { (void)p; (void)si; (void)wql; }
+void oneios_test_selwakeup(void *si) { (void)si; }
+int oneios_test_sysctl_out(struct sysctl_req *req, const void *p, size_t l) {
+	if (!req || !req->buf || req->cap < l) return ENOMEM;
+	memcpy(req->buf, p, l);
+	req->written = l;
+	return 0;
+}
+int uiomove(const char *cp, int n, struct uio *uio) { (void)cp; (void)n; (void)uio; return 0; }
+int oneios_test_uiomove_in(void *dst, int n, struct uio *uio) { (void)dst; (void)n; (void)uio; return 0; }
+
+int main(void) {
+	struct ob_cell_local_info info, got;
+	struct ob_cell_manager_state mgr;
+	struct ob_cell_state st;
+	struct ob_cell_set_rat rat;
+	struct sysctl_req req = { &got, sizeof(got), 0 };
+
+	assert(sizeof(struct ob_cell_local_info) == 80u);
+	assert(sizeof(struct ob_cell_set_rat) == 8u);
+	assert(ob_cell_ipc_expected_len(OB_CELL_LOCAL_INFO) == 80u);
+	assert(ob_cell_ipc_expected_len(OB_CELL_SET_RAT) == 8u);
+	assert(OB_CELL_IOC_SET_RAT ==
+	       (0x80000000u | ((uint32_t)sizeof(struct ob_cell_set_rat) << 16) | ((uint32_t)'C' << 8) | 5u));
+
+	/* Before start -> ENOENT/ENXIO */
+	assert(!oneios_cell_copy_local_info(&got));
+	assert(oneios_test_sysctl_oneios_cell_local_info(NULL, NULL, 0, &req) == ENOENT);
+	memset(&rat, 0, sizeof(rat));
+	assert(oneios_cell_set_rat(&rat) == ENXIO);
+
+	oneios_cell_start();
+
+	/* Initial default info readable via sysctl */
+	memset(&got, 0xaa, sizeof(got));
+	req = (struct sysctl_req){ &got, sizeof(got), 0 };
+	assert(oneios_test_sysctl_oneios_cell_local_info(NULL, NULL, 0, &req) == 0);
+	assert(req.written == 80u && got.version == OB_CELL_LOCAL_INFO_VERSION);
+	assert(got.flags == 0u && got.msisdn[0] == '\0' && got.rat_pref == OB_CELL_RAT_PREF_5G_AUTO);
+	assert(got.nr_sa_enabled == 1u);
+
+	/* Bad version / short payload ignored */
+	ob_cell_local_info_init(&info);
+	info.version = 99u;
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	info.version = OB_CELL_LOCAL_INFO_VERSION;
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info) - 1u);
+	assert(oneios_cell_copy_local_info(&got) && got.seq == 0u);
+
+	/* Valid payload with sanitizer checks + dedup */
+	ob_cell_local_info_init(&info);
+	info.flags = OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC |
+	             OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI | 0xff00u;
+	info.tac = 12345u;
+	info.pci = 42u;
+	info.cell_id = 0x123456789abcdef0ULL;
+	info.slot_id = 2u;
+	info.rat_pref = OB_CELL_RAT_PREF_5G_ON;
+	info.nr_sa_enabled = 1u;
+	snprintf(info.msisdn, sizeof(info.msisdn), "+15551234567");
+	memset(info.reserved, 0x77, sizeof(info.reserved));
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got) && got.seq == 1u);
+	assert(got.flags == (OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC |
+	                     OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI));
+	assert(got.tac == 12345u && got.pci == 42u && got.cell_id == 0x123456789abcdef0ULL);
+	assert(strcmp(got.msisdn, "+15551234567") == 0);
+	assert(got.reserved[0] == 0u && got.reserved[12] == 0u);
+
+	/* Duplicate payload does not bump seq */
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got) && got.seq == 1u);
+
+	/* Script injection or missing flag scrubs msisdn and clears unset IDs */
+	ob_cell_local_info_init(&info);
+	info.flags = OB_CELL_LOCAL_FLAG_MSISDN;
+	snprintf(info.msisdn, sizeof(info.msisdn), "bad;number");
+	info.tac = 999u;
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got) && got.seq == 2u);
+	assert(got.flags == 0u && got.msisdn[0] == '\0' && got.tac == 0u);
+
+	/* Re-populate valid PII then verify OB_CELL_REG_NOT_REG + OB_CELL_SIM_ABSENT wipe it */
+	ob_cell_local_info_init(&info);
+	info.flags = OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC |
+	             OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI;
+	info.tac = 777u;
+	info.pci = 88u;
+	info.cell_id = 999999ULL;
+	snprintf(info.msisdn, sizeof(info.msisdn), "+15550001111");
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got) && got.tac == 777u && strcmp(got.msisdn, "+15550001111") == 0);
+
+	ob_cell_state_init(&st);
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_NOT_REG;
+	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
+	assert(oneios_cell_copy_local_info(&got));
+	assert(got.flags == 0u && got.tac == 0u && got.pci == 0u && got.cell_id == 0u && got.msisdn[0] == '\0');
+
+	/* OB_CELL_STATE ready accepts local_info again, then SIM_ABSENT wipes it */
+	st.reg_state = OB_CELL_REG_HOME;
+	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got) && got.tac == 777u);
+	st.sim_state = OB_CELL_SIM_ABSENT;
+	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
+	assert(oneios_cell_copy_local_info(&got) && got.flags == 0u && got.tac == 0u && got.msisdn[0] == '\0');
+
+	/* kern.oneios_cell_rat_pref read/write + SA bits + validation + OB_CELL_SET_RAT wire send */
+	int rp_val = -1;
+	struct sysctl_req rp_req = { &rp_val, sizeof(rp_val), 0 };
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, OB_CELL_RAT_PREF_LTE, &rp_req) == 0);
+	assert(mock_tx_count == 1 && mock_last_type == OB_CELL_SET_RAT && mock_last_len == 8u);
+	const struct ob_cell_set_rat *wire = (const struct ob_cell_set_rat *)mock_last_payload;
+	assert(wire->rat_pref == OB_CELL_RAT_PREF_LTE && wire->nr_sa_enabled == OB_CELL_NR_SA_UNCHANGED);
+	assert(oneios_cell_copy_local_info(&got) && got.rat_pref == OB_CELL_RAT_PREF_LTE && got.nr_sa_enabled == 1u);
+	assert(oneios_cell_copy_manager_state(&mgr) && strcmp(mgr.preferred_rat, "LTE") == 0);
+
+	/* 0x200 => rat_pref=5G Auto, SA disabled (0) */
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 0x200, &rp_req) == 0);
+	assert(wire->rat_pref == OB_CELL_RAT_PREF_5G_AUTO && wire->nr_sa_enabled == 0u);
+	assert(oneios_cell_copy_local_info(&got) && got.rat_pref == OB_CELL_RAT_PREF_5G_AUTO && got.nr_sa_enabled == 0u);
+	assert(oneios_cell_copy_manager_state(&mgr) && strcmp(mgr.preferred_rat, "5G Auto") == 0);
+
+	/* 0x101 => rat_pref=5G On, SA enabled (1) */
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 0x101, &rp_req) == 0);
+	assert(wire->rat_pref == OB_CELL_RAT_PREF_5G_ON && wire->nr_sa_enabled == 1u);
+	assert(oneios_cell_copy_local_info(&got) && got.rat_pref == OB_CELL_RAT_PREF_5G_ON && got.nr_sa_enabled == 1u);
+
+	/* Read back current rat_pref */
+	rp_val = -1;
+	rp_req = (struct sysctl_req){ &rp_val, sizeof(rp_val), 0 };
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, NULL, 0, &rp_req) == 0);
+	assert(rp_val == OB_CELL_RAT_PREF_5G_ON);
+
+	/* Invalid rat_pref / SA bits rejected */
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 3, &rp_req) == EINVAL);
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 0x300, &rp_req) == EINVAL);
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, -1, &rp_req) == EINVAL);
+
+	/* Bridge failure returns EIO */
+	mock_fail_send = true;
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 0, &rp_req) == EIO);
+	mock_fail_send = false;
+
+	oneios_cell_shutdown();
+	assert(!oneios_cell_copy_local_info(&got));
+
+	printf("drivers/cell: local_info sanitize/wipe/sysctl + set_rat roundtrip ok\n");
+	return 0;
+}
+EOF
+local_flags=(-std=c11 -O1 -g -Wall -Wextra $werror -I"$CELL" -I"$CELL/test-include" -I"$DRIVERS/bridge"
+  "$t/test_cell_local_info_rat.c" "$CELL/OneiOSCell.c" -o "$t/test_cell_local_info_rat")
+"${CC:-cc}" -fsanitize=address,undefined "${local_flags[@]}" 2>/dev/null || "${CC:-cc}" "${local_flags[@]}"
+"$t/test_cell_local_info_rat"

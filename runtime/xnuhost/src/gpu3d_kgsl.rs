@@ -13,7 +13,7 @@ pub mod policy;
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use xh_core::bytes::le;
 
@@ -53,16 +53,65 @@ static MID_SYSFS: Mutex<Option<MidSysfs>> = Mutex::new(None);
 static TOUCH_WAKE_OK: AtomicBool = AtomicBool::new(false);
 static LAST_TOUCH_WAKE_NS: AtomicU64 = AtomicU64::new(0);
 static MID_WATCH: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Pending async `/sys/class/kgsl/kgsl-3d0/touch_wake` pulse requested by `xh-input` (`touch_activity`).
+static PENDING_TOUCH_WAKE: AtomicBool = AtomicBool::new(false);
+const PENDING_MID_NONE: u8 = 0;
+const PENDING_MID_OFF: u8 = 1;
+const PENDING_MID_ON: u8 = 2;
+/// Pending async `/sys/class/kgsl/kgsl-3d0/min_pwrlevel` change requested by `xh-input` (`touch_activity`):
+/// `0 = none`, `1 = off (orig)`, `2 = on (mid)`.
+static PENDING_MID_FLOOR: AtomicU8 = AtomicU8::new(PENDING_MID_NONE);
 
-fn set_mid_floor(on: bool) {
-    let mut g = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(m) = g.as_mut() else { return };
+fn set_mid_floor_locked(m: &mut MidSysfs, on: bool) {
     if m.active == on {
         return;
     }
     let idx = if on { m.mid_idx } else { m.orig_idx };
     if std::fs::write(MIN_PWRLEVEL_PATH, format!("{idx}\n")).is_ok() {
         m.active = on;
+    }
+}
+
+fn set_mid_floor(on: bool) {
+    let mut g = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
+    // A synchronous transition (e.g. `quiesce()`, `display_off`, or submit/retire) supersedes any older queued
+    // request from `touch_activity` so `xh-gpu-mid` can never re-apply a stale `min_pwrlevel` afterward.
+    PENDING_MID_FLOOR.store(PENDING_MID_NONE, Ordering::Release);
+    if let Some(m) = g.as_mut() {
+        set_mid_floor_locked(m, on);
+    }
+}
+
+fn has_pending_sysfs() -> bool {
+    PENDING_TOUCH_WAKE.load(Ordering::Acquire) || PENDING_MID_FLOOR.load(Ordering::Acquire) != PENDING_MID_NONE
+}
+
+fn flush_pending_mid_floor() {
+    if PENDING_MID_FLOOR.load(Ordering::Acquire) == PENDING_MID_NONE {
+        return;
+    }
+    let mut g = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
+    let req = PENDING_MID_FLOOR.swap(PENDING_MID_NONE, Ordering::AcqRel);
+    if req == PENDING_MID_NONE {
+        return;
+    }
+    if let Some(m) = g.as_mut() {
+        set_mid_floor_locked(m, req == PENDING_MID_ON);
+    }
+}
+
+fn flush_pending_sysfs() {
+    if PENDING_TOUCH_WAKE.swap(false, Ordering::AcqRel) {
+        let _ = std::fs::write(TOUCH_WAKE_PATH, b"1\n");
+    }
+    flush_pending_mid_floor();
+}
+
+fn pending_mid_for(action: Action) -> u8 {
+    match action {
+        Action::None => PENDING_MID_NONE,
+        Action::Governor => PENDING_MID_OFF,
+        Action::Mid | Action::Top => PENDING_MID_ON,
     }
 }
 
@@ -92,11 +141,28 @@ fn apply_action(action: Action) {
     }
 }
 
+/// Non-blocking variant of [`apply_action`] for `xh-input` (`touch_activity`): updates `drm2kgsl`'s atomic/uclamp
+/// tier immediately and queues any `min_pwrlevel` sysfs write for `xh-gpu-mid` (caller invokes `wake_mid_watchdog`).
+fn apply_action_async(action: Action) {
+    let mid = pending_mid_for(action);
+    if mid != PENDING_MID_NONE {
+        PENDING_MID_FLOOR.store(mid, Ordering::Release);
+    }
+    match action {
+        Action::None => {}
+        Action::Governor => d2k::set_tier(0),
+        Action::Mid => d2k::set_tier(1),
+        Action::Top => d2k::set_tier(2),
+    }
+}
+
 /// Zero-polling watchdog thread for `Level::Mid`: sleeps indefinitely on `Condvar::wait` whenever the policy is at
-/// `Governor` or `Top`, and wakes once at `next_idle_deadline_ns` to restore `min_pwrlevel` and drop `uclamp.min` back
-/// to 0 after a tap/gesture settles idle.
+/// `Governor` or `Top` (and no async sysfs work is queued), drains any pending `touch_wake` / `min_pwrlevel` sysfs
+/// updates queued from `xh-input`, and wakes once at `next_idle_deadline_ns` to restore `min_pwrlevel` and drop
+/// `uclamp.min` back to 0 after a tap/gesture settles idle.
 fn mid_watchdog_main() {
     loop {
+        flush_pending_sysfs();
         let deadline_ns = {
             let mut g = st();
             match g.as_mut() {
@@ -116,6 +182,10 @@ fn mid_watchdog_main() {
         if *guard {
             return;
         }
+        if has_pending_sysfs() {
+            drop(guard);
+            continue;
+        }
         match deadline_ns {
             None => {
                 drop(MID_WATCH.1.wait(guard).unwrap_or_else(|e| e.into_inner()));
@@ -133,9 +203,10 @@ fn mid_watchdog_main() {
     }
 }
 
-/// Called from `input.rs` on touch frames (`gesture_start = true` on initial touch-down): immediately triggers KGSL
-/// `touch_wake` (waking GMU out of IFPC) and pre-arms the interactive Mid-tier floor + 500 ms touch hysteresis so the
-/// opening frames of a gesture are never cold-throttled and mid-swipe animations never drop to the governor.
+/// Called from `input.rs` on touch frames (`gesture_start = true` on initial touch-down): schedules KGSL
+/// `touch_wake` (waking GMU out of IFPC) and pre-arms the interactive Mid-tier floor + 500 ms touch hysteresis
+/// asynchronously via `xh-gpu-mid` with zero blocking sysfs I/O on `xh-input`, so opening frames of a gesture are
+/// never cold-throttled and mid-swipe animations never drop to the governor.
 pub fn touch_activity(gesture_start: bool) {
     if !OPENED.load(Ordering::Acquire) {
         return;
@@ -144,20 +215,28 @@ pub fn touch_activity(gesture_start: bool) {
         return;
     }
     let now_ns = xh_core::time::monotonic_ns();
+    let mut need_wake = false;
     if TOUCH_WAKE_OK.load(Ordering::Relaxed) {
         let last = LAST_TOUCH_WAKE_NS.load(Ordering::Relaxed);
         if gesture_start || now_ns.saturating_sub(last) >= TOUCH_WAKE_COOLDOWN_NS {
             LAST_TOUCH_WAKE_NS.store(now_ns, Ordering::Relaxed);
-            let _ = std::fs::write(TOUCH_WAKE_PATH, b"1\n");
+            PENDING_TOUCH_WAKE.store(true, Ordering::Release);
+            need_wake = true;
         }
     }
-    let action = {
-        let Ok(mut g) = ST.try_lock() else { return };
-        let Some(s) = g.as_mut() else { return };
-        s.pol.touch_activity(now_ns)
+    let action = match ST.try_lock() {
+        Ok(mut g) => match g.as_mut() {
+            Some(s) => s.pol.touch_activity(now_ns),
+            None => Action::None,
+        },
+        Err(_) => Action::None,
     };
     if action != Action::None {
-        apply_action(action);
+        apply_action_async(action);
+        need_wake = true;
+    }
+    if need_wake {
+        wake_mid_watchdog();
     }
 }
 
@@ -165,6 +244,7 @@ pub fn touch_activity(gesture_start: bool) {
 /// and clears vCPU GPU boost immediately without blocking on renderer locks (safe on session teardown and
 /// display-helper disconnect).
 pub fn quiesce() {
+    PENDING_TOUCH_WAKE.store(false, Ordering::Release);
     set_mid_floor(false);
     crate::cpu::clear_gpu_boost();
     if OPENED.load(Ordering::Acquire) {
@@ -1194,6 +1274,7 @@ fn level_start(s: &mut St) {
         s.pol.ratio_x16 = (top * 16 / bottom) as u32;
     }
     let mut mid_desc = String::new();
+    let mut has_mid_sysfs = false;
     if m == Mode::Deadline && !s.pol.down_at_bottom {
         if let Some(mid) = policy::pick_mid_level(&freqs) {
             if let Some(sysfs) = probe_mid_sysfs(mid) {
@@ -1203,14 +1284,15 @@ fn level_start(s: &mut St) {
                 );
                 *MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sysfs);
                 s.pol.configure_mid(mid.mid_x16);
-                if !MID_WATCH_STARTED.swap(true, Ordering::AcqRel) {
-                    let _ = std::thread::Builder::new().name("xh-gpu-mid".into()).spawn(mid_watchdog_main);
-                }
+                has_mid_sysfs = true;
             }
         }
     }
     let tw = m == Mode::Deadline && probe_touch_wake();
     TOUCH_WAKE_OK.store(tw, Ordering::Relaxed);
+    if m == Mode::Deadline && (has_mid_sysfs || tw) && !MID_WATCH_STARTED.swap(true, Ordering::AcqRel) {
+        let _ = std::thread::Builder::new().name("xh-gpu-mid".into()).spawn(mid_watchdog_main);
+    }
     s.background = std::env::var("ONEIOS_GPU_BACKGROUND").ok();
     s.front = std::env::var("ONEIOS_GPU_FRONT").ok();
     let priority = std::env::var("ONEIOS_GPU_PRIORITY").ok();
@@ -1368,3 +1450,34 @@ pub fn open(
 // mallinfo2 for the leak check): host builds only. On the phone the renderer meets the real KGSL (gpuctl).
 #[cfg(all(test, not(target_os = "android")))]
 mod tests;
+
+#[cfg(test)]
+mod async_sysfs_tests {
+    use super::*;
+
+    #[test]
+    fn sync_set_mid_floor_clears_stale_pending_and_helpers_agree() {
+        let _guard = MID_SYSFS.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_guard);
+        PENDING_TOUCH_WAKE.store(false, Ordering::Release);
+        PENDING_MID_FLOOR.store(PENDING_MID_NONE, Ordering::Release);
+
+        assert_eq!(pending_mid_for(Action::None), PENDING_MID_NONE);
+        assert_eq!(pending_mid_for(Action::Governor), PENDING_MID_OFF);
+        assert_eq!(pending_mid_for(Action::Mid), PENDING_MID_ON);
+        assert_eq!(pending_mid_for(Action::Top), PENDING_MID_ON);
+        assert!(!has_pending_sysfs());
+
+        PENDING_MID_FLOOR.store(PENDING_MID_ON, Ordering::Release);
+        assert!(has_pending_sysfs());
+        // Synchronous `set_mid_floor(false)` (used by `quiesce()` and `Governor`) cancels any queued async request.
+        set_mid_floor(false);
+        assert_eq!(PENDING_MID_FLOOR.load(Ordering::Acquire), PENDING_MID_NONE);
+        assert!(!has_pending_sysfs());
+
+        PENDING_TOUCH_WAKE.store(true, Ordering::Release);
+        assert!(has_pending_sysfs());
+        PENDING_TOUCH_WAKE.store(false, Ordering::Release);
+        assert!(!has_pending_sysfs());
+    }
+}

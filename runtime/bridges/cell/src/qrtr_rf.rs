@@ -267,8 +267,8 @@ fn find_tlv(buf: &[u8], target: u8) -> Option<&[u8]> {
     iter_tlvs(buf).find(|&(ty, _)| ty == target).map(|(_, v)| v)
 }
 
-/// Non-identifying RF telemetry decoded from read-only `QMI_NAS` responses.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// RF telemetry decoded from read-only `QMI_NAS` responses (`serving_pci` is redacted in `Debug` to prevent logging).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct QrtrRfTelemetry {
     pub nr_ss_rsrp: Option<i16>,
     pub nr_ss_rsrq: Option<i16>,
@@ -281,9 +281,32 @@ pub struct QrtrRfTelemetry {
     pub band: Option<u16>,
     pub arfcn: Option<u32>,
     pub dl_bandwidth_khz: Option<u32>,
+    pub serving_pci: Option<u32>,
     pub is_nr: bool,
     pub ca_active: bool,
     pub ca_count: u8,
+}
+
+impl std::fmt::Debug for QrtrRfTelemetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrtrRfTelemetry")
+            .field("nr_ss_rsrp", &self.nr_ss_rsrp)
+            .field("nr_ss_rsrq", &self.nr_ss_rsrq)
+            .field("nr_ss_sinr", &self.nr_ss_sinr)
+            .field("lte_rsrp", &self.lte_rsrp)
+            .field("lte_rsrq", &self.lte_rsrq)
+            .field("lte_rssnr", &self.lte_rssnr)
+            .field("gsm_rssi", &self.gsm_rssi)
+            .field("wcdma_rscp", &self.wcdma_rscp)
+            .field("band", &self.band)
+            .field("arfcn", &self.arfcn)
+            .field("dl_bandwidth_khz", &self.dl_bandwidth_khz)
+            .field("has_pci", &self.serving_pci.is_some())
+            .field("is_nr", &self.is_nr)
+            .field("ca_active", &self.ca_active)
+            .field("ca_count", &self.ca_count)
+            .finish()
+    }
 }
 
 impl QrtrRfTelemetry {
@@ -299,6 +322,7 @@ impl QrtrRfTelemetry {
             || self.band.is_some()
             || self.arfcn.is_some()
             || self.dl_bandwidth_khz.is_some()
+            || self.serving_pci.is_some()
             || self.ca_active
     }
 }
@@ -592,10 +616,13 @@ pub fn decode_ca_info_tlvs(tlvs: &[u8], out: &mut QrtrRfTelemetry) {
         }
     }
 
-    // TLV 0x10: pcell_info [pci: u16 (discarded), freq: u16, cqi_wb_ind: u32, band: u16, dl_bw: u32]
+    // TLV 0x10: pcell_info [pci: u16, freq: u16, cqi_wb_ind: u32, band: u16, dl_bw: u32]
     if let Some(val) = find_tlv(tlvs, 0x10) {
         if val.len() >= 14 {
-            let _pci_discarded = u16::from_le_bytes([val[0], val[1]]);
+            let pci = u16::from_le_bytes([val[0], val[1]]);
+            if pci <= 1007 {
+                out.serving_pci = Some(u32::from(pci));
+            }
             let raw_band = u16::from_le_bytes([val[8], val[9]]);
             let raw_bw = u32::from_le_bytes([val[10], val[11], val[12], val[13]]);
             if out.band.is_none() {
@@ -846,8 +873,15 @@ mod tests {
         assert!(telem.ca_active);
         assert_eq!(telem.ca_count, 2);
 
-        // CA info with 2 activated scells and sensitive PCI 444 / 445 (must be discarded!).
+        // CA info with pcell PCI 444 (retained redacted) + 2 activated scells (PCI 445 discarded!).
         let mut ca_tlvs = Vec::new();
+        let mut pcell = Vec::new();
+        pcell.extend_from_slice(&444u16.to_le_bytes()); // pci
+        pcell.extend_from_slice(&5180u16.to_le_bytes()); // freq
+        pcell.extend_from_slice(&0u32.to_le_bytes()); // cqi_wb_ind
+        pcell.extend_from_slice(&121u16.to_le_bytes()); // E-UTRA B2
+        pcell.extend_from_slice(&4u32.to_le_bytes()); // 15 MHz -> 15000 kHz
+        push_tlv(&mut ca_tlvs, 0x10, &pcell);
         let mut scell_list = vec![2u8];
         for pci in [444u16, 445u16] {
             scell_list.extend_from_slice(&pci.to_le_bytes());
@@ -858,7 +892,9 @@ mod tests {
         decode_ca_info_tlvs(&ca_tlvs, &mut telem);
         assert!(telem.ca_active);
         assert_eq!(telem.ca_count, 3);
+        assert_eq!(telem.serving_pci, Some(444));
         let dbg = format!("{telem:?}");
+        assert!(dbg.contains("has_pci: true"), "{dbg}");
         assert!(!dbg.contains("444") && !dbg.contains("445"), "{dbg}");
     }
 

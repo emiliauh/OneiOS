@@ -33,6 +33,7 @@ pub const OB_CELL_MANAGER_STATE: u16 = 11;
 pub const OB_CELL_SET_APN: u16 = 12;
 pub const OB_CELL_SET_DATA_SLOT: u16 = 13;
 pub const OB_CELL_SET_ROAMING: u16 = 14;
+pub const OB_CELL_SET_RAT: u16 = 20;
 
 pub const OB_CELL_MGR_PROTO_VERSION: u8 = 1;
 pub const OB_CELL_OPERATOR_MAX: usize = 32;
@@ -45,6 +46,12 @@ pub const OB_CELL_MANAGER_STATE_SIZE: usize = 172;
 pub const OB_CELL_SET_APN_SIZE: usize = 72;
 pub const OB_CELL_SET_DATA_SLOT_SIZE: usize = 8;
 pub const OB_CELL_SET_ROAMING_SIZE: usize = 8;
+pub const OB_CELL_SET_RAT_SIZE: usize = 8;
+
+pub const OB_CELL_RAT_PREF_5G_AUTO: u8 = 0;
+pub const OB_CELL_RAT_PREF_5G_ON: u8 = 1;
+pub const OB_CELL_RAT_PREF_LTE: u8 = 2;
+pub const OB_CELL_NR_SA_UNCHANGED: u8 = 0xFF;
 
 pub const OB_CELL_PDP_IP: u8 = 0;
 pub const OB_CELL_PDP_IPV6: u8 = 1;
@@ -240,6 +247,7 @@ pub enum SimControlCommand {
     SetApn { slot: Option<RadioSlot>, apn: String, pdp_proto: PdpProtoWire, reset_default: bool },
     SetDataSlot { slot: RadioSlot },
     SetRoaming { enabled: bool, slot: Option<RadioSlot> },
+    SetRat { slot: Option<RadioSlot>, rat_pref: u8, nr_sa_enabled: u8 },
 }
 
 pub fn decode_set_apn(payload: &[u8]) -> Option<SimControlCommand> {
@@ -276,11 +284,25 @@ pub fn decode_set_roaming(payload: &[u8]) -> Option<SimControlCommand> {
     Some(SimControlCommand::SetRoaming { enabled, slot })
 }
 
+pub fn decode_set_rat(payload: &[u8]) -> Option<SimControlCommand> {
+    if payload.len() < OB_CELL_SET_RAT_SIZE {
+        return None;
+    }
+    let slot = RadioSlot::from_number(payload[0]);
+    let rat_pref = payload[1];
+    let nr_sa_enabled = payload[2];
+    if rat_pref > OB_CELL_RAT_PREF_LTE || (nr_sa_enabled > 1 && nr_sa_enabled != OB_CELL_NR_SA_UNCHANGED) {
+        return None;
+    }
+    Some(SimControlCommand::SetRat { slot, rat_pref, nr_sa_enabled })
+}
+
 pub fn decode_guest_control(msg_type: u16, payload: &[u8]) -> Option<SimControlCommand> {
     match msg_type {
         OB_CELL_SET_APN => decode_set_apn(payload),
         OB_CELL_SET_DATA_SLOT => decode_set_data_slot(payload),
         OB_CELL_SET_ROAMING => decode_set_roaming(payload),
+        OB_CELL_SET_RAT => decode_set_rat(payload),
         _ => None,
     }
 }
@@ -290,6 +312,8 @@ struct ControllerState {
     custom_apn: Option<CustomApnOverride>,
     preferred_data_slot: Option<RadioSlot>,
     data_roaming: Option<bool>,
+    rat_pref: Option<u8>,
+    nr_sa_enabled: bool,
     seq: u32,
 }
 
@@ -311,6 +335,8 @@ impl SimManagerController {
                 custom_apn: None,
                 preferred_data_slot: None,
                 data_roaming: None,
+                rat_pref: None,
+                nr_sa_enabled: true,
                 seq: 0,
             }),
         }
@@ -333,9 +359,43 @@ impl SimManagerController {
             SimControlCommand::SetRoaming { enabled, .. } => {
                 g.data_roaming = Some(*enabled);
             }
+            SimControlCommand::SetRat { rat_pref, nr_sa_enabled, .. } => {
+                g.rat_pref = Some(*rat_pref);
+                if *nr_sa_enabled != OB_CELL_NR_SA_UNCHANGED {
+                    g.nr_sa_enabled = *nr_sa_enabled != 0;
+                }
+            }
         }
         g.seq = g.seq.wrapping_add(1);
         Some(cmd)
+    }
+
+    pub fn rat_pref(&self) -> u8 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rat_pref
+            .unwrap_or(OB_CELL_RAT_PREF_5G_AUTO)
+    }
+
+    pub fn nr_sa_enabled(&self) -> bool {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).nr_sa_enabled
+    }
+
+    pub fn set_initial_rat_pref(&self, rat_pref: u8, nr_sa_enabled: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.rat_pref.is_none() && rat_pref <= OB_CELL_RAT_PREF_LTE {
+            g.rat_pref = Some(rat_pref);
+            g.nr_sa_enabled = nr_sa_enabled;
+        }
+    }
+
+    pub fn rat_pref_label(rat_pref: u8) -> &'static str {
+        match rat_pref {
+            OB_CELL_RAT_PREF_5G_ON => "5G On",
+            OB_CELL_RAT_PREF_LTE => "LTE",
+            _ => "5G Auto",
+        }
     }
 
     pub fn preferred_data_slot(&self) -> Option<RadioSlot> {
@@ -457,7 +517,10 @@ impl SimManagerController {
             mgr_flags |= OB_CELL_MGR_FLAG_VOLTE_ENABLED;
         }
 
-        let preferred_rat = preferred_rat_label(active, props_map);
+        let preferred_rat = match g.rat_pref {
+            Some(pref) => Self::rat_pref_label(pref).to_owned(),
+            None => preferred_rat_label(active, props_map),
+        };
 
         SimManagerSnapshot {
             seq: g.seq.max(active.seq),
@@ -853,5 +916,48 @@ mod tests {
         assert_ne!(snap.slots[1].flags & OB_CELL_SLOT_FLAG_ESIM, 0);
         assert_eq!(snap.slots[1].flags & OB_CELL_SLOT_FLAG_IMS_REG, 0);
         assert_eq!(snap.preferred_rat, "5G Auto");
+    }
+
+    #[test]
+    fn controller_applies_rat_preference_and_sa_toggle() {
+        let ctrl = SimManagerController::new();
+        assert_eq!(ctrl.rat_pref(), OB_CELL_RAT_PREF_5G_AUTO);
+        assert!(ctrl.nr_sa_enabled());
+
+        let pkt_lte = [1, OB_CELL_RAT_PREF_LTE, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            ctrl.apply_guest_command(OB_CELL_SET_RAT, &pkt_lte),
+            Some(SimControlCommand::SetRat {
+                slot: Some(RadioSlot::Slot1),
+                rat_pref: OB_CELL_RAT_PREF_LTE,
+                nr_sa_enabled: 0,
+            })
+        );
+        assert_eq!(ctrl.rat_pref(), OB_CELL_RAT_PREF_LTE);
+        assert!(!ctrl.nr_sa_enabled());
+
+        // OB_CELL_NR_SA_UNCHANGED (0xFF) preserves existing nr_sa_enabled state.
+        let pkt_5g_on = [1, OB_CELL_RAT_PREF_5G_ON, OB_CELL_NR_SA_UNCHANGED, 0, 0, 0, 0, 0];
+        assert!(ctrl.apply_guest_command(OB_CELL_SET_RAT, &pkt_5g_on).is_some());
+        assert_eq!(ctrl.rat_pref(), OB_CELL_RAT_PREF_5G_ON);
+        assert!(!ctrl.nr_sa_enabled());
+
+        // Invalid rat_pref rejected cleanly.
+        assert!(ctrl.apply_guest_command(OB_CELL_SET_RAT, &[1, 9, 1, 0, 0, 0, 0, 0]).is_none());
+
+        let active = ActiveCellInput {
+            active_slot: 1,
+            sim_state: 4,
+            rat: 4,
+            bars: 4,
+            roaming: false,
+            dual_sim: false,
+            operator_name: "CarrierActive".to_owned(),
+            seq: 1,
+        };
+        let props_map = BTreeMap::new();
+        let auto_prof = DataProfileInfo::internet("auto.carrier");
+        let snap = ctrl.build_snapshot(&active, &props_map, &[None, None], &auto_prof, 0);
+        assert_eq!(snap.preferred_rat, "5G On");
     }
 }

@@ -258,7 +258,7 @@ int main(void)
     CHECK(given >= 1);
     CHECK(y_left == 0 && y_right == 31 * 2 * 4 && c == 128);   // column 62 of 64 at x = 31 of 32
     CHECK(sc->stop(stream) == 0);
-    // Torch UI plumbing: TorchLevel -> TorchActive + ONEIOS_CAMERA_TORCH written through the stand-in node.
+    // Torch UI plumbing: quantized 20% steps + deduplication + ONEIOS_CAMERA_TORCH written through the stand-in node.
     int node_fd = open(node, O_RDWR);
     CHECK(node_fd >= 0 && ftruncate(node_fd, 0) == 0);
     CHECK(sv->base->set(stream, CFSTR("TorchLevel"), (__bridge CFTypeRef)@0.75) == 0);
@@ -266,11 +266,22 @@ int main(void)
     CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchLevel")) doubleValue] == 0.75);
     struct oneios_camera_command tcmd = {};
     CHECK(pread(node_fd, &tcmd, sizeof tcmd, 0) == (ssize_t)sizeof tcmd &&
-          tcmd.command == ONEIOS_CAMERA_TORCH && tcmd.a == ONEIOS_CAMERA_WIDE && tcmd.b == 750);
+          tcmd.command == ONEIOS_CAMERA_TORCH && tcmd.a == ONEIOS_CAMERA_WIDE && tcmd.b == 800);
+    CHECK(ftruncate(node_fd, 0) == 0);
+    CHECK(sv->base->set(stream, CFSTR("TorchLevel"), (__bridge CFTypeRef)@0.70) == 0);
+    CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchLevel")) doubleValue] == 0.70);
+    CHECK(pread(node_fd, &tcmd, sizeof tcmd, 0) == 0);
+    CHECK(sv->base->set(stream, CFSTR("TorchLevel"), (__bridge CFTypeRef)@0.50) == 0);
+    CHECK(pread(node_fd, &tcmd, sizeof tcmd, 0) == (ssize_t)sizeof tcmd &&
+          tcmd.command == ONEIOS_CAMERA_TORCH && tcmd.a == ONEIOS_CAMERA_WIDE && tcmd.b == 600);
+    CHECK(ftruncate(node_fd, 0) == 0);
     CHECK(sv->base->set(stream, CFSTR("TorchLevel"), (__bridge CFTypeRef)@0.0) == 0);
     CHECK([((__bridge_transfer NSNumber *)prop(stream, "TorchActive")) boolValue] == NO);
     CHECK(pread(node_fd, &tcmd, sizeof tcmd, 0) == (ssize_t)sizeof tcmd &&
           tcmd.command == ONEIOS_CAMERA_TORCH && tcmd.a == ONEIOS_CAMERA_WIDE && tcmd.b == 0);
+    CHECK(ftruncate(node_fd, 0) == 0);
+    CHECK(sv->base->set(stream, CFSTR("TorchLevel"), (__bridge CFTypeRef)@0.0) == 0);
+    CHECK(pread(node_fd, &tcmd, sizeof tcmd, 0) == 0);
     if (node_fd >= 0) close(node_fd);
     // Bracketed StillImageCaptureNow (2 overrides + ProvidePreBracketedFrame -> 3 frames delivered with sequence metadata).
     __block int still_got = 0;

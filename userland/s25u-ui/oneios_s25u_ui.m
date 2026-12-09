@@ -77,6 +77,7 @@ static UIInterfaceOrientation safe_objc_interface_orientation(id obj, const char
 static BOOL detect_foreground_landscape(UIWindowScene *scene, CGRect bounds, UIWindow *overlayWin);
 static BOOL is_system_aperture_window(UIWindow *w);
 static BOOL is_system_aperture_curtain_window(UIWindow *w);
+static BOOL aperture_is_animating(UIWindow *win);
 static void install_aperture_subview_hooks_once(void);
 static void install_statusbar_window_hooks_once(Class candidate);
 static void install_displaylink_120hz_hooks_once(void);
@@ -645,7 +646,7 @@ static s25u_aperture_transform_t fallback_aperture_transform(const s25u_ui_layou
 }
 
 static CGAffineTransform desired_aperture_cg_transform(UIWindow *win, s25u_aperture_transform_t at) {
-    if (!g_island_enabled || !win || g_aperture_landscape || !at.valid ||
+    if (!g_island_enabled || !win || g_aperture_landscape || g_aperture_expanded || !at.valid ||
         win.bounds.size.width > win.bounds.size.height) {
         return CGAffineTransformIdentity;
     }
@@ -653,7 +654,7 @@ static CGAffineTransform desired_aperture_cg_transform(UIWindow *win, s25u_apert
 }
 
 static BOOL should_apply_aperture_portrait_transform(UIWindow *win) {
-    if (!g_island_enabled || !win || g_aperture_landscape || !g_aperture_transform.valid) {
+    if (!g_island_enabled || !win || g_aperture_landscape || g_aperture_expanded || !g_aperture_transform.valid) {
         return NO;
     }
     // Transform only while the window's coordinate space keeps the short edge (physical camera bezel) at y = 0.
@@ -680,6 +681,51 @@ static void set_aperture_window_alpha(UIWindow *w, CGFloat targetAlpha, BOOL for
     }
 }
 
+static BOOL aperture_layer_tree_is_animating(CALayer *layer, NSUInteger depth, NSUInteger *budget) {
+    if (!layer || !budget || *budget == 0 || depth > 4) {
+        return NO;
+    }
+    (*budget)--;
+    if (depth > 0 && layer.delegate && [layer.delegate isKindOfClass:[UIView class]]) {
+        UIView *v = (UIView *)layer.delegate;
+        if (v.layer == layer) {
+            NSString *cls = NSStringFromClass([v class]);
+            if (cls &&
+                ([cls isEqualToString:@"SBSystemApertureContainerView"] ||
+                 [cls isEqualToString:@"_SAUIProvidedViewContainerView"] ||
+                 [cls containsString:@"SystemApertureContainer"] ||
+                 [cls containsString:@"ProvidedViewContainer"]) &&
+                layer.animationKeys.count > 0) {
+                return YES;
+            }
+        }
+    }
+    if (depth >= 4 || *budget == 0) {
+        return NO;
+    }
+    NSArray<CALayer *> *subs = [layer.sublayers copy];
+    for (CALayer *sub in subs) {
+        if (aperture_layer_tree_is_animating(sub, depth + 1, budget)) {
+            return YES;
+        }
+        if (*budget == 0) {
+            break;
+        }
+    }
+    return NO;
+}
+
+static BOOL aperture_is_animating(UIWindow *win) {
+    if (!win || !win.layer) {
+        return NO;
+    }
+    if (win.layer.animationKeys.count > 0) {
+        return YES;
+    }
+    NSUInteger budget = 64;
+    return aperture_layer_tree_is_animating(win.layer, 0, &budget);
+}
+
 static BOOL layer_or_window_is_animating(CALayer *layer, UIView *view) {
     if (layer && layer.animationKeys.count > 0) {
         return YES;
@@ -690,8 +736,13 @@ static BOOL layer_or_window_is_animating(CALayer *layer, UIView *view) {
     if (view && view.layer && view.layer != layer && view.layer.animationKeys.count > 0) {
         return YES;
     }
-    if (view && view.window && view.window.layer && view.window.layer.animationKeys.count > 0) {
-        return YES;
+    if (view && view.window) {
+        if (is_system_aperture_window(view.window)) {
+            return aperture_is_animating(view.window);
+        }
+        if (view.window.layer && view.window.layer.animationKeys.count > 0) {
+            return YES;
+        }
     }
     return NO;
 }
@@ -700,15 +751,14 @@ static void hook_aperture_set_transform(id self_obj, SEL _cmd, CGAffineTransform
     CGAffineTransform target = transform;
     if (!g_applying_aperture_transform &&
         g_hooked_aperture_class && [self_obj isKindOfClass:g_hooked_aperture_class] &&
-        [self_obj isKindOfClass:[UIWindow class]] &&
-        is_identity_or_near(transform) &&
-        should_apply_aperture_portrait_transform((UIWindow *)self_obj)) {
+        [self_obj isKindOfClass:[UIWindow class]]) {
         UIWindow *win = (UIWindow *)self_obj;
-        if (win.layer && win.layer.animationKeys.count > 0) {
+        if (g_aperture_expanded || aperture_is_animating(win)) {
             if (g_role == S25U_ROLE_SPRINGBOARD) {
                 [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
             }
-        } else {
+        } else if (is_identity_or_near(transform) &&
+                   should_apply_aperture_portrait_transform(win)) {
             target = CGAffineTransformMake(g_aperture_transform.sx, 0.0,
                                            0.0, g_aperture_transform.sy,
                                            0.0, g_aperture_transform.ty);
@@ -762,8 +812,12 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
         g_aperture_portrait_dy = 0.0;
         g_aperture_transform = (s25u_aperture_transform_t){1.0, 1.0, 0.0, true};
         set_aperture_window_alpha(win, 0.0, YES);
-        if (is_axis_aligned_transform(win.transform) &&
-            !transform_matches(win.transform, CGAffineTransformIdentity)) {
+        if (aperture_is_animating(win)) {
+            if (g_role == S25U_ROLE_SPRINGBOARD) {
+                [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
+            }
+        } else if (is_axis_aligned_transform(win.transform) &&
+                   !transform_matches(win.transform, CGAffineTransformIdentity)) {
             g_applying_aperture_transform = YES;
             win.transform = CGAffineTransformIdentity;
             g_applying_aperture_transform = NO;
@@ -859,12 +913,12 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
                      fabs(prevAT.ty - desiredAT.ty) > 0.05;
     BOOL alphaDiffers = fabs(prevAlpha - win.alpha) > 0.01 ||
                         fabs(win.alpha - g_desired_aperture_alpha) > 0.01;
-    BOOL winAnimating = (win.layer && win.layer.animationKeys.count > 0);
+    BOOL winAnimating = aperture_is_animating(win);
 
     if (g_role == S25U_ROLE_SPRINGBOARD &&
-        (needsTransformUpdate || prevLandscape != isLandscape ||
+        (winAnimating || needsTransformUpdate || prevLandscape != isLandscape ||
          prevExpanded != isExpanded || alphaDiffers || atDiffers)) {
-        if (winAnimating || isExpanded) {
+        if (winAnimating || isExpanded || g_aperture_expanded) {
             [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
         } else {
             [[OneiOSS25UIslandOverlay sharedOverlay] scheduleRefresh];
@@ -2155,8 +2209,12 @@ static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
             BOOL isCurtain = is_system_aperture_curtain_window(w);
             if (shouldHide) {
                 set_aperture_window_alpha(w, 0.0, YES);
-                if (is_axis_aligned_transform(w.transform) &&
-                    !transform_matches(w.transform, CGAffineTransformIdentity)) {
+                if (aperture_is_animating(w)) {
+                    if (g_role == S25U_ROLE_SPRINGBOARD) {
+                        [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
+                    }
+                } else if (is_axis_aligned_transform(w.transform) &&
+                           !transform_matches(w.transform, CGAffineTransformIdentity)) {
                     g_applying_aperture_transform = YES;
                     w.transform = CGAffineTransformIdentity;
                     g_applying_aperture_transform = NO;
@@ -2177,8 +2235,7 @@ static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
                 double winTargetW = 0.0;
                 double winTargetY = 0.0;
                 double winTargetH = 0.0;
-                BOOL allowRounding = (!anyExpanded && !g_aperture_expanded &&
-                                      (!w.layer || w.layer.animationKeys.count == 0));
+                BOOL allowRounding = (!anyExpanded && !g_aperture_expanded && !aperture_is_animating(w));
                 scan_system_aperture_window(
                     w, screenBounds, isCurtain, allowRounding, NO, &winFound, &winExpanded,
                     &winTarget, &winTargetW, &winTargetY, &winTargetH);
@@ -2232,8 +2289,11 @@ static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
 
     BOOL deferredForAnimation = NO;
     for (UIWindow *w in activeApertureWindows) {
-        if (w.layer && w.layer.animationKeys.count > 0) {
+        if (aperture_is_animating(w)) {
             deferredForAnimation = YES;
+            continue;
+        }
+        if (anyExpanded || g_aperture_expanded) {
             continue;
         }
         CGAffineTransform desired = desired_aperture_cg_transform(w, g_aperture_transform);

@@ -497,6 +497,8 @@ pub struct Bridges {
     cell_slot_probes: Arc<Mutex<[Option<onecell::client::RadioSlotState>; 2]>>,
     cell_props_map: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     cell_ims_reg_state: Arc<AtomicU8>,
+    /// Redacted IMS `P-Associated-URI` MSISDN (in-memory only, never logged).
+    cell_ims_msisdn: Arc<Mutex<Option<onecell::client::RedactedMsisdn>>>,
     /// Resolved carrier APN profile for IRadioData `setDataProfile` / `setupDataCall`
     cell_profile: Option<onecell::iradio::DataProfileInfo>,
     /// Transient `<=6`-digit SIM home numeric prefix from `getImsiForApp` / `getprop` (zero PII, never logged)
@@ -647,6 +649,54 @@ impl Drop for CoalescingRadioPublisher {
     }
 }
 
+fn reap_child_bounded(pid: libc::pid_t, grace_ms: u64, label: &str) {
+    if pid <= 0 {
+        return;
+    }
+    let try_reap = |pid: libc::pid_t| -> Option<bool> {
+        let mut status = 0;
+        // SAFETY: `pid` is our spawned child process; `WNOHANG` returns immediately without blocking.
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            Some(true)
+        } else if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            Some(true)
+        } else if rc == 0 || (rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+
+    let poll_step = Duration::from_millis(10);
+    let grace_deadline = Instant::now() + Duration::from_millis(grace_ms);
+    loop {
+        if try_reap(pid) != Some(false) {
+            return;
+        }
+        if Instant::now() >= grace_deadline {
+            break;
+        }
+        std::thread::sleep(poll_step);
+    }
+
+    logi!("audio: {label} pid={pid} still alive after {grace_ms} ms; sending SIGKILL");
+    // SAFETY: `pid` is our still-running child process.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+
+    let kill_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if try_reap(pid) != Some(false) {
+            return;
+        }
+        if Instant::now() >= kill_deadline {
+            logi!("audio: warning: {label} pid={pid} did not reap within 500 ms after SIGKILL");
+            return;
+        }
+        std::thread::sleep(poll_step);
+    }
+}
+
 /// Voice-call audio backend bridging `onecell::ims::rtp::RtpMediaSession` to `oneios-audio --voice`.
 struct VoiceHelperAudioHook {
     helper_path: Option<String>,
@@ -703,11 +753,9 @@ impl VoiceHelperAudioHook {
             drop(h);
             if pid > 0 {
                 // SAFETY: `pid` is our spawned `oneios-audio --voice` child process.
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                    let mut status = 0;
-                    libc::waitpid(pid, &mut status, 0);
-                }
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+                let grace_ms = if send_stop { 250 } else { 50 };
+                reap_child_bounded(pid, grace_ms, "oneios-audio --voice");
             }
         }
     }
@@ -965,11 +1013,12 @@ struct ArbitratorCtx {
     slot_probes: Arc<Mutex<[Option<onecell::client::RadioSlotState>; 2]>>,
     props_map: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     ims_reg_state: Arc<AtomicU8>,
+    ims_msisdn: Arc<Mutex<Option<onecell::client::RedactedMsisdn>>>,
 }
 
 const QRTR_RF_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
-fn merge_cached_qrtr_rf(snap: &mut onecell::state::CellRfSnapshot) {
+fn merge_cached_qrtr_rf(snap: &mut onecell::state::CellRfSnapshot) -> Option<u32> {
     static QRTR_RF_CACHE: Mutex<Option<(Instant, Option<onecell::qrtr_rf::QrtrRfTelemetry>)>> = Mutex::new(None);
     let cached = {
         let g = QRTR_RF_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -983,9 +1032,11 @@ fn merge_cached_qrtr_rf(snap: &mut onecell::state::CellRfSnapshot) {
             probed
         }
     };
+    let pci = telem.as_ref().and_then(|t| t.serving_pci);
     if let Some(t) = telem {
         onecell::qrtr_rf::merge_rf_telemetry(snap, &t);
     }
+    pci
 }
 
 fn build_cell_pdp_config_wire(
@@ -1043,6 +1094,61 @@ fn active_cell_input_from_state(st: &onebridges::proto::ObCellState) -> onecell:
     }
 }
 
+fn build_cell_local_info_wire(
+    st: &onebridges::proto::ObCellState,
+    radio: Option<&onecell::client::RadioSlotState>,
+    qrtr_pci: Option<u32>,
+    sim_mgr: &onecell::sim_manager::SimManagerController,
+    ims_msisdn: Option<&onecell::client::RedactedMsisdn>,
+) -> [u8; onebridges::proto::OB_CELL_LOCAL_INFO_SIZE] {
+    use onebridges::proto::{
+        ObCellLocalInfo, Wire, OB_CELL_LOCAL_FLAG_CELL_ID, OB_CELL_LOCAL_FLAG_MSISDN, OB_CELL_LOCAL_FLAG_PCI,
+        OB_CELL_LOCAL_FLAG_TAC, OB_CELL_LOCAL_INFO_SIZE, OB_CELL_LOCAL_INFO_VERSION, OB_CELL_LOCAL_MSISDN_MAX,
+        OB_CELL_REG_NOT_REG, OB_CELL_SIM_ABSENT,
+    };
+    let mut info = ObCellLocalInfo {
+        version: OB_CELL_LOCAL_INFO_VERSION,
+        seq: st.seq,
+        slot_id: st.active_slot.clamp(1, 2),
+        rat_pref: sim_mgr.rat_pref(),
+        nr_sa_enabled: u8::from(sim_mgr.nr_sa_enabled()),
+        ..ObCellLocalInfo::default()
+    };
+    if st.sim_state != OB_CELL_SIM_ABSENT && st.reg_state != OB_CELL_REG_NOT_REG {
+        if let Some(num) = ims_msisdn.or_else(|| radio.and_then(|r| r.sim_msisdn.as_ref())) {
+            let s = num.as_str();
+            let mut copy_len = s.len().min(OB_CELL_LOCAL_MSISDN_MAX - 1);
+            while copy_len > 0 && !s.is_char_boundary(copy_len) {
+                copy_len -= 1;
+            }
+            if copy_len > 0 {
+                info.msisdn[..copy_len].copy_from_slice(&s.as_bytes()[..copy_len]);
+                info.flags |= OB_CELL_LOCAL_FLAG_MSISDN;
+            }
+        }
+        let loc = radio.and_then(|r| r.local_identity);
+        if let Some(tac) = loc.and_then(|l| l.tac) {
+            info.tac = tac;
+            info.flags |= OB_CELL_LOCAL_FLAG_TAC;
+        }
+        if let Some(cid) = loc.and_then(|l| l.cell_id) {
+            info.cell_id = cid;
+            info.flags |= OB_CELL_LOCAL_FLAG_CELL_ID;
+        }
+        if let Some(pci) = loc.and_then(|l| l.pci).or(qrtr_pci) {
+            info.pci = pci;
+            info.flags |= OB_CELL_LOCAL_FLAG_PCI;
+        }
+    }
+    let mut out = [0u8; OB_CELL_LOCAL_INFO_SIZE];
+    info.write_to(&mut out);
+    for b in &mut info.msisdn {
+        // SAFETY: `b` points to valid stack byte of `info.msisdn`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_cell_manager_and_rf(
     cell_status: &bridge_dev::CellStatus,
@@ -1053,16 +1159,26 @@ fn publish_cell_manager_and_rf(
     slot_probes: &[Option<onecell::client::RadioSlotState>; 2],
     auto_profile: &onecell::iradio::DataProfileInfo,
     ims_reg_state: u8,
+    ims_msisdn: Option<&onecell::client::RedactedMsisdn>,
 ) {
-    if let Some(r) = radio {
+    let qrtr_pci = if let Some(r) = radio {
         let mut rf_snap = r.rf_snapshot(ims_reg_state == 1);
-        merge_cached_qrtr_rf(&mut rf_snap);
+        let pci = merge_cached_qrtr_rf(&mut rf_snap);
         let rf_wire = rf_snap.to_wire(st.seq).to_wire_bytes();
         let _ = cell_status.update_rf_state(rf_wire);
-    }
+        pci
+    } else {
+        None
+    };
     let active = active_cell_input_from_state(st);
     let mgr_wire = sim_mgr.build_snapshot(&active, props_map, slot_probes, auto_profile, ims_reg_state).to_wire_bytes();
     let _ = cell_status.publish_manager_state(mgr_wire);
+    let mut local_wire = build_cell_local_info_wire(st, radio, qrtr_pci, sim_mgr, ims_msisdn);
+    let _ = cell_status.update_local_info(local_wire);
+    for b in &mut local_wire {
+        // SAFETY: `b` points to valid stack byte of `local_wire`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
 }
 
 impl ArbitratorCtx {
@@ -1094,6 +1210,15 @@ impl ArbitratorCtx {
                 let _ = client.get_data_registration_state(Duration::from_millis(800));
                 let _ = client.get_operator(Duration::from_millis(800));
                 let _ = client.get_signal_strength(Duration::from_millis(800));
+                let cur = client.state();
+                if cur.data_reg.as_ref().is_some_and(|r| r.reg_state.is_registered())
+                    && cur
+                        .local_identity
+                        .as_ref()
+                        .is_none_or(|l| l.tac.is_none() || l.cell_id.is_none() || l.pci.is_none())
+                {
+                    let _ = client.get_cell_info_list(Duration::from_millis(800));
+                }
                 self.last_signal_poll = Some(Instant::now());
                 st = client.state();
             } else {
@@ -1294,6 +1419,7 @@ impl ArbitratorCtx {
             };
             let props = self.props_map.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let state_now = self.cell_status.get().unwrap_or(merged);
+            let ims_num = self.ims_msisdn.lock().unwrap_or_else(PoisonError::into_inner).clone();
             publish_cell_manager_and_rf(
                 &self.cell_status,
                 &state_now,
@@ -1303,6 +1429,7 @@ impl ArbitratorCtx {
                 &probes,
                 &self.data_profile,
                 self.ims_reg_state.load(Acquire),
+                ims_num.as_ref(),
             );
         }
 
@@ -1941,6 +2068,62 @@ fn configure_rp_filter_zero(ifname: &str) {
     }
 }
 
+fn run_iptables(args: &[&str]) -> bool {
+    std::process::Command::new("iptables").args(args).output().is_ok_and(|o| o.status.success())
+}
+
+fn disable_uplink_offloads(ifname: &str) {
+    const OFFLOADS: [&str; 6] = ["gro", "rx-gro-hw", "rx-lro", "gso", "tso", "tx-udp-segmentation"];
+    let ethtool = if Path::new("/system/bin/ethtool").exists() { "/system/bin/ethtool" } else { "ethtool" };
+    let mut cleared: Vec<&'static str> = Vec::new();
+    for &feat in &OFFLOADS {
+        if std::process::Command::new(ethtool)
+            .args(["-K", ifname, feat, "off"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            cleared.push(feat);
+        }
+    }
+    if !cleared.is_empty() {
+        logi!("cell: disabled offloads on {ifname}: {}", cleared.join(", "));
+    }
+}
+
+fn tune_tap_and_inbound_tcpmss(up_if: &str, tap_name: &str) {
+    if Path::new(&format!("/sys/class/net/{tap_name}")).exists() {
+        let _ = run_ip(&["link", "set", "dev", tap_name, "txqueuelen", "1000"]);
+    }
+    let _ = run_iptables(&["-w", "-t", "mangle", "-N", "oneios_fwd"]);
+    if !run_iptables(&["-w", "-t", "mangle", "-C", "FORWARD", "-j", "oneios_fwd"]) {
+        let _ = run_iptables(&["-w", "-t", "mangle", "-I", "FORWARD", "1", "-j", "oneios_fwd"]);
+    }
+    let check_in = [
+        "-w",
+        "-t",
+        "mangle",
+        "-C",
+        "oneios_fwd",
+        "-i",
+        up_if,
+        "-o",
+        tap_name,
+        "-p",
+        "tcp",
+        "--tcp-flags",
+        "SYN,RST",
+        "SYN",
+        "-j",
+        "TCPMSS",
+        "--clamp-mss-to-pmtu",
+    ];
+    if !run_iptables(&check_in) {
+        let mut add_in = check_in;
+        add_in[3] = "-A";
+        let _ = run_iptables(&add_in);
+    }
+}
+
 fn ensure_data_call_link_with_flags(
     dc: &onecell::iradio::SetupDataCallResult,
     ipv4: &[(String, String)],
@@ -1953,6 +2136,14 @@ fn ensure_data_call_link_with_flags(
     let table = cell_table_number(&dc.ifname)?;
     let tbl_str = table.to_string();
     let clat_name = format!("v4-{}", dc.ifname);
+    if install_global_uplink {
+        disable_uplink_offloads(&dc.ifname);
+        tune_tap_and_inbound_tcpmss(&dc.ifname, "oneios0");
+        if Path::new(&format!("/sys/class/net/{clat_name}")).exists() {
+            disable_uplink_offloads(&clat_name);
+            tune_tap_and_inbound_tcpmss(&clat_name, "oneios0");
+        }
+    }
     let mut v4_cidr: Option<String> = None;
     let mut v6_cidr: Option<String> = None;
     let mut v6_rule_installed = false;
@@ -2357,6 +2548,7 @@ impl Bridges {
             let auto_prof = self.cell_profile.clone().unwrap_or_else(|| onecell::iradio::DataProfileInfo::internet(""));
             let probes = self.cell_slot_probes.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let state_now = cell_status.get().unwrap_or(base_cell);
+            let ims_num = self.cell_ims_msisdn.lock().unwrap_or_else(PoisonError::into_inner).clone();
             publish_cell_manager_and_rf(
                 cell_status,
                 &state_now,
@@ -2366,6 +2558,7 @@ impl Bridges {
                 &probes,
                 &auto_prof,
                 self.cell_ims_reg_state.load(Acquire),
+                ims_num.as_ref(),
             );
         }
         let mut cell_uplink: Option<String> = None;
@@ -2403,6 +2596,15 @@ impl Bridges {
             match opened {
                 Some(client) => {
                     let mut st = client.refresh_all(Duration::from_millis(1500));
+                    if let Some(bmp) = st.allowed_network_types_bitmap {
+                        let init_pref = if (bmp & onecell::iradio::RAF_NR) != 0 {
+                            onecell::sim_manager::OB_CELL_RAT_PREF_5G_AUTO
+                        } else {
+                            onecell::sim_manager::OB_CELL_RAT_PREF_LTE
+                        };
+                        self.cell_sim_manager
+                            .set_initial_rat_pref(init_pref, st.nr_dual_connectivity_enabled.unwrap_or(true));
+                    }
                     self.cell_slot_probes.lock().unwrap_or_else(PoisonError::into_inner)[slot_idx] = Some(st.clone());
                     let other_idx = other_slot.index() as usize;
                     if snap.props.sim.get(other_idx).is_some_and(|s| s.present()) {
@@ -2453,6 +2655,7 @@ impl Bridges {
                     let probes_cb = Arc::clone(&self.cell_slot_probes);
                     let props_cb = Arc::clone(&self.cell_props_map);
                     let ims_cb = Arc::clone(&self.cell_ims_reg_state);
+                    let ims_m_cb = Arc::clone(&self.cell_ims_msisdn);
                     let auto_prof_cb = profile.clone();
                     let pub_worker = CoalescingRadioPublisher::spawn(move |radio| {
                         let merged = cell_state_merge_radio(&base_cell, &radio);
@@ -2464,6 +2667,7 @@ impl Bridges {
                         };
                         let props = props_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
                         let state_now = status_cb.get().unwrap_or(merged);
+                        let ims_num = ims_m_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
                         publish_cell_manager_and_rf(
                             &status_cb,
                             &state_now,
@@ -2473,6 +2677,7 @@ impl Bridges {
                             &probes,
                             &auto_prof_cb,
                             ims_cb.load(Acquire),
+                            ims_num.as_ref(),
                         );
                         if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                             let _ = tx.send(CellArbMsg::RadioChanged);
@@ -2550,6 +2755,7 @@ impl Bridges {
                             g.clone()
                         };
                         let state_now = cell_status.get().unwrap_or(base_cell);
+                        let ims_num = self.cell_ims_msisdn.lock().unwrap_or_else(PoisonError::into_inner).clone();
                         publish_cell_manager_and_rf(
                             cell_status,
                             &state_now,
@@ -2559,6 +2765,7 @@ impl Bridges {
                             &probes,
                             &profile,
                             self.cell_ims_reg_state.load(Acquire),
+                            ims_num.as_ref(),
                         );
                     }
                     logi!("{}", st.summary_line());
@@ -2691,6 +2898,7 @@ impl Bridges {
         // Registered unconditionally below by install_cell_ipc_handler so SIM manager commands work without SMS/voice.
         let ims_status_sink = Arc::clone(cell_status);
         let ims_state_slot = Arc::clone(&self.cell_ims_reg_state);
+        let ims_msisdn_slot = Arc::clone(&self.cell_ims_msisdn);
         let ims_sim_mgr = Arc::clone(&self.cell_sim_manager);
         let ims_probes = Arc::clone(&self.cell_slot_probes);
         let ims_props = Arc::clone(&self.cell_props_map);
@@ -2723,6 +2931,7 @@ impl Bridges {
                             let radio_opt = ims_client.as_ref().map(|c| c.state());
                             let props = ims_props.lock().unwrap_or_else(PoisonError::into_inner).clone();
                             let probes = ims_probes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                            let ims_num = ims_msisdn_slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
                             publish_cell_manager_and_rf(
                                 &ims_status_sink,
                                 &st_now,
@@ -2732,6 +2941,7 @@ impl Bridges {
                                 &probes,
                                 &ims_auto_prof,
                                 reg_state,
+                                ims_num.as_ref(),
                             );
                         }
                     };
@@ -2797,10 +3007,23 @@ impl Bridges {
                                         attempt + 1
                                     );
                                     if probe.is_volte_capable() && !is_stopped() {
-                                        let reg = voice_arc
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner)
-                                            .start_ims_registration(probe, rc.as_ref(), Duration::from_secs(3));
+                                        let reg = {
+                                            let mut vb = voice_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                                            sync_voice_cell_identity(&mut vb, &rc.state());
+                                            let res = vb.start_ims_registration(
+                                                probe,
+                                                rc.as_ref(),
+                                                Duration::from_secs(3),
+                                            );
+                                            if res.as_ref().is_ok_and(|c| (200..300).contains(c)) {
+                                                let pau_num = vb.associated_msisdn();
+                                                if pau_num.is_some() {
+                                                    *ims_msisdn_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                                        pau_num;
+                                                }
+                                            }
+                                            res
+                                        };
                                         match reg {
                                             Ok(code) => {
                                                 if (200..300).contains(&code) {
@@ -2847,12 +3070,15 @@ impl Bridges {
                     let mut ticks = 0u32;
                     loop {
                         let mut sms_over_ims = Vec::new();
-                        let active_rat = client_rat.as_ref().and_then(|c| c.state().data_reg.map(|r| r.rat));
+                        let radio_now = client_rat.as_ref().map(|c| c.state());
                         let mut ims_dirty_state = None;
                         {
                             let mut vb = voice_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                            if let Some(rat) = active_rat {
-                                vb.ims.set_active_rat(rat);
+                            if let Some(ref st_r) = radio_now {
+                                if let Some(reg) = &st_r.data_reg {
+                                    vb.ims.set_active_rat(reg.rat);
+                                }
+                                sync_voice_cell_identity(&mut vb, st_r);
                             }
                             for _ in 0..16 {
                                 let rx = match vb.ims.transport.as_mut() {
@@ -2884,12 +3110,25 @@ impl Bridges {
                             vb.tick_timers(Instant::now());
                             if vb.ims.take_reg_status_dirty() {
                                 vb.emit_ims_status();
+                                let pau_num = vb.associated_msisdn();
+                                if pau_num.is_some() {
+                                    *ims_msisdn_slot.lock().unwrap_or_else(PoisonError::into_inner) = pau_num;
+                                }
                                 let st_code = match vb.ims.reg_state() {
                                     onecell::ims::sip::ImsRegState::Registered => 1,
                                     onecell::ims::sip::ImsRegState::Registering => 2,
                                     _ => 3,
                                 };
                                 ims_dirty_state = Some(st_code);
+                            } else {
+                                let pau_num = vb.associated_msisdn();
+                                if pau_num.is_some() {
+                                    let mut g = ims_msisdn_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                    if *g != pau_num {
+                                        *g = pau_num;
+                                        ims_dirty_state = Some(ims_state_slot.load(Acquire));
+                                    }
+                                }
                             }
                             ticks = ticks.wrapping_add(1);
                             if ticks % 40 == 0 && !(vb.has_active_rtp() && !vb.has_cs_calls()) {
@@ -2989,10 +3228,11 @@ impl Bridges {
         let probes_cb = Arc::clone(&self.cell_slot_probes);
         let props_cb = Arc::clone(&self.cell_props_map);
         let ims_cb = Arc::clone(&self.cell_ims_reg_state);
+        let ims_m_cb = Arc::clone(&self.cell_ims_msisdn);
         let auto_prof = self.cell_profile.clone().unwrap_or_else(|| onecell::iradio::DataProfileInfo::internet(""));
         let worker = CellIpcWorker::spawn(move |msg_type, payload| {
-            use onebridges::proto::{OB_CELL_SET_APN, OB_CELL_SET_DATA_SLOT, OB_CELL_SET_ROAMING};
-            if matches!(msg_type, OB_CELL_SET_APN | OB_CELL_SET_DATA_SLOT | OB_CELL_SET_ROAMING) {
+            use onebridges::proto::{OB_CELL_SET_APN, OB_CELL_SET_DATA_SLOT, OB_CELL_SET_RAT, OB_CELL_SET_ROAMING};
+            if matches!(msg_type, OB_CELL_SET_APN | OB_CELL_SET_DATA_SLOT | OB_CELL_SET_ROAMING | OB_CELL_SET_RAT) {
                 if let Some(cmd) = sim_mgr.apply_guest_command(msg_type, payload) {
                     match &cmd {
                         onecell::sim_manager::SimControlCommand::SetDataSlot { slot } => {
@@ -3014,11 +3254,30 @@ impl Bridges {
                                 let _ = tx.send(CellArbMsg::RadioChanged);
                             }
                         }
+                        onecell::sim_manager::SimControlCommand::SetRat { rat_pref, nr_sa_enabled, .. } => {
+                            if let Some(c) = &cell_cb {
+                                match c.apply_rat_preference(*rat_pref, *nr_sa_enabled, Duration::from_millis(2000)) {
+                                    Ok(bmp) => logi!(
+                                        "cell: applied rat_pref={} nr_sa={} bitmap=0x{:x}",
+                                        rat_pref,
+                                        nr_sa_enabled,
+                                        bmp
+                                    ),
+                                    Err(e) => {
+                                        logi!("cell: apply_rat_preference rat_pref={} failed: {e}", rat_pref);
+                                    }
+                                }
+                            }
+                            if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                                let _ = tx.send(CellArbMsg::RadioChanged);
+                            }
+                        }
                     }
                     if let Some(st) = status_cb.get() {
                         let radio_opt = cell_cb.as_ref().map(|c| c.state());
                         let props = props_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
                         let probes = probes_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                        let ims_num = ims_m_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
                         publish_cell_manager_and_rf(
                             &status_cb,
                             &st,
@@ -3028,10 +3287,18 @@ impl Bridges {
                             &probes,
                             &auto_prof,
                             ims_cb.load(Acquire),
+                            ims_num.as_ref(),
                         );
                     }
                 }
                 return;
+            }
+            if msg_type == onebridges::proto::OB_CELL_VOICE_CMD {
+                if let (Some(c), Some(v)) = (&cell_cb, &voice_cb) {
+                    let st_r = c.state();
+                    let mut vb = v.lock().unwrap_or_else(PoisonError::into_inner);
+                    sync_voice_cell_identity(&mut vb, &st_r);
+                }
             }
             dispatch_cell_ipc_frame(sms_cb.as_deref(), voice_cb.as_deref(), msg_type, payload);
         });
@@ -3215,6 +3482,13 @@ fn cell_ipc_opts_in(
 ) -> bool {
     let env_val = std::env::var(env_key).ok();
     cell_ipc_opts_in_with(conf_val, given_in_conf, boot_args, enable_arg, disable_arg, env_val.as_deref())
+}
+
+fn sync_voice_cell_identity(vb: &mut onecell::voice_bridge::VoiceBridge, radio: &onecell::client::RadioSlotState) {
+    let plmn = radio.data_reg.as_ref().map(|r| r.registered_plmn.as_str()).filter(|s| !s.is_empty());
+    let tac = radio.local_identity.and_then(|l| l.tac);
+    let cell_id = radio.local_identity.and_then(|l| l.cell_id);
+    vb.set_cell_identity(plmn, tac, cell_id);
 }
 
 fn dispatch_cell_ipc_frame(
@@ -3987,6 +4261,7 @@ impl Bridges {
                             slot_probes: Arc::clone(&self.cell_slot_probes),
                             props_map: Arc::clone(&self.cell_props_map),
                             ims_reg_state: Arc::clone(&self.cell_ims_reg_state),
+                            ims_msisdn: Arc::clone(&self.cell_ims_msisdn),
                         };
                         if let Some(arb) = CellUplinkArbitrator::start(ctx) {
                             let arb_tx = arb.tx.clone();
@@ -4231,9 +4506,11 @@ impl Bridges {
             let _ = a.stop(true);
             let _ = a.stop(false);
             let pid = a.pid();
+            drop(a);
             if pid > 0 {
                 // SAFETY: our audio helper child process (spawned by AudioHelper::spawn).
                 unsafe { libc::kill(pid, libc::SIGTERM) };
+                reap_child_bounded(pid, 250, "oneios-audio");
             }
         }
         if let Some(b) = self.brightness.take() {

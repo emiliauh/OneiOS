@@ -144,6 +144,18 @@ fn cell_proto_matches_the_c_header() {
         ("OB_CELL_PDP_CONFIG", OB_CELL_PDP_CONFIG.into()),
         ("OB_CELL_QMUX_TX", OB_CELL_QMUX_TX.into()),
         ("OB_CELL_QMUX_RX", OB_CELL_QMUX_RX.into()),
+        ("OB_CELL_LOCAL_INFO", OB_CELL_LOCAL_INFO.into()),
+        ("OB_CELL_SET_RAT", OB_CELL_SET_RAT.into()),
+        ("OB_CELL_LOCAL_INFO_VERSION", OB_CELL_LOCAL_INFO_VERSION.into()),
+        ("OB_CELL_LOCAL_MSISDN_MAX", OB_CELL_LOCAL_MSISDN_MAX as i64),
+        ("OB_CELL_LOCAL_FLAG_MSISDN", OB_CELL_LOCAL_FLAG_MSISDN.into()),
+        ("OB_CELL_LOCAL_FLAG_TAC", OB_CELL_LOCAL_FLAG_TAC.into()),
+        ("OB_CELL_LOCAL_FLAG_CELL_ID", OB_CELL_LOCAL_FLAG_CELL_ID.into()),
+        ("OB_CELL_LOCAL_FLAG_PCI", OB_CELL_LOCAL_FLAG_PCI.into()),
+        ("OB_CELL_RAT_PREF_5G_AUTO", OB_CELL_RAT_PREF_5G_AUTO.into()),
+        ("OB_CELL_RAT_PREF_5G_ON", OB_CELL_RAT_PREF_5G_ON.into()),
+        ("OB_CELL_RAT_PREF_LTE", OB_CELL_RAT_PREF_LTE.into()),
+        ("OB_CELL_NR_SA_UNCHANGED", OB_CELL_NR_SA_UNCHANGED.into()),
         ("OB_CELL_PDP_CFG_VERSION", OB_CELL_PDP_CFG_VERSION.into()),
         ("OB_CELL_PDP_FLAG_LINK_UP", OB_CELL_PDP_FLAG_LINK_UP.into()),
         ("OB_CELL_PDP_FLAG_IPV4", OB_CELL_PDP_FLAG_IPV4.into()),
@@ -229,6 +241,9 @@ fn cell_proto_matches_the_c_header() {
     assert_eq!(ObCellPdpConfig::SIZE, 56);
     assert_eq!(ObCellQmuxHdr::SIZE, 4);
     assert_eq!(OB_CELL_QMUX_MAX_PAYLOAD, 2044);
+    assert_eq!(ObCellLocalInfo::SIZE, 80);
+    assert_eq!(ObCellSetRat::SIZE, 8);
+    assert_eq!(OB_CELL_IOC_SET_RAT, 0x8008_4305);
     #[rustfmt::skip]
     check_struct::<ObCellStateV1>(&h, "ob_cell_state_v1", &[
         "version", "flags", "active_slot", "slot_count", "sim_state", "reg_state",
@@ -284,6 +299,15 @@ fn cell_proto_matches_the_c_header() {
     check_struct::<ObCellQmuxHdr>(&h, "ob_cell_qmux_hdr", &[
         "channel", "reserved",
     ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellLocalInfo>(&h, "ob_cell_local_info", &[
+        "version", "seq", "flags", "tac", "pci", "reserved0",
+        "cell_id", "msisdn", "slot_id", "rat_pref", "nr_sa_enabled", "reserved",
+    ]);
+    #[rustfmt::skip]
+    check_struct::<ObCellSetRat>(&h, "ob_cell_set_rat", &[
+        "slot_id", "rat_pref", "nr_sa_enabled", "reserved",
+    ]);
     let pdp = ObCellPdpConfig {
         version: OB_CELL_PDP_CFG_VERSION,
         seq: 7,
@@ -302,7 +326,44 @@ fn cell_proto_matches_the_c_header() {
     assert_eq!(ObCellPdpConfig::parse(&pdp_bytes), Some(pdp));
     let qmux = ObCellQmuxHdr { channel: OB_CELL_QMUX_CH_QMUX1, reserved: [0; 3] };
     assert_eq!(ObCellQmuxHdr::parse(&qmux.to_bytes()), Some(qmux));
+    let mut msisdn = [0u8; OB_CELL_LOCAL_MSISDN_MAX];
+    msisdn[..12].copy_from_slice(b"+15551234567");
+    let local = ObCellLocalInfo {
+        version: OB_CELL_LOCAL_INFO_VERSION,
+        seq: 3,
+        flags: OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC | OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI,
+        tac: 54321,
+        pci: 317,
+        reserved0: 0,
+        cell_id: 987_654_321,
+        msisdn,
+        slot_id: 1,
+        rat_pref: OB_CELL_RAT_PREF_5G_ON,
+        nr_sa_enabled: 1,
+        reserved: [0; 13],
+    };
+    let local_bytes = local.to_bytes();
+    assert_eq!(local_bytes.len(), OB_CELL_LOCAL_INFO_SIZE);
+    assert_eq!(ObCellLocalInfo::parse(&local_bytes), Some(local));
+    let local_dbg = format!("{local:?}");
+    assert!(local_dbg.contains("has_msisdn: true"), "{local_dbg}");
+    assert!(
+        !local_dbg.contains("15551234567")
+            && !local_dbg.contains("54321")
+            && !local_dbg.contains("317")
+            && !local_dbg.contains("987654321"),
+        "{local_dbg}"
+    );
+    let rat = ObCellSetRat {
+        slot_id: 1,
+        rat_pref: OB_CELL_RAT_PREF_LTE,
+        nr_sa_enabled: OB_CELL_NR_SA_UNCHANGED,
+        reserved: [0; 5],
+    };
+    assert_eq!(ObCellSetRat::parse(&rat.to_bytes()), Some(rat));
     assert!(is_cell_guest_ipc_kind(OB_CELL_QMUX_TX));
+    assert!(is_cell_guest_ipc_kind(OB_CELL_SET_RAT));
     assert!(is_cell_host_ipc_kind(OB_CELL_PDP_CONFIG));
     assert!(is_cell_host_ipc_kind(OB_CELL_QMUX_RX));
+    assert!(is_cell_host_ipc_kind(OB_CELL_LOCAL_INFO));
 }

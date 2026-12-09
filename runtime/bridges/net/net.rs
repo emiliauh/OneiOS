@@ -13,6 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use xh_core::bytes::be;
 use xh_core::sys::{errno, strerror};
 
@@ -251,10 +252,11 @@ pub struct Counts {
     to_tap: AtomicU64,
     tap_errors: AtomicU64,
     tap_last_errno: AtomicU64,
-    /// Frames read from the tap, and of them handed to the guest and dropped (its receive ring full).
+    /// Frames read from the tap, and of them handed to the guest, dropped (its receive ring full), and oversize (> 1514 B).
     from_tap: AtomicU64,
     to_guest: AtomicU64,
     guest_dropped: AtomicU64,
+    tap_oversize: AtomicU64,
     /// The frames from the tap by kind (BACK_NAMES), the last DNS error's RCODE, where they were addressed (en0's
     /// address as the guest's last frame gave it; broadcast or multicast; another address), and the checksums
     /// repair_checksums set right (IPv4 header, UDP or TCP).
@@ -269,10 +271,11 @@ pub struct Counts {
     /// The last ICMP unreachable from the tap, as text: who sent it, its code, the packet it quotes (kind.rs
     /// `unreachable`). Kept across lines (the last one seen), so a line says what the errors are about.
     last_unreachable: std::sync::Mutex<String>,
-    /// DNS queries the relay took (DnsRelay), the answers it handed the guest, the sends that failed, and the
-    /// servers it asks (text, kept across lines).
+    /// DNS queries the relay took (DnsRelay), the answers it handed the guest, the answers dropped by a full ring,
+    /// the sends that failed, and the servers it asks (text, kept across lines).
     dns_relayed: AtomicU64,
     dns_relay_answers: AtomicU64,
+    relay_dropped: AtomicU64,
     dns_relay_failed: AtomicU64,
     dns_relay_servers: std::sync::Mutex<String>,
 }
@@ -317,15 +320,20 @@ impl Counts {
         let (answered, taken) = (Counts::take(&self.dhcp_answered), Counts::take(&self.dhcp_taken));
         let (to_tap, errors) = (Counts::take(&self.to_tap), Counts::take(&self.tap_errors));
         let last = self.tap_last_errno.load(Ordering::Relaxed);
-        let (from_tap, to_guest, dropped) =
-            (Counts::take(&self.from_tap), Counts::take(&self.to_guest), Counts::take(&self.guest_dropped));
+        let (from_tap, to_guest, dropped, oversize) = (
+            Counts::take(&self.from_tap),
+            Counts::take(&self.to_guest),
+            Counts::take(&self.guest_dropped),
+            Counts::take(&self.tap_oversize),
+        );
         let total: u64 = g.iter().sum();
-        let (relayed, relay_answers, relay_failed) = (
+        let (relayed, relay_answers, relay_dropped, relay_failed) = (
             Counts::take(&self.dns_relayed),
             Counts::take(&self.dns_relay_answers),
+            Counts::take(&self.relay_dropped),
             Counts::take(&self.dns_relay_failed),
         );
-        if total == 0 && from_tap == 0 && answered == 0 && relay_answers == 0 {
+        if total == 0 && from_tap == 0 && answered == 0 && relay_answers == 0 && relay_dropped == 0 {
             return None;
         }
         let back: Vec<u64> = self.back.iter().map(Counts::take).collect();
@@ -354,21 +362,23 @@ impl Counts {
                 tail += &format!("; last unreachable: {u}");
             }
         }
-        if relayed + relay_answers + relay_failed > 0 {
+        if relayed + relay_answers + relay_dropped + relay_failed > 0 {
             let servers = self.dns_relay_servers.lock().map(|s| s.clone()).unwrap_or_default();
+            let drop_part = if relay_dropped > 0 { format!(", {relay_dropped} dropped") } else { String::new() };
             tail += &format!(
-                "; dns relay: {relayed} asked, {relay_answers} answered, {relay_failed} sends failed (servers {servers})"
+                "; dns relay: {relayed} asked, {relay_answers} answered{drop_part}, {relay_failed} sends failed (servers {servers})"
             );
         }
         let mac = self.guest_mac.load(Ordering::Relaxed);
         if mac != 0 {
             tail += &format!("; en0 {} ({} changes)", mac_text(mac), self.guest_mac_changes.load(Ordering::Relaxed));
         }
+        let oversize_part = if oversize > 0 { format!(", oversize {oversize}") } else { String::new() };
         Some(
             format!(
                 "net: {seconds} s: from the guest {total} (arp {}, dhcp {}, dns {}, tcp syn {}, ipv4 other {}, ipv6 {}, other \
                  {}); dhcp answered {answered}, taken {taken}; to the tap {to_tap} ({errors} failed{}); from the tap \
-                 {from_tap}: to the guest {to_guest}, dropped {dropped}",
+                 {from_tap}: to the guest {to_guest}, dropped {dropped}{oversize_part}",
                 g[0],
                 g[1],
                 g[2],
@@ -471,7 +481,12 @@ impl std::fmt::Debug for Net {
 /// Seconds between two `net:` lines (a line only when something moved).
 const COUNTS_PERIOD_S: u64 = 60;
 
-fn encapsulate_raw_ip(dst_mac: [u8; 6], guest_mac: [u8; 6], pkt: &[u8]) -> Result<Vec<u8>, i32> {
+fn encapsulate_raw_ip_into(
+    dst_mac: [u8; 6],
+    guest_mac: [u8; 6],
+    pkt: &[u8],
+    out: &mut [u8; FRAME_MAX],
+) -> Result<usize, i32> {
     if pkt.len() > FRAME_MAX - 14 {
         return Err(libc::EINVAL);
     }
@@ -482,12 +497,22 @@ fn encapsulate_raw_ip(dst_mac: [u8; 6], guest_mac: [u8; 6], pkt: &[u8]) -> Resul
     } else {
         return Err(libc::EINVAL);
     };
-    let mut eth = Vec::with_capacity(14 + pkt.len());
-    eth.extend_from_slice(&dst_mac);
-    eth.extend_from_slice(&guest_mac);
-    eth.extend_from_slice(&ethertype.to_be_bytes());
-    eth.extend_from_slice(pkt);
-    Ok(eth)
+    out[..6].copy_from_slice(&dst_mac);
+    out[6..12].copy_from_slice(&guest_mac);
+    out[12..14].copy_from_slice(&ethertype.to_be_bytes());
+    let total = 14 + pkt.len();
+    out[14..total].copy_from_slice(pkt);
+    Ok(total)
+}
+
+fn set_nonblocking(fd: std::os::fd::RawFd) {
+    // SAFETY: `fd` is an open file descriptor owned by `Net`/`DnsRelay`.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
 }
 
 const DEFAULT_PDP_GUEST_MAC: [u8; 6] = [0x02, 0x4f, 0x69, 0x4f, 0x53, 0x02];
@@ -574,6 +599,8 @@ fn receiver(
     config: NetConfig,
     tap_mac: Arc<AtomicU64>,
 ) {
+    const RX_BATCH_MAX: usize = 64;
+    set_nonblocking(fd.as_raw_fd());
     let mut frame = [0u8; FRAME_MAX + 64];
     let mut fds = [
         libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -602,37 +629,51 @@ fn receiver(
             }
             continue;
         }
-        // SAFETY: `frame` is a writable buffer of its length.
-        let got = unsafe { libc::read(fd.as_raw_fd(), frame.as_mut_ptr().cast(), frame.len()) };
-        if got > 0 {
-            let n = got as usize;
-            counts.from_tap.fetch_add(1, Ordering::Relaxed);
-            counts.back_frame(&mut frame[..n]);
-            if config.pdp_raw_ip {
-                if let Some((req_mac, reply)) = pdp_arp_reply(&config, &frame[..n]) {
-                    if req_mac != [0; 6] && (req_mac[0] & 1) == 0 {
-                        tap_mac.store(mac_value(&req_mac), Ordering::Relaxed);
+        let mut eof_or_fatal = false;
+        for _ in 0..RX_BATCH_MAX {
+            // SAFETY: `frame` is a writable buffer of its length.
+            let got = unsafe { libc::read(fd.as_raw_fd(), frame.as_mut_ptr().cast(), frame.len()) };
+            if got > 0 {
+                let n = got as usize;
+                counts.from_tap.fetch_add(1, Ordering::Relaxed);
+                if n > FRAME_MAX {
+                    counts.tap_oversize.fetch_add(1, Ordering::Relaxed);
+                }
+                counts.back_frame(&mut frame[..n]);
+                if config.pdp_raw_ip {
+                    if let Some((req_mac, reply)) = pdp_arp_reply(&config, &frame[..n]) {
+                        if req_mac != [0; 6] && (req_mac[0] & 1) == 0 {
+                            tap_mac.store(mac_value(&req_mac), Ordering::Relaxed);
+                        }
+                        // SAFETY: `reply` is a valid buffer of its length.
+                        if unsafe { libc::write(fd.as_raw_fd(), reply.as_ptr().cast(), reply.len()) } < 0 {
+                            let e = errno();
+                            counts.tap_errors.fetch_add(1, Ordering::Relaxed);
+                            counts.tap_last_errno.store(e as u64, Ordering::Relaxed);
+                        } else {
+                            counts.to_tap.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    // SAFETY: `reply` is a valid buffer of its length.
-                    if unsafe { libc::write(fd.as_raw_fd(), reply.as_ptr().cast(), reply.len()) } < 0 {
-                        let e = errno();
-                        counts.tap_errors.fetch_add(1, Ordering::Relaxed);
-                        counts.tap_last_errno.store(e as u64, Ordering::Relaxed);
-                    } else {
-                        counts.to_tap.fetch_add(1, Ordering::Relaxed);
+                }
+                match deliver_rx_frame(config.pdp_raw_ip, &rx, &frame[..n]) {
+                    Some(true) => {
+                        counts.to_guest.fetch_add(1, Ordering::Relaxed);
                     }
+                    Some(false) => {
+                        counts.guest_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {}
                 }
+            } else if got < 0 && errno() == libc::EINTR {
+                continue;
+            } else if got < 0 && matches!(errno(), libc::EAGAIN | libc::EWOULDBLOCK) {
+                break;
+            } else {
+                eof_or_fatal = true;
+                break;
             }
-            match deliver_rx_frame(config.pdp_raw_ip, &rx, &frame[..n]) {
-                Some(true) => {
-                    counts.to_guest.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(false) => {
-                    counts.guest_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                None => {}
-            }
-        } else if got == 0 || !matches!(errno(), libc::EINTR | libc::EAGAIN) {
+        }
+        if eof_or_fatal {
             break;
         }
     }
@@ -694,7 +735,7 @@ fn bind_socket_device(_fd: std::os::fd::RawFd, _iface: Option<&str>) -> bool {
     false
 }
 
-/// A query the relay sent on: whom to answer and with which ID.
+/// A query the relay sent on: whom to answer, which ID, and any untried fallback servers after `RELAY_FALLBACK_DELAY`.
 struct Pending {
     guest_mac: [u8; 6],
     router_mac: [u8; 6],
@@ -702,28 +743,76 @@ struct Pending {
     server: [u8; 4],
     port: u16,
     id: u16,
-    at: std::time::Instant,
+    at: Instant,
+    message: Vec<u8>,
+    fallbacks: Vec<[u8; 4]>,
+    fallback_sent: bool,
 }
 
-/// The guest's DNS over the bridge's own UDP socket (why: kind.rs `DnsQuery`). Each query goes to the uplink's gateway,
-/// the server the guest asked (unless it is the tap's own address), any carrier DNS servers, and the configured public
-/// servers at once, under an ID of the relay's; the first answer goes back to the guest as if from the server it
-/// asked, the later ones are dropped.
+/// The guest's DNS over the bridge's own UDP socket (why: kind.rs `DnsQuery`). Each query goes first to the top
+/// server in the prioritized list; if no answer arrives within `RELAY_FALLBACK_DELAY` (180 ms), any remaining fallback
+/// servers are queried then, preventing an initial packet burst on cellular uplinks.
 struct DnsRelay {
     sock: Arc<OwnedFd>,
     pending: Arc<std::sync::Mutex<std::collections::HashMap<u16, Pending>>>,
     next: std::sync::atomic::AtomicU32,
     public: Vec<[u8; 4]>,
     net: (u32, u32),
-    bound_gen: AtomicU64,
-    bound_iface: std::sync::Mutex<Option<String>>,
+    bound_gen: Arc<AtomicU64>,
+    bound_iface: Arc<std::sync::Mutex<Option<String>>>,
     running: Arc<AtomicBool>,
     wake: OwnedFd,
     thread: Option<JoinHandle<()>>,
 }
 
+/// Delay before fanning a DNS query out to secondary servers when the primary server has not answered yet.
+const RELAY_FALLBACK_DELAY: Duration = Duration::from_millis(180);
+
 /// Queries older than this are forgotten (the guest asked again long before).
 const RELAY_PENDING_S: u64 = 10;
+
+fn send_dns_udp(
+    sock: &OwnedFd,
+    bound_iface: &std::sync::Mutex<Option<String>>,
+    bound_gen: &AtomicU64,
+    server: [u8; 4],
+    message: &[u8],
+    counts: &Counts,
+) -> bool {
+    let to = sockaddr(server, 53);
+    let send_once = || {
+        // SAFETY: a valid buffer of its length and a sockaddr_in of its size.
+        unsafe {
+            libc::sendto(
+                sock.as_raw_fd(),
+                message.as_ptr().cast(),
+                message.len(),
+                libc::MSG_DONTWAIT,
+                std::ptr::addr_of!(to).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        }
+    };
+    let mut n = send_once();
+    if n < 0 {
+        let err = errno();
+        if matches!(err, libc::ENETUNREACH | libc::ENODEV | libc::EINVAL | libc::EPERM) {
+            let mut bound = bound_iface.lock().unwrap_or_else(|e| e.into_inner());
+            if bound.take().is_some() {
+                let _ = bind_socket_device(sock.as_raw_fd(), None);
+                // Force future queries to re-attempt SO_BINDTODEVICE once the interface settles.
+                bound_gen.store(u64::MAX, Ordering::Release);
+                n = send_once();
+            }
+        }
+    }
+    if n < 0 {
+        counts.dns_relay_failed.fetch_add(1, Ordering::Relaxed);
+        false
+    } else {
+        true
+    }
+}
 
 fn sockaddr(ip: [u8; 4], port: u16) -> libc::sockaddr_in {
     // SAFETY: sockaddr_in is plain data; all zeroes is a valid value, its fields set below.
@@ -745,13 +834,23 @@ impl DnsRelay {
         // SAFETY: a descriptor socket(2) just gave and nothing else owns.
         let sock = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
         let (wake_rx, wake_tx) = xh_core::fd::pipe(libc::O_CLOEXEC).ok()?;
+        set_nonblocking(wake_rx.as_raw_fd());
+        set_nonblocking(wake_tx.as_raw_fd());
         let pending = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let running = Arc::new(AtomicBool::new(true));
+        let bound_gen = Arc::new(AtomicU64::new(u64::MAX));
+        let bound_iface = Arc::new(std::sync::Mutex::new(None));
         let thread = {
-            let (sock, pending, running) = (Arc::clone(&sock), Arc::clone(&pending), Arc::clone(&running));
+            let (sock, pending, running, bound_gen, bound_iface) = (
+                Arc::clone(&sock),
+                Arc::clone(&pending),
+                Arc::clone(&running),
+                Arc::clone(&bound_gen),
+                Arc::clone(&bound_iface),
+            );
             std::thread::Builder::new()
                 .name("net-dns".into())
-                .spawn(move || relay_receiver(sock, wake_rx, running, pending, rx, counts))
+                .spawn(move || relay_receiver(sock, wake_rx, running, pending, rx, counts, bound_iface, bound_gen))
                 .ok()?
         };
         // The first ID from the clock, so the relay's IDs are not 0, 1, 2 after every boot.
@@ -762,8 +861,8 @@ impl DnsRelay {
             next: std::sync::atomic::AtomicU32::new(seed),
             public: c.dns.iter().filter(|&&d| d != 0).map(|d| d.to_be_bytes()).collect(),
             net: (c.host_ip, c.netmask),
-            bound_gen: AtomicU64::new(u64::MAX),
-            bound_iface: std::sync::Mutex::new(None),
+            bound_gen,
+            bound_iface,
             running,
             wake: wake_tx,
             thread: Some(thread),
@@ -827,7 +926,8 @@ impl DnsRelay {
         }
     }
 
-    /// Sends `q` on. False: not taken (the frame goes to the tap as it is).
+    /// Sends `q` on to the primary server, keeping fallback servers queued for `RELAY_FALLBACK_DELAY`.
+    /// False: not taken (the frame goes to the tap as it is).
     fn ask(&self, q: &super::kind::DnsQuery<'_>, counts: &Counts) -> bool {
         if q.guest_ip == [0; 4] || q.server[0] >= 224 {
             return false;
@@ -838,14 +938,16 @@ impl DnsRelay {
         }
         self.sync_uplink();
         let mut message = q.message.to_vec();
+        let guest_id = u16::from_be_bytes([message[0], message[1]]);
+        let now = Instant::now();
         let id = {
             let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if p.len() >= 256 {
-                let now = std::time::Instant::now();
                 p.retain(|_, v| now.duration_since(v.at).as_secs() < RELAY_PENDING_S);
             }
             let free = (0..64).map(|_| self.next.fetch_add(1, Ordering::Relaxed) as u16).find(|n| !p.contains_key(n));
             let Some(id) = free else { return false };
+            message[..2].copy_from_slice(&id.to_be_bytes());
             p.insert(
                 id,
                 Pending {
@@ -854,57 +956,44 @@ impl DnsRelay {
                     guest_ip: q.guest_ip,
                     server: q.server,
                     port: q.port,
-                    id: u16::from_be_bytes([message[0], message[1]]),
-                    at: std::time::Instant::now(),
+                    id: guest_id,
+                    at: now,
+                    message: message.clone(),
+                    fallbacks: Vec::new(),
+                    fallback_sent: true,
                 },
             );
             id
         };
-        message[..2].copy_from_slice(&id.to_be_bytes());
-        let mut sent = 0;
-        for s in &servers {
-            let to = sockaddr(*s, 53);
-            let send_once = || {
-                // SAFETY: a valid buffer of its length and a sockaddr_in of its size.
-                unsafe {
-                    libc::sendto(
-                        self.sock.as_raw_fd(),
-                        message.as_ptr().cast(),
-                        message.len(),
-                        libc::MSG_DONTWAIT,
-                        std::ptr::addr_of!(to).cast(),
-                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                    )
+        let mut sent_primary = false;
+        let mut remaining: Vec<[u8; 4]> = Vec::new();
+        for (idx, &s) in servers.iter().enumerate() {
+            if !sent_primary {
+                if send_dns_udp(&self.sock, &self.bound_iface, &self.bound_gen, s, &message, counts) {
+                    sent_primary = true;
+                    remaining = servers[idx + 1..].to_vec();
+                    break;
                 }
-            };
-            let mut n = send_once();
-            if n < 0 {
-                let err = errno();
-                if matches!(err, libc::ENETUNREACH | libc::ENODEV | libc::EINVAL | libc::EPERM) {
-                    let mut bound = self.bound_iface.lock().unwrap_or_else(|e| e.into_inner());
-                    if bound.take().is_some() {
-                        let _ = bind_socket_device(self.sock.as_raw_fd(), None);
-                        // Force future queries to re-attempt SO_BINDTODEVICE once the interface settles.
-                        self.bound_gen.store(u64::MAX, Ordering::Release);
-                        n = send_once();
-                    }
-                }
-            }
-            if n < 0 {
-                counts.dns_relay_failed.fetch_add(1, Ordering::Relaxed);
-            } else {
-                sent += 1;
             }
         }
-        if sent == 0 {
+        if !sent_primary {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return false;
         }
+        let has_fallbacks = !remaining.is_empty();
+        if has_fallbacks {
+            if let Some(entry) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+                entry.fallbacks = remaining;
+                entry.fallback_sent = false;
+            }
+            // SAFETY: non-blocking write of 1 byte to wake `relay_receiver` to arm the 180 ms fallback timer.
+            let _ = unsafe { libc::write(self.wake.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        }
         counts.dns_relayed.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut text) = counts.dns_relay_servers.lock() {
-            let now = servers.iter().map(|s| super::kind::ip_text(*s)).collect::<Vec<_>>().join(", ");
-            if *text != now {
-                *text = now;
+            let text_now = servers.iter().map(|s| super::kind::ip_text(*s)).collect::<Vec<_>>().join(", ");
+            if *text != text_now {
+                *text = text_now;
             }
         }
         true
@@ -924,7 +1013,9 @@ impl Drop for DnsRelay {
     }
 }
 
-/// The relay's answers: each one whose ID is pending goes to the guest under the guest's ID, from the server it asked.
+/// The relay's answers and deferred fallback retries: each answer whose ID is pending goes to the guest under the
+/// guest's ID, from the server it asked; unanswered queries trigger fallback servers after `RELAY_FALLBACK_DELAY`.
+#[allow(clippy::too_many_arguments)]
 fn relay_receiver(
     sock: Arc<OwnedFd>,
     wake: OwnedFd,
@@ -932,6 +1023,8 @@ fn relay_receiver(
     pending: Arc<std::sync::Mutex<std::collections::HashMap<u16, Pending>>>,
     rx: RxFn,
     counts: Arc<Counts>,
+    bound_iface: Arc<std::sync::Mutex<Option<String>>>,
+    bound_gen: Arc<AtomicU64>,
 ) {
     let mut buf = [0u8; 4096];
     let mut fds = [
@@ -939,15 +1032,46 @@ fn relay_receiver(
         libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
     ];
     while running.load(Ordering::Acquire) {
-        // SAFETY: a valid array of two pollfds; no timeout: an answer or the wake ends the wait (no busy loop).
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        let mut due_fallbacks: Vec<(Vec<u8>, Vec<[u8; 4]>)> = Vec::new();
+        let mut timeout_ms: i32 = -1;
+        {
+            let now = Instant::now();
+            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| now.duration_since(v.at).as_secs() < RELAY_PENDING_S);
+            for p in map.values_mut() {
+                if p.fallback_sent || p.fallbacks.is_empty() {
+                    continue;
+                }
+                let elapsed = now.saturating_duration_since(p.at);
+                if elapsed >= RELAY_FALLBACK_DELAY {
+                    p.fallback_sent = true;
+                    due_fallbacks.push((std::mem::take(&mut p.message), std::mem::take(&mut p.fallbacks)));
+                } else {
+                    let rem_ms = RELAY_FALLBACK_DELAY.saturating_sub(elapsed).as_millis().clamp(1, 200) as i32;
+                    timeout_ms = if timeout_ms < 0 { rem_ms } else { timeout_ms.min(rem_ms) };
+                }
+            }
+        }
+        for (msg, srvs) in due_fallbacks {
+            for s in srvs {
+                let _ = send_dns_udp(&sock, &bound_iface, &bound_gen, s, &msg, &counts);
+            }
+        }
+
+        // SAFETY: a valid array of two pollfds; sleeps until socket RX, timer wakeup, or shutdown.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) } < 0 {
             if errno() == libc::EINTR {
                 continue;
             }
             break;
         }
         if fds[1].revents != 0 {
-            break;
+            let mut drain = [0u8; 64];
+            // SAFETY: draining non-blocking wake pipe.
+            while unsafe { libc::read(wake.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
         }
         if fds[0].revents & libc::POLLIN == 0 {
             if fds[0].revents != 0 {
@@ -955,37 +1079,49 @@ fn relay_receiver(
             }
             continue;
         }
-        // SAFETY: sockaddr_in is plain data; recvfrom fills it.
-        let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let mut from_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        // SAFETY: a writable buffer of its length and a sockaddr_in with its size.
-        let got = unsafe {
-            libc::recvfrom(
-                sock.as_raw_fd(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                libc::MSG_DONTWAIT,
-                std::ptr::addr_of_mut!(from).cast(),
-                &mut from_len,
-            )
-        };
-        if got < 12 || u16::from_be(from.sin_port) != 53 {
-            continue; // an error (EAGAIN, an ICMP error on the socket), not a DNS message, not from a server
-        }
-        let mut n = got as usize;
-        let id = u16::from_be_bytes([buf[0], buf[1]]);
-        let Some(p) = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else {
-            continue; // a later server's answer to a query already answered
-        };
-        buf[..2].copy_from_slice(&p.id.to_be_bytes());
-        if n > relay_payload_max_for(TAP_MTU.load(Ordering::Relaxed)) {
-            buf[2] |= 0x02; // TC
-            buf[4..12].fill(0); // no question or records: the guest asks again over TCP
-            n = 12;
-        }
-        let frame = super::kind::udp_frame(p.guest_mac, p.router_mac, (p.server, 53), (p.guest_ip, p.port), &buf[..n]);
-        if rx(&frame) {
-            counts.dns_relay_answers.fetch_add(1, Ordering::Relaxed);
+        loop {
+            // SAFETY: sockaddr_in is plain data; recvfrom fills it.
+            let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            let mut from_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            // SAFETY: a writable buffer of its length and a sockaddr_in with its size.
+            let got = unsafe {
+                libc::recvfrom(
+                    sock.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                    std::ptr::addr_of_mut!(from).cast(),
+                    &mut from_len,
+                )
+            };
+            if got < 0 {
+                let e = errno();
+                if e == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            if got < 12 || u16::from_be(from.sin_port) != 53 {
+                continue;
+            }
+            let mut n = got as usize;
+            let id = u16::from_be_bytes([buf[0], buf[1]]);
+            let Some(p) = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else {
+                continue; // a later server's answer to a query already answered
+            };
+            buf[..2].copy_from_slice(&p.id.to_be_bytes());
+            if n > relay_payload_max_for(TAP_MTU.load(Ordering::Relaxed)) {
+                buf[2] |= 0x02; // TC
+                buf[4..12].fill(0); // no question or records: the guest asks again over TCP
+                n = 12;
+            }
+            let frame =
+                super::kind::udp_frame(p.guest_mac, p.router_mac, (p.server, 53), (p.guest_ip, p.port), &buf[..n]);
+            if rx(&frame) {
+                counts.dns_relay_answers.fetch_add(1, Ordering::Relaxed);
+            } else {
+                counts.relay_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1111,8 +1247,9 @@ impl NetBackend for Net {
     fn send(&self, frame: &[u8]) -> Result<(), i32> {
         if self.config.pdp_raw_ip {
             let tap_mac = mac_bytes(self.tap_mac.load(Ordering::Relaxed));
-            let eth = encapsulate_raw_ip(tap_mac, self.config.guest_mac, frame)?;
-            return self.send_eth(&eth);
+            let mut eth = [0u8; FRAME_MAX];
+            let len = encapsulate_raw_ip_into(tap_mac, self.config.guest_mac, frame, &mut eth)?;
+            return self.send_eth(&eth[..len]);
         }
         if frame.len() < 14 || frame.len() > FRAME_MAX {
             return Err(libc::EINVAL);
@@ -1198,6 +1335,12 @@ mod counts_tests {
             line.contains("; dns relay: 3 asked, 2 answered, 0 sends failed (servers 192.168.1.254, 8.8.8.8)"),
             "{line}"
         );
+        c.from_tap.fetch_add(1, Ordering::Relaxed);
+        c.tap_oversize.fetch_add(2, Ordering::Relaxed);
+        c.relay_dropped.fetch_add(1, Ordering::Relaxed);
+        let line_extra = c.line(60).unwrap();
+        assert!(line_extra.contains("dropped 0, oversize 2"), "{line_extra}");
+        assert!(line_extra.contains("; dns relay: 0 asked, 0 answered, 1 dropped, 0 sends failed"), "{line_extra}");
     }
 
     #[test]

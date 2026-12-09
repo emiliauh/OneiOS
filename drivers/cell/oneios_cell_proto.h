@@ -24,9 +24,12 @@
  *   host -> guest  OB_CELL_PDP_CONFIG (16): struct ob_cell_pdp_config (56 bytes; PDP IP/MTU/DNS config).
  *   guest -> host  OB_CELL_QMUX_TX (17): struct ob_cell_qmux_hdr (4 bytes) + raw QMUX/AT bytes.
  *   host -> guest  OB_CELL_QMUX_RX (18): struct ob_cell_qmux_hdr (4 bytes) + raw QMUX/AT bytes.
+ *   host -> guest  OB_CELL_LOCAL_INFO (19): struct ob_cell_local_info (80 bytes; in-memory local MSISDN/TAC/PCI/CellId/RAT pref).
+ *   guest -> host  OB_CELL_SET_RAT (20): struct ob_cell_set_rat (8 bytes; user preferred RAT / NR SA control).
  *
  * Privacy invariant: status channel (OB_CELL_STATE / OB_CELL_MANAGER_STATE / OB_CELL_RF_STATE) NEVER carries
  * ICCID, IMSI, EID, IMEI, phone numbers, cell tower IDs (CI/NCI/PCI/TAC/LAC), or exact locations.
+ * OB_CELL_LOCAL_INFO stays strictly in-memory between host AIDL/IMS and guest cellui (NEVER logged anywhere).
  * SMS/voice nodes are opt-in and never log addresses or message bodies.
  */
 #ifndef ONEIOS_CELL_PROTO_H
@@ -66,7 +69,20 @@ enum {
 	OB_CELL_PDP_CONFIG       = 16,      /* host -> guest: struct ob_cell_pdp_config */
 	OB_CELL_QMUX_TX          = 17,      /* guest -> host: struct ob_cell_qmux_hdr + raw QMUX/AT bytes */
 	OB_CELL_QMUX_RX          = 18,      /* host -> guest: struct ob_cell_qmux_hdr + raw QMUX/AT bytes */
+	OB_CELL_LOCAL_INFO       = 19,      /* host -> guest: struct ob_cell_local_info (in-memory only, zero logs) */
+	OB_CELL_SET_RAT          = 20,      /* guest -> host: struct ob_cell_set_rat */
 };
+
+#define OB_CELL_LOCAL_INFO_VERSION       1u
+#define OB_CELL_LOCAL_MSISDN_MAX         32u
+#define OB_CELL_LOCAL_FLAG_MSISDN        (1u << 0)
+#define OB_CELL_LOCAL_FLAG_TAC           (1u << 1)
+#define OB_CELL_LOCAL_FLAG_CELL_ID       (1u << 2)
+#define OB_CELL_LOCAL_FLAG_PCI           (1u << 3)
+#define OB_CELL_RAT_PREF_5G_AUTO         0u
+#define OB_CELL_RAT_PREF_5G_ON           1u
+#define OB_CELL_RAT_PREF_LTE             2u
+#define OB_CELL_NR_SA_UNCHANGED          0xFFu
 
 #define OB_CELL_PDP_CFG_VERSION          1u
 #define OB_CELL_PDP_FLAG_LINK_UP         (1u << 0)
@@ -143,7 +159,7 @@ enum {
 	OB_CELL_FLAG_DATA_ENABLED   = 1u << 8,
 };
 
-/* Portable _IOW('C', 1..4, ...) encodings for /dev/oneios-cell (accepted on read-only fd). */
+/* Portable _IOW('C', 1..5, ...) encodings for /dev/oneios-cell (accepted on read-only fd). */
 #define OB_CELL_IOC_SET_DATA \
 	(0x80000000u | ((uint32_t)sizeof(uint32_t) << 16) | ((uint32_t)'C' << 8) | 1u)
 #define OB_CELL_IOC_SET_DATA_SLOT \
@@ -152,6 +168,8 @@ enum {
 	(0x80000000u | ((uint32_t)sizeof(uint32_t) << 16) | ((uint32_t)'C' << 8) | 3u)
 #define OB_CELL_IOC_SET_APN \
 	(0x80000000u | ((uint32_t)72u << 16) | ((uint32_t)'C' << 8) | 4u)
+#define OB_CELL_IOC_SET_RAT \
+	(0x80000000u | ((uint32_t)8u << 16) | ((uint32_t)'C' << 8) | 5u)
 
 enum {
 	OB_CELL_SIM_ABSENT     = 0,
@@ -593,6 +611,30 @@ struct ob_cell_qmux_hdr {
 	uint8_t reserved[3];       /* 0 */
 }; /* 4 bytes */
 
+/* ---- In-memory local identity & RAT preference (OB_CELL_LOCAL_INFO = 19, OB_CELL_SET_RAT = 20) ---- */
+
+struct ob_cell_local_info {
+	uint32_t version;          /* OB_CELL_LOCAL_INFO_VERSION (1) */
+	uint32_t seq;              /* monotonic */
+	uint32_t flags;            /* OB_CELL_LOCAL_FLAG_* */
+	uint32_t tac;              /* tracking area code when OB_CELL_LOCAL_FLAG_TAC */
+	uint32_t pci;              /* physical cell id when OB_CELL_LOCAL_FLAG_PCI */
+	uint32_t reserved0;        /* MBZ */
+	uint64_t cell_id;          /* CI / NCI when OB_CELL_LOCAL_FLAG_CELL_ID */
+	char     msisdn[OB_CELL_LOCAL_MSISDN_MAX]; /* local line number (never logged) */
+	uint8_t  slot_id;          /* 1 or 2 */
+	uint8_t  rat_pref;         /* OB_CELL_RAT_PREF_* */
+	uint8_t  nr_sa_enabled;    /* 0 or 1 */
+	uint8_t  reserved[13];     /* MBZ */
+}; /* 80 bytes */
+
+struct ob_cell_set_rat {
+	uint8_t slot_id;           /* 0 = active slot, 1 or 2 */
+	uint8_t rat_pref;          /* OB_CELL_RAT_PREF_* */
+	uint8_t nr_sa_enabled;     /* 0, 1, or OB_CELL_NR_SA_UNCHANGED */
+	uint8_t reserved[5];       /* MBZ */
+}; /* 8 bytes */
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ob_cell_sms_tx) == 1676, "ob_cell_sms_tx wire layout");
 _Static_assert(offsetof(struct ob_cell_sms_tx, addr_len) == 4, "ob_cell_sms_tx addr_len offset");
@@ -666,6 +708,19 @@ _Static_assert(offsetof(struct ob_cell_pdp_config, dns_be) == 24u, "ob_cell_pdp_
 _Static_assert(offsetof(struct ob_cell_pdp_config, ipv6) == 32u, "ob_cell_pdp_config ipv6 offset");
 _Static_assert(offsetof(struct ob_cell_pdp_config, reserved) == 48u, "ob_cell_pdp_config reserved offset");
 _Static_assert(sizeof(struct ob_cell_qmux_hdr) == OB_CELL_QMUX_HDR_SIZE, "ob_cell_qmux_hdr wire layout");
+_Static_assert(sizeof(struct ob_cell_local_info) == 80u, "ob_cell_local_info must be 80 bytes");
+_Static_assert(offsetof(struct ob_cell_local_info, tac) == 12u, "ob_cell_local_info tac offset");
+_Static_assert(offsetof(struct ob_cell_local_info, pci) == 16u, "ob_cell_local_info pci offset");
+_Static_assert(offsetof(struct ob_cell_local_info, cell_id) == 24u, "ob_cell_local_info cell_id offset");
+_Static_assert(offsetof(struct ob_cell_local_info, msisdn) == 32u, "ob_cell_local_info msisdn offset");
+_Static_assert(offsetof(struct ob_cell_local_info, slot_id) == 64u, "ob_cell_local_info slot_id offset");
+_Static_assert(offsetof(struct ob_cell_local_info, rat_pref) == 65u, "ob_cell_local_info rat_pref offset");
+_Static_assert(offsetof(struct ob_cell_local_info, nr_sa_enabled) == 66u, "ob_cell_local_info nr_sa_enabled offset");
+_Static_assert(offsetof(struct ob_cell_local_info, reserved) == 67u, "ob_cell_local_info reserved offset");
+_Static_assert(sizeof(struct ob_cell_set_rat) == 8u, "ob_cell_set_rat must be 8 bytes");
+_Static_assert(offsetof(struct ob_cell_set_rat, rat_pref) == 1u, "ob_cell_set_rat rat_pref offset");
+_Static_assert(offsetof(struct ob_cell_set_rat, nr_sa_enabled) == 2u, "ob_cell_set_rat nr_sa_enabled offset");
+_Static_assert(offsetof(struct ob_cell_set_rat, reserved) == 3u, "ob_cell_set_rat reserved offset");
 #endif
 
 static inline uint32_t
@@ -685,6 +740,8 @@ ob_cell_ipc_expected_len(uint32_t msg_type)
 	case OB_CELL_SET_ROAMING:      return (uint32_t)sizeof(struct ob_cell_set_roaming);
 	case OB_CELL_RF_STATE:         return (uint32_t)sizeof(struct ob_cell_rf_state);
 	case OB_CELL_PDP_CONFIG:       return (uint32_t)sizeof(struct ob_cell_pdp_config);
+	case OB_CELL_LOCAL_INFO:       return (uint32_t)sizeof(struct ob_cell_local_info);
+	case OB_CELL_SET_RAT:          return (uint32_t)sizeof(struct ob_cell_set_rat);
 	default:                       return 0u;
 	}
 }
@@ -1025,6 +1082,118 @@ ob_cell_qmux_channel_valid(uint8_t channel)
 	return channel == OB_CELL_QMUX_CH_QMUX1 ||
 	       channel == OB_CELL_QMUX_CH_QMUX2 ||
 	       channel == OB_CELL_QMUX_CH_AT;
+}
+
+static inline void
+ob_cell_local_info_init(struct ob_cell_local_info *info)
+{
+	if (!info) {
+		return;
+	}
+	memset(info, 0, sizeof(*info));
+	info->version = OB_CELL_LOCAL_INFO_VERSION;
+	info->slot_id = 1u;
+	info->rat_pref = OB_CELL_RAT_PREF_5G_AUTO;
+	info->nr_sa_enabled = 1u;
+}
+
+static inline void
+ob_cell_local_info_sanitize(struct ob_cell_local_info *info)
+{
+	size_t digits = 0u;
+	size_t len = 0u;
+	const uint32_t valid_flags = OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC |
+	                             OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI;
+
+	if (!info) {
+		return;
+	}
+	info->version = OB_CELL_LOCAL_INFO_VERSION;
+	info->flags &= valid_flags;
+	info->reserved0 = 0u;
+	for (; len < OB_CELL_LOCAL_MSISDN_MAX - 1u && info->msisdn[len] != '\0'; len++) {
+		char ch = info->msisdn[len];
+		bool ok = (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' ||
+		          ch == ' ' || ch == '(' || ch == ')';
+		if (!ok) {
+			len = 0u;
+			digits = 0u;
+			break;
+		}
+		if (ch >= '0' && ch <= '9') {
+			digits++;
+		}
+	}
+	if (digits == 0u || (info->flags & OB_CELL_LOCAL_FLAG_MSISDN) == 0u) {
+		len = 0u;
+		info->flags &= ~OB_CELL_LOCAL_FLAG_MSISDN;
+	}
+	for (size_t i = len; i < OB_CELL_LOCAL_MSISDN_MAX; i++) {
+		info->msisdn[i] = '\0';
+	}
+	if ((info->flags & OB_CELL_LOCAL_FLAG_TAC) == 0u) {
+		info->tac = 0u;
+	}
+	if ((info->flags & OB_CELL_LOCAL_FLAG_PCI) == 0u) {
+		info->pci = 0u;
+	}
+	if ((info->flags & OB_CELL_LOCAL_FLAG_CELL_ID) == 0u) {
+		info->cell_id = 0u;
+	}
+	if (info->slot_id < 1u || info->slot_id > OB_CELL_MAX_SLOTS) {
+		info->slot_id = 1u;
+	}
+	if (info->rat_pref > OB_CELL_RAT_PREF_LTE) {
+		info->rat_pref = OB_CELL_RAT_PREF_5G_AUTO;
+	}
+	info->nr_sa_enabled = info->nr_sa_enabled ? 1u : 0u;
+	memset(info->reserved, 0, sizeof(info->reserved));
+}
+
+static inline bool
+ob_cell_local_info_from_payload(const void *payload, uint32_t length, struct ob_cell_local_info *out)
+{
+	if (!payload || !out || length < sizeof(*out)) {
+		return false;
+	}
+	memcpy(out, payload, sizeof(*out));
+	if (out->version != OB_CELL_LOCAL_INFO_VERSION) {
+		return false;
+	}
+	ob_cell_local_info_sanitize(out);
+	return true;
+}
+
+static inline bool
+ob_cell_local_infos_equal(const struct ob_cell_local_info *a, const struct ob_cell_local_info *b)
+{
+	if (!a || !b) {
+		return false;
+	}
+	return a->version == b->version && a->flags == b->flags &&
+	       a->tac == b->tac && a->pci == b->pci && a->cell_id == b->cell_id &&
+	       a->slot_id == b->slot_id && a->rat_pref == b->rat_pref &&
+	       a->nr_sa_enabled == b->nr_sa_enabled &&
+	       ob_cell_cstr_equal(a->msisdn, b->msisdn, sizeof(a->msisdn));
+}
+
+static inline bool
+ob_cell_set_rat_valid(const struct ob_cell_set_rat *msg)
+{
+	return msg != NULL && msg->slot_id <= OB_CELL_MAX_SLOTS &&
+	       msg->rat_pref <= OB_CELL_RAT_PREF_LTE &&
+	       (msg->nr_sa_enabled <= 1u || msg->nr_sa_enabled == OB_CELL_NR_SA_UNCHANGED);
+}
+
+static inline const char *
+ob_cell_rat_pref_label(uint8_t rat_pref)
+{
+	switch (rat_pref) {
+	case OB_CELL_RAT_PREF_5G_ON:  return "5G On";
+	case OB_CELL_RAT_PREF_LTE:    return "LTE";
+	case OB_CELL_RAT_PREF_5G_AUTO:
+	default:                      return "5G Auto";
+	}
 }
 
 #endif

@@ -31,7 +31,7 @@ enum {
 	OEV_QUEUE_RX = 0,
 	OEV_QUEUE_TX = 1,
 	OEV_POLL_MS = 10,
-	OEV_GUARD_MS = 100,
+	OEV_GUARD_MS = 20,
 	VIRTQ_DESC_F_WRITE = 2,
 	VIRTQ_AVAIL_F_NO_INTERRUPT = 1,
 };
@@ -222,6 +222,14 @@ oev_bring_up(void)
 	return NULL;
 }
 
+static bool
+oev_rx_has_used(void)
+{
+	const volatile uint16_t *used = (const volatile uint16_t *)(oev.rx_ring + 2048);
+	oev_barrier();
+	return used[1] != oev.rx_used;
+}
+
 static void
 oev_rx_poll(void)
 {
@@ -231,6 +239,16 @@ oev_rx_poll(void)
 	const volatile uint32_t *ring = (const volatile uint32_t *)(oev.rx_ring + 2052);
 	uint16_t head = available[1];
 	unsigned returned = 0;
+
+	/* Ack any pending ISR before draining so a concurrent host RX push cannot be swallowed. */
+	uint32_t interrupts = oev_read32(0x60) & (OEV_ISR_QUEUE | OEV_ISR_CONFIG);
+	if (interrupts) {
+		if (interrupts & OEV_ISR_CONFIG) {
+			__atomic_store_n(&oev.cfg_pending, 1u, __ATOMIC_RELEASE);
+		}
+		oev_write32(0x64, interrupts);
+	}
+	oev_barrier();
 
 	while (used[1] != oev.rx_used) {
 		oev_barrier();
@@ -256,13 +274,6 @@ oev_rx_poll(void)
 		available[1] = (uint16_t)(head + returned);
 		oev_barrier();
 		oev_write32(0x50, OEV_QUEUE_RX);
-		uint32_t interrupts = oev_read32(0x60) & (OEV_ISR_QUEUE | OEV_ISR_CONFIG);
-		if (interrupts) {
-			if (interrupts & OEV_ISR_CONFIG) {
-				__atomic_store_n(&oev.cfg_pending, 1u, __ATOMIC_RELEASE);
-			}
-			oev_write32(0x64, interrupts);
-		}
 	}
 }
 
@@ -324,7 +335,8 @@ oev_worker(void *parameter, wait_result_t result)
 		clock_interval_to_deadline(OEV_GUARD_MS, NSEC_PER_MSEC, &deadline);
 		assert_wait_deadline((event_t)&oev.irq_count, THREAD_UNINT, deadline);
 		if (__atomic_load_n(&oev.irq_count, __ATOMIC_RELAXED) != seen ||
-		    __atomic_load_n(&oev.cfg_pending, __ATOMIC_RELAXED) != 0) {
+		    __atomic_load_n(&oev.cfg_pending, __ATOMIC_RELAXED) != 0 ||
+		    oev_rx_has_used()) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			(void)thread_block(THREAD_CONTINUE_NULL);

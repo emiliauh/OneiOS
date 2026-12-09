@@ -420,6 +420,16 @@ impl VoiceBridge {
         self.sink = sink;
     }
 
+    /// Updates the cell identity metadata used by `ImsEngine` (`P-Access-Network-Info`) without logging PII.
+    pub fn set_cell_identity(&mut self, plmn: Option<&str>, tac: Option<u32>, cell_id: Option<u64>) {
+        self.ims.set_cell_identity(plmn, tac, cell_id);
+    }
+
+    /// Extracts the registered subscriber MSISDN from IMS `P-Associated-URI` headers as a redacted wrapper.
+    pub fn associated_msisdn(&self) -> Option<crate::client::RedactedMsisdn> {
+        self.ims.ua.as_ref().and_then(|u| crate::client::extract_msisdn_from_pau(&u.associated_uris))
+    }
+
     fn next_seq(&mut self) -> u32 {
         let s = self.event_seq;
         self.event_seq = self.event_seq.wrapping_add(1);
@@ -1679,5 +1689,28 @@ mod tests {
         let _ = bridge.step_rtp_20ms();
         assert!(!bridge.has_active_rtp());
         assert!(hook.stops.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn voice_bridge_forwards_cell_identity_and_extracts_redacted_pau_msisdn() {
+        let mut bridge = VoiceBridge::new(RadioSlot::Slot1);
+        assert!(bridge.associated_msisdn().is_none());
+        bridge.set_cell_identity(Some("310410"), Some(44321), Some(98_765_432));
+
+        let id = MockSim.resolve_ims_identity(Duration::from_secs(1)).unwrap();
+        let probe = ImsProbeResult {
+            ims_pdn_up: true,
+            local_ipv6: vec!["2600:387:1:2::5".parse().unwrap()],
+            pcscf_addrs: vec!["2001:1890:1001:1::1".parse().unwrap()],
+            ..Default::default()
+        };
+        bridge.ims.configure(probe, id, None).unwrap();
+        bridge.ims.ua.as_mut().unwrap().associated_uris = vec!["<tel:+15551234567>".to_owned()];
+
+        let msisdn = bridge.associated_msisdn().expect("redacted PAU MSISDN");
+        assert_eq!(msisdn.as_str(), "+15551234567");
+        let dbg = format!("{msisdn:?}");
+        assert!(dbg.contains("<redacted len=12>"), "{dbg}");
+        assert!(!dbg.contains("5551234567"), "{dbg}");
     }
 }

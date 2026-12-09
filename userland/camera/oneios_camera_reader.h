@@ -40,6 +40,12 @@ int  oneios_camera_reader_select(oneios_camera_reader *r, uint32_t sensor, uint3
 /* Sets the rear camera torch / flashlight level (0 = off, 1..=1000 = on; role 0 = default rear wide). */
 int  oneios_camera_reader_set_torch(oneios_camera_reader *r, uint32_t role, uint32_t level_milli);
 /*
+ * Sends a standalone torch command over a persistent zero-alloc AppleH9CamIn IOKit connection
+ * (without allocating the 3.11 MiB frame scratch buffer or opening a streaming session).
+ * Returns 0 on success, -EBUSY on non-IOKit builds or when AppleH9CamIn cannot be opened, or -errno.
+ */
+int  oneios_camera_send_torch_iokit(uint32_t role, uint32_t level_milli);
+/*
  * Reads the newest frame (waits as the node does). 0 with *header and the picture at *picture (in the
  * reader's own memory, good until the next call); -EAGAIN when no frame came in time; -errno.
  */

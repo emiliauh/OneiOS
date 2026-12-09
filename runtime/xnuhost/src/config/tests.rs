@@ -1479,10 +1479,10 @@ fn host_device() {
     }
     // The S25 Ultra: 1440x3120@120 panel fallback, a 1320x2860 @3x frame (subtype 2868, corner-radius 17) at 120 Hz,
     // built-in side keys, deferred libmalloc reclaim, background job disables, oneios-fault-around=8, S Pen, hardware
-    // encoder, hold A830 GPU pacing + 1200 ms anim hold, 200 ms CPU UI hold, opt-in V54 DT + UI/cell dylibs, 2048M
-    // reserve, 60 s idle trim, auto data-store sizing, live host-storage statfs clamping, clocks-top=oneui,
-    // thermal-cap-uclamp-max=448, and SoC thermal + Oryon CPU placement + UI thread hold + self-mlock + unchanged flush
-    // skip + 120 Hz LTPO min-Hz environment defaults (set by the session, not here).
+    // encoder, deadline A830 GPU pacing + 1200 ms anim hold, display-ack=done, 200 ms CPU UI hold, opt-in V54 DT +
+    // UI/cell dylibs, 2048M reserve, 60 s idle trim, auto data-store sizing, live host-storage statfs clamping,
+    // clocks-top=oneui, thermal-cap-uclamp-max=576 (60 s dwell), and SoC thermal + Oryon CPU placement + UI thread hold
+    // + self-mlock + unchanged flush skip + 120 Hz LTPO min-Hz environment defaults (set by the session, not here).
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
@@ -1493,7 +1493,7 @@ fn host_device() {
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
-    assert!(c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Hold);
+    assert!(!c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Deadline);
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 200, 20));
     assert_eq!(c.ram_session_reserve, 2048 << 20);
     assert_eq!(c.ram_view, RAM_VIEW_AUTO);
@@ -1532,7 +1532,7 @@ fn host_device() {
             && c.cell_ui
             && c.container_fix
     );
-    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(448), 120_000));
+    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(576), 60_000));
     assert!(c.clocks_top_oneui);
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
@@ -1556,10 +1556,10 @@ fn host_device() {
         ) && c.host_line.contains("oneios-fault-around=8")
             && c.host_line.contains("disable-jobs-add=.mediaanalysisd,")
             && c.host_line.contains(",.lskdd,.servicesintelligenced,.webkit.adattributiond,.powerlogHelperd")
-            && c.host_line.contains("gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200, sensors-hz=20, ram-session-reserve=2048M,")
+            && c.host_line.contains("display-ack=done, display-zero-copy=0, gpu-level=deadline, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200, sensors-hz=20, ram-session-reserve=2048M,")
             && c.host_line.contains("task-trim-idle=60,")
             && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
-            && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,48")
+            && c.host_line.contains("thermal-cap-uclamp-max=576, thermal-cap-dwell-ms=60000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=40,43,45,47,49")
             && c.host_line.contains("ONEIOS_CPU_UI_HOLD_THREAD=1")
             && c.host_line.contains("ONEIOS_MLOCK_SELF=1")
             && c.host_line.contains("ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1")
@@ -1569,14 +1569,14 @@ fn host_device() {
         "{}",
         c.host_line
     );
-    // Default 120 Hz emits sheng-vsync=120 + sheng-vsync-fixed=1 + sheng-vsync-grid=1; display-hz=60 still opts down.
+    // Default 120 Hz emits sheng-vsync=120 + sheng-vsync-fixed=1 (no sheng-vsync-grid=1 under display-ack=done); display-hz=60 still opts down.
     let mut s25u_disp_args = c.boot_args.clone();
     display_boot_args(&mut s25u_disp_args, BOOT_ARGS_SIZE, c.scale, c.hz, c.display_format, c.display_ack_send)
         .unwrap();
     assert!(
         s25u_disp_args.contains("sheng-vsync=120")
             && s25u_disp_args.contains("sheng-vsync-fixed=1")
-            && s25u_disp_args.contains("sheng-vsync-grid=1"),
+            && !s25u_disp_args.contains("sheng-vsync-grid=1"),
         "{s25u_disp_args}"
     );
     let cool60 = rig.finish_sets(Some(&props), None, &["display-hz=60"]).unwrap();

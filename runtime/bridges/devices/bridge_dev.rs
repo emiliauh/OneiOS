@@ -150,12 +150,21 @@ struct CellStatusInner {
     manager_state: Option<[u8; OB_CELL_MANAGER_STATE_SIZE]>,
     rf_state: Option<[u8; OB_CELL_RF_STATE_SIZE]>,
     pdp_config: Option<[u8; OB_CELL_PDP_CONFIG_SIZE]>,
+    local_info: Option<[u8; OB_CELL_LOCAL_INFO_SIZE]>,
     listener: Option<CellListener>,
     on_set_data: Option<CellDataToggleFn>,
     ipc_handler: Option<CellIpcCallback>,
     ipc_sender: Option<CellIpcCallback>,
     qmux_tx_handler: Option<CellQmuxTxFn>,
     data_enabled: Option<bool>,
+}
+
+impl Drop for CellStatusInner {
+    fn drop(&mut self) {
+        if let Some(ref mut buf) = self.local_info {
+            zeroize::Zeroize::zeroize(buf.as_mut_slice());
+        }
+    }
 }
 
 const OB_CELL_VALID_FLAGS: u32 = OB_CELL_FLAG_SIM_PRESENT
@@ -290,6 +299,7 @@ impl CellStatus {
                 manager_state: None,
                 rf_state: None,
                 pdp_config: None,
+                local_info: None,
                 listener: None,
                 on_set_data: None,
                 ipc_handler: None,
@@ -475,6 +485,30 @@ impl CellStatus {
     /// Returns the latest cached `OB_CELL_RF_STATE` wire snapshot, if any.
     pub fn rf_state(&self) -> Option<[u8; OB_CELL_RF_STATE_SIZE]> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).rf_state
+    }
+
+    /// Caches the 80-byte redacted `OB_CELL_LOCAL_INFO` snapshot and pushes it when fields other than `seq` change.
+    pub fn update_local_info(&self, wire: [u8; OB_CELL_LOCAL_INFO_SIZE]) -> bool {
+        let sender = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.local_info.as_ref().is_some_and(|cur| cur[..4] == wire[..4] && cur[8..] == wire[8..]) {
+                return false;
+            }
+            if let Some(ref mut prev) = inner.local_info {
+                zeroize::Zeroize::zeroize(prev.as_mut_slice());
+            }
+            inner.local_info = Some(wire);
+            inner.ipc_sender.clone()
+        };
+        if let Some(tx) = sender {
+            tx(OB_CELL_LOCAL_INFO, &wire);
+        }
+        true
+    }
+
+    /// Returns the latest cached `OB_CELL_LOCAL_INFO` wire snapshot, if any.
+    pub fn local_info(&self) -> Option<[u8; OB_CELL_LOCAL_INFO_SIZE]> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).local_info
     }
 
     /// Caches the 56-byte `OB_CELL_PDP_CONFIG` snapshot and pushes it to the guest when fields other than `seq` change.
@@ -1200,6 +1234,9 @@ impl BridgeDevice {
                         if let Some(pdp) = cell.pdp_config() {
                             to_guest(dev, OB_CH_CELL, OB_CELL_PDP_CONFIG, &pdp);
                         }
+                        if let Some(local) = cell.local_info() {
+                            to_guest(dev, OB_CH_CELL, OB_CELL_LOCAL_INFO, &local);
+                        }
                     }
                 }
             }
@@ -1704,23 +1741,35 @@ mod gnss_bridge_tests {
         rf3[2] = 2;
         assert!(cell.update_rf_state(rf3));
         assert_eq!(cell.rf_state(), Some(rf3));
+
+        let mut loc1 = [0u8; OB_CELL_LOCAL_INFO_SIZE];
+        loc1[0..4].copy_from_slice(&OB_CELL_LOCAL_INFO_VERSION.to_le_bytes());
+        loc1[4..8].copy_from_slice(&1u32.to_le_bytes());
+        loc1[8..12].copy_from_slice(&OB_CELL_LOCAL_FLAG_MSISDN.to_le_bytes());
+        loc1[32..44].copy_from_slice(b"+15551234567");
+        assert!(cell.update_local_info(loc1));
+        let mut loc2 = loc1;
+        loc2[4..8].copy_from_slice(&77u32.to_le_bytes());
+        assert!(!cell.update_local_info(loc2));
+
         assert_eq!(
             *pushed.lock().unwrap(),
             vec![
                 (OB_CELL_MANAGER_STATE, OB_CELL_MANAGER_STATE_SIZE),
                 (OB_CELL_RF_STATE, OB_CELL_RF_STATE_SIZE),
                 (OB_CELL_RF_STATE, OB_CELL_RF_STATE_SIZE),
+                (OB_CELL_LOCAL_INFO, OB_CELL_LOCAL_INFO_SIZE),
             ]
         );
 
-        // OB_CELL_QUERY replays OB_CELL_STATE + OB_CELL_MANAGER_STATE + OB_CELL_RF_STATE.
+        // OB_CELL_QUERY replays OB_CELL_STATE + OB_CELL_MANAGER_STATE + OB_CELL_RF_STATE + OB_CELL_LOCAL_INFO.
         let reg = virtio::Registry::new();
         let dev =
             create_in(&reg, 0, 52, BridgeConfig { cell: Some(Arc::clone(&cell)), ..BridgeConfig::default() }, false)
                 .unwrap();
         let ram = GuestRam::new(BUF + 0x20000);
         let mut drv = Driver::up(dev, 0, 2, QN, ram.pa(0)).unwrap();
-        for slot in 1..=4 {
+        for slot in 1..=5 {
             drv.post(OB_QUEUE_RX, &[(ram.pa(BUF + slot * 0x2000), OB_MAX_MESSAGE, true)]);
         }
         let q = frame(OB_CH_CELL, OB_CELL_QUERY, &[]);
@@ -1731,10 +1780,13 @@ mod gnss_bridge_tests {
         assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + ObCellState::SIZE) as u32));
         assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_MANAGER_STATE_SIZE) as u32));
         assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_RF_STATE_SIZE) as u32));
+        assert_eq!(drv.reap(OB_QUEUE_RX).map(|(_, l)| l), Some((ObHeader::SIZE + OB_CELL_LOCAL_INFO_SIZE) as u32));
         let h_mgr = ObHeader::read_from(&ram.read(BUF + 2 * 0x2000, ObHeader::SIZE));
         let h_rf = ObHeader::read_from(&ram.read(BUF + 3 * 0x2000, ObHeader::SIZE));
+        let h_loc = ObHeader::read_from(&ram.read(BUF + 4 * 0x2000, ObHeader::SIZE));
         assert_eq!((h_mgr.channel, h_mgr.kind), (OB_CH_CELL, OB_CELL_MANAGER_STATE));
         assert_eq!((h_rf.channel, h_rf.kind), (OB_CH_CELL, OB_CELL_RF_STATE));
+        assert_eq!((h_loc.channel, h_loc.kind), (OB_CH_CELL, OB_CELL_LOCAL_INFO));
     }
 
     #[test]

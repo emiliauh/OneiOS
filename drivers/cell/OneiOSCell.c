@@ -95,6 +95,7 @@ static struct {
 	bool have_mgr_state;
 	bool have_rf_state;
 	bool have_pdp_config;
+	bool have_local_info;
 	void *node;
 	void *sms_node;
 	void *voice_node;
@@ -102,6 +103,7 @@ static struct {
 	struct ob_cell_manager_state mgr_state;
 	struct ob_cell_rf_state rf_state;
 	struct ob_cell_pdp_config pdp_config;
+	struct ob_cell_local_info local_info;
 	void (*pdp_config_cb)(const struct ob_cell_pdp_config *cfg);
 	void (*qmux_rx_cb)(uint8_t ch, const uint8_t *buf, uint32_t len);
 	struct oc_ipc_ring sms_ring;
@@ -147,6 +149,44 @@ oc_ring_push_locked(struct oc_ipc_ring *ring, uint16_t msg_type, const uint8_t *
 	ring->count++;
 	wakeup(ring);
 	selwakeup(&ring->rsel);
+}
+
+static void
+oc_zero_local_info_locked(void)
+{
+	uint32_t seq = oc.local_info.seq;
+	memset(&oc.local_info, 0, sizeof(oc.local_info));
+	ob_cell_local_info_init(&oc.local_info);
+	if (oc.have_local_info) {
+		oc.local_info.seq = seq + 1u;
+	}
+	oc.have_local_info = false;
+}
+
+bool
+oneios_cell_copy_local_info(struct ob_cell_local_info *out)
+{
+	if (!oc.ready || !out) {
+		return false;
+	}
+	lck_mtx_lock(&oc_lock);
+	*out = oc.local_info;
+	lck_mtx_unlock(&oc_lock);
+	return true;
+}
+
+void
+oneios_cell_shutdown(void)
+{
+	lck_mtx_lock(&oc_lock);
+	oc.ready = false;
+	oc.have_state = false;
+	oc.have_mgr_state = false;
+	oc.have_rf_state = false;
+	oc.have_pdp_config = false;
+	oc.have_local_info = false;
+	memset(&oc.local_info, 0, sizeof(oc.local_info));
+	lck_mtx_unlock(&oc_lock);
 }
 
 /* Copies the current sanitized state if the driver is active. Returns false if disabled/uninitialized. */
@@ -366,6 +406,30 @@ oneios_cell_rx(void *context __unused, uint16_t type, const uint8_t *payload, ui
 		}
 		return;
 	}
+	if (type == OB_CELL_LOCAL_INFO) {
+		struct ob_cell_local_info next_local;
+		if (!ob_cell_local_info_from_payload(payload, length, &next_local)) {
+			return;
+		}
+		lck_mtx_lock(&oc_lock);
+		if (oc.have_state &&
+		    (oc.state.sim_state == OB_CELL_SIM_ABSENT || oc.state.reg_state == OB_CELL_REG_NOT_REG)) {
+			oc_zero_local_info_locked();
+			wakeup(&oc.local_info);
+			lck_mtx_unlock(&oc_lock);
+			return;
+		}
+		if (oc.have_local_info && ob_cell_local_infos_equal(&oc.local_info, &next_local)) {
+			lck_mtx_unlock(&oc_lock);
+			return;
+		}
+		next_local.seq = oc.local_info.seq + 1u;
+		oc.local_info = next_local;
+		oc.have_local_info = true;
+		wakeup(&oc.local_info);
+		lck_mtx_unlock(&oc_lock);
+		return;
+	}
 	if (type != OB_CELL_STATE) {
 		return;
 	}
@@ -373,6 +437,10 @@ oneios_cell_rx(void *context __unused, uint16_t type, const uint8_t *payload, ui
 		return;
 	}
 	lck_mtx_lock(&oc_lock);
+	if (next.sim_state == OB_CELL_SIM_ABSENT || next.reg_state == OB_CELL_REG_NOT_REG) {
+		oc_zero_local_info_locked();
+		wakeup(&oc.local_info);
+	}
 	if (oc.have_state && ob_cell_states_equal(&oc.state, &next)) {
 		lck_mtx_unlock(&oc_lock);
 		return;
@@ -773,6 +841,138 @@ oc_sysctl_roaming SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, oneios_cell_roaming, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
     NULL, 0, oc_sysctl_roaming, "I", "OneiOS cellular data roaming toggle (0 or 1)");
 
+int
+oneios_cell_set_rat(const struct ob_cell_set_rat *in)
+{
+	struct ob_cell_set_rat msg;
+	const char *rat_label;
+	size_t label_len;
+	uint8_t sa_now;
+
+	if (!oc.ready) {
+		return ENXIO;
+	}
+	if (!ob_cell_set_rat_valid(in)) {
+		return EINVAL;
+	}
+	memset(&msg, 0, sizeof(msg));
+	msg.slot_id = in->slot_id;
+	msg.rat_pref = in->rat_pref;
+	msg.nr_sa_enabled = in->nr_sa_enabled;
+
+	if (oneios_bridge_send(ONEIOS_CH_CELL, OB_CELL_SET_RAT, &msg, (uint32_t)sizeof(msg)) != 0) {
+		return EIO;
+	}
+
+	rat_label = ob_cell_rat_pref_label(msg.rat_pref);
+	label_len = strlen(rat_label);
+	if (label_len >= OB_CELL_RAT_LABEL_MAX) {
+		label_len = OB_CELL_RAT_LABEL_MAX - 1u;
+	}
+
+	lck_mtx_lock(&oc_lock);
+	oc.local_info.rat_pref = msg.rat_pref;
+	if (msg.nr_sa_enabled <= 1u) {
+		oc.local_info.nr_sa_enabled = msg.nr_sa_enabled;
+	}
+	sa_now = oc.local_info.nr_sa_enabled;
+	oc.local_info.seq = oc.local_info.seq + 1u;
+	oc.have_local_info = true;
+	memset(oc.mgr_state.preferred_rat, 0, sizeof(oc.mgr_state.preferred_rat));
+	memcpy(oc.mgr_state.preferred_rat, rat_label, label_len);
+	oc.mgr_state.seq = oc.mgr_state.seq + 1u;
+	oc.have_mgr_state = true;
+	wakeup(&oc.local_info);
+	wakeup(&oc.mgr_state);
+	lck_mtx_unlock(&oc_lock);
+
+	printf("ONEIOS CELL: rat_pref=%s (slot=%u, sa=%u)\n",
+	    rat_label, (unsigned)msg.slot_id, (unsigned)sa_now);
+	return 0;
+}
+
+static int
+oc_set_rat_from_sysctl_int(int val)
+{
+	struct ob_cell_set_rat msg;
+	int rp;
+	int sa_bits;
+
+	if (val < 0 || (val & ~0x3FF) != 0) {
+		return EINVAL;
+	}
+	rp = val & 0xFF;
+	sa_bits = (val >> 8) & 0xFF;
+	if (rp > (int)OB_CELL_RAT_PREF_LTE || sa_bits > 2) {
+		return EINVAL;
+	}
+	memset(&msg, 0, sizeof(msg));
+	msg.slot_id = 0u;
+	msg.rat_pref = (uint8_t)rp;
+	msg.nr_sa_enabled = (sa_bits == 1) ? 1u : (sa_bits == 2) ? 0u : OB_CELL_NR_SA_UNCHANGED;
+	return oneios_cell_set_rat(&msg);
+}
+
+static int
+oc_sysctl_local_info SYSCTL_HANDLER_ARGS
+{
+	struct ob_cell_local_info snap;
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	if (!oc.ready || !oneios_cell_copy_local_info(&snap)) {
+		return ENOENT;
+	}
+	return SYSCTL_OUT(req, &snap, sizeof(snap));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, oneios_cell_local_info, CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY,
+    NULL, 0, oc_sysctl_local_info, "S,ob_cell_local_info",
+    "OneiOS hosted cellular local identity and RAT pref (in-memory only)");
+
+static int
+oc_sysctl_rat_pref SYSCTL_HANDLER_ARGS
+{
+	struct ob_cell_local_info snap;
+	int val;
+	int err;
+
+	(void)oidp;
+	if (!oc.ready || !oneios_cell_copy_local_info(&snap)) {
+		return ENOENT;
+	}
+	val = (int)snap.rat_pref;
+#ifdef ONEIOS_CELL_TEST_SYSCTL_H
+	err = SYSCTL_OUT(req, &val, sizeof(val));
+	if (err != 0) {
+		return err;
+	}
+	if (arg1 != NULL) {
+		return oc_set_rat_from_sysctl_int(arg2);
+	}
+	return 0;
+#else
+	(void)arg1;
+	(void)arg2;
+	err = SYSCTL_OUT(req, &val, sizeof(val));
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (req->newlen != sizeof(val)) {
+		return EINVAL;
+	}
+	err = SYSCTL_IN(req, &val, sizeof(val));
+	if (err != 0) {
+		return err;
+	}
+	return oc_set_rat_from_sysctl_int(val);
+#endif
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, oneios_cell_rat_pref, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
+    NULL, 0, oc_sysctl_rat_pref, "I", "OneiOS preferred cellular RAT (0=5G Auto, 1=5G On, 2=LTE; +0x100/0x200 SA)");
+
 static int
 oc_sysctl_apn SYSCTL_HANDLER_ARGS
 {
@@ -1024,6 +1224,12 @@ oc_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag __unused, struct proc *p 
 			}
 			return oneios_cell_set_apn((const struct ob_cell_set_apn *)data);
 		}
+		if (cmd == (u_long)OB_CELL_IOC_SET_RAT) {
+			if (!data) {
+				return EINVAL;
+			}
+			return oneios_cell_set_rat((const struct ob_cell_set_rat *)data);
+		}
 		return ENOTTY;
 	}
 
@@ -1108,10 +1314,13 @@ oneios_cell_start(void)
 	ob_cell_manager_state_init(&oc.mgr_state);
 	ob_cell_rf_state_init(&oc.rf_state);
 	ob_cell_pdp_config_init(&oc.pdp_config);
+	memset(&oc.local_info, 0, sizeof(oc.local_info));
+	ob_cell_local_info_init(&oc.local_info);
 	oc.have_state = false;
 	oc.have_mgr_state = false;
 	oc.have_rf_state = false;
 	oc.have_pdp_config = false;
+	oc.have_local_info = false;
 	memset(&oc.sms_ring, 0, sizeof(oc.sms_ring));
 	memset(&oc.voice_ring, 0, sizeof(oc.voice_ring));
 	oc.ready = true;

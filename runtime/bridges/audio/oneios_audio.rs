@@ -13,8 +13,7 @@ mod ndk {
     };
     use onebridges::audio::proto::{AU_VOICE_ROUTE_BLUETOOTH, AU_VOICE_ROUTE_SPEAKER};
     use std::ffi::{c_char, c_void, CStr};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard};
 
     #[repr(C)]
     struct AAudioStreamBuilder(c_void);
@@ -169,16 +168,18 @@ mod ndk {
 
     pub struct Ndk;
 
+    /// `AAUDIO_ERROR_BASE - 95` (`AAUDIO_ERROR_DISCONNECTED` is `-899`).
+    const AAUDIO_ERROR_CLOSED: i32 = -895;
+
     struct Stream {
-        s: *mut AAudioStream,
-        closed: AtomicBool,
+        s: RwLock<Option<usize>>,
     }
 
-    // SAFETY: AAudio's stream calls may be made from any thread (the helper's writer and its receive loop both use it,
-    // as the C helper did); the pointer is closed once, after the threads that use it are joined.
-    unsafe impl Send for Stream {}
-    // SAFETY: as above.
-    unsafe impl Sync for Stream {}
+    impl Stream {
+        fn read_guard(&self) -> RwLockReadGuard<'_, Option<usize>> {
+            self.s.read().unwrap_or_else(|e| e.into_inner())
+        }
+    }
 
     impl Drop for Stream {
         fn drop(&mut self) {
@@ -187,60 +188,94 @@ mod ndk {
     }
 
     macro_rules! get {
-        ($($name:ident => $f:ident -> $t:ty),* $(,)?) => {$(
+        ($($name:ident => $f:ident -> $t:ty : $default:expr),* $(,)?) => {$(
             fn $name(&self) -> $t {
-                // SAFETY: an open stream (closed only by close, after its users stopped).
-                unsafe { $f(self.s) }
+                let guard = self.read_guard();
+                let Some(addr) = *guard else {
+                    return $default;
+                };
+                // SAFETY: `addr` is an open `AAudioStream*` held under the RwLock read guard against `close()`.
+                unsafe { $f(addr as *mut AAudioStream) }
             }
         )*};
     }
 
     impl AStream for Stream {
         get! {
-            request_start => AAudioStream_requestStart -> i32,
-            request_stop => AAudioStream_requestStop -> i32,
-            frames_per_burst => AAudioStream_getFramesPerBurst -> i32,
-            buffer_size => AAudioStream_getBufferSizeInFrames -> i32,
-            buffer_capacity => AAudioStream_getBufferCapacityInFrames -> i32,
-            sample_rate => AAudioStream_getSampleRate -> i32,
-            channel_count => AAudioStream_getChannelCount -> i32,
-            device_id => AAudioStream_getDeviceId -> i32,
-            session_id => AAudioStream_getSessionId -> i32,
-            xrun_count => AAudioStream_getXRunCount -> i32,
-            sharing_mode => AAudioStream_getSharingMode -> i32,
-            performance_mode => AAudioStream_getPerformanceMode -> i32,
-            frames_written => AAudioStream_getFramesWritten -> i64,
-            frames_read => AAudioStream_getFramesRead -> i64,
+            request_start => AAudioStream_requestStart -> i32 : AAUDIO_ERROR_CLOSED,
+            request_stop => AAudioStream_requestStop -> i32 : 0,
+            frames_per_burst => AAudioStream_getFramesPerBurst -> i32 : 0,
+            buffer_size => AAudioStream_getBufferSizeInFrames -> i32 : 0,
+            buffer_capacity => AAudioStream_getBufferCapacityInFrames -> i32 : 0,
+            sample_rate => AAudioStream_getSampleRate -> i32 : 0,
+            channel_count => AAudioStream_getChannelCount -> i32 : 0,
+            device_id => AAudioStream_getDeviceId -> i32 : 0,
+            session_id => AAudioStream_getSessionId -> i32 : 0,
+            xrun_count => AAudioStream_getXRunCount -> i32 : 0,
+            sharing_mode => AAudioStream_getSharingMode -> i32 : 0,
+            performance_mode => AAudioStream_getPerformanceMode -> i32 : 0,
+            frames_written => AAudioStream_getFramesWritten -> i64 : 0,
+            frames_read => AAudioStream_getFramesRead -> i64 : 0,
         }
         fn close(&self) {
-            if !self.closed.swap(true, Ordering::AcqRel) {
-                // SAFETY: the stream, closed once.
-                unsafe { AAudioStream_close(self.s) };
+            let addr = {
+                let mut guard = self.s.write().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            if let Some(addr) = addr {
+                // SAFETY: `addr` was removed under the exclusive write lock so no concurrent read/write/stop can access it.
+                unsafe { AAudioStream_close(addr as *mut AAudioStream) };
             }
         }
         fn write(&self, pcm: &[i16], frames: i32, timeout_ns: i64) -> i32 {
-            let frames = frames.min((pcm.len() / self.channel_count().max(1) as usize) as i32);
-            // SAFETY: `pcm` holds `frames` frames of the stream's channels.
-            unsafe { AAudioStream_write(self.s, pcm.as_ptr().cast(), frames, timeout_ns) }
+            let guard = self.read_guard();
+            let Some(addr) = *guard else {
+                return AAUDIO_ERROR_CLOSED;
+            };
+            let stream = addr as *mut AAudioStream;
+            // SAFETY: `stream` is open under `guard`; read its channel count without re-acquiring the lock.
+            let ch = unsafe { AAudioStream_getChannelCount(stream) }.max(1) as usize;
+            let frames = frames.min((pcm.len() / ch) as i32);
+            // SAFETY: `stream` is open under `guard` and `pcm` holds `frames` frames of `ch` channels.
+            unsafe { AAudioStream_write(stream, pcm.as_ptr().cast(), frames, timeout_ns) }
         }
         fn read(&self, pcm: &mut [i16], frames: i32, timeout_ns: i64) -> i32 {
-            let frames = frames.min((pcm.len() / self.channel_count().max(1) as usize) as i32);
-            // SAFETY: `pcm` has room for `frames` frames of the stream's channels.
-            unsafe { AAudioStream_read(self.s, pcm.as_mut_ptr().cast(), frames, timeout_ns) }
+            let guard = self.read_guard();
+            let Some(addr) = *guard else {
+                return AAUDIO_ERROR_CLOSED;
+            };
+            let stream = addr as *mut AAudioStream;
+            // SAFETY: `stream` is open under `guard`; read its channel count without re-acquiring the lock.
+            let ch = unsafe { AAudioStream_getChannelCount(stream) }.max(1) as usize;
+            let frames = frames.min((pcm.len() / ch) as i32);
+            // SAFETY: `stream` is open under `guard` and `pcm` has room for `frames` frames of `ch` channels.
+            unsafe { AAudioStream_read(stream, pcm.as_mut_ptr().cast(), frames, timeout_ns) }
         }
         fn set_buffer_size(&self, frames: i32) -> i32 {
-            // SAFETY: an open stream.
-            unsafe { AAudioStream_setBufferSizeInFrames(self.s, frames) }
+            let guard = self.read_guard();
+            let Some(addr) = *guard else {
+                return AAUDIO_ERROR_CLOSED;
+            };
+            // SAFETY: `addr` is an open `AAudioStream*` held under `guard`.
+            unsafe { AAudioStream_setBufferSizeInFrames(addr as *mut AAudioStream, frames) }
         }
         fn timestamp(&self) -> Option<(i64, i64)> {
+            let guard = self.read_guard();
+            let addr = (*guard)?;
             let (mut position, mut time) = (0i64, 0i64);
-            // SAFETY: an open stream and two valid out pointers.
-            let rc = unsafe { AAudioStream_getTimestamp(self.s, libc::CLOCK_MONOTONIC, &mut position, &mut time) };
+            // SAFETY: `addr` is an open `AAudioStream*` held under `guard` and `position`/`time` are valid out pointers.
+            let rc = unsafe {
+                AAudioStream_getTimestamp(addr as *mut AAudioStream, libc::CLOCK_MONOTONIC, &mut position, &mut time)
+            };
             (rc == 0).then_some((position, time))
         }
         fn mmap_used(&self) -> i32 {
-            // SAFETY: AAudioStream_isMMapUsed on an open stream.
-            mmap_used_fn().map_or(-1, |f| i32::from(unsafe { f(self.s) }))
+            let guard = self.read_guard();
+            let Some(addr) = *guard else {
+                return -1;
+            };
+            // SAFETY: `AAudioStream_isMMapUsed` on an open `AAudioStream*` held under `guard`.
+            mmap_used_fn().map_or(-1, |f| i32::from(unsafe { f(addr as *mut AAudioStream) }))
         }
     }
 
@@ -274,7 +309,7 @@ mod ndk {
                 if rc != 0 {
                     return Err(rc);
                 }
-                Ok(Arc::new(Stream { s, closed: AtomicBool::new(false) }))
+                Ok(Arc::new(Stream { s: RwLock::new(Some(s as usize)) }))
             }
         }
         fn result_text(&self, rc: i32) -> String {
@@ -656,7 +691,22 @@ mod ndk {
 }
 
 #[cfg(target_os = "android")]
+fn unblock_termination_signals() {
+    // SAFETY: `set` is stack-allocated and populated with standard termination signals; `pthread_sigmask` unblocks them
+    // so `oneios-audio` never inherits a blocked signal mask from its parent process.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+#[cfg(target_os = "android")]
 fn main() {
+    unblock_termination_signals();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--voice") {
         std::process::exit(onebridges::audio::aaudio_helper::main_voice_with(

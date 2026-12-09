@@ -465,40 +465,39 @@ pub fn build_sdp_offer(p: &SdpOfferParams) -> String {
     } else {
         ""
     };
+    let dtmf_wb_pt = if p.dtmf_pt == 102 { 103 } else { 102 };
+    let session_id = p.session_id;
+    let session_ver = p.session_ver;
+    let rtp_port = p.rtp_port;
+    let amr_wb_pt = p.amr_wb_pt;
+    let amr_pt = p.amr_pt;
+    let pcmu_pt = p.pcmu_pt;
+    let dtmf_pt = p.dtmf_pt;
+    let ptime_ms = p.ptime_ms;
+    let dir = p.direction.attr();
     format!(
         "v=0\r\n\
-         o=- {} {} IN {net_type} {ip_str}\r\n\
+         o=- {session_id} {session_ver} IN {net_type} {ip_str}\r\n\
          s=OneiOS\r\n\
          c=IN {net_type} {ip_str}\r\n\
          t=0 0\r\n\
-         m=audio {} RTP/AVP {} {} {} {}\r\n\
-         a=rtpmap:{} AMR-WB/16000\r\n\
-         a=fmtp:{} mode-change-capability=2;max-red=220\r\n\
-         a=rtpmap:{} AMR/8000\r\n\
-         a=fmtp:{} mode-change-capability=2;max-red=220\r\n\
-         a=rtpmap:{} PCMU/8000\r\n\
-         a=rtpmap:{} telephone-event/8000\r\n\
-         a=fmtp:{} 0-15\r\n\
-         a=ptime:{}\r\n\
+         m=audio {rtp_port} RTP/AVP {amr_wb_pt} {amr_pt} {pcmu_pt} {dtmf_wb_pt} {dtmf_pt}\r\n\
+         b=AS:65\r\n\
+         b=RS:0\r\n\
+         b=RR:2000\r\n\
+         a=rtpmap:{amr_wb_pt} AMR-WB/16000\r\n\
+         a=fmtp:{amr_wb_pt} octet-align=0;mode-change-capability=2;max-red=220\r\n\
+         a=rtpmap:{amr_pt} AMR/8000\r\n\
+         a=fmtp:{amr_pt} octet-align=0;mode-change-capability=2;max-red=220\r\n\
+         a=rtpmap:{pcmu_pt} PCMU/8000\r\n\
+         a=rtpmap:{dtmf_wb_pt} telephone-event/16000\r\n\
+         a=fmtp:{dtmf_wb_pt} 0-15\r\n\
+         a=rtpmap:{dtmf_pt} telephone-event/8000\r\n\
+         a=fmtp:{dtmf_pt} 0-15\r\n\
+         a=ptime:{ptime_ms}\r\n\
          a=maxptime:240\r\n\
          {qos}\
-         a={}\r\n",
-        p.session_id,
-        p.session_ver,
-        p.rtp_port,
-        p.amr_wb_pt,
-        p.amr_pt,
-        p.pcmu_pt,
-        p.dtmf_pt,
-        p.amr_wb_pt,
-        p.amr_wb_pt,
-        p.amr_pt,
-        p.amr_pt,
-        p.pcmu_pt,
-        p.dtmf_pt,
-        p.dtmf_pt,
-        p.ptime_ms,
-        p.direction.attr(),
+         a={dir}\r\n"
     )
 }
 
@@ -726,6 +725,7 @@ pub struct SipCallDialog {
     pub route_set: Vec<String>,
     pub remote_target: Option<String>,
     pub local_cseq: u32,
+    pub invite_cseq: u32,
     pub remote_cseq: u32,
     pub local_rtp_port: u16,
     pub update_sent: bool,
@@ -806,6 +806,9 @@ pub struct SipUa {
     branch_seq: u32,
     last_auth_header: Option<String>,
     dialogs: BTreeMap<u32, SipCallDialog>,
+    cell_plmn: Option<String>,
+    cell_tac: Option<u32>,
+    cell_id: Option<u64>,
 }
 
 impl fmt::Debug for SipUa {
@@ -828,6 +831,11 @@ impl Drop for SipUa {
         for u in &mut self.associated_uris {
             zeroize_string(u);
         }
+        if let Some(plmn) = &mut self.cell_plmn {
+            zeroize_string(plmn);
+        }
+        self.cell_tac = None;
+        self.cell_id = None;
     }
 }
 
@@ -889,6 +897,9 @@ impl SipUa {
             last_reg_code: 0,
             last_auth_header: None,
             dialogs: BTreeMap::new(),
+            cell_plmn: None,
+            cell_tac: None,
+            cell_id: None,
             cfg,
         }
     }
@@ -897,12 +908,39 @@ impl SipUa {
         self.active_rat = rat;
     }
 
-    pub fn p_access_network_info(&self) -> &'static str {
+    /// Stores non-logged serving cell identity in memory for `P-Access-Network-Info` and NANP inference.
+    pub fn set_cell_identity(&mut self, plmn: Option<&str>, tac: Option<u32>, cell_id: Option<u64>) {
+        if let Some(old) = &mut self.cell_plmn {
+            zeroize_string(old);
+        }
+        self.cell_plmn = plmn.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        self.cell_tac = tac;
+        self.cell_id = cell_id;
+    }
+
+    pub fn p_access_network_info(&self) -> String {
+        let valid_plmn =
+            self.cell_plmn.as_deref().filter(|p| (5..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
         match self.active_rat {
-            RadioTech::Nr => "3GPP-NR-FDD",
-            RadioTech::Lte | RadioTech::LteCa => "3GPP-E-UTRAN-FDD",
-            RadioTech::Iwlan => "IEEE-802.11",
-            _ => "3GPP-E-UTRAN-FDD",
+            RadioTech::Nr => {
+                if let (Some(plmn), Some(tac), Some(cid)) = (valid_plmn, self.cell_tac, self.cell_id) {
+                    format!(
+                        "3GPP-NR-FDD;utran-cell-id-3gpp={plmn}{:06x}{:09x}",
+                        tac & 0x00ff_ffff,
+                        cid & 0x000f_ffff_ffff
+                    )
+                } else {
+                    "3GPP-NR-FDD".to_owned()
+                }
+            }
+            RadioTech::Iwlan => "IEEE-802.11".to_owned(),
+            _ => {
+                if let (Some(plmn), Some(tac), Some(cid)) = (valid_plmn, self.cell_tac, self.cell_id) {
+                    format!("3GPP-E-UTRAN-FDD;utran-cell-id-3gpp={plmn}{:04x}{:07x}", tac & 0xffff, cid & 0x0fff_ffff)
+                } else {
+                    "3GPP-E-UTRAN-FDD".to_owned()
+                }
+            }
         }
     }
 
@@ -1435,7 +1473,8 @@ impl SipUa {
     /// Starts an outgoing VoLTE/VoNR call (`INVITE` with SDP offer) for `call_id`.
     pub fn start_outgoing_invite(&mut self, call_id: u32, callee: &str, rtp_port: u16) -> SipMessage {
         self.prune_closed_dialogs();
-        let target_uri = normalize_callee_uri(callee, &self.cfg.domain);
+        let target_uri =
+            normalize_callee_uri_for(callee, &self.cfg.domain, self.cell_plmn.as_deref(), &self.associated_uris);
         let host = format_sip_host(self.cfg.ue_ip);
         let sip_call_id = format!("oneios-call-{call_id}-{}@{host}", self.cfg.spi_c);
         let local_tag = format!("c{call_id}t{}", self.cfg.spi_c);
@@ -1448,7 +1487,7 @@ impl SipUa {
             &sip_call_id,
             1,
             rtp_port,
-            90,
+            1800,
             1800,
             &initial_routes,
         );
@@ -1464,6 +1503,7 @@ impl SipUa {
                 route_set: initial_routes,
                 remote_target: None,
                 local_cseq: 1,
+                invite_cseq: 1,
                 remote_cseq: 0,
                 local_rtp_port: rtp_port,
                 update_sent: false,
@@ -1472,7 +1512,7 @@ impl SipUa {
                 invite_branch: branch,
                 invite_uri: target_uri,
                 via_tcp: self.cfg.transport == SipTransportKind::Tcp,
-                min_se: 90,
+                min_se: 1800,
                 session_timer_retried: false,
                 remote_media: None,
                 pending_offer_sdp: None,
@@ -1623,7 +1663,7 @@ impl SipUa {
                         let mut prack = SipMessage::request("PRACK", &req_uri);
                         push_common_headers(&mut prack, &branch_prack, format!("{} PRACK", dlg.local_cseq));
                         prack.push_header("RAck", format!("{rseq} {cseq_num} {cseq_method}"));
-                        prack.push_header("P-Access-Network-Info", pani);
+                        prack.push_header("P-Access-Network-Info", pani.clone());
                         actions.push(SipCallAction::SendMessage(prack));
                     }
                 }
@@ -1717,6 +1757,7 @@ impl SipUa {
                     dlg.session_timer_retried = true;
                     dlg.min_se = parsed_min_se;
                     dlg.local_cseq += 1;
+                    dlg.invite_cseq = dlg.local_cseq;
                     dlg.invite_branch = branch_422.clone();
                     dlg.remote_tag = None;
                     dlg.phase = SipCallPhase::Dialing;
@@ -1819,7 +1860,7 @@ impl SipUa {
 
         let dlg = self.dialogs.get_mut(&call_id).ok_or(SipError::UnknownDialog)?;
         let (method, cseq_num) = match dlg.phase {
-            SipCallPhase::Dialing | SipCallPhase::Alerting if dlg.outgoing => ("CANCEL", 1),
+            SipCallPhase::Dialing | SipCallPhase::Alerting if dlg.outgoing => ("CANCEL", dlg.invite_cseq),
             _ => {
                 dlg.local_cseq += 1;
                 ("BYE", dlg.local_cseq)
@@ -1908,6 +1949,7 @@ impl SipUa {
                 let via_tcp =
                     vias.first().is_some_and(|v| v.trim_start().to_ascii_uppercase().starts_with("SIP/2.0/TCP "));
 
+                let remote_cseq = req.cseq().map_or(1, |(n, _)| n);
                 self.dialogs.insert(
                     call_id,
                     SipCallDialog {
@@ -1919,7 +1961,8 @@ impl SipUa {
                         route_set,
                         remote_target,
                         local_cseq: 0,
-                        remote_cseq: req.cseq().map_or(1, |(n, _)| n),
+                        invite_cseq: remote_cseq,
+                        remote_cseq,
                         local_rtp_port,
                         update_sent: false,
                         phase: SipCallPhase::Incoming,
@@ -1927,7 +1970,7 @@ impl SipUa {
                         invite_branch,
                         invite_uri,
                         via_tcp,
-                        min_se: 90,
+                        min_se: 1800,
                         session_timer_retried: false,
                         remote_media: media.clone(),
                         pending_offer_sdp: None,
@@ -2053,7 +2096,27 @@ impl SipUa {
     }
 }
 
-pub fn normalize_callee_uri(addr: &str, domain: &str) -> String {
+pub fn is_us_nanp(domain: &str, plmn: Option<&str>, associated_uris: &[String]) -> bool {
+    if associated_uris.iter().any(|u| {
+        let lower = u.trim().to_ascii_lowercase();
+        lower.contains("tel:+1") || lower.contains("sip:+1") || lower.contains("sips:+1")
+    }) {
+        return true;
+    }
+    if plmn.is_some_and(|p| {
+        matches!(p.trim().as_bytes().get(..3), Some(b"310" | b"311" | b"312" | b"313" | b"314" | b"315" | b"316"))
+    }) {
+        return true;
+    }
+    let dom_lower = domain.to_ascii_lowercase();
+    (310..=316).any(|mcc| dom_lower.contains(&format!("mcc{mcc}")))
+        || dom_lower.contains("att.net")
+        || dom_lower.contains("cingularme.com")
+        || dom_lower.contains("t-mobile.com")
+        || dom_lower.contains("vzims.com")
+}
+
+pub fn normalize_callee_uri_for(addr: &str, domain: &str, plmn: Option<&str>, associated_uris: &[String]) -> String {
     let t = addr.trim();
     if t.starts_with("sip:") || t.starts_with("sips:") || t.starts_with("tel:") {
         t.to_owned()
@@ -2062,24 +2125,25 @@ pub fn normalize_callee_uri(addr: &str, domain: &str) -> String {
     } else if t.starts_with('+') || t.contains(";phone-context=") {
         format!("sip:{t}@{domain};user=phone")
     } else {
-        let dom_lower = domain.to_ascii_lowercase();
-        let is_us_mcc = (310..=316).any(|mcc| dom_lower.contains(&format!("mcc{mcc}")));
+        let us_nanp = is_us_nanp(domain, plmn, associated_uris);
         let all_digits = !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-        if is_us_mcc && all_digits && t.len() == 10 && (b'2'..=b'9').contains(&t.as_bytes()[0]) {
+        if us_nanp && all_digits && t.len() == 10 && matches!(t.as_bytes()[0], b'2'..=b'9') {
             format!("sip:+1{t}@{domain};user=phone")
-        } else if is_us_mcc
-            && all_digits
-            && t.len() == 11
-            && t.as_bytes()[0] == b'1'
-            && (b'2'..=b'9').contains(&t.as_bytes()[1])
+        } else if us_nanp && all_digits && t.len() == 11 && t.starts_with('1') && matches!(t.as_bytes()[1], b'2'..=b'9')
         {
             format!("sip:+{t}@{domain};user=phone")
+        } else if us_nanp && all_digits && t.len() == 3 && t.ends_with("11") && t != "911" {
+            format!("sip:{t};phone-context={domain}@{domain};user=phone")
         } else if all_digits && (3..=6).contains(&t.len()) {
             format!("sip:{t};phone-context={domain}@{domain};user=dialstring")
         } else {
             format!("sip:{t};phone-context={domain}@{domain};user=phone")
         }
     }
+}
+
+pub fn normalize_callee_uri(addr: &str, domain: &str) -> String {
+    normalize_callee_uri_for(addr, domain, None, &[])
 }
 
 #[cfg(test)]
@@ -2229,12 +2293,12 @@ mod tests {
         assert_eq!(invite.header("P-Preferred-Service"), Some("urn:urn-7:3gpp-service.ims.icsi.mmtel"));
         assert_eq!(invite.header("Supported"), Some("100rel, precondition, timer, replaces"));
         assert_eq!(invite.header("Session-Expires"), Some("1800"));
-        assert_eq!(invite.header("Min-SE"), Some("90"));
+        assert_eq!(invite.header("Min-SE"), Some("1800"));
         assert!(invite.header("Contact").unwrap().contains(";audio;+sip.instance=\""));
         assert_eq!(invite.header("P-Early-Media"), Some("supported"));
         assert_eq!(
             invite.header("To"),
-            Some("<sip:611;phone-context=ims.mnc280.mcc310.3gppnetwork.org@ims.mnc280.mcc310.3gppnetwork.org;user=dialstring>")
+            Some("<sip:611;phone-context=ims.mnc280.mcc310.3gppnetwork.org@ims.mnc280.mcc310.3gppnetwork.org;user=phone>")
         );
         let sdp_offer = std::str::from_utf8(&invite.body).unwrap();
         assert!(sdp_offer.contains("AMR-WB/16000") && sdp_offer.contains("telephone-event/8000"));
@@ -2246,7 +2310,7 @@ mod tests {
 
         let mut resp183 = SipMessage::response(183, "Session Progress");
         resp183.push_header("CSeq", "1 INVITE");
-        resp183.push_header("To", "<sip:611;phone-context=ims.mnc280.mcc310.3gppnetwork.org@ims.mnc280.mcc310.3gppnetwork.org;user=dialstring>;tag=srv1");
+        resp183.push_header("To", "<sip:611;phone-context=ims.mnc280.mcc310.3gppnetwork.org@ims.mnc280.mcc310.3gppnetwork.org;user=phone>;tag=srv1");
         resp183.push_header("Require", "100rel, precondition");
         resp183.push_header("RSeq", "1");
         resp183.push_header("Record-Route", "<sip:tas.att.net;lr>, <sip:[2001:1890:1001:2::1]:6101;lr>");
@@ -2298,7 +2362,7 @@ mod tests {
         let dom = "ims.mnc280.mcc310.3gppnetwork.org";
         assert_eq!(
             normalize_callee_uri("611", dom),
-            "sip:611;phone-context=ims.mnc280.mcc310.3gppnetwork.org@ims.mnc280.mcc310.3gppnetwork.org;user=dialstring"
+            "sip:611;phone-context=ims.mnc280.mcc310.3gppnetwork.org@ims.mnc280.mcc310.3gppnetwork.org;user=phone"
         );
         assert_eq!(
             normalize_callee_uri("911", dom),
@@ -2756,7 +2820,7 @@ mod tests {
         assert!(inv.header("From").unwrap().starts_with(&format!("<sip:+15125550199@{dom}>;tag=")));
         assert_eq!(inv.header("P-Preferred-Identity"), Some(format!("<sip:+15125550199@{dom}>").as_str()));
         assert_eq!(inv.header("Session-Expires"), Some("1800"));
-        assert_eq!(inv.header("Min-SE"), Some("90"));
+        assert_eq!(inv.header("Min-SE"), Some("1800"));
         let inv_uri = match &inv.start {
             SipStartLine::Request { uri, .. } => uri.clone(),
             _ => unreachable!(),
@@ -2787,6 +2851,167 @@ mod tests {
         assert_eq!(retry_inv.header("CSeq"), Some("2 INVITE"));
         assert_eq!(retry_inv.header("Min-SE"), Some("3600"));
         assert_eq!(retry_inv.header("Session-Expires"), Some("3600"));
+        assert_eq!(ua.dialog(11).unwrap().invite_cseq, 2);
         assert!(ua.has_active_dialogs());
+
+        let cancel_retry = ua.build_hangup_or_cancel(11).unwrap();
+        assert_eq!(cancel_retry.cseq(), Some((2, "CANCEL")));
+    }
+
+    #[test]
+    fn att_domain_nanp_e164_611_and_plmn_or_pau_detection() {
+        // Known US operator domains without mcc310..316 in EF_DOMAIN.
+        for dom in ["ims.att.net", "ims.cingularme.com", "msg.t-mobile.com", "vzims.com"] {
+            assert!(is_us_nanp(dom, None, &[]), "{dom}");
+            assert_eq!(
+                normalize_callee_uri_for("5550191234", dom, None, &[]),
+                format!("sip:+15550191234@{dom};user=phone")
+            );
+            assert_eq!(
+                normalize_callee_uri_for("15550191234", dom, None, &[]),
+                format!("sip:+15550191234@{dom};user=phone")
+            );
+            assert_eq!(
+                normalize_callee_uri_for("611", dom, None, &[]),
+                format!("sip:611;phone-context={dom}@{dom};user=phone")
+            );
+            assert_eq!(
+                normalize_callee_uri_for("411", dom, None, &[]),
+                format!("sip:411;phone-context={dom}@{dom};user=phone")
+            );
+            assert_eq!(
+                normalize_callee_uri_for("911", dom, None, &[]),
+                format!("sip:911;phone-context={dom}@{dom};user=dialstring")
+            );
+        }
+
+        // Generic operator domain detected via P-Associated-URI (+1) or PLMN (310..=316).
+        let generic_dom = "ims.operator.example";
+        assert!(!is_us_nanp(generic_dom, None, &[]));
+        assert!(!is_us_nanp(generic_dom, Some("26201"), &[]));
+        assert_eq!(
+            normalize_callee_uri_for("5550191234", generic_dom, Some("26201"), &[]),
+            "sip:5550191234;phone-context=ims.operator.example@ims.operator.example;user=phone"
+        );
+
+        let pau_tel = vec!["tel:+15550101234".to_owned()];
+        assert!(is_us_nanp(generic_dom, None, &pau_tel));
+        assert_eq!(
+            normalize_callee_uri_for("5550191234", generic_dom, None, &pau_tel),
+            "sip:+15550191234@ims.operator.example;user=phone"
+        );
+        assert_eq!(
+            normalize_callee_uri_for("611", generic_dom, None, &pau_tel),
+            "sip:611;phone-context=ims.operator.example@ims.operator.example;user=phone"
+        );
+
+        let pau_sip = vec!["sip:+15550101234@ims.operator.example".to_owned()];
+        assert!(is_us_nanp(generic_dom, None, &pau_sip));
+
+        assert!(is_us_nanp(generic_dom, Some("310410"), &[]));
+        assert!(is_us_nanp(generic_dom, Some("316010"), &[]));
+        assert_eq!(
+            normalize_callee_uri_for("5550191234", generic_dom, Some("310410"), &[]),
+            "sip:+15550191234@ims.operator.example;user=phone"
+        );
+
+        // SipUa wires both associated_uris and cell_plmn into start_outgoing_invite.
+        let cfg = SipUaConfig {
+            ue_ip: "2600:387:1:2::5".parse().unwrap(),
+            pcscf_ip: "2001:1890:1001:2::1".parse().unwrap(),
+            pcscf_port: 5060,
+            port_c: 6100,
+            port_s: 6101,
+            spi_c: 0x6001,
+            spi_s: 0x6002,
+            impi: format!("user@{generic_dom}"),
+            impu: format!("sip:user@{generic_dom}"),
+            domain: generic_dom.into(),
+            transport: SipTransportKind::Tcp,
+        };
+        let mut ua_pau = SipUa::new(cfg.clone());
+        ua_pau.associated_uris = vec![format!("sip:+15550101234@{generic_dom}")];
+        let inv_pau = ua_pau.start_outgoing_invite(1, "5550191234", 40000);
+        assert!(
+            matches!(&inv_pau.start, SipStartLine::Request { uri, .. } if uri == "sip:+15550191234@ims.operator.example;user=phone")
+        );
+
+        let mut ua_plmn = SipUa::new(cfg);
+        ua_plmn.set_cell_identity(Some("310410"), Some(0x1a2b3c), Some(0x123456789));
+        let inv_plmn = ua_plmn.start_outgoing_invite(2, "611", 40002);
+        assert!(matches!(
+            &inv_plmn.start,
+            SipStartLine::Request { uri, .. } if uri == "sip:611;phone-context=ims.operator.example@ims.operator.example;user=phone"
+        ));
+    }
+
+    #[test]
+    fn min_se_1800_422_cancel_cseq_ts26114_sdp_and_pani_cell_id() {
+        let dom = "ims.att.net";
+        let cfg = SipUaConfig {
+            ue_ip: "2600:387:1:2::5".parse().unwrap(),
+            pcscf_ip: "2001:1890:1001:2::1".parse().unwrap(),
+            pcscf_port: 5060,
+            port_c: 6100,
+            port_s: 6101,
+            spi_c: 0x7001,
+            spi_s: 0x7002,
+            impi: format!("user@{dom}"),
+            impu: format!("sip:user@{dom}"),
+            domain: dom.into(),
+            transport: SipTransportKind::Tcp,
+        };
+        let mut ua = SipUa::new(cfg);
+        ua.set_active_rat(RadioTech::Nr);
+        assert_eq!(ua.p_access_network_info(), "3GPP-NR-FDD");
+
+        // Cell ID with bits above 24-bit TAC / 36-bit NCI is masked cleanly and never appears in Debug.
+        ua.set_cell_identity(Some("310410"), Some(0xff12_3456), Some(0x000f_ff01_2345_6789));
+        assert_eq!(ua.p_access_network_info(), "3GPP-NR-FDD;utran-cell-id-3gpp=310410123456123456789");
+        ua.set_active_rat(RadioTech::Lte);
+        assert_eq!(ua.p_access_network_info(), "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=31041034563456789");
+        let ua_dbg = format!("{ua:?}");
+        assert!(
+            !ua_dbg.contains("310410") && !ua_dbg.contains("123456") && !ua_dbg.contains("3456789"),
+            "SipUa Debug must never leak cell identity: {ua_dbg}"
+        );
+
+        let inv = ua.start_outgoing_invite(1, "5550191234", 40000);
+        assert_eq!(inv.header("Min-SE"), Some("1800"));
+        assert_eq!(inv.header("Session-Expires"), Some("1800"));
+        assert_eq!(inv.header("P-Access-Network-Info"), Some("3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=31041034563456789"));
+
+        // Verify TS 26.114 bandwidth lines, octet-align=0 fmtp, and 16k/8k telephone-event in SDP offer.
+        let sdp = std::str::from_utf8(&inv.body).unwrap();
+        assert!(sdp.contains("m=audio 40000 RTP/AVP 104 97 0 102 101\r\n"), "{sdp}");
+        assert!(sdp.contains("b=AS:65\r\nb=RS:0\r\nb=RR:2000\r\n"), "{sdp}");
+        assert!(sdp.contains("a=fmtp:104 octet-align=0;mode-change-capability=2;max-red=220\r\n"), "{sdp}");
+        assert!(sdp.contains("a=fmtp:97 octet-align=0;mode-change-capability=2;max-red=220\r\n"), "{sdp}");
+        assert!(sdp.contains("a=rtpmap:102 telephone-event/16000\r\na=fmtp:102 0-15\r\n"), "{sdp}");
+        assert!(sdp.contains("a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\n"), "{sdp}");
+        let parsed_sdp = parse_sdp(sdp).expect("TS 26.114 offer must parse cleanly");
+        assert_eq!(parsed_sdp.codec, ImsCodec::AmrWb);
+        assert!(!parsed_sdp.amr_octet_aligned);
+        assert_eq!(parsed_sdp.dtmf_pt, Some(101));
+
+        // 422 raises INVITE CSeq to 2; subsequent CANCEL must carry CSeq: 2 CANCEL with retry branch.
+        let mut r422 = SipMessage::response(422, "Session Interval Too Small");
+        r422.push_header("CSeq", "1 INVITE");
+        r422.push_header("To", "<sip:+15550191234@ims.att.net;user=phone>;tag=srv422");
+        r422.push_header("Min-SE", "3600");
+        let acts = ua.handle_call_response(1, &r422).unwrap();
+        let retry_inv = acts
+            .iter()
+            .find_map(|a| match a {
+                SipCallAction::SendMessage(m) if matches!(&m.start, SipStartLine::Request { method, .. } if method == "INVITE") => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(retry_inv.cseq(), Some((2, "INVITE")));
+        let retry_branch = extract_uri_param(retry_inv.header("Via").unwrap(), "branch").unwrap().to_owned();
+
+        let cancel = ua.build_hangup_or_cancel(1).unwrap();
+        assert_eq!(cancel.cseq(), Some((2, "CANCEL")));
+        assert_eq!(extract_uri_param(cancel.header("Via").unwrap(), "branch"), Some(retry_branch.as_str()));
     }
 }

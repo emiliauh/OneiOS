@@ -218,8 +218,13 @@ fn auto_backend() -> Box<dyn Backend> {
     Box::new(TestBackend::default())
 }
 
-/// Whether One UI's framework runs: a process whose first argument is "system_server" (`cam_system_server_running`).
-pub fn system_server_running() -> bool {
+fn cmdline_matches_name(cmdline: &[u8], expected: &[u8]) -> bool {
+    let first = cmdline.split(|&b| b == 0 || b == b'\n').next().unwrap_or_default();
+    let base = first.rsplit(|&b| b == b'/').next().unwrap_or(first);
+    base == expected
+}
+
+fn process_running(expected: &[u8]) -> bool {
     let Ok(proc) = std::fs::read_dir("/proc") else { return false };
     proc.flatten().any(|e| {
         let name = e.file_name();
@@ -228,10 +233,18 @@ pub fn system_server_running() -> bool {
             return false;
         }
         let Ok(cmdline) = std::fs::read(e.path().join("cmdline")) else { return false };
-        // C read it with fgets into 32 bytes and compared up to the first NUL.
-        let first = &cmdline[..cmdline.len().min(31)];
-        first.split(|&b| b == 0 || b == b'\n').next() == Some(b"system_server".as_slice())
+        cmdline_matches_name(&cmdline, expected)
     })
+}
+
+/// Whether One UI's framework runs: a process whose first argument is "system_server" (`cam_system_server_running`).
+pub fn system_server_running() -> bool {
+    process_running(b"system_server")
+}
+
+/// Whether Android's `cameraserver` process is running (so hosted sessions do not steal its HAL provider callback).
+pub fn cameraserver_running() -> bool {
+    process_running(b"cameraserver")
 }
 
 // ---- the stream --------------------------------------------------------------------------------------------------
@@ -870,5 +883,14 @@ mod tests {
         w2.shutdown(Some(cam), Duration::from_millis(30));
         assert!(wedged_emergency.load(Ordering::Acquire));
         let _ = tx_wrel.send(());
+    }
+
+    #[test]
+    fn proc_cmdline_matching() {
+        assert!(cmdline_matches_name(b"system_server\0", b"system_server"));
+        assert!(cmdline_matches_name(b"/system/bin/cameraserver\0", b"cameraserver"));
+        assert!(cmdline_matches_name(b"cameraserver\n", b"cameraserver"));
+        assert!(!cmdline_matches_name(b"/system/bin/cameraserver_helper\0", b"cameraserver"));
+        assert!(!cmdline_matches_name(b"", b"cameraserver"));
     }
 }

@@ -162,6 +162,90 @@ pub fn pack_rfc4867(is_wb: bool, octet_aligned: bool, cmr: u8, storage_frame: &[
     }
 }
 
+/// Builds a 3GPP storage frame (`[ToC | speech_bytes]`) when `nbits > 0`, masking spare bits.
+fn build_storage_frame(ft: u8, q: u8, nbits: usize, speech: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(1 + speech.len());
+    f.push((ft << 3) | (q << 2));
+    f.extend_from_slice(speech);
+    if nbits % 8 != 0 {
+        let spare = 8 - (nbits % 8);
+        if let Some(last) = f.last_mut() {
+            *last &= !((1u8 << spare) - 1);
+        }
+    }
+    f
+}
+
+/// Strictly unpacks an RFC 4867 RTP payload, returning `None` unless reserved header/padding
+/// bits are zero, all frames decode completely, and no unconsumed trailing bytes remain.
+pub fn unpack_rfc4867_strict(is_wb: bool, octet_aligned: bool, rtp_payload: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if rtp_payload.is_empty() {
+        return None;
+    }
+
+    let mut frames = Vec::new();
+    if octet_aligned {
+        if (rtp_payload[0] & 0x0f) != 0 {
+            return None;
+        }
+        let mut pos = 1usize;
+        let mut tocs = Vec::new();
+        loop {
+            let &toc = rtp_payload.get(pos)?;
+            if (toc & 0x03) != 0 {
+                return None;
+            }
+            pos += 1;
+            let f = (toc & 0x80) != 0;
+            let ft = (toc >> 3) & 0x0f;
+            let q = (toc >> 2) & 0x01;
+            tocs.push((ft, q));
+            if !f {
+                break;
+            }
+        }
+        for (ft, q) in tocs {
+            let nbits = frame_bits(is_wb, ft)?;
+            let nbytes = nbits.div_ceil(8);
+            let speech = rtp_payload.get(pos..pos + nbytes)?;
+            if nbits > 0 {
+                frames.push(build_storage_frame(ft, q, nbits, speech));
+            }
+            pos += nbytes;
+        }
+        if pos != rtp_payload.len() {
+            return None;
+        }
+    } else {
+        let mut br = BitReader::new(rtp_payload);
+        br.read_bits_u8(4)?;
+        let mut tocs = Vec::new();
+        loop {
+            let f = br.read_bit()?;
+            let ft = br.read_bits_u8(4)?;
+            let q = br.read_bit()?;
+            tocs.push((ft, q));
+            if f == 0 {
+                break;
+            }
+        }
+        for (ft, q) in tocs {
+            let nbits = frame_bits(is_wb, ft)?;
+            let speech = br.read_packed_bytes(nbits)?;
+            if nbits > 0 {
+                let mut f = Vec::with_capacity(1 + speech.len());
+                f.push((ft << 3) | (q << 2));
+                f.extend_from_slice(&speech);
+                frames.push(f);
+            }
+        }
+        if br.remaining_bits() >= 8 {
+            return None;
+        }
+    }
+    Some(frames)
+}
+
 /// Unpacks an RFC 4867 RTP payload into one or more 3GPP storage frames (`[ToC | speech_bytes]`),
 /// skipping `NO_DATA` / `SPEECH_LOST` frames (`ft == 14 | 15`).
 pub fn unpack_rfc4867(is_wb: bool, octet_aligned: bool, rtp_payload: &[u8]) -> Vec<Vec<u8>> {
@@ -191,16 +275,7 @@ pub fn unpack_rfc4867(is_wb: bool, octet_aligned: bool, rtp_payload: &[u8]) -> V
                 break;
             }
             if nbits > 0 {
-                let mut f = Vec::with_capacity(1 + nbytes);
-                f.push((ft << 3) | (q << 2));
-                f.extend_from_slice(&rtp_payload[pos..pos + nbytes]);
-                if nbits % 8 != 0 {
-                    let spare = 8 - (nbits % 8);
-                    if let Some(last) = f.last_mut() {
-                        *last &= !((1u8 << spare) - 1);
-                    }
-                }
-                frames.push(f);
+                frames.push(build_storage_frame(ft, q, nbits, &rtp_payload[pos..pos + nbytes]));
             }
             pos += nbytes;
         }
@@ -285,5 +360,67 @@ mod tests {
     fn rfc4867_no_data_skips_frame() {
         assert!(unpack_rfc4867(true, true, &[0xF0, 0x78]).is_empty());
         assert!(unpack_rfc4867(true, false, &[0xF7, 0xC0]).is_empty());
+    }
+
+    #[test]
+    fn rfc4867_strict_distinguishes_octet_aligned_vs_bandwidth_efficient() {
+        for ft in 0..=8u8 {
+            let nbits = amr_wb_frame_bits(ft).unwrap();
+            let nbytes = nbits.div_ceil(8);
+            let mut storage = vec![(ft << 3) | 0x04];
+            for i in 0..nbytes {
+                storage.push(((i * 37 + usize::from(ft) * 13) & 0xff) as u8);
+            }
+            mask_spare_bits(&mut storage[1..], nbits);
+
+            let oa = pack_rfc4867(true, true, 15, &storage).unwrap();
+            assert_eq!(unpack_rfc4867_strict(true, true, &oa), Some(vec![storage.clone()]), "wb oa ft={ft}");
+            assert!(unpack_rfc4867_strict(true, false, &oa).is_none(), "wb oa must fail strict be ft={ft}");
+
+            let be = pack_rfc4867(true, false, 15, &storage).unwrap();
+            assert_eq!(unpack_rfc4867_strict(true, false, &be), Some(vec![storage.clone()]), "wb be ft={ft}");
+            assert!(unpack_rfc4867_strict(true, true, &be).is_none(), "wb be must fail strict oa ft={ft}");
+        }
+
+        for ft in 1..=7u8 {
+            let nbits = amr_nb_frame_bits(ft).unwrap();
+            let nbytes = nbits.div_ceil(8);
+            let mut storage = vec![(ft << 3) | 0x04];
+            for i in 0..nbytes {
+                storage.push(((i * 53 + usize::from(ft) * 7) & 0xff) as u8);
+            }
+            mask_spare_bits(&mut storage[1..], nbits);
+
+            let oa = pack_rfc4867(false, true, 15, &storage).unwrap();
+            assert_eq!(unpack_rfc4867_strict(false, true, &oa), Some(vec![storage.clone()]), "nb oa ft={ft}");
+            assert!(unpack_rfc4867_strict(false, false, &oa).is_none(), "nb oa must fail strict be ft={ft}");
+
+            let be = pack_rfc4867(false, false, 15, &storage).unwrap();
+            assert_eq!(unpack_rfc4867_strict(false, false, &be), Some(vec![storage.clone()]), "nb be ft={ft}");
+            assert!(unpack_rfc4867_strict(false, true, &be).is_none(), "nb be must fail strict oa ft={ft}");
+        }
+
+        // AMR-NB FT=0 (14 B): both strict modes have 14 B length, separated by Q=1 vs Q=0.
+        let nbits = amr_nb_frame_bits(0).unwrap();
+        let nbytes = nbits.div_ceil(8);
+        let mut nb_ft0 = vec![0x04u8];
+        for i in 0..nbytes {
+            nb_ft0.push(((i * 29 + 11) & 0xff) as u8);
+        }
+        mask_spare_bits(&mut nb_ft0[1..], nbits);
+
+        let oa_ft0 = pack_rfc4867(false, true, 15, &nb_ft0).unwrap();
+        let oa_ok = unpack_rfc4867_strict(false, true, &oa_ft0).unwrap();
+        assert_eq!(oa_ok, vec![nb_ft0.clone()]);
+        assert_ne!(oa_ok[0][0] & 0x04, 0);
+        if let Some(mis_be) = unpack_rfc4867_strict(false, false, &oa_ft0) {
+            assert_eq!(mis_be[0][0] & 0x04, 0);
+        }
+
+        let be_ft0 = pack_rfc4867(false, false, 15, &nb_ft0).unwrap();
+        let be_ok = unpack_rfc4867_strict(false, false, &be_ft0).unwrap();
+        assert_eq!(be_ok, vec![nb_ft0]);
+        assert_ne!(be_ok[0][0] & 0x04, 0);
+        assert!(unpack_rfc4867_strict(false, true, &be_ft0).is_none());
     }
 }

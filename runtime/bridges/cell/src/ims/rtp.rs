@@ -6,7 +6,7 @@
 //! `NO_DATA` frames and processes real incoming RTP + RFC 4733 DTMF packets while **never** invoking any
 //! speaker output callback (`rx_suppressed_audio_packets` tracks received media frames with zero audible output).
 
-use crate::ims::codec::{pack_rfc4867, unpack_rfc4867};
+use crate::ims::codec::{pack_rfc4867, unpack_rfc4867, unpack_rfc4867_strict};
 use crate::ims::sip::ImsCodec;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -517,15 +517,24 @@ impl RtpMediaSession {
             }
         } else if matches!(self.codec, ImsCodec::AmrWb | ImsCodec::Amr) {
             let is_wb = self.codec == ImsCodec::AmrWb;
-            let mut frames = unpack_rfc4867(is_wb, self.amr_octet_aligned, &pkt.payload);
+            let has_good_q = |fs: &[Vec<u8>]| !fs.is_empty() && fs.iter().any(|f| (f[0] & 0x04) != 0);
+            let strict_cur = unpack_rfc4867_strict(is_wb, self.amr_octet_aligned, &pkt.payload);
+            let mut frames = match &strict_cur {
+                Some(f) if has_good_q(f) => f.clone(),
+                _ => Vec::new(),
+            };
             if frames.is_empty() && !self.remote_from_sdp && pkt.payload.len() >= 10 {
                 let alt_align = !self.amr_octet_aligned;
-                let alt = unpack_rfc4867(is_wb, alt_align, &pkt.payload);
-                if !alt.is_empty() {
-                    self.amr_octet_aligned = alt_align;
-                    flipped_align = true;
-                    frames = alt;
+                if let Some(alt) = unpack_rfc4867_strict(is_wb, alt_align, &pkt.payload) {
+                    if has_good_q(&alt) || (strict_cur.is_none() && !alt.is_empty()) {
+                        self.amr_octet_aligned = alt_align;
+                        flipped_align = true;
+                        frames = alt;
+                    }
                 }
+            }
+            if frames.is_empty() {
+                frames = strict_cur.unwrap_or_else(|| unpack_rfc4867(is_wb, self.amr_octet_aligned, &pkt.payload));
             }
             unpacked_count = frames.len();
             if let Some(hook) = &self.audio_hook {

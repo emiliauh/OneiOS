@@ -2794,13 +2794,13 @@ mod tests {
         // Verify RAT control parcel encoding matches IRadioNetwork AIDL parameter order.
         let p_rat = encode_set_allowed_network_types_bitmap(9, RAF_LTE | RAF_LTE_CA);
         let mut r_rat = p_rat.reader();
-        assert_eq!(r_rat.string(64).as_deref(), Some(RADIO_NETWORK));
+        assert!(r_rat.token(RADIO_NETWORK));
         assert_eq!(r_rat.i32(), 9);
         assert_eq!(r_rat.i32(), RAF_LTE | RAF_LTE_CA);
 
         let p_dc = encode_set_nr_dual_connectivity_state(10, NR_DUAL_CONNECTIVITY_DISABLE_IMMEDIATE);
         let mut r_dc = p_dc.reader();
-        assert_eq!(r_dc.string(64).as_deref(), Some(RADIO_NETWORK));
+        assert!(r_dc.token(RADIO_NETWORK));
         assert_eq!(r_dc.i32(), 10);
         assert_eq!(r_dc.i32(), i32::from(NR_DUAL_CONNECTIVITY_DISABLE_IMMEDIATE));
     }

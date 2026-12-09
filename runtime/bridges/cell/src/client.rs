@@ -300,8 +300,10 @@ pub fn decode_ef_msisdn_record(record: &[u8]) -> Option<RedactedMsisdn> {
 /// Extracts an E.164/numeric MSISDN from IMS `P-Associated-URI` headers (`tel:` preferred over `sip:` user part).
 pub fn extract_msisdn_from_pau(uris: &[String]) -> Option<RedactedMsisdn> {
     let clean_uri = |raw: &str| -> String {
-        let s = raw.trim().trim_start_matches('<').trim_end_matches('>');
-        s.split(';').next().unwrap_or("").trim().to_owned()
+        let trimmed = raw.trim();
+        let inside =
+            if let Some(rest) = trimmed.strip_prefix('<') { rest.split('>').next().unwrap_or(rest) } else { trimmed };
+        inside.split(';').next().unwrap_or("").trim().to_owned()
     };
     for uri in uris {
         let base = clean_uri(uri);

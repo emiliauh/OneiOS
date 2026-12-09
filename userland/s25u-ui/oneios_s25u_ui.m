@@ -28,10 +28,12 @@
 
 static char g_bootargs[2048];
 static s25u_process_role_t g_role = S25U_ROLE_NONE;
+static BOOL g_enabled = NO;
 static BOOL g_hooks_installed = NO;
 
 typedef UIEdgeInsets (*SafeAreaIMP)(id, SEL);
 typedef CGFloat (*CornerRadiusIMP)(id, SEL);
+typedef double (*ScreenDoubleIMP)(id, SEL);
 typedef void (*SetTransformIMP)(id, SEL, CGAffineTransform);
 typedef void (*SetAlphaIMP)(id, SEL, CGFloat);
 typedef void (*LayoutSubviewsIMP)(id, SEL);
@@ -41,6 +43,8 @@ static SafeAreaIMP g_orig_kbd_dock_safe_area = NULL;
 static LayoutSubviewsIMP g_orig_kbd_dock_layout_subviews = NULL;
 static BOOL g_kbd_dock_hooks_installed = NO;
 static CornerRadiusIMP g_orig_screen_corner_radius = NULL;
+static ScreenDoubleIMP g_orig_screen_native_points_per_mm = NULL;
+static ScreenDoubleIMP g_orig_screen_points_per_inch = NULL;
 static SetTransformIMP g_orig_aperture_set_transform = NULL;
 static SetAlphaIMP g_orig_aperture_set_alpha = NULL;
 static LayoutSubviewsIMP g_orig_aperture_layout_subviews = NULL;
@@ -515,6 +519,52 @@ static CGFloat hook_screen_display_corner_radius(id self_obj, SEL _cmd) {
     return orig;
 }
 
+static double hook_screen_native_points_per_mm(id self_obj, SEL _cmd) {
+    double orig = g_orig_screen_native_points_per_mm ? g_orig_screen_native_points_per_mm(self_obj, _cmd) : 0.0;
+    if (!g_enabled || (isfinite(orig) && orig > 0.1) || ![self_obj isKindOfClass:[UIScreen class]]) {
+        return orig;
+    }
+    static BOOL s_in_hook = NO;
+    if (s_in_hook) {
+        return orig;
+    }
+    s_in_hook = YES;
+    s25u_ui_layout_t layout = current_screen_layout((UIScreen *)self_obj);
+    s_in_hook = NO;
+    if (!layout.valid || layout.native_points_per_mm <= 0.0) {
+        return orig;
+    }
+    static BOOL s_logged_dpi = NO;
+    if (!s_logged_dpi) {
+        s_logged_dpi = YES;
+        os_log(OS_LOG_DEFAULT,
+               "oneios-s25u-ui: screen-dpi ppi=%.1f ppInch=%.2f nativePtPerMm=%.4f role=%d",
+               layout.ppi,
+               layout.points_per_inch,
+               layout.native_points_per_mm,
+               (int)g_role);
+    }
+    return layout.native_points_per_mm;
+}
+
+static double hook_screen_points_per_inch(id self_obj, SEL _cmd) {
+    double orig = g_orig_screen_points_per_inch ? g_orig_screen_points_per_inch(self_obj, _cmd) : 0.0;
+    if (!g_enabled || (isfinite(orig) && orig > 1.0) || ![self_obj isKindOfClass:[UIScreen class]]) {
+        return orig;
+    }
+    static BOOL s_in_hook = NO;
+    if (s_in_hook) {
+        return orig;
+    }
+    s_in_hook = YES;
+    s25u_ui_layout_t layout = current_screen_layout((UIScreen *)self_obj);
+    s_in_hook = NO;
+    if (!layout.valid || layout.points_per_inch <= 0.0) {
+        return orig;
+    }
+    return layout.points_per_inch;
+}
+
 static BOOL is_identity_or_near(CGAffineTransform t) {
     return fabs(t.a - 1.0) < 1e-4 && fabs(t.b) < 1e-4 &&
            fabs(t.c) < 1e-4 && fabs(t.d - 1.0) < 1e-4 &&
@@ -823,6 +873,32 @@ static void install_uikit_hooks_once(void) {
         if (m && enc && enc[0] == 'd') {
             g_orig_screen_corner_radius = (CornerRadiusIMP)method_getImplementation(m);
             method_setImplementation(m, (IMP)hook_screen_display_corner_radius);
+        }
+
+        SEL mm_sel = sel_registerName("_nativePointsPerMillimeter");
+        Method mm_m = class_getInstanceMethod(scr_cls, mm_sel);
+        const char *mm_enc = mm_m ? method_getTypeEncoding(mm_m) : NULL;
+        if (mm_m && mm_enc && mm_enc[0] == 'd') {
+            IMP mm_orig = method_getImplementation(mm_m);
+            if (mm_orig && mm_orig != (IMP)hook_screen_native_points_per_mm) {
+                g_orig_screen_native_points_per_mm = (ScreenDoubleIMP)mm_orig;
+                if (!class_addMethod(scr_cls, mm_sel, (IMP)hook_screen_native_points_per_mm, mm_enc)) {
+                    method_setImplementation(mm_m, (IMP)hook_screen_native_points_per_mm);
+                }
+            }
+        }
+
+        SEL ppi_sel = sel_registerName("_pointsPerInch");
+        Method ppi_m = class_getInstanceMethod(scr_cls, ppi_sel);
+        const char *ppi_enc = ppi_m ? method_getTypeEncoding(ppi_m) : NULL;
+        if (ppi_m && ppi_enc && ppi_enc[0] == 'd') {
+            IMP ppi_orig = method_getImplementation(ppi_m);
+            if (ppi_orig && ppi_orig != (IMP)hook_screen_points_per_inch) {
+                g_orig_screen_points_per_inch = (ScreenDoubleIMP)ppi_orig;
+                if (!class_addMethod(scr_cls, ppi_sel, (IMP)hook_screen_points_per_inch, ppi_enc)) {
+                    method_setImplementation(ppi_m, (IMP)hook_screen_points_per_inch);
+                }
+            }
         }
     }
     if (g_role == S25U_ROLE_SPRINGBOARD) {
@@ -2307,6 +2383,7 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
     if (!s25u_ui_should_activate(g_bootargs, dt_flag, env_flag, dyld_insert)) {
         return;
     }
+    g_enabled = YES;
 
     bool dt_has_island = read_dt_u32_nonzero("IODeviceTree:/product", "island-notch-location");
     g_island_enabled = s25u_ui_island_enabled(g_bootargs, dt_has_island);

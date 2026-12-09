@@ -40,6 +40,9 @@ typedef struct s25u_ui_layout {
     double screen_h;
     double scale;
     double corner_radius;
+    double ppi;
+    double points_per_inch;
+    double native_points_per_mm;
     double status_bar_height;
     double ear_center_y;
     s25u_rect_t punch_hole;
@@ -120,10 +123,10 @@ s25u_rect_t s25u_ui_clamp_rect_with_insets(s25u_rect_t item,
                                            double container_h,
                                            s25u_edge_insets_t insets);
 
-// Clamps `item` inside `insets` and, when `glyph_in_item` has positive dimensions
-// (e.g. a UIImageView shifted by negative imageEdgeInsets), nudges `item` within the
-// safe span so the rendered glyph itself clears `insets.left`, `insets.right`, and
-// `insets.bottom`.
+// Adjusts `item` so its rendered glyph (`glyph_in_item`) stays inside `insets.left`,
+// `container_w - insets.right`, `0.0` (top), and `container_h - insets.bottom` without
+// clamping the outer touch-padded `item` frame when `glyph_in_item` has positive dimensions.
+// Falls back to `s25u_ui_clamp_rect_with_insets` when `glyph_in_item` is empty/non-positive.
 s25u_rect_t s25u_ui_adjust_dock_item_for_glyph(s25u_rect_t item,
                                                s25u_rect_t glyph_in_item,
                                                double container_w,

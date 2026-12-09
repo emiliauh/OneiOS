@@ -1512,8 +1512,8 @@ fn rule_oif_uid0_args<'a>(family: &'a str, verb: &'a str, ifname: &'a str, tbl: 
     ]
 }
 
-fn rule_uid0_uplink_args<'a>(family: &'a str, verb: &'a str, tbl: &'a str) -> [&'a str; 11] {
-    [family, "rule", verb, "from", "all", "uidrange", "0-0", "lookup", tbl, "priority", "11050"]
+fn rule_uid0_uplink_args<'a>(family: &'a str, verb: &'a str, tbl: &'a str) -> [&'a str; 13] {
+    [family, "rule", verb, "from", "all", "iif", "lo", "uidrange", "0-0", "lookup", tbl, "priority", "11050"]
 }
 
 fn select_internet_data_call<'a>(
@@ -4146,17 +4146,24 @@ mod uplink_tests {
         let add4 = super::rule_oif_uid0_args("-4", "add", "rmnet_data0", "1037");
         let del4 = super::rule_oif_uid0_args("-4", "del", "rmnet_data0", "1037");
         assert_eq!(add4[3..], del4[3..]);
+        assert!(add4.windows(2).any(|w| w == ["iif", "lo"]));
+        assert!(del4.windows(2).any(|w| w == ["iif", "lo"]));
         assert!(add4.windows(2).any(|w| w == ["uidrange", "0-0"]));
         assert!(del4.windows(2).any(|w| w == ["uidrange", "0-0"]));
 
         let dns_add = super::rule_uid0_uplink_args("-4", "add", "1037");
         let dns_del = super::rule_uid0_uplink_args("-4", "del", "1037");
         assert_eq!(dns_add[3..], dns_del[3..]);
+        assert!(dns_add.windows(2).any(|w| w == ["iif", "lo"]));
+        assert!(dns_del.windows(2).any(|w| w == ["iif", "lo"]));
+        assert!(dns_add.windows(2).any(|w| w == ["uidrange", "0-0"]));
         assert!(dns_del.windows(2).any(|w| w == ["uidrange", "0-0"]));
         assert_eq!(dns_del.last().copied(), Some("11050"));
 
         let dns6_add = super::rule_uid0_uplink_args("-6", "add", "1037");
         assert_eq!(dns6_add[0], "-6");
+        assert!(dns6_add.windows(2).any(|w| w == ["iif", "lo"]));
+        assert!(dns6_add.windows(2).any(|w| w == ["uidrange", "0-0"]));
     }
 
     #[test]

@@ -87,6 +87,9 @@ static void test_qhd_portrait_geometry(void) {
     assert(l.valid);
     assert(l.show_island);
     assert(approx(l.corner_radius, 19.0));
+    assert(approx(l.ppi, 500.0));
+    assert(approx(l.points_per_inch, 500.0 / 3.0));
+    assert(approx(l.native_points_per_mm, 500.0 / 25.4 / 3.0));
     assert(approx(l.punch_hole.x, 228.5));
     assert(approx(l.punch_hole.y, 6.7));
     assert(approx(l.punch_hole.w, 23.0));
@@ -127,6 +130,9 @@ static void test_fhd_fallback_and_landscape(void) {
     assert(fhd.valid);
     assert(fhd.show_island);
     assert(approx(fhd.corner_radius, 14.0));
+    assert(approx(fhd.ppi, 376.0));
+    assert(approx(fhd.points_per_inch, 376.0 / 3.0));
+    assert(approx(fhd.native_points_per_mm, 376.0 / 25.4 / 3.0));
     assert(approx(fhd.island_pill.y, 3.0));
     assert(fhd.island_pill.y <= fhd.punch_hole.y - 2.0 + 1e-6);
     assert(fhd.island_pill.y + fhd.island_pill.h >= fhd.punch_hole.y + fhd.punch_hole.h + 4.0 - 1e-6);
@@ -138,6 +144,9 @@ static void test_fhd_fallback_and_landscape(void) {
     s25u_ui_layout_t land = s25u_ui_compute_layout(1040.0, 480.0, 3.0, "oneios-s25u-ui=1");
     assert(land.valid);
     assert(!land.show_island);
+    assert(approx(land.ppi, 500.0));
+    assert(approx(land.points_per_inch, 500.0 / 3.0));
+    assert(approx(land.native_points_per_mm, 500.0 / 25.4 / 3.0));
     assert(approx(land.safe_area.top, 0.0));
     assert(approx(land.safe_area.left, 46.0));
     assert(approx(land.safe_area.right, 46.0));
@@ -168,6 +177,9 @@ static void test_pm_dpi_geometry(void) {
         assert(pm.valid);
         assert(pm.show_island);
         assert(approx(pm.corner_radius, 17.5));
+        assert(approx(pm.ppi, 460.0));
+        assert(approx(pm.points_per_inch, 460.0 / 3.0));
+        assert(approx(pm.native_points_per_mm, 460.0 / 25.4 / 3.0));
         assert(approx(pm.punch_hole.x + pm.punch_hole.w * 0.5, 220.0));
         assert(approx(pm.punch_hole.w, 23.0 * ratio));
         assert(approx(pm.punch_hole.h, 23.0 * ratio));
@@ -187,6 +199,9 @@ static void test_pm_dpi_geometry(void) {
     s25u_ui_layout_t land = s25u_ui_compute_layout(2860.0 / 3.0, 440.0, 3.0, "oneios-s25u-ui=1");
     assert(land.valid);
     assert(!land.show_island);
+    assert(approx(land.ppi, 460.0));
+    assert(approx(land.points_per_inch, 460.0 / 3.0));
+    assert(approx(land.native_points_per_mm, 460.0 / 25.4 / 3.0));
     assert(approx(land.corner_radius, 17.5));
     assert(approx(land.safe_area.top, 0.0));
     assert(approx(land.safe_area.left, 42.0));
@@ -468,11 +483,34 @@ static void test_dock_item_clamping(void) {
     s25u_rect_t custom = s25u_ui_clamp_rect_with_insets(port_edge_l, 440.0, 50.0, uncovered);
     assert(approx(custom.x, 18.0) && approx(custom.y, 6.0));
 
-    // Glyph-aware dock adjustment (440x953.33 portrait): handles both standard centered icons
-    // and negative imageEdgeInsets where the UIImageView glyph overhangs button.bounds.
+    // Glyph-aware dock adjustment (440x953.33 portrait): handles native touch-padded outer
+    // dock item frames without outer clamping, centered icons, negative imageEdgeInsets, and
+    // zero-glyph fallback.
+    s25u_rect_t native_port_btn = { 2.45, -1.63, 80.13, 68.74 };
+    s25u_rect_t native_port_glyph = { 26.57, 16.63, 27.0, 27.0 };
+    s25u_rect_t adj_native_port = s25u_ui_adjust_dock_item_for_glyph(
+        native_port_btn, native_port_glyph, 440.0, 75.0, in_pm);
+    assert(approx(adj_native_port.x, 2.45) && approx(adj_native_port.y, -1.63));
+    assert(approx(adj_native_port.w, 80.13) && approx(adj_native_port.h, 68.74));
+
+    // Native landscape dock item (y = -23.63 touch padding, glyph y = 15..42) nudges x right
+    // past insets.left = 42 while preserving y = -23.63.
+    s25u_rect_t native_land_btn = { 2.45, -23.63, 80.13, 68.74 };
+    s25u_rect_t native_land_glyph = { 26.57, 38.63, 27.0, 27.0 };
+    s25u_rect_t adj_native_land = s25u_ui_adjust_dock_item_for_glyph(
+        native_land_btn, native_land_glyph, 953.3333, 75.0, in_land);
+    assert(approx(adj_native_land.x + native_land_glyph.x, 42.0));
+    assert(approx(adj_native_land.y, -23.63));
+
+    // Zero-glyph fallback still clamps the outer item frame.
+    s25u_rect_t empty_glyph = { 0.0, 0.0, 0.0, 0.0 };
+    s25u_rect_t adj_fallback = s25u_ui_adjust_dock_item_for_glyph(
+        port_edge_l, empty_glyph, 440.0, 75.0, in_pm);
+    assert(approx(adj_fallback.x, 18.0) && approx(adj_fallback.y, 7.0));
+
     s25u_rect_t centered_glyph = { 10.0, 10.0, 24.0, 24.0 };
     s25u_rect_t adj_centered = s25u_ui_adjust_dock_item_for_glyph(port_edge_l, centered_glyph, 440.0, 75.0, in_pm);
-    assert(approx(adj_centered.x, 18.0) && approx(adj_centered.y, 7.0));
+    assert(approx(adj_centered.x, 8.0) && approx(adj_centered.y, 15.0));
     assert(adj_centered.x + centered_glyph.x >= 18.0);
     assert(adj_centered.y + centered_glyph.y + centered_glyph.h <= 75.0 - 24.0 + 1e-6);
 
@@ -496,6 +534,12 @@ static void test_dock_item_clamping(void) {
     assert(approx(adj_land.x, 46.0));
     assert(approx(adj_land.x + neg_left_glyph.x, 42.0));
     assert(adj_land.y + neg_left_glyph.y + neg_left_glyph.h <= 75.0 - 21.0 + 1e-6);
+
+    // Narrow container never pushes a left-aligned glyph off the right edge.
+    s25u_rect_t narrow_btn = { 0.0, 0.0, 40.0, 40.0 };
+    s25u_rect_t narrow_glyph = { 6.0, -4.0, 27.0, 27.0 };
+    s25u_rect_t adj_narrow = s25u_ui_adjust_dock_item_for_glyph(narrow_btn, narrow_glyph, 50.0, 75.0, in_pm);
+    assert(approx(adj_narrow.x, 0.0) && approx(adj_narrow.y, 4.0));
 }
 
 static void test_island_rect_and_corner_radius(void) {

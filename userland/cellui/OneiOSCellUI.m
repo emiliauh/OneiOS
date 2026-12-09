@@ -283,16 +283,19 @@ struct oneios_interpose_entry {
 	    }
 
 enum {
-	LOG_BIT_MG_BOOL         = 1u << 0,
-	LOG_BIT_MG_COPY         = 1u << 1,
-	LOG_BIT_MG_CELL_CAP     = 1u << 2,
-	LOG_BIT_MG_TEL_CAP      = 1u << 3,
-	LOG_BIT_MG_BASEBAND     = 1u << 4,
-	LOG_BIT_MG_CELLTEL_CAP  = 1u << 5,
-	LOG_BIT_MG_RADIO_CAP    = 1u << 6,
-	LOG_BIT_CT_GET_SETTINGS = 1u << 7,
-	LOG_BIT_CT_GET_ENABLED  = 1u << 8,
-	LOG_BIT_CT_COPY_FW      = 1u << 9,
+	LOG_BIT_MG_BOOL              = 1u << 0,
+	LOG_BIT_MG_COPY              = 1u << 1,
+	LOG_BIT_MG_CELL_CAP          = 1u << 2,
+	LOG_BIT_MG_TEL_CAP           = 1u << 3,
+	LOG_BIT_MG_BASEBAND          = 1u << 4,
+	LOG_BIT_MG_CELLTEL_CAP       = 1u << 5,
+	LOG_BIT_MG_RADIO_CAP         = 1u << 6,
+	LOG_BIT_CT_GET_SETTINGS      = 1u << 7,
+	LOG_BIT_CT_GET_ENABLED       = 1u << 8,
+	LOG_BIT_CT_COPY_FW           = 1u << 9,
+	LOG_BIT_XPC_CREATE_MACH      = 1u << 10,
+	LOG_BIT_XPC_DISPATCH_ACT     = 1u << 11,
+	LOG_BIT_XPC_SEND_REPLY       = 1u << 12,
 };
 
 static atomic_uint g_interpose_logged_mask = 0;
@@ -528,6 +531,45 @@ hook_CTServerConnectionCopyFirmwareVersion(CTServerConnectionRef conn, CFStringR
 }
 ONEIOS_INTERPOSE(hook_CTServerConnectionCopyFirmwareVersion, _CTServerConnectionCopyFirmwareVersion);
 
+extern XPC_RETURNS_RETAINED xpc_connection_t
+oneios_orig_xpc_connection_create_mach_service(
+    const char *name, dispatch_queue_t targetq, uint64_t flags)
+    __asm__("_xpc_connection_create_mach_service");
+
+static XPC_RETURNS_RETAINED xpc_connection_t
+hook_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags)
+{
+	if (cellui_effective_proc_kind() == CELLUI_PROCESS_FTMINTERNAL &&
+	    cellui_ftm_is_blocked_xpc_service(name)) {
+		log_once_bit(LOG_BIT_XPC_CREATE_MACH, "FTMInternal redirected mach XPC", name);
+		return oneios_orig_xpc_connection_create_mach_service(
+		    cellui_ftm_disabled_xpc_service_name(), targetq, flags);
+	}
+	return oneios_orig_xpc_connection_create_mach_service(name, targetq, flags);
+}
+ONEIOS_INTERPOSE(hook_xpc_connection_create_mach_service,
+                 oneios_orig_xpc_connection_create_mach_service);
+
+static void
+hook_dispatch_activate(dispatch_object_t obj)
+{
+	if (obj && cellui_effective_proc_kind() == CELLUI_PROCESS_FTMINTERNAL) {
+		Class xpcConnCls = NSClassFromString(@"OS_xpc_connection");
+		if (xpcConnCls && object_getClass((id)obj) == xpcConnCls) {
+			xpc_connection_t conn = (xpc_connection_t)(id)obj;
+			const char *name = xpc_connection_get_name(conn);
+			if (cellui_ftm_is_blocked_xpc_service(name)) {
+				log_once_bit(LOG_BIT_XPC_DISPATCH_ACT,
+				             "FTMInternal fast-cancelling dispatch_activate XPC",
+				             name);
+				xpc_connection_cancel(conn);
+			}
+		}
+	}
+	dispatch_activate(obj);
+}
+ONEIOS_INTERPOSE(hook_dispatch_activate, dispatch_activate);
+
 static void
 hook_xpc_connection_activate(xpc_connection_t conn)
 {
@@ -561,6 +603,27 @@ hook_xpc_connection_resume(xpc_connection_t conn)
 	xpc_connection_resume(conn);
 }
 ONEIOS_INTERPOSE(hook_xpc_connection_resume, xpc_connection_resume);
+
+static void
+hook_xpc_connection_send_message_with_reply(
+    xpc_connection_t conn, xpc_object_t msg, dispatch_queue_t replyq, xpc_handler_t handler)
+{
+	const char *name = conn ? xpc_connection_get_name(conn) : NULL;
+	if (cellui_effective_proc_kind() == CELLUI_PROCESS_FTMINTERNAL &&
+	    cellui_ftm_is_blocked_xpc_service(name)) {
+		log_once_bit(LOG_BIT_XPC_SEND_REPLY, "FTMInternal skipped async reply XPC", name);
+		if (handler) {
+			dispatch_queue_t q = replyq ? replyq : dispatch_get_main_queue();
+			dispatch_async(q, ^{
+				handler(XPC_ERROR_CONNECTION_INVALID);
+			});
+		}
+		return;
+	}
+	xpc_connection_send_message_with_reply(conn, msg, replyq, handler);
+}
+ONEIOS_INTERPOSE(hook_xpc_connection_send_message_with_reply,
+                 xpc_connection_send_message_with_reply);
 
 static XPC_RETURNS_RETAINED xpc_object_t
 hook_xpc_connection_send_message_with_reply_sync(xpc_connection_t conn, xpc_object_t msg)
@@ -2790,6 +2853,9 @@ ftm_read_snapshot(struct ob_cell_rf_state *rfOut, struct ob_cell_state *stOut, s
 	}
 }
 
+static void ftm_set_obj(id obj, const char *selName, id val);
+static void ftm_set_bool(id obj, const char *selName, BOOL val);
+
 static id
 build_ftm_cell_info(void)
 {
@@ -2876,7 +2942,7 @@ build_ftm_cell_info(void)
 		}
 		[cells addObject:cell];
 	}
-	cellui_kvc_set(info, @"cells", cells);
+	ftm_set_obj(info, "setLegacyInfo:", cells);
 	return info;
 }
 
@@ -2961,9 +3027,18 @@ build_ftm_subscription_info(void)
 			continue;
 		}
 		uint8_t slotNum = (uint8_t)(idx + 1u);
+		NSString *uuidStr = (slotNum == 2u)
+		    ? @"00000000-0000-4000-8000-000000000002"
+		    : @"00000000-0000-4000-8000-000000000001";
+		NSUUID *subUUID = [[NSUUID alloc] initWithUUIDString:uuidStr];
 		id ctx = nil;
+		SEL uuidSlotInitSel = NSSelectorFromString(@"initWithUUID:andSlot:");
 		SEL slotInitSel = NSSelectorFromString(@"initWithSlot:");
-		if ([ctxCls instancesRespondToSelector:slotInitSel]) {
+		if (subUUID && [ctxCls instancesRespondToSelector:uuidSlotInitSel]) {
+			ctx = ((id(*)(id, SEL, NSUUID *, long))objc_msgSend)(
+			    [ctxCls alloc], uuidSlotInitSel, subUUID, (long)slotNum);
+		}
+		if (!ctx && [ctxCls instancesRespondToSelector:slotInitSel]) {
 			ctx = ((id(*)(id, SEL, long))objc_msgSend)([ctxCls alloc], slotInitSel, (long)slotNum);
 		}
 		if (!ctx) {
@@ -2977,10 +3052,6 @@ build_ftm_subscription_info(void)
 		    : (st.operator_name[0] != '\0' ? st.operator_name : "Cellular");
 		BOOL isData = (slotNum == mgr.active_data_slot);
 		BOOL isVoice = (slotNum == mgr.active_voice_slot);
-		NSString *uuidStr = (slotNum == 2u)
-		    ? @"00000000-0000-4000-8000-000000000002"
-		    : @"00000000-0000-4000-8000-000000000001";
-		NSUUID *subUUID = [[NSUUID alloc] initWithUUIDString:uuidStr];
 		if (subUUID) {
 			SEL setUuidSel = NSSelectorFromString(@"setUuid:");
 			if ([ctx respondsToSelector:setUuidSel]) {
@@ -3066,9 +3137,8 @@ build_ftm_ims_status(void)
 	if (!ims) {
 		return nil;
 	}
-	cellui_kvc_set(ims, @"isRegisteredForVoice", @(imsReg));
-	cellui_kvc_set(ims, @"isRegisteredForSMS", @(imsReg));
-	cellui_kvc_set(ims, @"isRegisteredForData", @(imsReg));
+	ftm_set_bool(ims, "setIsRegisteredForVoice:", imsReg);
+	ftm_set_bool(ims, "setIsRegisteredForSMS:", imsReg);
 	return ims;
 }
 
@@ -4099,35 +4169,14 @@ ensure_ftm_dashboard_window(BOOL allowInactive)
 			}
 		}
 		refresh_ftm_dashboard_ui();
-
-		if (!atomic_exchange(&g_ftm_timer_started, true)) {
-			dispatch_queue_t q = dispatch_queue_create("com.oneios.cellui.ftm", DISPATCH_QUEUE_SERIAL);
-			dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-			if (timer) {
-				g_ftm_refresh_timer = timer;
-				dispatch_source_set_timer(
-				    timer, DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
-				dispatch_source_set_event_handler(timer, ^{
-					dispatch_async(dispatch_get_main_queue(), ^{
-						if (g_ftm_dashboard_window) {
-							BOOL winHidden = [g_ftm_dashboard_window respondsToSelector:hiddenSel]
-							    ? ((BOOL(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, hiddenSel)
-							    : NO;
-							if (!winHidden) {
-								refresh_ftm_dashboard_ui();
-							}
-						}
-					});
-				});
-				dispatch_resume(timer);
-			}
-		}
 	} @catch (NSException *ex) {
 		ftm_log_exception("ensure_ftm_dashboard_window", ex);
 	} @finally {
 		s_presenting_window = NO;
 	}
 }
+
+static void install_ftminternal_dynamic_hooks(void);
 
 static void
 hook_ftm_vc_viewDidAppear(id self, SEL _cmd, BOOL animated)
@@ -4139,39 +4188,48 @@ hook_ftm_vc_viewDidAppear(id self, SEL _cmd, BOOL animated)
 	        (__bridge const void *)self, (__bridge const void *)g_ftm_dashboard_vc)) {
 		return;
 	}
-	ensure_ftm_dashboard_window(NO);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		install_ftminternal_dynamic_hooks();
+		ensure_ftm_dashboard_window(YES);
+	});
+}
+
+static id __attribute__((ns_returns_retained))
+hook_abm_noop_init(__attribute__((ns_consumed)) id self, SEL _cmd)
+{
+	(void)_cmd;
+	return self;
 }
 
 static void
-hook_abm_noop_void0(id self, SEL _cmd)
+hook_abm_noop_void(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-}
-
-static void
-hook_abm_noop_void1(id self, SEL _cmd, id arg)
-{
-	(void)self;
-	(void)_cmd;
-	(void)arg;
 }
 
 static BOOL
-hook_abm_noop_bool0(id self, SEL _cmd)
+hook_abm_noop_bool_no(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	return YES;
+	return NO;
 }
 
-static BOOL
-hook_abm_noop_bool1(id self, SEL _cmd, id arg)
+static long long
+hook_abm_noop_zero(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	(void)arg;
-	return YES;
+	return 0LL;
+}
+
+static id
+hook_abm_noop_nil(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return nil;
 }
 
 static void
@@ -4195,58 +4253,76 @@ guard_abm_wrapper_class(Class abmCls)
 		[g_ftm_guarded_abm_classes addObject:clsKey];
 	}
 
-	const char *selNames[] = {
-		"start",
-		"start:",
-		"startListening",
-		"stopListening",
-		"stop",
-		"stop:",
-		"checkin",
-		"checkIn",
-		"checkin:",
-		"checkIn:",
-		"connect",
-		"connect:",
-		"registerForNotifications",
-		"registerForNotifications:",
-		"unregisterForNotifications",
-		"unregisterForNotifications:",
-		"unregisterAll",
-		"isAvailable",
-		"waitForService",
-	};
+	unsigned int methodCount = 0u;
+	Method *methods = class_copyMethodList(abmCls, &methodCount);
+	if (!methods) {
+		return;
+	}
+	BOOL allowInitGuard = (class_getSuperclass(abmCls) == [NSObject class]);
 	unsigned int hookedCount = 0u;
-	for (size_t i = 0u; i < sizeof(selNames) / sizeof(selNames[0]); i++) {
-		SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selNames[i]]);
-		Method m = class_getInstanceMethod(abmCls, sel);
-		if (!m) {
+	char sample[256];
+	sample[0] = '\0';
+	size_t sampleOff = 0u;
+
+	for (unsigned int i = 0u; i < methodCount; i++) {
+		Method m = methods[i];
+		SEL sel = method_getName(m);
+		const char *selName = sel ? sel_getName(sel) : NULL;
+		if (!selName || !cellui_class_implements_own_method(abmCls, sel)) {
 			continue;
 		}
 		unsigned int nargs = method_getNumberOfArguments(m);
 		char retType[16] = { 0 };
 		method_getReturnType(m, retType, sizeof(retType));
+		enum cellui_ftm_abm_action action = cellui_ftm_abm_method_action(selName, retType[0], nargs);
+		if (action == CELLUI_FTM_ABM_NOOP_INIT && !allowInitGuard) {
+			continue;
+		}
 		IMP imp = NULL;
-		if (retType[0] == 'v' && nargs == 2u) {
-			imp = (IMP)hook_abm_noop_void0;
-		} else if (retType[0] == 'v' && nargs == 3u) {
-			imp = (IMP)hook_abm_noop_void1;
-		} else if ((retType[0] == 'B' || retType[0] == 'c') && nargs == 2u) {
-			imp = (IMP)hook_abm_noop_bool0;
-		} else if ((retType[0] == 'B' || retType[0] == 'c') && nargs == 3u) {
-			imp = (IMP)hook_abm_noop_bool1;
+		switch (action) {
+		case CELLUI_FTM_ABM_NOOP_INIT:
+			imp = (IMP)hook_abm_noop_init;
+			break;
+		case CELLUI_FTM_ABM_NOOP_VOID:
+			imp = (IMP)hook_abm_noop_void;
+			break;
+		case CELLUI_FTM_ABM_NOOP_BOOL_NO:
+			imp = (IMP)hook_abm_noop_bool_no;
+			break;
+		case CELLUI_FTM_ABM_NOOP_ZERO:
+			imp = (IMP)hook_abm_noop_zero;
+			break;
+		case CELLUI_FTM_ABM_NOOP_NIL:
+			imp = (IMP)hook_abm_noop_nil;
+			break;
+		default:
+			continue;
 		}
 		IMP origTmp = NULL;
 		if (imp && cellui_hook_method_own(abmCls, sel, imp, &origTmp)) {
+			if (hookedCount < 10u && sampleOff + 2u < sizeof(sample)) {
+				int n = snprintf(sample + sampleOff,
+				                 sizeof(sample) - sampleOff,
+				                 "%s%s",
+				                 (hookedCount > 0u) ? "," : "",
+				                 selName);
+				if (n > 0) {
+					sampleOff = (sampleOff + (size_t)n < sizeof(sample))
+					    ? sampleOff + (size_t)n
+					    : sizeof(sample) - 1u;
+				}
+			}
 			hookedCount++;
 		}
 	}
+	free(methods);
 	if (hookedCount > 0u) {
 		atomic_store(&g_ftm_abm_guarded, true);
 		os_log(OS_LOG_DEFAULT,
-		       "oneios-cellui: guarded %{public}s (%u blocking selectors)",
+		       "oneios-cellui: guarded %{public}s (%u selectors: %{public}s)",
 		       clsName,
-		       hookedCount);
+		       hookedCount,
+		       sample);
 	}
 }
 
@@ -4359,9 +4435,11 @@ start_ftminternal_hooks(void)
 	NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 	NSOperationQueue *mainQ = [NSOperationQueue mainQueue];
 	NSArray<NSString *> *names = @[
-		@"UISceneDidActivateNotification",
+		@"UISceneWillConnectNotification",
 		@"UISceneWillEnterForegroundNotification",
+		@"UISceneDidActivateNotification",
 		@"UIWindowDidBecomeVisibleNotification",
+		@"UIApplicationDidFinishLaunchingNotification",
 		@"UIApplicationDidBecomeActiveNotification",
 	];
 	for (NSString *name in names) {
@@ -4375,18 +4453,45 @@ start_ftminternal_hooks(void)
 			                          (__bridge const void *)g_ftm_dashboard_window)) {
 				                  return;
 			                  }
-			                  install_ftminternal_dynamic_hooks();
-			                  ensure_ftm_dashboard_window(NO);
+			                  dispatch_async(dispatch_get_main_queue(), ^{
+				                  install_ftminternal_dynamic_hooks();
+				                  ensure_ftm_dashboard_window(YES);
+			                  });
 		                  }];
 	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		install_ftminternal_dynamic_hooks();
-		ensure_ftm_dashboard_window(NO);
+		ensure_ftm_dashboard_window(YES);
 	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 		install_ftminternal_dynamic_hooks();
 		ensure_ftm_dashboard_window(YES);
 	});
+	if (!atomic_exchange(&g_ftm_timer_started, true)) {
+		dispatch_queue_t q = dispatch_queue_create("com.oneios.cellui.ftm", DISPATCH_QUEUE_SERIAL);
+		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+		if (timer) {
+			g_ftm_refresh_timer = timer;
+			dispatch_source_set_timer(
+			    timer, DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(timer, ^{
+				dispatch_async(dispatch_get_main_queue(), ^{
+					if (!g_ftm_dashboard_window) {
+						ensure_ftm_dashboard_window(YES);
+						return;
+					}
+					SEL hiddenSel = NSSelectorFromString(@"isHidden");
+					BOOL winHidden = [g_ftm_dashboard_window respondsToSelector:hiddenSel]
+					    ? ((BOOL(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, hiddenSel)
+					    : NO;
+					if (!winHidden) {
+						refresh_ftm_dashboard_ui();
+					}
+				});
+			});
+			dispatch_resume(timer);
+		}
+	}
 }
 
 __attribute__((constructor))

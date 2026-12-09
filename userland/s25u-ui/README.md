@@ -54,14 +54,18 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
     landscape, and `_SBAdaptiveKeyLineBackdropView` / `_UILumaTrackingBackdropView` receive persistent circular
     `CAShapeLayer` capsule masks (`apply_capsule_mask_to_layer`) alongside `kCACornerCurveCircular` rounding so square
     cyan backdrop corners never bleed around the capsule.
-  - **Keyboard dock clamping in `SpringBoard`, UI apps, and `InputUI` (`s25u_ui_role_hosts_keyboard_dock`, `s25u_ui_dock_insets`, `s25u_ui_adjust_dock_item_for_glyph`):**
-    Because iOS 27 apps (`MobileSafari`, `Preferences`, `SpringBoard`, etc.) render `UIRemoteKeyboardWindow` and
-    `UIKeyboardDockView` in-process (while `InputUI` hosts `TUIInputSessionManager` and candidate scenes), `UIKeyboardDockView`'s
-    `safeAreaInsets` and `layoutSubviews` are hooked across all keyboard-hosting roles (`SpringBoard`, `S25U_ROLE_UI_APP`,
-    and `InputUI`, both at init and lazily on `NSBundleDidLoadNotification` / app/scene/window notifications).
-    `clamp_dock_item_view` skips `UIKeyboardModeSwitcherView`, forces child glyph layout, and enforces safe dock insets
-    in both **portrait** (`18/19/16 pt` horizontal, `24/26/22 pt` bottom so bottom-left Emoji/Globe never clips at `x = 0`
-    and bottom-right Dictation clears the corner) and **landscape** (`42/46/34 pt` horizontal, `21 pt` bottom).
+  - **Keyboard dock clamping & screen DPI fallback in `SpringBoard`, UI apps, and `InputUI` (`s25u_ui_role_hosts_keyboard_dock`, `s25u_ui_dock_insets`, `s25u_ui_adjust_dock_item_for_glyph`):**
+    Because `gop-display` omits `dot-pitch`, `UIScreen._nativePointsPerMillimeter` and `UIScreen._pointsPerInch`
+    otherwise return `0.0`, collapsing `UIKeyboardDockView`'s mm-based button frames to `(0, 42, 0, 0)` and half-clipping
+    the portrait Emoji glyph at `x = 0`. `liboneios-s25u-ui.dylib` hooks `-[UIScreen _nativePointsPerMillimeter]` and
+    `-[UIScreen _pointsPerInch]` when `orig <= 0.1` / `<= 1.0` (`460 ppi` / `6.0367 pt/mm` at `440 pt`, `500 ppi` /
+    `6.5617 pt/mm` at QHD+, `376 ppi` / `4.9344 pt/mm` at FHD+). `UIKeyboardDockView`'s `safeAreaInsets` and
+    `layoutSubviews` are hooked across all keyboard-hosting roles (`SpringBoard`, `S25U_ROLE_UI_APP`, and `InputUI`,
+    both at init and lazily on `NSBundleDidLoadNotification` / app/scene/window notifications). `clamp_dock_item_view`
+    skips `UIKeyboardModeSwitcherView`, forces child glyph layout, and uses `s25u_ui_adjust_dock_item_for_glyph` to
+    nudge only the rendered glyph inside safe dock insets (`18/19/16 pt` horizontal, `24/26/22 pt` bottom in portrait;
+    `42/46/34 pt` horizontal, `21 pt` bottom in landscape) without outer-clamping touch-padded button frames (falling
+    back to outer clamping only when no positive glyph rect is present).
   - Suppresses duplication and clock overlap (`s25u_ui_clock_fallback_enabled`, `s25u_ui_overlay_visibility`,
     `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Dynamic Island is disabled (`!enable_island`) or
     Apple's native `SBSystemAperture` Dynamic Island pill is active (`!native_aperture`); disables the fallback left-ear
@@ -84,8 +88,9 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
   - Logs via `os_log` (`oneios-s25u-ui: ...`) once initially and whenever `(isLandscape, showPill, showClock, nativeAperture, expandedAperture, nativeTime, coverSheet, islandEnabled, jindoDy)` transitions.
   - Defensively clamps full-screen `UIWindow.safeAreaInsets` (`top >= 50.0 pt`, `bottom >= 24.0 pt` at `1320x2860`/`440x953`;
     `top >= 51.0 pt`, `bottom >= 26.0 pt` at QHD+ `480x1040`; `left/right >= 42.0 pt` / `46.0 pt` and `bottom >= 21.0 pt`
-    in landscape) and `UIScreen._displayCornerRadius` (`17.5 pt` at `440x953` / `19.0 pt` at QHD+ / `14.0 pt` at FHD+
-    when missing/19/44/62 fallback) after verifying method type encodings.
+    in landscape), `UIScreen._displayCornerRadius` (`17.5 pt` at `440x953` / `19.0 pt` at QHD+ / `14.0 pt` at FHD+
+    when missing/19/44/62 fallback), and `UIScreen._nativePointsPerMillimeter` / `UIScreen._pointsPerInch` after
+    verifying method type encodings.
   - `oneios-s25u-ui-island=0|1`, `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-ui-jindo-dy=<0..12>`, and
     `oneios-s25u-ui-clock=1` allow runtime tuning.
 

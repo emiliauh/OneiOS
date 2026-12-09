@@ -300,41 +300,48 @@ s25u_rect_t s25u_ui_adjust_dock_item_for_glyph(s25u_rect_t item,
                                                double container_w,
                                                double container_h,
                                                s25u_edge_insets_t insets) {
-    s25u_rect_t clamped = s25u_ui_clamp_rect_with_insets(item, container_w, container_h, insets);
-    if (!isfinite(clamped.x) || !isfinite(clamped.y) || !isfinite(clamped.w) || !isfinite(clamped.h) ||
-        !isfinite(glyph_in_item.x) || !isfinite(glyph_in_item.y) ||
-        !isfinite(glyph_in_item.w) || !isfinite(glyph_in_item.h) ||
+    if (!isfinite(item.x) || !isfinite(item.y) || !isfinite(item.w) || !isfinite(item.h) ||
         !isfinite(container_w) || !isfinite(container_h) ||
+        container_w <= 0.0 || container_h <= 0.0 || item.w <= 0.0 || item.h <= 0.0) {
+        return item;
+    }
+    if (!isfinite(glyph_in_item.x) || !isfinite(glyph_in_item.y) ||
+        !isfinite(glyph_in_item.w) || !isfinite(glyph_in_item.h) ||
         glyph_in_item.w <= 0.0 || glyph_in_item.h <= 0.0) {
-        return clamped;
+        return s25u_ui_clamp_rect_with_insets(item, container_w, container_h, insets);
     }
 
     double left_inset = isfinite(insets.left) ? fmax(0.0, insets.left) : 0.0;
     double right_inset = isfinite(insets.right) ? fmax(0.0, insets.right) : 0.0;
     double bottom_inset = isfinite(insets.bottom) ? fmax(0.0, insets.bottom) : 0.0;
 
-    double glyph_min_x = clamped.x + glyph_in_item.x;
-    double glyph_max_x = glyph_min_x + glyph_in_item.w;
-    double right_limit = container_w - right_inset;
-    double max_x = right_limit - clamped.w;
-    if (max_x >= left_inset) {
-        if (glyph_min_x < left_inset) {
-            double shift = fmin(16.0, left_inset - glyph_min_x);
-            clamped.x = fmin(max_x, clamped.x + shift);
-        } else if (glyph_max_x > right_limit) {
-            double shift = fmin(16.0, glyph_max_x - right_limit);
-            clamped.x = fmax(left_inset, clamped.x - shift);
+    double min_gx = left_inset;
+    double max_gx = container_w - right_inset;
+    double gx = item.x + glyph_in_item.x;
+    double gmax_x = gx + glyph_in_item.w;
+    if (max_gx - min_gx >= glyph_in_item.w) {
+        if (gx < min_gx) {
+            item.x += (min_gx - gx);
+        } else if (gmax_x > max_gx) {
+            item.x -= (gmax_x - max_gx);
         }
     }
 
-    double glyph_max_y = clamped.y + glyph_in_item.y + glyph_in_item.h;
-    double bottom_limit = container_h - bottom_inset;
-    if (glyph_max_y > bottom_limit && clamped.y > 0.0) {
-        double shift_y = fmin(16.0, glyph_max_y - bottom_limit);
-        clamped.y = fmax(0.0, clamped.y - shift_y);
+    double min_gy = 0.0;
+    double max_gy = container_h - bottom_inset;
+    double gy = item.y + glyph_in_item.y;
+    double gmax_y = gy + glyph_in_item.h;
+    if (max_gy - min_gy >= glyph_in_item.h) {
+        if (gy < min_gy) {
+            item.y += (min_gy - gy);
+        } else if (gmax_y > max_gy) {
+            item.y -= (gmax_y - max_gy);
+        }
+    } else if (gy < min_gy) {
+        item.y += (min_gy - gy);
     }
 
-    return clamped;
+    return item;
 }
 
 s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,
@@ -410,6 +417,9 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     out.valid = true;
     // Physical corner radii: 56 px @ QHD+ (19 pt), 11/12 scaled @ 440 pt (17.5 pt), 42 px @ FHD+ (14 pt).
     out.corner_radius = is_qhd ? 19.0 : (is_pm ? 17.5 : 14.0);
+    out.ppi = is_qhd ? 500.0 : (is_pm ? 460.0 : 376.0);
+    out.points_per_inch = out.ppi / scale;
+    out.native_points_per_mm = out.ppi / 25.4 / scale;
 
     if (!portrait) {
         // Landscape: punch hole sits on the horizontal bezel edge rather than top status bar.

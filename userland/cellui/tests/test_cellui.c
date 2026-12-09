@@ -745,6 +745,51 @@ test_ftminternal_xpc_and_abm_guards(void)
 	assert(!cellui_ftm_is_abm_class_name("LACCompanionABMMonitor", "/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication"));
 	assert(!cellui_ftm_is_abm_class_name("CBABModuleiOS", "/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness"));
 	assert(!cellui_ftm_is_abm_class_name(NULL, NULL));
+
+	/* Disabled XPC redirect target must not match the blocked baseband/ABM prefix filter. */
+	assert(strcmp(cellui_ftm_disabled_xpc_service_name(), "com.oneios.disabled.basebandd.xpc") == 0);
+	assert(!cellui_ftm_is_blocked_xpc_service(cellui_ftm_disabled_xpc_service_name()));
+
+	/* ForegroundInactive (1) must be accepted when allow_inactive=true during scene-create. */
+	assert(cellui_ftm_scene_is_acceptable(1L, true));
+
+	/* Dynamic ABMWrapper method action mapping across all return types and skip rules. */
+	assert(cellui_ftm_abm_method_action(NULL, 'v', 2u) == CELLUI_FTM_ABM_SKIP);
+	assert(cellui_ftm_abm_method_action("", 'v', 2u) == CELLUI_FTM_ABM_SKIP);
+	assert(cellui_ftm_abm_method_action("start", 'v', 9u) == CELLUI_FTM_ABM_SKIP);
+	assert(cellui_ftm_abm_method_action("bounds", '{', 2u) == CELLUI_FTM_ABM_SKIP);
+	assert(cellui_ftm_abm_method_action("pair", '(', 2u) == CELLUI_FTM_ABM_SKIP);
+	assert(cellui_ftm_abm_method_action("arr", '[', 2u) == CELLUI_FTM_ABM_SKIP);
+	assert(cellui_ftm_abm_method_action("bad", '\0', 2u) == CELLUI_FTM_ABM_SKIP);
+	assert(cellui_ftm_abm_method_action("metric", 'd', 2u) == CELLUI_FTM_ABM_SKIP);
+
+	const char *skip_sels[] = {
+		"dealloc", ".cxx_construct", ".cxx_destruct", "retain", "release",
+		"autorelease", "retainCount", "description", "debugDescription", "hash",
+		"isEqual:", "class", "superclass", "self", "delegate", "setDelegate:",
+		"respondsToSelector:", "conformsToProtocol:", "isKindOfClass:", "isMemberOfClass:",
+	};
+	for (size_t i = 0u; i < sizeof(skip_sels) / sizeof(skip_sels[0]); i++) {
+		assert(cellui_ftm_abm_method_action(skip_sels[i], 'v', 2u) == CELLUI_FTM_ABM_SKIP);
+		assert(cellui_ftm_abm_method_action(skip_sels[i], '@', 2u) == CELLUI_FTM_ABM_SKIP);
+		assert(cellui_ftm_abm_method_action(skip_sels[i], 'B', 2u) == CELLUI_FTM_ABM_SKIP);
+	}
+
+	assert(cellui_ftm_abm_method_action("init", '@', 2u) == CELLUI_FTM_ABM_NOOP_INIT);
+	assert(cellui_ftm_abm_method_action("initWithDelegate:", '@', 3u) == CELLUI_FTM_ABM_NOOP_INIT);
+	assert(cellui_ftm_abm_method_action("initWithQueue:error:", '@', 4u) == CELLUI_FTM_ABM_NOOP_INIT);
+	assert(cellui_ftm_abm_method_action("initState", 'v', 2u) == CELLUI_FTM_ABM_NOOP_VOID);
+	assert(cellui_ftm_abm_method_action("listen", 'v', 2u) == CELLUI_FTM_ABM_NOOP_VOID);
+	assert(cellui_ftm_abm_method_action("stopListening", 'v', 2u) == CELLUI_FTM_ABM_NOOP_VOID);
+	assert(cellui_ftm_abm_method_action("sendConfig:withFlags:", 'v', 8u) == CELLUI_FTM_ABM_NOOP_VOID);
+	assert(cellui_ftm_abm_method_action("isAvailable", 'B', 2u) == CELLUI_FTM_ABM_NOOP_BOOL_NO);
+	assert(cellui_ftm_abm_method_action("connect", 'c', 2u) == CELLUI_FTM_ABM_NOOP_BOOL_NO);
+	assert(cellui_ftm_abm_method_action("copyStatus", '@', 2u) == CELLUI_FTM_ABM_NOOP_NIL);
+
+	const char scalar_types[] = { 'i', 'I', 'l', 'L', 'q', 'Q', 's', 'S', 'C' };
+	for (size_t i = 0u; i < sizeof(scalar_types); i++) {
+		assert(cellui_ftm_abm_method_action("getState", scalar_types[i], 2u) == CELLUI_FTM_ABM_NOOP_ZERO);
+	}
 }
 
 int

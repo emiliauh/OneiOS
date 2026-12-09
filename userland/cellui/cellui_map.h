@@ -1260,6 +1260,85 @@ cellui_ftm_is_blocked_xpc_service(const char *service_name)
 	       strncmp(service_name, "com.apple.ABM.", 14) == 0;
 }
 
+static inline const char *
+cellui_ftm_disabled_xpc_service_name(void)
+{
+	return "com.oneios.disabled.basebandd.xpc";
+}
+
+enum cellui_ftm_abm_action {
+	CELLUI_FTM_ABM_SKIP = 0,
+	CELLUI_FTM_ABM_NOOP_INIT,
+	CELLUI_FTM_ABM_NOOP_VOID,
+	CELLUI_FTM_ABM_NOOP_BOOL_NO,
+	CELLUI_FTM_ABM_NOOP_ZERO,
+	CELLUI_FTM_ABM_NOOP_NIL,
+};
+
+static inline enum cellui_ftm_abm_action
+cellui_ftm_abm_method_action(const char *sel_name, char ret_type, unsigned int nargs)
+{
+	if (!sel_name || sel_name[0] == '\0' || nargs > 8u) {
+		return CELLUI_FTM_ABM_SKIP;
+	}
+	if (ret_type == '{' || ret_type == '(' || ret_type == '[' || ret_type == '\0') {
+		return CELLUI_FTM_ABM_SKIP;
+	}
+	static const char *const k_skip_sels[] = {
+		"dealloc",
+		".cxx_construct",
+		".cxx_destruct",
+		"retain",
+		"release",
+		"autorelease",
+		"retainCount",
+		"description",
+		"debugDescription",
+		"hash",
+		"isEqual:",
+		"class",
+		"superclass",
+		"self",
+		"delegate",
+		"setDelegate:",
+		"respondsToSelector:",
+		"conformsToProtocol:",
+		"isKindOfClass:",
+		"isMemberOfClass:",
+	};
+	for (size_t i = 0u; i < sizeof(k_skip_sels) / sizeof(k_skip_sels[0]); i++) {
+		if (strcmp(sel_name, k_skip_sels[i]) == 0) {
+			return CELLUI_FTM_ABM_SKIP;
+		}
+	}
+	if (strncmp(sel_name, "init", 4) == 0 && ret_type == '@') {
+		return CELLUI_FTM_ABM_NOOP_INIT;
+	}
+	if (ret_type == 'v') {
+		return CELLUI_FTM_ABM_NOOP_VOID;
+	}
+	if (ret_type == 'B' || ret_type == 'c') {
+		return CELLUI_FTM_ABM_NOOP_BOOL_NO;
+	}
+	if (ret_type == '@') {
+		return CELLUI_FTM_ABM_NOOP_NIL;
+	}
+	switch (ret_type) {
+	case 'i':
+	case 'I':
+	case 'l':
+	case 'L':
+	case 'q':
+	case 'Q':
+	case 's':
+	case 'S':
+	case 'C':
+		return CELLUI_FTM_ABM_NOOP_ZERO;
+	default:
+		return CELLUI_FTM_ABM_SKIP;
+	}
+}
+
 static inline bool
 cellui_ftm_is_abm_class_name(const char *cls_name, const char *img_name)
 {

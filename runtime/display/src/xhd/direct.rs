@@ -62,7 +62,7 @@ impl Slot {
         out
     }
 
-    fn changed(&self) -> Rect {
+    pub fn changed(&self) -> Rect {
         Rect::new(self.x, self.y, self.w, self.h)
     }
 }

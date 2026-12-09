@@ -4769,7 +4769,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         // guest kept 3584 MiB, where every session that waited got 5376-5632 MiB) and iOS ran out of memory.
         if let Some((p, flags)) = helper_report(listen.as_ref(), &mut first_client) {
             first_flags = flags;
-            (Some(p), true, false)
+            (p, true, false)
         } else {
             (None, false, false)
         }

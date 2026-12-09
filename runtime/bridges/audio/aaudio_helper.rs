@@ -4280,7 +4280,7 @@ mod voice_lifecycle_tests {
             expected_min_opens += 1;
             let got_route = aaudio.wait_opened_at_least(before_route + 1, Duration::from_secs(2));
             assert!(
-                got_route >= before_route + 1,
+                got_route > before_route,
                 "cycle {cycle}: route switch expected >= {} opens, got {got_route}",
                 before_route + 1
             );

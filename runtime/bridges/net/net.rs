@@ -666,7 +666,10 @@ fn receiver(
                 }
             } else if got < 0 && errno() == libc::EINTR {
                 continue;
-            } else if got < 0 && matches!(errno(), libc::EAGAIN | libc::EWOULDBLOCK) {
+            } else if got < 0 && {
+                let e = errno();
+                e == libc::EAGAIN || e == libc::EWOULDBLOCK
+            } {
                 break;
             } else {
                 eof_or_fatal = true;
@@ -968,12 +971,10 @@ impl DnsRelay {
         let mut sent_primary = false;
         let mut remaining: Vec<[u8; 4]> = Vec::new();
         for (idx, &s) in servers.iter().enumerate() {
-            if !sent_primary {
-                if send_dns_udp(&self.sock, &self.bound_iface, &self.bound_gen, s, &message, counts) {
-                    sent_primary = true;
-                    remaining = servers[idx + 1..].to_vec();
-                    break;
-                }
+            if !sent_primary && send_dns_udp(&self.sock, &self.bound_iface, &self.bound_gen, s, &message, counts) {
+                sent_primary = true;
+                remaining = servers[idx + 1..].to_vec();
+                break;
             }
         }
         if !sent_primary {

@@ -651,19 +651,16 @@ unsafe fn hash_tile_aes_finalize(
     k_mix: core::arch::aarch64::uint8x16_t,
 ) -> u64 {
     use core::arch::aarch64::*;
-    // SAFETY: `neon,aes` are enabled on this function and all arguments are register values.
-    unsafe {
-        // Shift lanes by distinct byte offsets before one final AES MixColumns step so equal deltas across
-        // lanes never cancel while avoiding serial multi-round chains at the end of every tile.
-        let s1r = vextq_u8::<3>(s1, s1);
-        let s2r = vextq_u8::<5>(s2, s2);
-        let s3r = vextq_u8::<7>(s3, s3);
-        let left = veorq_u8(s0, s1r);
-        let right = veorq_u8(veorq_u8(s2r, s3r), k_mix);
-        let m = vaesmcq_u8(vaeseq_u8(left, right));
-        let u = vreinterpretq_u64_u8(m);
-        (vgetq_lane_u64::<0>(u) ^ vgetq_lane_u64::<1>(u)) | 1
-    }
+    // Shift lanes by distinct byte offsets before one final AES MixColumns step so equal deltas across
+    // lanes never cancel while avoiding serial multi-round chains at the end of every tile.
+    let s1r = vextq_u8::<3>(s1, s1);
+    let s2r = vextq_u8::<5>(s2, s2);
+    let s3r = vextq_u8::<7>(s3, s3);
+    let left = veorq_u8(s0, s1r);
+    let right = veorq_u8(veorq_u8(s2r, s3r), k_mix);
+    let m = vaesmcq_u8(vaeseq_u8(left, right));
+    let u = vreinterpretq_u64_u8(m);
+    (vgetq_lane_u64::<0>(u) ^ vgetq_lane_u64::<1>(u)) | 1
 }
 
 #[cfg(target_arch = "aarch64")]

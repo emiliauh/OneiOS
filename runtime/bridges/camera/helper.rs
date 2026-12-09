@@ -434,8 +434,10 @@ mod tests {
     use crate::proto::OC_ROLE_WIDE;
     use std::sync::mpsc;
 
+    type OpenGate = (mpsc::Sender<()>, Arc<Mutex<Option<mpsc::Receiver<()>>>>);
+
     struct BlockingBackend {
-        gate: Option<(mpsc::Sender<()>, Arc<Mutex<Option<mpsc::Receiver<()>>>>)>,
+        gate: Option<OpenGate>,
         stopped: Arc<AtomicBool>,
     }
 

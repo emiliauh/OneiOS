@@ -17,26 +17,11 @@ use rayon::prelude::*;
 use super::{build_jobs, checked, output_checked, output_text, IosEnv, Result};
 
 const RT_PIN: &str = "89fb4207967f7a354d3ae96b9d5f09d3ba852ad4";
-const MESA_PATCHES: &[&str] = &[
-    "trace-turnip-init",
-    "turnip-idle-bo-cache",
-    "turnip-submit-split",
-    "turnip-clear-unused-sp-xs-bases",
-    "turnip-a8xx-no-fs-tex-prefetch",
-    "turnip-a8xx-bindless-invalidate",
-    "turnip-a830-double-pvtmem",
-    "turnip-gmem-mutable-swap",
-    "turnip-darwin-lazy-mappable-and-ro",
-    "turnip-descriptor-set-align",
-    "turnip-dynamic-feedback-gmem",
-    "turnip-a750-sysmem-clear-coherency",
-    "turnip-a750-sysmem-prim-mode",
-    "turnip-darwin-device-va-refresh",
-];
 /// Upstream `adreno-compiler-inputs.json` patches whose staged file OneiOS overrides without
-/// appending a second time in `MESA_PATCHES` (`chip >= 8` / `TU_MSAA_RESOLVED_GMEM=1` gate;
-/// `dev->va_size` logging in `turnip-darwin-va-exhausted-note`).
-const MESA_PATCH_OVERRIDES: &[&str] = &["turnip-msaa-resolved-prefers-gmem", "turnip-darwin-va-exhausted-note"];
+/// appending a second time in `metal::MESA_PATCHES` (`chip >= 8` / `TU_MSAA_RESOLVED_GMEM=1` gate).
+/// `turnip-darwin-va-exhausted-note.patch` stays at the UniXNU pin and is updated by
+/// `turnip-darwin-live-va-diagnostic.patch` in `metal::MESA_PATCHES`.
+const MESA_PATCH_OVERRIDES: &[&str] = &["turnip-msaa-resolved-prefers-gmem.patch"];
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     ("drivers/brightness/BacklightMode.inc", "backboardd brightness control"),
     ("userland/metal/DisplayWide.inc", "optional FP16 framebuffer"),
@@ -213,10 +198,6 @@ impl<'a> MetalBuild<'a> {
             }
             say(&format!("copied {} OneiOS metal2vulkan patches", own_m2v.len()));
         }
-        for name in MESA_PATCHES.iter().chain(MESA_PATCH_OVERRIDES.iter()) {
-            let patch = format!("{name}.patch");
-            copy_file(&self.here.join(&patch), &self.staged.join("patches/mesa").join(&patch))?;
-        }
         for name in [
             "trace-metal-vulkan-init.patch",
             "m2v-spare-command-pools.patch",
@@ -249,8 +230,7 @@ impl<'a> MetalBuild<'a> {
         }
 
         let pins = self.staged.join("scripts/data/adreno-compiler-inputs.json");
-        let pin_data: serde_json::Value = serde_json::from_slice(&fs::read(&pins)?)?;
-        let patches = collect_mesa_patches(&self.staged, &pin_data)?;
+        let patches = stage_mesa_patches(&self.here, &self.staged)?;
         let mut hash_input = fs::read(&pins)?;
         for patch in &patches {
             hash_input.extend(fs::read(patch)?);
@@ -610,7 +590,7 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 /// Collect upstream Mesa patches from `adreno-compiler-inputs.json` followed by OneiOS's extra
-/// patches, skipping any path already listed upstream (e.g. `MESA_PATCH_OVERRIDES`).
+/// patches (`metal::MESA_PATCHES`), skipping any path already listed upstream (e.g. `MESA_PATCH_OVERRIDES`).
 fn collect_mesa_patches(staged: &Path, pin_data: &serde_json::Value) -> Result<Vec<PathBuf>> {
     let mut patches = Vec::new();
     for patch in pin_data
@@ -620,12 +600,69 @@ fn collect_mesa_patches(staged: &Path, pin_data: &serde_json::Value) -> Result<V
     {
         push_unique_path(&mut patches, staged.join(patch.as_str().ok_or("metal: non-string Mesa patch")?));
     }
-    for name in MESA_PATCHES {
-        push_unique_path(&mut patches, staged.join("patches/mesa").join(format!("{name}.patch")));
+    for name in metal::MESA_PATCHES {
+        push_unique_path(&mut patches, staged.join("patches/mesa").join(name));
     }
     Ok(patches)
 }
 
+/// Set up the public-source patch inputs used by the guest stage and by the host regression test.
+fn stage_mesa_patches(here: &Path, staged: &Path) -> Result<Vec<PathBuf>> {
+    let pins = staged.join("scripts/data/adreno-compiler-inputs.json");
+    let pin_data: serde_json::Value = serde_json::from_slice(&fs::read(pins)?)?;
+    for name in MESA_PATCH_OVERRIDES {
+        copy_file(&here.join(name), &staged.join("patches/mesa").join(name))?;
+    }
+    for name in metal::MESA_PATCHES {
+        copy_file(&here.join(name), &staged.join("patches/mesa").join(name))?;
+    }
+    collect_mesa_patches(staged, &pin_data)
+}
+
+#[cfg(test)]
+mod mesa_tests {
+    use super::*;
+
+    /// Applies the production patch order to a private copy at the declared commit. Requires
+    /// ONLY the public source checkouts, not an iOS SDK, the front end, or a release payload.
+    #[test]
+    #[ignore = "requires ONEIOS_TEST_UNIXNU and ONEIOS_TEST_MESA pinned public checkouts"]
+    fn turnip_patch_stack_at_pin() {
+        let base = PathBuf::from(std::env::var_os("ONEIOS_TEST_UNIXNU").expect("set ONEIOS_TEST_UNIXNU"));
+        let mesa = PathBuf::from(std::env::var_os("ONEIOS_TEST_MESA").expect("set ONEIOS_TEST_MESA"));
+        let stage = std::env::temp_dir().join(format!("oneios-mesa-patches-{}", std::process::id()));
+        fs::create_dir_all(stage.join("scripts/data")).unwrap();
+        let pins = "scripts/data/adreno-compiler-inputs.json";
+        fs::copy(base.join(pins), stage.join(pins)).unwrap();
+        copy_tree(&base.join("patches/mesa"), &stage.join("patches/mesa"), false).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(stage.join(pins)).unwrap()).unwrap();
+        let expected = data["mesa"]["commit"].as_str().unwrap();
+        let tree = stage.join("mesa");
+        checked(
+            Command::new("git").arg("clone").args(["--quiet", "--shared", "--no-checkout"]).arg(&mesa).arg(&tree),
+            "clone Mesa test tree",
+        )
+        .unwrap();
+        checked(
+            Command::new("git").arg("-C").arg(&tree).args(["checkout", "--quiet", "--detach", expected]),
+            "checkout Mesa test pin",
+        )
+        .unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        for patch in stage_mesa_patches(&root.join("userland/metal"), &stage).unwrap() {
+            checked(
+                Command::new("git").arg("-C").arg(&tree).arg("apply").arg(&patch),
+                &format!("apply {}", patch.display()),
+            )
+            .unwrap();
+        }
+        let darwin = fs::read_to_string(tree.join("src/freedreno/vulkan/tu_knl_darwin.cc")).unwrap();
+        assert!(darwin.contains("darwin_va_add(va, dev->va_start, dev->va_size);"));
+        assert!(darwin.contains("dev->va_start = dw.info.va_start;"));
+        assert!(darwin.contains("(unsigned long long)used, (unsigned long long)dev->va_size,"));
+        fs::remove_dir_all(stage).unwrap();
+    }
+}
 fn hash_files(files: &[PathBuf]) -> Result<String> {
     let mut bytes = Vec::new();
     for file in files {
@@ -892,20 +929,20 @@ mod tests {
         let unique: BTreeSet<&PathBuf> = patches.iter().collect();
         assert_eq!(unique.len(), patches.len(), "duplicate Mesa patches: {patches:?}");
         assert_eq!(patches.iter().filter(|p| p.ends_with("turnip-msaa-resolved-prefers-gmem.patch")).count(), 1);
-        assert_eq!(patches.len(), 2 + MESA_PATCHES.len());
+        assert_eq!(patches.len(), 2 + metal::MESA_PATCHES.len());
     }
 
     #[test]
     fn mesa_patch_lists_exist_and_avoid_upstream_duplicates() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        for name in MESA_PATCHES {
+        for name in metal::MESA_PATCHES {
             assert!(
                 !MESA_PATCH_OVERRIDES.contains(name),
-                "{name} must not appear in both MESA_PATCHES and MESA_PATCH_OVERRIDES"
+                "{name} must not appear in both metal::MESA_PATCHES and MESA_PATCH_OVERRIDES"
             );
         }
-        for name in MESA_PATCHES.iter().chain(MESA_PATCH_OVERRIDES.iter()) {
-            let path = root.join("userland/metal").join(format!("{name}.patch"));
+        for name in metal::MESA_PATCHES.iter().chain(MESA_PATCH_OVERRIDES.iter()) {
+            let path = root.join("userland/metal").join(name);
             assert!(path.is_file(), "missing Mesa patch {}", path.display());
         }
         let pins = root.join("external/Droid-VM-UniXNU/scripts/data/adreno-compiler-inputs.json");

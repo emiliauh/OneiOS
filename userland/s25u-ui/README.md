@@ -139,3 +139,7 @@ userland/s25u-ui/build.sh
 
 The output installs in the guest as `/System/Library/Extensions/liboneios-s25u-ui.dylib` (`addons/liboneios-s25u-ui.dylib`
 in an `NGPUADD2` sidecar) and relies on the kernel `0124`-style `DYLD_INSERT_LIBRARIES` gate + owner-trust CDHash.
+
+Upstream PR `#169` layout-only geometry groundwork (`geometry.{c,h}`) is superseded and expanded here in
+`s25u_ui_geometry.{c,h}` + `oneios_s25u_ui.m` (adding full runtime hooking, Dynamic Island alignment, DPI/dock clamping,
+and C unit tests).

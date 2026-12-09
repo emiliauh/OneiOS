@@ -136,12 +136,15 @@ pub enum Command {
         /// the Galaxy A56's OpenGL ES, OneiOSRadeonGL.bundle (userland/metal-amd/gl), beside the Metal plug-in
         #[arg(long)]
         gl: Option<PathBuf>,
+        /// compatibility shim dylibs directory (liboneios-{appleid,activation,location}.dylib) under addons/
+        #[arg(long, value_name = "DIR")]
+        compat: Option<PathBuf>,
         /// an existing NGPUADD2 sidecar whose files are kept (Metal/camera behavior is not displaced)
         #[arg(long)]
         merge: Option<PathBuf>,
-        /// with --merge: the files of --metal, --gl, --camera and --service-tree replace the same paths of the merged
-        /// sidecar (and --camera all of its camera/), to rebuild one component of a staged addon; without it a
-        /// duplicate path is refused
+        /// with --merge: the files of --metal, --gl, --camera, --compat and --service-tree replace the same paths of
+        /// the merged sidecar (and --camera all of its camera/), to rebuild one component of a staged addon; without it
+        /// a duplicate path is refused
         #[arg(long, requires = "merge")]
         replace: bool,
         /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
@@ -215,6 +218,7 @@ fn run(command: Command) -> anyhow::Result<i32> {
             metal,
             camera,
             gl,
+            compat,
             merge,
             replace,
             service_tree,
@@ -226,6 +230,7 @@ fn run(command: Command) -> anyhow::Result<i32> {
             metal.as_deref(),
             camera.as_deref(),
             gl.as_deref(),
+            compat.as_deref(),
             merge.as_deref(),
             replace,
             service_tree.as_deref(),

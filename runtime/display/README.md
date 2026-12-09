@@ -1,5 +1,7 @@
 # The display helper
 
+See the [Galaxy S24 Ultra performance validation plan](../../docs/s24-ultra-performance-validation.md) for the SHM snapshot and release-fence candidate.
+
 Puts iOS's frames on the phone's panel during a OneiOS session. xnuhost keeps the guest's frame in a memfd and
 serves it on `session/display.sock` (`docs/booter.md` 2.8); One UI's surfaceflinger and composer keep running and
 hold the panel. `oneios-display` runs on One UI's side, as root, outside xnuhost's mount namespace: it takes the
@@ -98,24 +100,30 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size
   (1440x3120 at 60 Hz is another mode than 1440x3120 at 120 Hz): when the active id or size differs (FHD+
   1080x2340 is One UI's default resolution setting) the helper waits up to a second (20 x 50 ms) for the mode to
-  `become active; when it is already active it does not wait. Android 17+ (`SM-S938U` / One UI 9.0, SDK 37) replaced
+  become active; when it is already active it does not wait. Android 17+ (`SM-S938U` / One UI 9.0, SDK 37) replaced
   `SurfaceControl.setDesiredDisplayModeSpecs(IBinder, DesiredDisplayModeSpecs)` with the array overload (and
   `DisplayControl` / `defaultApplyToken` paths), requiring each element's `displayToken` field to be non-null;
   `setModeSpecsFallback` / `applyModeSpecs` tries the single-object signature first and falls back across declared
-  `SurfaceControl`/`DisplayControl` overloads including `(IBinder, DesiredDisplayModeSpecs[])` with `displayToken`
-  populated (`TestModes.java` host-tested on JVM). On Samsung Android 17, a projected takeover that changes display size
-  also brackets the request with `Transaction.startChangeResolution(token, true/false)`, stages
-  `Transaction.setDisplaySize(token, W, H)` and projection, polls after clearing `startChangeResolution(token, false)`
-  for `isNative(mode)`, falls back once to SurfaceFlinger binder backdoor transaction `1035` (`setActiveModeFromBackdoor`
-  + projection/size + poll) in takeover if `SurfaceFlinger` still holds a smaller resolution (safe because
-  `oneios_return.sh` restarts `surfaceflinger` on return), and reapplies the dimensions actually reported by
-  SurfaceFlinger if the panel stays below native resolution. `oneios-tool phone switch` also checks `dumpsys display`
-  before stopping One UI and issues a non-persistent `cmd display set-user-preferred-display-mode <W> <H> <HZ> 0 false`
-  (recording `/data/local/tmp/oneios/control/display_mode.restore`) when One UI is below native resolution, then clears
-  it with `cmd display reset-user-preferred-display-mode 0` on `oneios-tool phone return`. Missing methods fall back to
-  the existing path. Otherwise the display's projection is set to the active
-  mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
-  refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
+  `SurfaceControl`/`DisplayControl` overloads including `(IBinder, DesiredDisplayModeSpecs[])` and
+  `(DesiredDisplayModeSpecs[])` with `displayToken` populated (`TestModes.java` host-tested on JVM). On Samsung Android
+  17, a projected takeover that changes display size also brackets the request with
+  `Transaction.startChangeResolution(token, true/false)`, stages `Transaction.setDisplaySize(token, W, H)` and
+  projection, polls after clearing `startChangeResolution(token, false)` for `isRequestedMode(mode, requested)`, falls
+  back once to SurfaceFlinger binder backdoor transaction `1035` (`setActiveModeBackdoor` + projection/size + poll) in
+  takeover if `SurfaceFlinger` still holds a smaller resolution (safe because `oneios_return.sh` restarts
+  `surfaceflinger` on return), and synchronizes both display size (where available) and projection to the actual
+  active mode reported by SurfaceFlinger. Missing methods fall back to the existing path. The helper waits for the
+  original target, not whichever mode happens to be largest in a transient list, and retries temporary missing active
+  IDs. Unconditionally synchronizing display size and projection to the active mode also fixes a stale low-resolution
+  layer grid if the panel was already in its native mode, and rolls back any speculative size if a mode switch is
+  refused. If it cannot read the panel dimensions, xnuhost probes DRM before using its per-device fallback, rather than
+  accepting a hard-coded QHD+ report. If a mode switch is refused, the helper uses the last valid active geometry and
+  scales the frame only when its size differs; explicit guest resolution overrides still win, and direct DRM sessions
+  still select the largest advertised built-in connector mode themselves. `oneios-tool phone switch` also checks
+  `dumpsys display` before stopping One UI and issues a non-persistent
+  `cmd display set-user-preferred-display-mode <W> <H> <HZ> 0 false` (recording
+  `/data/local/tmp/oneios/control/display_mode.restore`) when One UI is below native resolution, then clears it with
+  `cmd display reset-user-preferred-display-mode 0` on `oneios-tool phone return`. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
   --grep 'panel modes|native mode'`): `panel modes: active WxH (mode id A, up to R Hz), native WxH at R Hz (mode
   id N)`, then one of `the panel is in its native mode WxH (mode id N), refresh ranges open to R Hz` (with `(it

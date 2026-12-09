@@ -545,15 +545,18 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        also: &["yes", "true", "on", "no", "false", "off"],
         phone: Phone::NotBooted,
         line: false,
         ..text(
-            conf("identity-production-fuses", BOOL, "0", Some("0")),
+            conf("identity-production-fuses", Kind::Choice(&["auto", "0", "1"]), "auto", Some("0")),
             "iOS",
             "Production-fused DT identity",
-            "0: dev-fused default so mobileactivationd hactivates natively and skips Setup.app without shims. \
-             1: opt-in production fuses in /chosen + root region-info (LL/A) and regulatory-model-number \
-             (requires liboneios-activation.dylib staged in the guest addon).",
+            "auto: advertise production fuses in /chosen + root region-info (LL/A) and regulatory-model-number only \
+             when the loaded boot addon carries addons/liboneios-activation.dylib, the kernel supports \
+             oneios-appleid-compat, and neither sheng-gpu-addon=0 nor oneios-appleid-compat=0 is set; otherwise stay \
+             dev-fused (0) so mobileactivationd hactivates natively without trapping Setup.app (issue #109). 0: \
+             always dev-fused. 1: force production fuses even without the shim.",
         )
     },
     Switch {
@@ -1053,6 +1056,11 @@ pub const KEYS: &[Key] = &[
     int("thermal-cap-dwell-ms", 0, 600000),
     int("thermal-cap-uclamp-max", 0, 1023),
     int("gpu-anim-hold-ms", 0, 10000),
+    flag("s26-gpu-refresh-budget"),
+    flag("s26-gpu-blob-prep"),
+    flag("s24-motion-coalesce"),
+    flag("gpu-frame-offload"),
+    flag("task-trim-pacing"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),
@@ -1387,10 +1395,14 @@ mod tests {
         assert!(check(&w, "a b").is_err());
         let pf = switch("identity-production-fuses").unwrap();
         assert_eq!(pf.place, Place::Conf);
-        assert_eq!(pf.default, "0");
+        assert_eq!(pf.default, "auto");
+        assert_eq!(pf.off, Some("0"));
         assert!(!pf.line);
-        assert!(check(&pf.rule(), "0").is_ok() && check(&pf.rule(), "1").is_ok() && check(&pf.rule(), "yes").is_ok());
+        for ok in ["auto", "0", "1", "yes", "no", "true", "false", "on", "off"] {
+            assert!(check(&pf.rule(), ok).is_ok(), "{ok}");
+        }
         assert!(check(&pf.rule(), "2").is_err());
+        assert!(check(&pf.rule(), "maybe").is_err());
         let dr = switch("display-resolution").unwrap();
         assert_eq!(dr.place, Place::Conf);
         assert_eq!(dr.default, "auto");

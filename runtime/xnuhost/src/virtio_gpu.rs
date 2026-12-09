@@ -345,7 +345,7 @@ pub trait Board: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn post(
         &self,
-        entries: &[Entry],
+        entries: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -380,7 +380,7 @@ impl Board for Machine {
     }
     fn post(
         &self,
-        e: &[Entry],
+        e: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -412,12 +412,15 @@ struct Resource {
     backing: Vec<Entry>,
 }
 
+/// An immutable guest segment table shared by the blob and queued display frames.
+pub(crate) type BlobEntries = Arc<Vec<Entry>>;
+
 /// A blob resource. Guest blobs (GUEST: the display's surfaces; HOST3D_GUEST: a context's BOs) keep the guest's
 /// segments, so a blob can be a scanout; HOST3D blobs (a context's shmem) are the renderer's alone.
 struct Blob {
     mem: u32,
     size: u64,
-    entries: Arc<[Entry]>,
+    entries: BlobEntries,
     /// True when created by or attached to a non-fast (slow-lane) context, so RESOURCE_UNREF (ctx=0) must wait behind
     /// pending slow-lane commands instead of unbinding/freeing the BO out from under a queued SUBMIT_3D.
     slow_used: bool,
@@ -965,6 +968,7 @@ enum OffLock {
         slow_used: bool,
         need_renderer: bool,
         reset_gen: u64,
+        prepared: Option<Vec<gpu3d::Chunk>>,
     },
     MapBlob {
         res: u32,
@@ -979,7 +983,7 @@ enum OffLock {
         res: u32,
     },
     FlushDirect {
-        entries: Arc<[Entry]>,
+        entries: BlobEntries,
         scan: Scan,
         rect: Rect,
         full: bool,
@@ -988,7 +992,7 @@ enum OffLock {
         need_first_frame: bool,
     },
     FlushCopy {
-        entries: Arc<[Entry]>,
+        entries: BlobEntries,
         scan: Scan,
         frame: Frame,
         rect: Rect,
@@ -1053,16 +1057,98 @@ struct Pending {
     gen: u64,
 }
 
+/// The exact command used to prepare these owned dma-buf FDs, not a second guest-memory read.
+struct PreparedBlob {
+    request: Vec<u8>,
+    chunks: Vec<gpu3d::Chunk>,
+}
+
 struct SlowJob {
     head: u16,
     gen: u64,
     iov: Vec<Viov>,
 }
 
+/// Pending submissions grouped by context and ring. Common fence completion visits only the signalled ring;
+/// context teardown is rarer and preserves the original submission order across that context's rings.
+#[derive(Default)]
+struct PendingFences {
+    contexts: HashMap<u32, ContextFences>,
+}
+
+#[derive(Default)]
+struct ContextFences {
+    next_order: u64,
+    rings: HashMap<u32, Vec<(u64, Pending)>>,
+}
+
+/// One completion is common. Keep it inline; only a completion that retires several commands needs a Vec.
+#[derive(Default)]
+struct RetiredFences {
+    first: Option<Pending>,
+    rest: Vec<Pending>,
+}
+
+impl RetiredFences {
+    fn push(&mut self, p: Pending) {
+        if self.first.is_none() {
+            self.first = Some(p);
+        } else {
+            self.rest.push(p);
+        }
+    }
+
+    fn into_pending(self) -> impl Iterator<Item = Pending> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+impl PendingFences {
+    fn push(&mut self, p: Pending) {
+        let context = self.contexts.entry(p.ctx).or_default();
+        context.rings.entry(p.ring).or_default().push((context.next_order, p));
+        context.next_order = context.next_order.wrapping_add(1);
+    }
+
+    fn take_completed(&mut self, ctx: u32, ring: Option<u32>, fence: u64) -> RetiredFences {
+        let mut done = RetiredFences::default();
+        if let Some(ring_id) = ring {
+            if let Some(queue) = self.contexts.get_mut(&ctx).and_then(|c| c.rings.get_mut(&ring_id)) {
+                // Fence IDs need not arrive in numerical order. Retain preserves submission order and capacity
+                // without rebuilding the queue; empty rings are reused until context teardown or reset.
+                queue.retain(|&(_, p)| {
+                    if p.fence > fence {
+                        true
+                    } else {
+                        done.push(p);
+                        false
+                    }
+                });
+            }
+        } else if let Some(context) = self.contexts.remove(&ctx) {
+            let mut pending: Vec<_> = context.rings.into_values().flatten().collect();
+            pending.sort_unstable_by_key(|(order, _)| *order);
+            for (_, p) in pending {
+                done.push(p);
+            }
+        }
+        done
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.contexts.values().all(|c| c.rings.values().all(Vec::is_empty))
+    }
+
+    fn clear(&mut self) {
+        self.contexts.clear();
+    }
+}
+
 /// The pending fences and the lanes' bookkeeping (C: `pl`).
 #[derive(Default)]
 struct Lanes {
-    fences: Vec<Pending>,
+    fences: PendingFences,
     kicks: u64,
     served: u64,
     reset_requested: bool,
@@ -1085,14 +1171,16 @@ pub struct Gpu {
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
+    prepare_blobs: bool,
+    offload_frames: bool,
+    /// Serializes direct frame buffer / scanout writes outside `core` (acquired before `core` in offload mode).
+    frame_io: Mutex<()>,
     core: Mutex<Core>,
     /// Serializes calls into `self.b` (drm2kgsl's unsynchronized tables) without holding `core` or covering `prepare_blob`.
     gpu_op: Mutex<()>,
     /// Serializes slow renderer blob imports (`create_blob_prepared`) without holding `gpu_op`, so KGSL
     /// `MAP_USER_MEM` / IOMMU bind ioctls do not stall fast-lane `CMD_SUBMIT_3D` and `submit_fence`.
     blob_import: Mutex<()>,
-    /// Serializes direct frame buffer / scanout writes outside `core`.
-    frame_io: Mutex<()>,
     lanes: Mutex<Lanes>,
     idle: Condvar,
     slow_cv: Condvar,
@@ -1385,11 +1473,12 @@ impl Gpu {
         full: bool,
         start_ns: u64,
         need_first_frame: bool,
+        gen: u64,
     ) -> u32 {
         let gbpp = format_bpp(scan.format) as u64;
         let mut copied = 0u64;
         let mut status = RESP_OK_NODATA;
-        let _fio = lock(&self.frame_io);
+        let _fio = (!self.offload_frames).then(|| lock(&self.frame_io));
         // The DRM back end: the rows go straight into the panel's next buffer (one copy a frame, not two: until
         // 2026-11-28 into xnuhost's frame, then from it into the buffer, and the flush waited for the flip before it).
         // The rectangle copied is the damage plus what that buffer missed; clipped to the scanout.
@@ -1405,8 +1494,12 @@ impl Gpu {
         });
         if drm.is_some() {
             drop(_fio);
-            let end_ns = time::monotonic_ns();
             let shown = status == RESP_OK_NODATA && need_first_frame && self.frame_shown_check(entries, Some(scan));
+            let end_ns = time::monotonic_ns();
+            if self.offload_frames && (gen != self.gen.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire))
+            {
+                return RESP_ERR_UNSPEC;
+            }
             let mut c = lock(&self.core);
             c.flush_note_damage(
                 start_ns,
@@ -1423,6 +1516,11 @@ impl Gpu {
         let status = Gpu::rows_into(scan, entries, clipped, d, self.display_format());
         drop(_fio);
         let end_ns = time::monotonic_ns();
+        let live =
+            !self.offload_frames || (gen == self.gen.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire));
+        if !live {
+            return RESP_ERR_UNSPEC;
+        }
         let shown = if status == RESP_OK_NODATA {
             // first: session/ready before the helper is told of the frame
             let s = need_first_frame && self.frame_shown_check(entries, None);
@@ -1456,8 +1554,8 @@ impl Gpu {
         }
         let gbpp = format_bpp(scan.format) as u64;
         let dbpp = pixels::bpp(dformat) as usize;
-        // SAFETY: callers writing into `xnuhost`'s frame hold `frame_io`; a DRM buffer's view is written only by the
-        // writer display.rs gave it to.
+        // SAFETY: the device serializes frame writers with `frame_io` (acquired before `core` in offload mode, or around
+        // the copy otherwise); a DRM buffer's view is written only by the writer display.rs gave it to.
         let px = unsafe { d.bytes_mut() };
         // The same layout in the guest and in `d` (half floats into half floats, B,G,R,X/A into B,G,R,X): a row is its
         // bytes, copied segment by segment, a pixel split between two segments too (no carry, no conversion call per
@@ -1535,18 +1633,12 @@ impl Gpu {
         }
     }
 
-    /// Takes the pending fences that match off the list and returns their commands. `ring` None: every ring of the
-    /// context.
+    /// Remove matching commands under the lanes lock, then notify the guest without it.
+    /// A missing ring drains the whole context on teardown.
     fn retire(&self, ctx: u32, ring: Option<u32>, fence: u64) {
-        let done: Vec<Pending> = {
-            let mut l = lock(&self.lanes);
-            let (done, kept): (Vec<Pending>, Vec<Pending>) =
-                l.fences.iter().partition(|p| p.ctx == ctx && ring.is_none_or(|r| p.ring == r && p.fence <= fence));
-            l.fences = kept;
-            done
-        };
-        for p in &done {
-            self.push_pending(p);
+        let done = lock(&self.lanes).fences.take_completed(ctx, ring, fence);
+        for p in done.into_pending() {
+            self.push_pending(&p);
         }
     }
 
@@ -1557,7 +1649,14 @@ impl Gpu {
     // ---- the commands ----------------------------------------------------------------------------------------------
     /// Validates and plans a 3D or blob command under `core`. Returns `None` when the command is 2D (or a 2D fallback
     /// resource in a 3D device), else `(off_lock_work, initial_resp_size)`.
-    fn plan_3d(&self, c: &mut Core, h: &Hdr, body: &[u8], resp_max: usize) -> Option<(OffLock, usize)> {
+    fn plan_3d(
+        &self,
+        c: &mut Core,
+        h: &Hdr,
+        body: &[u8],
+        resp_max: usize,
+        prepared: Option<Vec<gpu3d::Chunk>>,
+    ) -> Option<(OffLock, usize)> {
         let b = self.b.as_deref();
         let left = body.len();
         let a = |i: usize| le::u32(body, i * 4);
@@ -1632,7 +1731,7 @@ impl Gpu {
                 c.gpu_submit_gen = c.gpu_submit_gen.wrapping_add(1);
                 (OffLock::Submit3d { ctx: h.ctx, hint: h.pad, off: HDR + 8, len: size }, HDR)
             }
-            CMD_RESOURCE_CREATE_BLOB => return Some((self.plan_create_blob(c, h, body), HDR)),
+            CMD_RESOURCE_CREATE_BLOB => return Some((self.plan_create_blob(c, h, body, prepared), HDR)),
             CMD_RESOURCE_MAP_BLOB => {
                 if left < 16 || resp_max < HDR + 8 {
                     return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
@@ -1748,7 +1847,35 @@ impl Gpu {
         })
     }
 
-    fn plan_create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8]) -> OffLock {
+    fn prepare_blob(&self, iov: &[Viov]) -> Option<PreparedBlob> {
+        if !self.prepare_blobs {
+            return None;
+        }
+        let b = self.b.as_deref()?;
+        let len = virtio::readable_len(iov);
+        if !(HDR + 32..=1 << 20).contains(&len) || virtio::writable_len(iov) < HDR {
+            return None;
+        }
+        let mut header = [0; HDR];
+        if virtio::read_chain(iov, 0, &mut header) != HDR || Hdr::decode(&header).kind != CMD_RESOURCE_CREATE_BLOB {
+            return None;
+        }
+        let mut request = vec![0; len];
+        if virtio::read_chain(iov, 0, &mut request) != len {
+            return None;
+        }
+        let entries = preflight_blob_request(&request)?;
+        let start = std::time::Instant::now();
+        let chunks = b.prepare_guest_blob(&entries)?;
+        let elapsed = start.elapsed().as_micros();
+        let n = PREPARED_BLOBS.fetch_add(1, Ordering::Relaxed);
+        if n == 0 || n % 1024 == 0 {
+            logi!("virtio-gpu: prepared blob #{} outside the command lane ({} us)", n + 1, elapsed);
+        }
+        Some(PreparedBlob { request, chunks })
+    }
+
+    fn plan_create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8], prepared: Option<Vec<gpu3d::Chunk>>) -> OffLock {
         let left = body.len();
         if left < 32 {
             return OffLock::Done(RESP_ERR_INVALID_PARAMETER);
@@ -1800,6 +1927,7 @@ impl Gpu {
             slow_used,
             need_renderer,
             reset_gen: c.reset_gen,
+            prepared,
         }
     }
 
@@ -1819,6 +1947,7 @@ impl Gpu {
         slow_used: bool,
         need_renderer: bool,
         reset_gen: u64,
+        prepared: Option<Vec<gpu3d::Chunk>>,
     ) -> u32 {
         let mut entries_vec = Vec::new();
         if guest_mem {
@@ -1859,7 +1988,7 @@ impl Gpu {
                 return refuse_blob(res, ctx, mem, flags, size, n, format_args!("the entries hold {total} bytes"));
             }
         }
-        let entries: Arc<[Entry]> = Arc::from(entries_vec);
+        let entries: BlobEntries = Arc::new(entries_vec);
         let mut made_renderer = false;
         if need_renderer {
             if self.stopping.load(Ordering::Acquire) {
@@ -1868,24 +1997,7 @@ impl Gpu {
             }
             let b = self.b.as_deref().expect("a 3D device");
             let t0 = time::monotonic_ns();
-            // Build udmabufs unlocked so slow-lane allocations never block fast submissions, flushes, or drm2kgsl.
-            let prepared = if !entries.is_empty() {
-                match b.prepare_blob(&entries) {
-                    Ok(p) => Some(p),
-                    Err(e) if host => {
-                        lock(&self.core).busy_blobs.remove(&res);
-                        return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                Some(gpu3d::PreparedBlob::default())
-            };
-            if let Some(prep) = prepared {
-                let udmabuf_us = prep.prep_us;
-                let chunks_len = prep.chunks.len();
-                // Serialize slow blob registration on `blob_import` rather than `gpu_op` so fast-lane
-                // `CMD_SUBMIT_3D` / `submit_fence` calls never stall behind KGSL `MAP_USER_MEM` + IOMMU bind.
+            if let Some(chunks) = prepared {
                 let wait0 = time::monotonic_ns();
                 let _import = lock(&self.blob_import);
                 let import_wait_us = time::monotonic_ns().saturating_sub(wait0) / 1000;
@@ -1899,21 +2011,19 @@ impl Gpu {
                 }
                 let d2k0 = time::monotonic_ns();
                 let made =
-                    b.create_blob_prepared(if host { ctx } else { 0 }, res, mem, flags, blob_id, size, &entries, prep);
+                    b.commit_guest_blob(if host { ctx } else { 0 }, res, mem, flags, blob_id, size, &entries, chunks);
                 let end_ns = time::monotonic_ns();
                 let d2k_create_us = end_ns.saturating_sub(d2k0) / 1000;
                 let total_us = end_ns.saturating_sub(t0) / 1000;
                 if total_us > 100_000 {
                     logi!(
-                        "gpu: slow blob res={} ctx={} size={} entries={} chunks={}: total={} us \
-                         (udmabuf={} us import_wait={} us d2k_create={} us)",
+                        "gpu: slow blob res={} ctx={} size={} entries={}: total={} us \
+                         (prepared outside lane; import_wait={} us d2k_create={} us)",
                         res,
                         ctx,
                         size,
                         n,
-                        chunks_len,
                         total_us,
-                        udmabuf_us,
                         import_wait_us,
                         d2k_create_us
                     );
@@ -1925,6 +2035,74 @@ impl Gpu {
                         return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
                     }
                     Err(_) => {}
+                }
+            } else {
+                // Build udmabufs unlocked so slow-lane allocations never block fast submissions, flushes, or drm2kgsl.
+                let prepared = if !entries.is_empty() {
+                    match b.prepare_blob(&entries) {
+                        Ok(p) => Some(p),
+                        Err(e) if host => {
+                            lock(&self.core).busy_blobs.remove(&res);
+                            return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    Some(gpu3d::PreparedBlob::default())
+                };
+                if let Some(prep) = prepared {
+                    let udmabuf_us = prep.prep_us;
+                    let chunks_len = prep.chunks.len();
+                    // Serialize slow blob registration on `blob_import` rather than `gpu_op` so fast-lane
+                    // `CMD_SUBMIT_3D` / `submit_fence` calls never stall behind KGSL `MAP_USER_MEM` + IOMMU bind.
+                    let wait0 = time::monotonic_ns();
+                    let _import = lock(&self.blob_import);
+                    let import_wait_us = time::monotonic_ns().saturating_sub(wait0) / 1000;
+                    let stale_pre = {
+                        let c = lock(&self.core);
+                        c.reset_gen != reset_gen || self.stopping.load(Ordering::Acquire)
+                    };
+                    if stale_pre {
+                        lock(&self.core).busy_blobs.remove(&res);
+                        return RESP_ERR_UNSPEC;
+                    }
+                    let d2k0 = time::monotonic_ns();
+                    let made = b.create_blob_prepared(
+                        if host { ctx } else { 0 },
+                        res,
+                        mem,
+                        flags,
+                        blob_id,
+                        size,
+                        &entries,
+                        prep,
+                    );
+                    let end_ns = time::monotonic_ns();
+                    let d2k_create_us = end_ns.saturating_sub(d2k0) / 1000;
+                    let total_us = end_ns.saturating_sub(t0) / 1000;
+                    if total_us > 100_000 {
+                        logi!(
+                            "gpu: slow blob res={} ctx={} size={} entries={} chunks={}: total={} us \
+                             (udmabuf={} us import_wait={} us d2k_create={} us)",
+                            res,
+                            ctx,
+                            size,
+                            n,
+                            chunks_len,
+                            total_us,
+                            udmabuf_us,
+                            import_wait_us,
+                            d2k_create_us
+                        );
+                    }
+                    match made {
+                        Ok(()) => made_renderer = true,
+                        Err(e) if host => {
+                            lock(&self.core).busy_blobs.remove(&res);
+                            return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
         }
@@ -2102,7 +2280,7 @@ impl Gpu {
                     let (w, hgt) = rect.clip(d.width, d.height);
                     let r = &c.res[i];
                     let bpp = r.dbpp as usize;
-                    let _fio = lock(&self.frame_io);
+                    let _fio = (!self.offload_frames).then(|| lock(&self.frame_io));
                     // SAFETY: `frame_io` (only one flush writer at a time) guards frame pixel stores.
                     let px = unsafe { d.bytes_mut() };
                     for y in 0..hgt as usize {
@@ -2133,13 +2311,14 @@ impl Gpu {
         resp: &mut [u8],
         resp_max: usize,
         row: &mut Vec<u8>,
+        prepared: Option<Vec<gpu3d::Chunk>>,
     ) -> (OffLock, usize, bool) {
         let h = Hdr::decode(req);
         let body = &req[HDR..];
         let mut resp_size = HDR;
         if c.blobs.is_some() {
             c.blob_note();
-            if let Some((op, sz)) = self.plan_3d(c, &h, body, resp_max) {
+            if let Some((op, sz)) = self.plan_3d(c, &h, body, resp_max, prepared) {
                 let ctx_alive = h.ctx != 0 && h.kind != CMD_CTX_DESTROY && c.ctx_find(h.ctx).is_some();
                 return (op, sz, ctx_alive);
             }
@@ -2279,6 +2458,7 @@ impl Gpu {
         l.slow_done != l.slow_queued
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_offlock(
         &self,
         op: OffLock,
@@ -2287,6 +2467,7 @@ impl Gpu {
         resp_max: usize,
         resp_size: &mut usize,
         ctx_alive: &mut bool,
+        gen: u64,
     ) -> u32 {
         match op {
             OffLock::Done(status) => status,
@@ -2375,6 +2556,7 @@ impl Gpu {
                 slow_used,
                 need_renderer,
                 reset_gen,
+                prepared,
             } => self.finish_create_blob(
                 body,
                 ctx,
@@ -2389,6 +2571,7 @@ impl Gpu {
                 slow_used,
                 need_renderer,
                 reset_gen,
+                prepared,
             ),
             OffLock::MapBlob { res } => {
                 let b = self.b.as_deref().expect("a 3D device");
@@ -2446,7 +2629,7 @@ impl Gpu {
                 RESP_OK_NODATA
             }
             OffLock::FlushCopy { entries, scan, frame, rect, clipped, full, start_ns, need_first_frame } => {
-                self.run_flush_copy(&entries, &scan, &frame, &rect, &clipped, full, start_ns, need_first_frame)
+                self.run_flush_copy(&entries, &scan, &frame, &rect, &clipped, full, start_ns, need_first_frame, gen)
             }
             OffLock::Submit3d { .. } | OffLock::FlushDirect { .. } => unreachable!("handled in work()"),
         }
@@ -2454,23 +2637,65 @@ impl Gpu {
 
     /// Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a
     /// resource the slow lane may still be making is not answered: None, and the caller runs it again later.
-    fn work(&self, scratch: &mut Scratch, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
-        let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
+    fn work(
+        &self,
+        scratch: &mut Scratch,
+        head: u16,
+        iov: &[Viov],
+        gen: u64,
+        may_wait: bool,
+        prepared: Option<PreparedBlob>,
+    ) -> Option<u32> {
+        let mut raw = [0u8; HDR];
+        let header =
+            (self.offload_frames && prepared.is_none() && virtio::read_chain(iov, 0, &mut raw) == HDR).then_some(raw);
+        let mut frame_io = header
+            .map(|h| Hdr::decode(&h))
+            .filter(|h| {
+                matches!(h.kind, CMD_RESOURCE_FLUSH | CMD_SET_SCANOUT | CMD_SET_SCANOUT_BLOB | CMD_RESOURCE_UNREF)
+            })
+            .map(|_| lock(&self.frame_io));
+        if (prepared.is_some() || self.offload_frames)
+            && (gen != self.gen.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire))
+        {
+            return Some(RESP_ERR_UNSPEC);
+        }
+        let (req_size, resp_max) = (
+            prepared.as_ref().map_or_else(|| virtio::readable_len(iov), |p| p.request.len()),
+            virtio::writable_len(iov),
+        );
         if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
             self.push_pending(&Pending { head, written: 0, ctx: 0, ring: 0, fence: 0, gen });
             return Some(0);
         }
         scratch.req.clear();
         scratch.req.resize(req_size.div_ceil(4), 0);
-        let req_bytes = &mut words_as_bytes(&mut scratch.req)[..req_size];
-        virtio::read_chain(iov, 0, req_bytes);
+        let mut prepared_chunks = None;
+        {
+            let req_bytes = &mut words_as_bytes(&mut scratch.req)[..req_size];
+            if let Some(PreparedBlob { request, chunks }) = prepared {
+                req_bytes.copy_from_slice(&request);
+                prepared_chunks = Some(chunks);
+            } else {
+                virtio::read_chain(iov, 0, req_bytes);
+                if let Some(h) = header {
+                    // Lock selection used these bytes. Never dispatch a second, different guest header.
+                    req_bytes[..HDR].copy_from_slice(&h);
+                }
+            }
+        }
         scratch.resp.clear();
         scratch.resp.resize(resp_max.max(4096), 0);
-        let input = Hdr::decode(req_bytes);
+        let input = Hdr::decode(words_as_bytes(&mut scratch.req));
         let (op, mut resp_size, mut ctx_alive) = {
             let mut c = lock(&self.core);
+            if prepared_chunks.is_some()
+                && (gen != self.gen.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire))
+            {
+                return Some(RESP_ERR_UNSPEC);
+            }
             let req_bytes = &words_as_bytes(&mut scratch.req)[..req_size];
-            self.plan_command(&mut c, req_bytes, &mut scratch.resp, resp_max, &mut scratch.row)
+            self.plan_command(&mut c, req_bytes, &mut scratch.resp, resp_max, &mut scratch.row, prepared_chunks)
         };
         // A command of the fast lane that names a resource or context the slow lane is still making or tearing down
         // waits for the slow lane's commands that came before it, and runs again.
@@ -2480,32 +2705,51 @@ impl Gpu {
         {
             return None;
         }
+        if !matches!(op, OffLock::FlushDirect { .. } | OffLock::FlushCopy { .. }) {
+            drop(frame_io.take());
+        }
         if let OffLock::FlushDirect { entries, scan, rect, full, start_ns, seq, need_first_frame } = op {
+            let live = || gen == self.gen.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire);
+            if self.offload_frames && !live() {
+                return Some(RESP_ERR_UNSPEC);
+            }
             // A frame for the helper: its flush is answered when the helper has it in the layer. Held before it is
             // posted (and `write_chain` + session/ready before hold/post), since the answer may come first.
-            let written = HDR.min(resp_max);
-            self.answer(&input, RESP_OK_NODATA).encode(&mut scratch.resp);
-            virtio::write_chain(iov, 0, &scratch.resp[..written]);
             if need_first_frame && self.frame_shown_check(&entries, Some(&scan)) {
                 lock(&self.core).first_frame = true;
+            }
+            let written = HDR.min(resp_max);
+            self.answer(&input, RESP_OK_NODATA).encode(&mut scratch.resp);
+            if self.offload_frames {
+                let Some(dev) = self.dev() else { return Some(RESP_ERR_UNSPEC) };
+                let _queue = dev.lock();
+                if !live() {
+                    return Some(RESP_ERR_UNSPEC);
+                }
+                virtio::write_chain(iov, 0, &scratch.resp[..written]);
+            } else {
+                virtio::write_chain(iov, 0, &scratch.resp[..written]);
             }
             let p = Pending { head, written: written as u32, ctx: 0, ring: 0, fence: seq, gen };
             self.hold(p);
             let done = self.done.get().expect("the device's done");
-            let posted = self.board.post(
-                &entries,
-                scan.offset as u64,
-                scan.stride,
-                scan.width,
-                scan.height,
-                [rect.x, rect.y, rect.w, rect.h],
-                seq,
-                done,
-            );
+            let posted = (!self.offload_frames || live())
+                && self.board.post(
+                    &entries,
+                    scan.offset as u64,
+                    scan.stride,
+                    scan.width,
+                    scan.height,
+                    [rect.x, rect.y, rect.w, rect.h],
+                    seq,
+                    done,
+                );
             let ok = if !posted {
-                let status = {
-                    let _fio = lock(&self.frame_io);
+                let status = if !self.offload_frames || live() {
+                    let _fio = (!self.offload_frames).then(|| lock(&self.frame_io));
                     self.flush_copy_unlocked(&entries, &scan, &rect, &mut scratch.row)
+                } else {
+                    RESP_ERR_UNSPEC
                 };
                 self.retire(0, Some(0), seq);
                 status == RESP_OK_NODATA
@@ -2513,8 +2757,10 @@ impl Gpu {
                 true
             };
             let end_ns = time::monotonic_ns();
-            let bytes = rect.w as u64 * rect.h as u64 * format_bpp(scan.format) as u64;
-            lock(&self.core).flush_note_damage(start_ns, end_ns, bytes, ok && rect.w != 0 && rect.h != 0, full);
+            if !self.offload_frames || live() {
+                let bytes = rect.w as u64 * rect.h as u64 * format_bpp(scan.format) as u64;
+                lock(&self.core).flush_note_damage(start_ns, end_ns, bytes, ok && rect.w != 0 && rect.h != 0, full);
+            }
             return Some(RESP_OK_NODATA);
         }
         if let OffLock::Submit3d { ctx, hint, off, len } = op {
@@ -2554,10 +2800,20 @@ impl Gpu {
             return Some(RESP_OK_NODATA);
         }
         let body = &words_as_bytes(&mut scratch.req)[HDR..req_size];
-        let status = self.execute_offlock(op, body, &mut scratch.resp, resp_max, &mut resp_size, &mut ctx_alive);
+        let status = self.execute_offlock(op, body, &mut scratch.resp, resp_max, &mut resp_size, &mut ctx_alive, gen);
+        drop(frame_io);
         self.answer(&input, status).encode(&mut scratch.resp);
         let written = resp_size.min(resp_max);
-        virtio::write_chain(iov, 0, &scratch.resp[..written]);
+        if self.offload_frames {
+            let Some(dev) = self.dev() else { return Some(RESP_ERR_UNSPEC) };
+            let _queue = dev.lock();
+            if gen != self.gen.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
+                return Some(RESP_ERR_UNSPEC);
+            }
+            virtio::write_chain(iov, 0, &scratch.resp[..written]);
+        } else {
+            virtio::write_chain(iov, 0, &scratch.resp[..written]);
+        }
         // A command fenced on a context's ring is returned when the ring passes the fence; any other at once (a fence
         // on the device's own ring has nothing to wait for: the 2D commands are done when they return).
         let hold = written > 0
@@ -2693,6 +2949,36 @@ fn created_resource_id(iov: &[Viov]) -> Option<u32> {
     }
 }
 
+static PREPARED_BLOBS: AtomicU64 = AtomicU64::new(0);
+
+fn preflight_blob_request(request: &[u8]) -> Option<Vec<Entry>> {
+    preflight_blob_request_with(request, |e| xh_core::hooks::ram(e.addr, u64::from(e.length)).is_some())
+}
+
+fn preflight_blob_request_with(request: &[u8], ram_contains: impl Fn(Entry) -> bool) -> Option<Vec<Entry>> {
+    if !(HDR + 32..=1 << 20).contains(&request.len()) || Hdr::decode(request).kind != CMD_RESOURCE_CREATE_BLOB {
+        return None;
+    }
+    let body = &request[HDR..];
+    let (res, mem, n) = (le::u32(body, 0), le::u32(body, 4), le::u32(body, 12));
+    let size = le::u64(body, 24);
+    if res == 0 || mem != gpu3d::BLOB_HOST3D_GUEST || n == 0 || n > BLOB_ENTRIES.load(Ordering::Relaxed) || size == 0 {
+        return None;
+    }
+    let bytes = body.get(32..32 + n as usize * 16)?;
+    let mut entries = Vec::with_capacity(n as usize);
+    let mut total = 0;
+    for bytes in bytes.chunks_exact(16) {
+        let e = Entry::decode(bytes);
+        if e.length == 0 || (e.addr | u64::from(e.length)) & 0xfff != 0 || !ram_contains(e) {
+            return None;
+        }
+        total += u64::from(e.length);
+        entries.push(e);
+    }
+    (total >= size).then_some(entries)
+}
+
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
     let mut scratch = Scratch::default();
@@ -2718,6 +3004,9 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
         };
         let mut created_res = None;
         if current {
+            // The ioctl allocation may block; do it before waiting for the serialized renderer/core.
+            let prepared = g.prepare_blob(&job.iov);
+            let prepared_res = prepared.as_ref().map(|p| le::u32(&p.request, HDR));
             {
                 let mut l = lock(&g.lanes);
                 while l.fast_waiting != 0 {
@@ -2730,8 +3019,12 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
             if g.stopping.load(Ordering::Acquire) {
                 return;
             }
-            g.work(&mut scratch, job.head, &job.iov, job.gen, false);
-            created_res = created_resource_id(&job.iov);
+            let status = g.work(&mut scratch, job.head, &job.iov, job.gen, false, prepared);
+            created_res = match prepared_res {
+                Some(id) if status == Some(RESP_OK_NODATA) => Some(id),
+                Some(_) => None,
+                None => created_resource_id(&job.iov),
+            };
         }
         let mut l = lock(&g.lanes);
         l.slow_done += 1;
@@ -2765,13 +3058,17 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         if g.stopping.load(Ordering::Acquire) {
             break;
         }
-        let (upto, reset) = {
+        let (upto, reset, batch_gen) = {
+            // In offload mode, a reset while display I/O is blocked returns to teardown before popping new work.
+            // Snapshot the reset bit and its generation together (reset() holds the device lock).
+            let _d = g.offload_frames.then(|| dev.lock());
             let mut l = lock(&g.lanes);
             let reset = std::mem::take(&mut l.reset_requested);
-            (l.kicks, reset)
+            (l.kicks, reset, g.gen.load(Ordering::Acquire))
         };
         g.fast_want(true);
         if reset {
+            let _frame_io = g.offload_frames.then(|| lock(&g.frame_io));
             g.teardown(true);
         }
         loop {
@@ -2780,7 +3077,11 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             }
             let (gen, popped) = {
                 let _d = dev.lock();
-                (g.gen.load(Ordering::Acquire), dev.pop(0, &mut iov))
+                let gen = g.gen.load(Ordering::Acquire);
+                if g.offload_frames && gen != batch_gen {
+                    break;
+                }
+                (gen, dev.pop(0, &mut iov))
             };
             let Some((head, n)) = popped else { break };
             let chain = &iov[..n];
@@ -2791,7 +3092,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 g.slow_cv.notify_all();
                 continue;
             }
-            if g.work(&mut scratch, head, chain, gen, true).is_none() {
+            if g.work(&mut scratch, head, chain, gen, true, None).is_none() {
                 let wanted_res = missing_resource_id(chain);
                 let mut handed_back = false;
                 {
@@ -2833,7 +3134,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 if g.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                g.work(&mut scratch, head, chain, gen, false);
+                g.work(&mut scratch, head, chain, gen, false, None);
             }
         }
         g.fast_want(false);
@@ -2842,6 +3143,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         g.idle.notify_all();
     }
     if g.stopping.load(Ordering::Acquire) {
+        let _frame_io = g.offload_frames.then(|| lock(&g.frame_io));
         g.teardown(true);
         g.slow_cv.notify_all();
         g.idle.notify_all();
@@ -2891,6 +3193,17 @@ pub fn create_3d(base: u64, spi: u32, width: u32, height: u32, b: Option<Box<dyn
     create_with(base, spi, width, height, b, Arc::new(Machine))
 }
 
+/// Opt in to preparing KGSL DMA-BUF resources in the slow worker outside the serialized renderer.
+pub fn create_3d_preparing_blobs(
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+) -> Option<GpuDev> {
+    create_in_mode(virtio::Registry::global(), base, spi, width, height, b, Arc::new(Machine), true)
+}
+
 /// [`create_3d`] on a given board (a test's).
 pub fn create_with(
     base: u64,
@@ -2912,6 +3225,47 @@ pub fn create_in(
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
+) -> Option<GpuDev> {
+    create_in_mode(registry, base, spi, width, height, b, board, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_mode(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    board: Arc<dyn Board>,
+    prepare_blobs: bool,
+) -> Option<GpuDev> {
+    create_in_modes(registry, base, spi, width, height, b, board, prepare_blobs, false)
+}
+
+/// Offload blob scanout I/O from core with the same guest display format and sync contract.
+pub fn create_3d_offloading_frames(
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    prepare_blobs: bool,
+) -> Option<GpuDev> {
+    create_in_modes(virtio::Registry::global(), base, spi, width, height, b, Arc::new(Machine), prepare_blobs, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_modes(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    board: Arc<dyn Board>,
+    prepare_blobs: bool,
+    offload_frames: bool,
 ) -> Option<GpuDev> {
     let three_d = b.is_some();
     let wake = if three_d {
@@ -2962,10 +3316,12 @@ pub fn create_in(
         height,
         b,
         board,
+        prepare_blobs,
+        offload_frames: three_d && offload_frames,
+        frame_io: Mutex::new(()),
         core: Mutex::new(core),
         gpu_op: Mutex::new(()),
         blob_import: Mutex::new(()),
-        frame_io: Mutex::new(()),
         lanes: Mutex::new(Lanes::default()),
         idle: Condvar::new(),
         slow_cv: Condvar::new(),
@@ -3027,7 +3383,14 @@ pub fn shutdown(dev: &GpuDev) {
     g.slow_cv.notify_all();
     g.idle.notify_all();
     g.wake(false);
-    g.teardown(false);
+    // Do not block shutdown on virtual display I/O. Its worker tears down after returning.
+    if g.offload_frames {
+        if let Ok(_frame_io) = g.frame_io.try_lock() {
+            g.teardown(false);
+        }
+    } else {
+        g.teardown(false);
+    }
 }
 
 /// Test hook: waits until the 3D device's threads have nothing left to do.
@@ -3073,7 +3436,7 @@ mod blob_import_tests {
         }
         fn post(
             &self,
-            _entries: &[Entry],
+            _entries: &BlobEntries,
             _offset: u64,
             _stride: u32,
             _width: u32,
@@ -3731,7 +4094,7 @@ mod blob_import_tests {
         }
         fn post(
             &self,
-            _entries: &[Entry],
+            _entries: &BlobEntries,
             _offset: u64,
             _stride: u32,
             _width: u32,

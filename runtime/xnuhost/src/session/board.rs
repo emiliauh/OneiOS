@@ -84,6 +84,21 @@ impl Slots {
 }
 
 /// A word added to the boot arguments unless they name it already, within boot-args' room. Err: no room.
+fn add_s24_motion_stability(args: &mut String, s24_ultra_b: bool) -> Result<(), config::NoRoom> {
+    let mut words = args.split_whitespace();
+    let enabled = words.clone().find_map(|word| word.strip_prefix("oneios-motion=")).is_some_and(|mask| {
+        let bits = mask
+            .strip_prefix("0x")
+            .or_else(|| mask.strip_prefix("0X"))
+            .map_or_else(|| mask.parse::<u32>(), |hex| u32::from_str_radix(hex, 16));
+        bits.is_ok_and(|mask| mask & 0x4 != 0)
+    });
+    if s24_ultra_b && enabled && !words.any(|word| word.starts_with("oneios-motion-stable=")) {
+        add_boot_arg(args, "oneios-motion-stable=1")?;
+    }
+    Ok(())
+}
+
 pub fn add_boot_arg(args: &mut String, word: &str) -> Result<(), config::NoRoom> {
     config::add_boot_args(args, config::BOOT_ARGS_SIZE, word)
 }
@@ -589,6 +604,7 @@ impl Session {
             } else {
                 let o = sensors::Options {
                     hz: config.sensors_hz,
+                    coalesce_motion: config.s24_motion_coalesce(),
                     light_index: config.sensors_light.map(|v| v as usize),
                     ..sensors::Options::default()
                 };
@@ -634,6 +650,10 @@ impl Session {
                                 loge!("sensors: no room in the boot arguments for oneios-motion={mask}");
                                 return Err(BootFailed);
                             }
+                            let use_stability = config.s24_motion_stability();
+                            if add_s24_motion_stability(&mut config.boot_args, use_stability).is_err() {
+                                logi!("sensors: orientation stability skipped: no room in the boot arguments");
+                            }
                             guest.push(format!("motion device /arm-io/input-{input_n} at {} Hz", hub.hz()));
                             motion_dev = Some(dev);
                         }
@@ -649,7 +669,11 @@ impl Session {
                         let args: Vec<&str> = config
                             .boot_args
                             .split_whitespace()
-                            .filter(|w| w.starts_with("oneios-motion=") || w.starts_with("oneios-als-spu="))
+                            .filter(|w| {
+                                w.starts_with("oneios-motion=")
+                                    || w.starts_with("oneios-motion-stable=")
+                                    || w.starts_with("oneios-als-spu=")
+                            })
                             .collect();
                         let s = hub.found().service;
                         logi!(
@@ -682,6 +706,10 @@ impl Session {
         if pool_bytes != 0 {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
+            let ultra = config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+            // Device defaults and user overrides affect only the S26 Ultra profile.
+            let hz = if ultra && config.s26_gpu_refresh_budget { self.fb.2 } else { 0 };
+            crate::gpu3d_kgsl::set_refresh_budget(hz);
             std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });
             if !config.gpu_priority {
                 std::env::set_var("ONEIOS_GPU_PRIORITY", "off");
@@ -809,7 +837,16 @@ impl Session {
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
         crate::virtio_gpu::set_opaque_bgrx(config.display_bgrx_opaque);
-        let gpu_dev = virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        let prepare_blobs = config.s26_gpu_blob_prep && config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+        let gpu_dev = if config.gpu_frame_offload && have_3d && kgsl {
+            logi!("gpu: S25 Ultra frame transfers run outside the virtio core lock");
+            virtio_gpu::create_3d_offloading_frames(base, spi, fb_width, fb_height, gpu, prepare_blobs)
+        } else if prepare_blobs {
+            virtio_gpu::create_3d_preparing_blobs(base, spi, fb_width, fb_height, gpu)
+        } else {
+            virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu)
+        }
+        .ok_or(BootFailed)?;
         self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.
@@ -840,7 +877,17 @@ impl Session {
             });
             // The bench preview leaves the side keys to the Android that runs under it; every session reads them.
             let read_keys = config.reads_side_keys();
-            if input::start(&input_dev, ipen, fb_width, fb_height, config.touch_exclusive, read_keys).is_err() {
+            if input::start(
+                &input_dev,
+                ipen,
+                fb_width,
+                fb_height,
+                config.touch_exclusive,
+                read_keys,
+                config.s24_wake_gesture(),
+            )
+            .is_err()
+            {
                 if config.touch_exclusive {
                     loge!(
                         "input: exclusive touchscreen unavailable; refusing to boot guest, Android input stays usable"
@@ -950,7 +997,6 @@ impl Session {
         }
         machine.regulatory_model_number = config.identity_regulatory_model.clone();
         machine.udid_version = config.identity_udid_version;
-        machine.production_fuses = config.identity_production_fuses;
         logi!("{identity}");
         let is_iphone18_2 = machine.model.as_deref() == Some("iPhone18,2");
         machine.board_id = config.board_id.resolve(is_iphone18_2.then_some(0x0e));
@@ -1055,6 +1101,31 @@ impl Session {
                     crate::addon::runtime_addon(&config.runtime, self.image_set.as_ref().map(|s| s.build.as_str()))
                 }),
         };
+        let addon_has_activation =
+            crate::addon::addon_has_file(addon.as_ref().map(|a| a.blob.as_slice()), crate::addon::ACTIVATION_DYLIB);
+        let kernel_supports_compat = image
+            .windows(crate::addon::APPLEID_COMPAT_BOOT_ARG.len())
+            .any(|w| w == crate::addon::APPLEID_COMPAT_BOOT_ARG);
+        let fuses_decision = config::resolve_production_fuses(
+            config.identity_production_fuses,
+            addon_has_activation,
+            kernel_supports_compat,
+            &config.boot_args,
+        );
+        machine.production_fuses = fuses_decision.enabled;
+        logi!(
+            "identity: production-fuses={} -> {} ({})",
+            config.identity_production_fuses.as_str(),
+            u8::from(fuses_decision.enabled),
+            fuses_decision.reason
+        );
+        if fuses_decision.missing_shim_warning {
+            loge!(
+                "identity: WARNING: identity-production-fuses=1 forced without active liboneios-activation.dylib ({}); \
+                 Setup.app may loop on Unable to Activate",
+                fuses_decision.reason
+            );
+        }
         let policies = sidecar(&config.kernel, "vroot", 128 << 20);
         // Apple's trust caches of the set (IM4P) and the owner module, as the sidecar the kernel takes, unless one is
         // shipped.
@@ -1177,6 +1248,13 @@ impl Session {
                     return Err(BootFailed);
                 }
             }
+        }
+        let boot_arg_size = if long_boot_args { config::BOOT_ARGS_SIZE } else { config::BOOT_ARGS_SIZE_OLD_KERNEL };
+        if config.apply_s24_camera_workaround(build, have_3d, boot_arg_size) {
+            logi!("camera: suppressing cameracaptured on SM-S928B / 24B156 Takeover/DRM (Metal pipeline retry loop)");
+        }
+        if config.apply_s25_plus_gpsd_workaround(build, boot_arg_size) {
+            logi!("location: suppressing gpsd on SM-S936B / 24B156 (guest GNSS service unavailable)");
         }
         let request = BootRequest {
             image: &image,
@@ -1403,6 +1481,22 @@ mod tests {
         assert!(motion_boot_arg_on("debug=0x14e oneios-motion=15 oneios-als-spu=1"));
         assert!(!motion_boot_arg_on("debug=0x14e oneios-motion=0 oneios-als-spu=1"));
         assert!(!motion_boot_arg_on("debug=0x14e oneios-als-spu=1"));
+    }
+
+    #[test]
+    fn s24_motion_stability_only_adds_the_candidate_when_orientation_is_present() {
+        for (s24, input, out) in [
+            (true, "oneios-motion=15", "oneios-motion=15 oneios-motion-stable=1"),
+            (true, "oneios-motion=0x7", "oneios-motion=0x7 oneios-motion-stable=1"),
+            (true, "oneios-motion=0", "oneios-motion=0"),
+            (true, "oneios-motion=3", "oneios-motion=3"),
+            (true, "oneios-motion=15 oneios-motion-stable=0", "oneios-motion=15 oneios-motion-stable=0"),
+            (false, "oneios-motion=15", "oneios-motion=15"),
+        ] {
+            let mut args = input.to_string();
+            add_s24_motion_stability(&mut args, s24).unwrap();
+            assert_eq!(args, out);
+        }
     }
 
     #[test]

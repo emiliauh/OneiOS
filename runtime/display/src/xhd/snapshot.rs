@@ -27,12 +27,25 @@ struct StripGeom {
     stride: usize,
     tile: u32,
     tiles_x: u32,
+    skip_equal: bool,
     #[cfg(target_arch = "aarch64")]
     use_aes: bool,
 }
 
 type StripBounds = (u32, u32, u32, u32);
-type StripOut = (Option<StripBounds>, Result<()>);
+
+#[derive(Clone, Copy)]
+struct StripOut {
+    bounds: Option<StripBounds>,
+    result: Result<()>,
+    stats: ScanStats,
+}
+
+impl StripOut {
+    fn empty() -> Self {
+        Self { bounds: None, result: Ok(()), stats: ScanStats::default() }
+    }
+}
 
 struct StripTask<'a> {
     walk: Walk<'a>,
@@ -219,6 +232,15 @@ impl Drop for StripPool {
     }
 }
 
+/// Per-frame byte accounting for actual direct reads, not just the rectangle a producer supplied.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ScanStats {
+    pub reported_bytes: u64,
+    pub scanned_bytes: u64,
+    pub snapshot_bytes: u64,
+    pub equal_rows: u64,
+}
+
 pub struct Snapshot {
     pixels: Vec<u8>,
     row: Vec<u8>,
@@ -293,9 +315,15 @@ impl Snapshot {
     /// Full-width rows in that band are still hashed so partial-column test slots (`test_direct`) and full-row SIMD
     /// hashing remain consistent.
     pub fn update(&mut self, d: &Direct) -> (Rect, Result<()>) {
+        let (r, result, _) = self.scan(d);
+        (r, result)
+    }
+
+    pub(super) fn scan(&mut self, d: &Direct) -> (Rect, Result<()>, ScanStats) {
+        let mut stats = ScanStats::default();
         let mut k = match d.walk() {
             Ok(k) => k,
-            Err(e) => return (Rect::EMPTY, Err(e)),
+            Err(e) => return (Rect::EMPTY, Err(e), stats),
         };
         let now_ns = crate::sys::monotonic_ns();
         let prev_ns = self.last_update_ns;
@@ -303,22 +331,24 @@ impl Snapshot {
         let active_cadence = prev_ns == 0 || now_ns.saturating_sub(prev_ns) < PARALLEL_MAX_GAP_NS;
         let width = k.s.width.min(self.width);
         let height = k.s.height.min(self.height);
-        let dirty = k.s.changed();
+        let mut reported = k.s.changed();
+        let has_reported = reported.clip(width, height);
+        if has_reported {
+            stats.reported_bytes = u64::from(reported.w) * u64::from(reported.h) * 4;
+        }
         let can_narrow = self.full
             && width == self.width
             && height == self.height
             && self.put_dirty.is_empty()
             && self.last_seq.is_some_and(|prev| k.s.seq == prev.wrapping_add(1))
-            && !dirty.is_empty()
-            && dirty.x < width
-            && dirty.y < height;
-        let (scan_y0, scan_y1) =
-            if can_narrow { (dirty.y, dirty.y.saturating_add(dirty.h).min(height)) } else { (0, height) };
+            && has_reported;
+        let (scan_y0, scan_y1) = if can_narrow { (reported.y, reported.y + reported.h) } else { (0, height) };
         let geom = StripGeom {
             width,
             stride: self.stride,
             tile: self.tile,
             tiles_x: self.tiles_x,
+            skip_equal: self.full && self.put_dirty.is_empty(),
             #[cfg(target_arch = "aarch64")]
             use_aes: std::arch::is_aarch64_feature_detected!("aes"),
         };
@@ -371,7 +401,7 @@ impl Snapshot {
                         y_start: y0_1,
                         y_end: y1_1,
                         geom,
-                        out: (None, Ok(())),
+                        out: StripOut::empty(),
                     },
                     StripTask {
                         walk: k.clone(),
@@ -380,7 +410,7 @@ impl Snapshot {
                         y_start: y0_2,
                         y_end: y1_2,
                         geom,
-                        out: (None, Ok(())),
+                        out: StripOut::empty(),
                     },
                     StripTask {
                         walk: k.clone(),
@@ -389,10 +419,10 @@ impl Snapshot {
                         y_start: y0_3,
                         y_end: y1_3,
                         geom,
-                        out: (None, Ok(())),
+                        out: StripOut::empty(),
                     },
                 ];
-                let mut out0 = (None, Ok(()));
+                let mut out0 = StripOut::empty();
                 let dispatched = {
                     let mut k0 = k.clone();
                     pool.dispatch(&mut tasks, || {
@@ -401,15 +431,18 @@ impl Snapshot {
                 };
                 if dispatched.is_ok() {
                     ran_parallel = true;
-                    for (bounds, res) in [out0, tasks[0].out, tasks[1].out, tasks[2].out] {
-                        if let Some((bx0, bx1, by0, by1)) = bounds {
+                    for strip in [out0, tasks[0].out, tasks[1].out, tasks[2].out] {
+                        stats.scanned_bytes += strip.stats.scanned_bytes;
+                        stats.snapshot_bytes += strip.stats.snapshot_bytes;
+                        stats.equal_rows += strip.stats.equal_rows;
+                        if let Some((bx0, bx1, by0, by1)) = strip.bounds {
                             x0 = x0.min(bx0);
                             x1 = x1.max(bx1);
                             y0 = y0.min(by0);
                             y1 = y1.max(by1);
                         }
                         if result.is_ok() {
-                            if let Err(e) = res {
+                            if let Err(e) = strip.result {
                                 result = Err(e);
                             }
                         }
@@ -418,11 +451,14 @@ impl Snapshot {
             }
         }
         if !ran_parallel {
-            let (bounds, res) = process_strip(&mut k, row_scratch, pixels, hash, scan_y0, scan_y1, geom);
-            if let Some((bx0, bx1, by0, by1)) = bounds {
+            let strip = process_strip(&mut k, row_scratch, pixels, hash, scan_y0, scan_y1, geom);
+            stats.scanned_bytes += strip.stats.scanned_bytes;
+            stats.snapshot_bytes += strip.stats.snapshot_bytes;
+            stats.equal_rows += strip.stats.equal_rows;
+            if let Some((bx0, bx1, by0, by1)) = strip.bounds {
                 (x0, x1, y0, y1) = (bx0, bx1, by0, by1);
             }
-            result = res;
+            result = strip.result;
         }
         let changed = if y0 != u32::MAX { Rect::new(x0, y0, x1 - x0, y1 - y0) } else { Rect::EMPTY };
         // Whole only when the guest's frame covers the snapshot: a smaller frame leaves the rest unknown.
@@ -439,7 +475,7 @@ impl Snapshot {
                 self.last_seq = None;
             }
         }
-        (changed, result)
+        (changed, result, stats)
     }
 
     /// xnuhost's own pixels (the memfd, B,G,R,X) over rectangle r of the snapshot; those tiles' hashes are dropped, so
@@ -480,6 +516,7 @@ fn process_strip(
 ) -> StripOut {
     let row_bytes = geom.width as usize * 4;
     let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0u32, u32::MAX, 0u32);
+    let mut stats = ScanStats::default();
     for row in y_start..y_end {
         // Fast path: view the row directly in guest RAM without copying 18 MiB/frame into `row_scratch`, falling back
         // to `row_into` only when a row crosses a non-contiguous segment boundary. Do not publish a partial row if a
@@ -490,22 +527,31 @@ fn process_strip(
                 let scratch = &mut row_scratch[..row_bytes];
                 if let Err(e) = k.row_into(row, 0, scratch) {
                     let bounds = (y0 != u32::MAX).then_some((x0, x1, y0, y1));
-                    return (bounds, Err(e));
+                    return StripOut { bounds, result: Err(e), stats };
                 }
                 (&*scratch, false)
             }
             Err(e) => {
                 let bounds = (y0 != u32::MAX).then_some((x0, x1, y0, y1));
-                return (bounds, Err(e));
+                return StripOut { bounds, result: Err(e), stats };
             }
         };
+        stats.scanned_bytes += row_bytes as u64;
         let local_row = (row - y_start) as usize;
         let pix_base = local_row * geom.stride;
+        // A producer's damage is not a reliable bound: newer direct slots can supersede unseen ones.
+        // A byte-for-byte match against a complete snapshot is an exact no-op independent of the
+        // reported rectangle, and avoids hashing every tile of a static row. A different X byte only
+        // makes us take the original path, whose hashes deliberately ignore X.
+        if geom.skip_equal && read == &pixels[pix_base..pix_base + row_bytes] {
+            stats.equal_rows += 1;
+            continue;
+        }
         let hash_base = local_row * geom.tiles_x as usize;
         let pix_row = &mut pixels[pix_base..pix_base + row_bytes];
         let hash_row = &mut hash[hash_base..hash_base + geom.tiles_x as usize];
         #[cfg(target_arch = "aarch64")]
-        let updated = if geom.use_aes {
+        let (updated, copied) = if geom.use_aes {
             // SAFETY: `read` covers `row_bytes`, `pix_row` covers `row_bytes`, `hash_row` covers `tiles_x`, and
             // `aes`/`neon` support was verified by the caller.
             unsafe { update_row_aes(read, pix_row, hash_row, geom.width, geom.tile, geom.tiles_x, zero_copy) }
@@ -513,7 +559,9 @@ fn process_strip(
             update_row_scalar(read, pix_row, hash_row, geom.width, geom.tile, geom.tiles_x, zero_copy)
         };
         #[cfg(not(target_arch = "aarch64"))]
-        let updated = update_row_scalar(read, pix_row, hash_row, geom.width, geom.tile, geom.tiles_x, zero_copy);
+        let (updated, copied) =
+            update_row_scalar(read, pix_row, hash_row, geom.width, geom.tile, geom.tiles_x, zero_copy);
+        stats.snapshot_bytes += copied;
         if let Some((rx0, rx1)) = updated {
             x0 = x0.min(rx0);
             x1 = x1.max(rx1);
@@ -522,7 +570,7 @@ fn process_strip(
         }
     }
     let bounds = (y0 != u32::MAX).then_some((x0, x1, y0, y1));
-    (bounds, Ok(()))
+    StripOut { bounds, result: Ok(()), stats }
 }
 
 /// Four lanes of two pixels each (one 64-bit word, the X bytes masked off), a rotate and a multiply a step: the four
@@ -750,13 +798,14 @@ unsafe fn update_row_aes(
     tile: u32,
     tiles_x: u32,
     zero_copy: bool,
-) -> Option<(u32, u32)> {
+) -> (Option<(u32, u32)>, u64) {
     debug_assert!(read.len() >= width as usize * 4);
     debug_assert!(pixels_row.len() >= width as usize * 4);
     debug_assert!(hash_row.len() >= tiles_x as usize);
     // SAFETY: `neon,aes` are enabled on this function.
     let keys = unsafe { aes_keys() };
     let (mut x0, mut x1) = (u32::MAX, 0u32);
+    let mut copied = 0u64;
     for t in 0..tiles_x {
         let x = t * tile;
         if x >= width {
@@ -777,12 +826,13 @@ unsafe fn update_row_aes(
             }
             let dst = &mut pixels_row[at..at + len];
             dst.copy_from_slice(&read[at..at + len]);
+            copied += len as u64;
             *slot = if zero_copy { hash_tile_aes_with(dst.as_ptr(), w, keys) } else { h };
         }
         x0 = x0.min(x);
         x1 = x1.max(x + w);
     }
-    (x0 < x1).then_some((x0, x1))
+    ((x0 < x1).then_some((x0, x1)), copied)
 }
 
 fn update_row_scalar(
@@ -793,8 +843,9 @@ fn update_row_scalar(
     tile: u32,
     tiles_x: u32,
     zero_copy: bool,
-) -> Option<(u32, u32)> {
+) -> (Option<(u32, u32)>, u64) {
     let (mut x0, mut x1) = (u32::MAX, 0u32);
+    let mut copied = 0u64;
     for t in 0..tiles_x {
         let x = t * tile;
         if x >= width {
@@ -813,11 +864,12 @@ fn update_row_scalar(
         }
         let dst = &mut pixels_row[at..at + tile_bytes.len()];
         dst.copy_from_slice(tile_bytes);
+        copied += tile_bytes.len() as u64;
         *slot = if zero_copy { hash_tile_scalar(dst, w) } else { h };
         x0 = x0.min(x);
         x1 = x1.max(x + w);
     }
-    (x0 < x1).then_some((x0, x1))
+    ((x0 < x1).then_some((x0, x1)), copied)
 }
 
 /// The hash of a tile of `pixels` B,G,R,X pixels at the start of p. Never 0 (0: no hash, a tile xnuhost drew or not
@@ -911,9 +963,24 @@ mod tests {
         let mut expected = vec![0u8; H as usize * STRIDE];
         direct.copy_direct(&mut expected, STRIDE, W, H, false, None).unwrap();
         assert_eq!(snap.pixels(), &expected);
-        // Second unchanged update must report empty rect.
-        let (r2, res2) = snap.update(&direct);
+        // Both contiguous and non-contiguous equal rows avoid tile hashing, not source validation.
+        let (r2, res2, stats) = snap.scan(&direct);
         assert!(res2.is_ok() && r2.is_empty());
+        assert_eq!((stats.equal_rows, stats.scanned_bytes, stats.snapshot_bytes), (4, 256, 0));
+
+        // A lying/stale tiny producer hint cannot hide a disjoint real mutation in the later segment.
+        let tiny = Slot { w: 1, h: 1, ..slot };
+        tab_map.bytes_mut()[..Slot::BYTES].copy_from_slice(&tiny.encode());
+        ram_map.bytes_mut()[544 + 4 * 12] ^= 0xfe;
+        let (r3, res3, stats) = snap.scan(&direct);
+        assert!(res3.is_ok());
+        assert_eq!(r3, Rect::new(12, 2, 4, 1));
+        assert_eq!(
+            (stats.equal_rows, stats.reported_bytes, stats.scanned_bytes, stats.snapshot_bytes),
+            (3, 4, 256, 16)
+        );
+        direct.copy_direct(&mut expected, STRIDE, W, H, false, Some(Rect::whole(W, H))).unwrap();
+        assert_eq!(snap.pixels(), &expected);
     }
 
     #[test]
@@ -1233,9 +1300,10 @@ mod tests {
         direct.copy_direct(&mut expected, STRIDE, W, H, false, None).unwrap();
         assert_eq!(snap.pixels(), &expected);
 
-        // 2. Unchanged second pass must return an empty dirty rectangle.
-        let (r2, res2) = snap.update(&direct);
+        // 2. Unchanged second pass must return an empty dirty rectangle and skip hashing equal rows.
+        let (r2, res2, st2) = snap.scan(&direct);
         assert!(res2.is_ok() && r2.is_empty(), "got {r2:?}");
+        assert_eq!((st2.equal_rows, st2.scanned_bytes, st2.snapshot_bytes), (u64::from(H), FRAME_BYTES as u64, 0));
 
         // 3. Partial dirty rect (< 256 rows -> narrowed single-thread scan) updates only the dirty band.
         xor_pixel(ram_map.bytes_mut(), 100, 40, 0x5a);

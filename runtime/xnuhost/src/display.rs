@@ -1077,7 +1077,7 @@ pub fn direct() -> bool {
 /// (or it was given up on). false: not posted (no direct helper, a segment not RAM): the caller copies it.
 #[allow(clippy::too_many_arguments)]
 pub fn post(
-    entries: &[Entry],
+    entries: &crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     width: u32,
@@ -1719,7 +1719,15 @@ const HELPER_CONNECT_MS: i32 = 10000;
 const HELPER_REPORT_MS: i32 = 8000; // under the 10 s a helper waits for the hello
 
 /// The helper's report: the panel's mode and flags, and its connection (kept even without a report).
-fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Option<(PanelMode, u32)> {
+/// A well-formed hello keeps its capabilities even when the helper does not know the panel size.
+fn helper_panel_packet(packet: &[u8]) -> Option<(Option<PanelMode>, u32)> {
+    if packet.len() != config::PANEL_REPORT_SIZE || !packet.starts_with(b"XHDP") {
+        return None;
+    }
+    Some((config::panel_report(packet), le::u32(packet, 16)))
+}
+
+fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Option<(Option<PanelMode>, u32)> {
     let listen = listen?;
     if wait_readable(listen.as_fd(), HELPER_CONNECT_MS) == 0 {
         logi!("display: no helper connected within {} s", HELPER_CONNECT_MS / 1000);
@@ -1734,9 +1742,9 @@ fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Optio
     let mut packet = [0u8; Message::BYTES];
     let report = dsys::recv_packet(client.as_fd(), &mut packet, libc::MSG_DONTWAIT)
         .ok()
-        .and_then(|r| config::panel_report(&packet[..r.length.min(Message::BYTES)]).map(|p| (p, r.length)));
+        .and_then(|r| helper_panel_packet(packet.get(..r.length)?));
     match report {
-        Some((panel, _)) => Some((panel, le::u32(&packet, 16))),
+        Some((panel, flags)) => Some((panel, flags)),
         None => {
             logi!("display: the helper's report of the panel's mode was not usable");
             None
@@ -4409,6 +4417,20 @@ fn copy_frame(src: &Frame, dst: &Frame, (x, y, w, h): Rect) -> bool {
     let (from, to) = unsafe {
         (std::slice::from_raw_parts(src.as_ptr(), src.len), std::slice::from_raw_parts_mut(dst.as_ptr(), dst.len))
     };
+    // Full-width packed BGRX8 span: no padding or color conversion, so a single bulk copy replaces one call per row.
+    // Native 1440-wide shadows typically qualify. Crops, padded pitches and HDR retain their per-row paths.
+    if x == 0 && src.format != pixels::RGBA16F && src.bpp == 4 {
+        let row_bytes = u64::from(w) * 4;
+        if w == src.width && w == dst.width && row_bytes == u64::from(src.stride) && src.stride == dst.stride {
+            let from_offset = y as usize * src.stride as usize;
+            let end = from_offset + h as usize * src.stride as usize;
+            let (Some(a), Some(b)) = (from.get(from_offset..end), to.get_mut(from_offset..end)) else {
+                return false;
+            };
+            b.copy_from_slice(a);
+            return true;
+        }
+    }
     for row in y..y + h {
         let s = row as usize * src.stride as usize + x as usize * src.bpp as usize;
         let t = row as usize * dst.stride as usize + x as usize * 4;
@@ -4438,7 +4460,8 @@ pub fn scanout_write(damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) 
 /// A blob scanout's frame for the DRM copy thread: the guest's segments (rows of `stride` bytes from byte `offset`, the
 /// scanout `size`), the changed rectangle, and the answer that releases the guest's flush.
 struct DrmJob {
-    entries: Vec<Entry>,
+    // Keep the validated segment metadata alive across the asynchronous handoff without copying it each frame.
+    entries: crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     size: (u32, u32),
@@ -4509,7 +4532,7 @@ impl DrmQueue {
 #[allow(clippy::too_many_arguments)]
 fn drm_post(
     d: &Display,
-    entries: &[Entry],
+    entries: &crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     size: (u32, u32),
@@ -4525,7 +4548,7 @@ fn drm_post(
         let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, acked)) = q.post(
             DrmJob {
-                entries: entries.to_vec(),
+                entries: entries.clone(),
                 offset,
                 stride,
                 size,
@@ -4549,6 +4572,56 @@ fn drm_post(
     true
 }
 
+/// Worker-local timings for the async DRM path. The interval before the write closure includes the writer mutex and
+/// KMS buffer wait; only the closure body measures pixel DMA-memory copies (including parallel worker synchronization).
+/// Neither a prepared buffer nor an ACK is a completed KMS flip. The KMS report separately measures presentation.
+#[derive(Default)]
+struct DrmCopyStages {
+    mailbox: crate::perf::Hist,
+    before_copy: crate::perf::Hist,
+    pixel_copy: crate::perf::Hist,
+    post_to_prepare: crate::perf::Hist,
+}
+
+impl DrmCopyStages {
+    fn add(h: &mut crate::perf::Hist, start: i64, end: i64) {
+        h.add((end.saturating_sub(start).max(0) as u64).saturating_mul(1000));
+    }
+
+    fn dequeued(&mut self, posted: i64, dequeued: i64) {
+        Self::add(&mut self.mailbox, posted, dequeued);
+    }
+
+    fn prepared(&mut self, posted: i64, dequeued: i64, copy_begin: i64, copy_end: i64, prepared: i64) {
+        Self::add(&mut self.before_copy, dequeued, copy_begin);
+        Self::add(&mut self.pixel_copy, copy_begin, copy_end);
+        Self::add(&mut self.post_to_prepare, posted, prepared);
+    }
+
+    fn note(&self) {
+        let fmt = |h: &crate::perf::Hist| {
+            if h.n == 0 {
+                return "- (0)".to_string();
+            }
+            format!(
+                "{:.2}/{:.2}/{:.2} ({})",
+                h.quantile(0.5) as f64 / 1e6,
+                h.quantile(0.95) as f64 / 1e6,
+                h.max_ns as f64 / 1e6,
+                h.n
+            )
+        };
+        logi!(
+            "display: DRM stages ms p50/p95/max (samples): post->dequeue {}, dequeue->copy {}, pixel copy {}, \
+               post->prepared {}",
+            fmt(&self.mailbox),
+            fmt(&self.before_copy),
+            fmt(&self.pixel_copy),
+            fmt(&self.post_to_prepare)
+        );
+    }
+}
+
 /// The DRM copy thread: takes the posted frame (asleep on drm_job_posted while there is none), copies it into the
 /// panel's next buffer (fanning large rectangles across a persistent 4-strip copy pool: `xh-drm-copy` + `xh-drm-cp1..3`,
 /// all non-realtime `SCHED_OTHER` with UI `uclamp.min`) and puts that on the panel (drm_frame_locked), then answers
@@ -4559,6 +4632,9 @@ fn drm_copy_main() {
     let Some(m) = d.drm.as_ref() else { return };
     crate::virtio_gpu::drm_copy_init();
     let mut note = crate::virtio_gpu::FlushNote::default();
+    let mut damage_note_at = now_us();
+    let mut stages = DrmCopyStages::default();
+    let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared) = (0u64, 0u64, 0u64, 0u64, 0u64);
     loop {
         let (gen, job) = {
             let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
@@ -4573,12 +4649,29 @@ fn drm_copy_main() {
             }
         };
         let t0 = now_us();
+        if t0.saturating_sub(damage_note_at) >= 10_000_000 {
+            if jobs != 0 {
+                logi!(
+                    "display: drm damage: {jobs} copy jobs ({superseded} superseded after dequeue), \
+                     queued damage {queued_bytes} bytes, copied {copied_bytes} bytes, {prepared} frames prepared"
+                );
+                stages.note();
+            }
+            stages = DrmCopyStages::default();
+            damage_note_at = t0;
+            (jobs, superseded, queued_bytes, copied_bytes, prepared) = (0, 0, 0, 0, 0);
+        }
+        jobs += 1;
+        stages.dequeued(job.posted_us, t0);
+        let (_, _, w, h) = clip_to(&d.frame, job.rect);
+        queued_bytes += u64::from(w) * u64::from(h) * 4;
         let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
         let current = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).is_current(gen);
         if !current {
             // A newer frame superseded this popped job before we acquired drm_write: keep its damage for subsequent
             // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
             lock_drm(m).chain.damage(job.rect);
+            superseded += 1;
             drop(writer);
             if !job.acked {
                 crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
@@ -4587,12 +4680,24 @@ fn drm_copy_main() {
             continue;
         }
         let mut bytes = 0u64;
-        drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
-            bytes = w as u64 * h as u64 * 4;
-            crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view)
+        let mut copy_time = None;
+        let ok = drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
+            let begin = now_us();
+            let ok =
+                crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view);
+            copy_time = Some((begin, now_us()));
+            if ok {
+                bytes = u64::from(w) * u64::from(h) * 4;
+            }
+            ok
         });
+        copied_bytes += bytes;
+        prepared += u64::from(ok);
         drop(writer);
         let done_us = now_us();
+        if let (true, Some((copy_begin, copy_end))) = (ok, copy_time) {
+            stages.prepared(job.posted_us, t0, copy_begin, copy_end, done_us);
+        }
         note.note((done_us - t0).max(0) as u64, bytes);
         if !job.acked {
             crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
@@ -4672,11 +4777,15 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         let report =
             if backend == DisplayBackend::Shm { helper_report(listen.as_ref(), &mut first_client) } else { None };
         match report {
-            Some((p, flags)) => {
+            Some((Some(p), flags)) => {
                 first_flags = flags;
                 (Some(p), true, true)
             }
-            None => {
+            unknown => {
+                if let Some((None, flags)) = unknown {
+                    first_flags = flags;
+                    logi!("display: helper did not know the panel dimensions; checking DRM");
+                }
                 let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
                     == onebridges::hw::Backend::Treble;
                 let native = panel_native(treble);

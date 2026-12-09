@@ -113,7 +113,7 @@ struct Flight {
     /// or synchronous release; holding both candidates until the newer transaction finishes prevents overwriting a
     /// scanned-out buffer and ensures the real release fence is waited on).
     deferred: [bool; SLOTS],
-    release: [Option<OwnedFd>; SLOTS],
+    release: [Option<Arc<OwnedFd>>; SLOTS],
     /// Step 3 zero-copy: forward `(slot, release_fence)` events out-of-band instead of storing in `release[]`.
     emit_releases: bool,
     release_queue: Option<Arc<ReleaseQueue>>,
@@ -130,12 +130,6 @@ impl Flight {
         self.on_screen == Some(slot) || self.deferred[slot] || self.pending.iter().any(|&(_, s)| s == slot)
     }
 
-    /// Picks a free slot (neither on screen, deferred, nor in flight), starting at `start` to preserve round-robin
-    /// order in normal operation.
-    fn pick_free(&self, start: usize) -> Option<usize> {
-        (0..SLOTS).map(|k| (start + k) % SLOTS).find(|&s| !self.slot_busy(s))
-    }
-
     fn push_released(&self, slot: usize, fence: Option<OwnedFd>) {
         if let Some(q) = &self.release_queue {
             q.push(slot, fence);
@@ -144,6 +138,9 @@ impl Flight {
 
     fn release_all_for_cleanup(&mut self) {
         if !self.emit_releases {
+            // Late SurfaceFlinger callbacks may still arrive after the fallback. Their transactions no longer
+            // own slots in this pool.
+            self.pending.clear();
             for fence in self.release.iter_mut() {
                 *fence = None;
             }
@@ -167,15 +164,18 @@ impl Flight {
         for (s, should) in emit.into_iter().enumerate() {
             let fence = self.release[s].take();
             if should || fence.is_some() {
-                self.push_released(s, fence);
+                let fd = fence.and_then(|arc| match Arc::try_unwrap(arc) {
+                    Ok(owned) => Some(owned),
+                    Err(shared) => shared.try_clone().ok(),
+                });
+                self.push_released(s, fd);
             }
         }
     }
 
     fn complete(&mut self, tx_id: u64, slot: usize, fence: Option<OwnedFd>) {
-        if let Some(pos) = self.pending.iter().position(|&(id, _)| id == tx_id) {
-            self.pending.remove(pos);
-        }
+        let Some(pos) = self.pending.iter().position(|&(id, _)| id == tx_id) else { return };
+        self.pending.remove(pos);
         // If a transaction completes without a release fence while a newer transaction is already queued behind it
         // and another buffer was already on screen, SurfaceFlinger may have superseded this transaction without
         // unlatching `on_screen` yet (or latched `slot` without a fence). Hold both `on_screen` and `slot` in
@@ -202,15 +202,25 @@ impl Flight {
                 }
             }
         }
-        let mut fence = fence;
-        let mut targets = attach.iter().enumerate().filter_map(|(s, &need)| need.then_some(s)).peekable();
-        while let Some(s) = targets.next() {
-            let assigned =
-                if targets.peek().is_some() { fence.as_ref().and_then(|fd| fd.try_clone().ok()) } else { fence.take() };
-            if self.emit_releases {
+        if self.emit_releases {
+            let mut fence = fence;
+            let mut targets = attach.iter().enumerate().filter_map(|(s, &need)| need.then_some(s)).peekable();
+            while let Some(s) = targets.next() {
+                let assigned = if targets.peek().is_some() {
+                    fence.as_ref().and_then(|fd| fd.try_clone().ok())
+                } else {
+                    fence.take()
+                };
                 self.push_released(s, assigned);
-            } else {
-                self.release[s] = assigned;
+            }
+        } else {
+            // One fence can cover several superseded slots. Sharing its ownership also avoids a failed dup()
+            // turning an unreleased slot into one that falsely appears immediately reusable.
+            let fence = fence.map(Arc::new);
+            for (s, &need) in attach.iter().enumerate() {
+                if need {
+                    self.release[s] = fence.clone();
+                }
             }
         }
         self.on_screen = Some(slot);
@@ -478,32 +488,60 @@ impl<W: Layer, B: Backend> Present<W, B> {
         let start = i.shown.map_or(0, |s| (s + 1) % SLOTS);
         let deadline = Instant::now() + i.in_flight_wait;
         let mut f = self.flights.lock();
-        if f.inflight() >= IN_FLIGHT || f.pick_free(start).is_none() {
-            i.flight_waits += 1;
-        }
+        let mut release_deadline = None;
+        let mut counted_flight_wait = false;
         let slot = loop {
+            let mut fenced = false;
             if f.inflight() < IN_FLIGHT {
-                if let Some(slot) = f.pick_free(start) {
+                let mut ready = None;
+                for slot in (0..SLOTS).map(|k| (start + k) % SLOTS) {
+                    if f.slot_busy(slot) {
+                        continue;
+                    }
+                    if let Some(fence) = &f.release[slot] {
+                        // An fd that timed out, returned an error or reports only HUP is not a release.
+                        if !matches!(sys::poll_one(fence.as_fd(), libc::POLLIN, 0, false), Ok(r) if r & libc::POLLIN != 0)
+                        {
+                            fenced = true;
+                            continue;
+                        }
+                    }
+                    ready = Some(slot);
+                    break;
+                }
+                if let Some(slot) = ready {
+                    f.release[slot] = None;
                     break slot;
                 }
             }
             let now = Instant::now();
-            if now >= deadline {
-                i.late += 1;
-                // Do not overwrite a buffer SurfaceFlinger still owns: fall back cleanly to the window path.
-                return Err(-libc::ETIMEDOUT);
-            }
-            f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            let until = if fenced {
+                let release = *release_deadline.get_or_insert_with(|| {
+                    i.fence_waits += 1;
+                    now + Duration::from_millis(RELEASE_WAIT_MS as u64)
+                });
+                if now >= release {
+                    // Keep the fence and the old pixels. The caller abandons the AHB pool and safely uses the
+                    // separate window buffers rather than writing a compositor-owned slot.
+                    return Err(-libc::ETIMEDOUT);
+                }
+                // A fence signals independently of transaction callbacks. Recheck it on a short, bounded wait;
+                // a callback can wake us sooner if it makes a different slot available.
+                release.min(now + Duration::from_millis(4))
+            } else {
+                if !counted_flight_wait {
+                    i.flight_waits += 1;
+                    counted_flight_wait = true;
+                }
+                if now >= deadline {
+                    i.late += 1;
+                    return Err(-libc::ETIMEDOUT);
+                }
+                deadline
+            };
+            f = self.flights.changed.wait_timeout(f, until - now).unwrap_or_else(|e| e.into_inner()).0;
         };
-        let fence = f.release[slot].take();
         drop(f);
-        // The compositor is done with this buffer once its release fence signals.
-        if let Some(fence) = fence {
-            if !matches!(sys::poll_one(fence.as_fd(), libc::POLLIN, 0, false), Ok(r) if r != 0) {
-                i.fence_waits += 1;
-                let _ = sys::poll_one(fence.as_fd(), libc::POLLIN, RELEASE_WAIT_MS, true);
-            }
-        }
         let bits = i.backend.lock(slot)?;
         if bits.is_null() {
             return Err(-libc::EFAULT);

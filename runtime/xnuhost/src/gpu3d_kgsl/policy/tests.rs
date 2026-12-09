@@ -1536,3 +1536,18 @@ fn s25_ultra_a830_deadline_three_tier() {
     assert_eq!(p.expire_idle(dl), Some(Action::Governor));
     assert_eq!(p.level, Level::Governor);
 }
+
+#[test]
+fn guest_refresh_budget_respects_explicit_deadlines() {
+    let mut p = Policy::new(Mode::Deadline);
+    assert!(!p.set_refresh_budget(0));
+    assert!(!p.set_refresh_budget(241));
+    assert_eq!((p.budget_us, p.slow_budget_us), (8333, 16667));
+    assert!(p.set_refresh_budget(60));
+    let (_, frame) = p.frame_start(Class::Render, 1_000_000_000, 0);
+    assert_eq!(frame.budget_us, 16667);
+    let (_, frame) = p.frame_start(Class::Render, 1_016_667_000, 5000);
+    assert_eq!(frame.budget_us, 5000);
+    assert!(p.set_refresh_budget(120));
+    assert_eq!((p.budget_us, p.slow_budget_us), (8333, 16667));
+}

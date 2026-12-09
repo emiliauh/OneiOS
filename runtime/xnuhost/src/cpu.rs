@@ -598,14 +598,31 @@ fn apply_own_uclamp(v: &Vcpu, want: u32) {
     v.perf.count(crate::perf::Count::VcpuUclampSets, 1);
 }
 
+/// The Galaxy S25 Ultra keeps an existing UI floor through WFI but does not restore one that was already dropped.
+pub static IDLE_UCLAMP_NO_BOOST: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn idle_uclamp_target(quantized: u32, current: u32, no_boost: bool) -> u32 {
+    if no_boost {
+        quantized.min(current)
+    } else {
+        quantized
+    }
+}
 /// Sets the uclamp.min of vCPU `v`'s own thread (call it on that thread) when it differs from what the thread carries:
 /// the floor of the work it does now. [`idle`] clears it to 0 immediately; active execution uses
 /// [`own_uclamp_active`] to coalesce fine-grained cpufreq jitter and rapid UI/default dispatch alternation.
 pub fn own_uclamp(v: &Vcpu, lo: u32) {
+    set_own_uclamp(v, lo, false);
+}
+
+fn set_own_uclamp(v: &Vcpu, lo: u32, idle: bool) {
     if UCLAMP_ALL.load(Relaxed) {
         return; // uclamp-rule=all: the cpufreq device and drm2kgsl set the vCPU thread's clamp, as before 03d85ac
     }
-    apply_own_uclamp(v, quantized_own_uclamp(lo));
+    let current = v.own_uclamp.load(Relaxed);
+    let want = idle_uclamp_target(quantized_own_uclamp(lo), current, idle && IDLE_UCLAMP_NO_BOOST.load(Relaxed));
+    apply_own_uclamp(v, want);
 }
 
 /// Active-execution variant of [`own_uclamp`]: quantizes `lo` to 64-unit buckets, applies upward changes immediately,
@@ -1168,9 +1185,10 @@ mod machine {
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
         // guest's request "keeps its request" while idle, DroidVMCpufreq.c). Its next release or request sets it again.
         // cpu-ui-hold-ms (fix/120fps-latency): except within the hold after the last interactive turn, whose clamp
-        // stays so the next beat's work begins on a warm core; never boost above the active clamp or when already waking.
-        if v.cpu.irq_pending.load(Acquire) == 0 && !session::stopping() {
-            own_uclamp(v, idle_target(idle_clamp(v, began), v.own_uclamp.load(Relaxed)));
+        // stays so the next beat's work begins on a warm core. On the S25 Ultra (`IDLE_UCLAMP_NO_BOOST`), don't
+        // restore a floor already dropped by an earlier default/background turn, or touch the clamp when WFI won't wait.
+        if !session::stopping() && (!IDLE_UCLAMP_NO_BOOST.load(Relaxed) || v.cpu.irq_pending.load(Acquire) == 0) {
+            set_own_uclamp(v, idle_clamp(v, began), true);
         }
         if session::stopping() {
             park_stopping(v);
@@ -2031,6 +2049,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) use super::*;
+
+    #[test]
+    fn idle_clamp_only_lowers_or_preserves_current_floor_on_s25_ultra() {
+        assert_eq!(super::idle_uclamp_target(768, 0, true), 0);
+        assert_eq!(super::idle_uclamp_target(768, 320, true), 320);
+        assert_eq!(super::idle_uclamp_target(512, 1024, true), 512);
+        assert_eq!(super::idle_uclamp_target(0, 512, true), 0);
+        assert_eq!(super::idle_uclamp_target(768, 0, false), 768);
+    }
 
     /// thermal-cap-uclamp-max: the switch's values, the step's ceiling, and the release pair never min above max.
     #[test]

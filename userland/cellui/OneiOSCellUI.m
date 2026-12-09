@@ -3521,6 +3521,9 @@ refresh_ftm_dashboard_ui(void)
 static void
 build_ftm_dashboard_views(id vc)
 {
+	if (g_ftm_scroll_view) {
+		return;
+	}
 	Class viewCls = NSClassFromString(@"UIView");
 	Class scrollCls = NSClassFromString(@"UIScrollView");
 	Class labelCls = NSClassFromString(@"UILabel");
@@ -3548,8 +3551,8 @@ build_ftm_dashboard_views(id vc)
 	cellui_kvc_set(rootView, @"backgroundColor", bgCol);
 
 	CellUIRect b = ((CellUIRect(*)(id, SEL))objc_msgSend)(rootView, NSSelectorFromString(@"bounds"));
-	id scroll = ((id(*)(id, SEL, CellUIRect))objc_msgSend)(
-	    [scrollCls alloc], NSSelectorFromString(@"initWithFrame:"), b);
+	id scroll = [[scrollCls alloc] init];
+	((void (*)(id, SEL, CellUIRect))objc_msgSend)(scroll, NSSelectorFromString(@"setFrame:"), b);
 	cellui_kvc_set(scroll, @"alwaysBounceVertical", @YES);
 	cellui_kvc_set(scroll, @"backgroundColor", bgCol);
 	((void (*)(id, SEL, id))objc_msgSend)(rootView, NSSelectorFromString(@"addSubview:"), scroll);
@@ -3701,6 +3704,10 @@ find_ftm_window_scene(void)
 	return inactiveCandidate ? inactiveCandidate : anyCandidate;
 }
 
+@interface NSObject (OneiOSCellUIWindowSceneCompat)
+- (instancetype)initWithWindowScene:(id)windowScene;
+@end
+
 static void
 ensure_ftm_dashboard_window(void)
 {
@@ -3710,11 +3717,32 @@ ensure_ftm_dashboard_window(void)
 		});
 		return;
 	}
+	static BOOL s_presenting_window = NO;
+	if (s_presenting_window) {
+		return;
+	}
+	s_presenting_window = YES;
 	@try {
 		id scene = find_ftm_window_scene();
-		if (!scene) {
+		SEL wsSel = NSSelectorFromString(@"windowScene");
+		id curScene = (g_ftm_dashboard_window && [g_ftm_dashboard_window respondsToSelector:wsSel])
+		    ? ((id(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, wsSel)
+		    : nil;
+		SEL hiddenSel = NSSelectorFromString(@"isHidden");
+		BOOL isHidden = (g_ftm_dashboard_window && [g_ftm_dashboard_window respondsToSelector:hiddenSel])
+		    ? ((BOOL(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, hiddenSel)
+		    : NO;
+		SEL keySel = NSSelectorFromString(@"isKeyWindow");
+		BOOL isKey = (g_ftm_dashboard_window && [g_ftm_dashboard_window respondsToSelector:keySel])
+		    ? ((BOOL(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, keySel)
+		    : NO;
+
+		int action = cellui_ftm_window_action(
+		    false, scene != nil, g_ftm_dashboard_window != nil, curScene == scene, isHidden, isKey);
+		if (action == CELLUI_FTM_WIN_ACTION_NONE) {
 			return;
 		}
+
 		Class winCls = NSClassFromString(@"UIWindow");
 		Class vcCls = ensure_ftm_dashboard_vc_class();
 		if (!winCls || !vcCls) {
@@ -3723,35 +3751,35 @@ ensure_ftm_dashboard_window(void)
 		if (!g_ftm_dashboard_vc) {
 			g_ftm_dashboard_vc = [[vcCls alloc] init];
 		}
-		if (!g_ftm_dashboard_window) {
+		if (action == CELLUI_FTM_WIN_ACTION_CREATE) {
 			SEL initSceneSel = NSSelectorFromString(@"initWithWindowScene:");
 			if (![winCls instancesRespondToSelector:initSceneSel]) {
 				return;
 			}
-			id win = ((id(*)(id, SEL, id))objc_msgSend)([winCls alloc], initSceneSel, scene);
+			id win = [[winCls alloc] initWithWindowScene:scene];
 			if (!win) {
 				return;
 			}
 			cellui_kvc_set(win, @"windowLevel", @10.0);
 			cellui_kvc_set(win, @"rootViewController", g_ftm_dashboard_vc);
+			/* Publish g_ftm_dashboard_window BEFORE presenting so synchronous UIWindowDidBecomeVisibleNotification
+			 * and viewDidAppear: hooks never allocate a second UIWindow with the same rootViewController. */
+			g_ftm_dashboard_window = win;
 			cellui_kvc_set(win, @"hidden", @NO);
 			if ([win respondsToSelector:NSSelectorFromString(@"makeKeyAndVisible")]) {
 				((void (*)(id, SEL))objc_msgSend)(win, NSSelectorFromString(@"makeKeyAndVisible"));
 			}
-			g_ftm_dashboard_window = win;
 			if (!atomic_exchange(&g_ftm_window_logged, true)) {
 				os_log(OS_LOG_DEFAULT, "oneios-cellui: FTMInternal dashboard window presented");
 			}
-		} else {
-			SEL wsSel = NSSelectorFromString(@"windowScene");
-			id curScene = [g_ftm_dashboard_window respondsToSelector:wsSel]
-			    ? ((id(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, wsSel)
-			    : nil;
+		} else if (action == CELLUI_FTM_WIN_ACTION_PRESENT) {
 			if (curScene != scene) {
 				cellui_kvc_set(g_ftm_dashboard_window, @"windowScene", scene);
 			}
-			cellui_kvc_set(g_ftm_dashboard_window, @"hidden", @NO);
-			if ([g_ftm_dashboard_window respondsToSelector:NSSelectorFromString(@"makeKeyAndVisible")]) {
+			if (isHidden) {
+				cellui_kvc_set(g_ftm_dashboard_window, @"hidden", @NO);
+			}
+			if (!isKey && [g_ftm_dashboard_window respondsToSelector:NSSelectorFromString(@"makeKeyAndVisible")]) {
 				((void (*)(id, SEL))objc_msgSend)(
 				    g_ftm_dashboard_window, NSSelectorFromString(@"makeKeyAndVisible"));
 			}
@@ -3774,6 +3802,8 @@ ensure_ftm_dashboard_window(void)
 		}
 	} @catch (NSException *ex) {
 		(void)ex;
+	} @finally {
+		s_presenting_window = NO;
 	}
 }
 
@@ -3782,6 +3812,10 @@ hook_ftm_vc_viewDidAppear(id self, SEL _cmd, BOOL animated)
 {
 	if (orig_ftm_vc_viewDidAppear) {
 		((void (*)(id, SEL, BOOL))orig_ftm_vc_viewDidAppear)(self, _cmd, animated);
+	}
+	if (!cellui_ftm_should_handle_vc_appear(
+	        (__bridge const void *)self, (__bridge const void *)g_ftm_dashboard_vc)) {
+		return;
 	}
 	ensure_ftm_dashboard_window();
 }
@@ -3962,7 +3996,12 @@ start_ftminternal_hooks(void)
 		                      object:nil
 		                       queue:mainQ
 		                  usingBlock:^(NSNotification *note) {
-			                  (void)note;
+			                  if ([note.name isEqualToString:@"UIWindowDidBecomeVisibleNotification"] &&
+			                      !cellui_ftm_should_handle_window_notification(
+			                          (__bridge const void *)note.object,
+			                          (__bridge const void *)g_ftm_dashboard_window)) {
+				                  return;
+			                  }
 			                  install_ftminternal_dynamic_hooks();
 			                  ensure_ftm_dashboard_window();
 		                  }];

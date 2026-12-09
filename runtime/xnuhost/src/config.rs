@@ -2441,7 +2441,7 @@ impl Config {
         }
         if self.hz == 0 {
             self.hz = match self.display_hz {
-                DisplayHz::Auto => device.hz, // the host phone's rate (S25 Ultra / A56: 60; S24 Ultra: 0 = panel 120)
+                DisplayHz::Auto => device.hz, // the host phone's rate (A56: 60; S25 Ultra: 120; S24 Ultra: 0 = panel 120)
                 DisplayHz::Hz60 => 60,
                 DisplayHz::Hz120 => 120,
             };

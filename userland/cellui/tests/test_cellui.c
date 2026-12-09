@@ -659,6 +659,29 @@ test_pdp_interface_and_ftm_dashboard_formatting(void)
 	assert(strstr(dash.rows[4].value, "en1") != NULL);
 }
 
+static void
+test_ftminternal_window_reentrancy_guard(void)
+{
+	/* Re-entrant UIWindowDidBecomeVisibleNotification / viewDidAppear must never recurse into CREATE. */
+	assert(cellui_ftm_window_action(true, true, false, false, true, false) == CELLUI_FTM_WIN_ACTION_NONE);
+	assert(cellui_ftm_window_action(true, true, true, false, true, false) == CELLUI_FTM_WIN_ACTION_NONE);
+	assert(cellui_ftm_window_action(false, false, false, false, false, false) == CELLUI_FTM_WIN_ACTION_NONE);
+	assert(cellui_ftm_window_action(false, true, false, false, false, false) == CELLUI_FTM_WIN_ACTION_CREATE);
+	assert(cellui_ftm_window_action(false, true, true, true, false, true) == CELLUI_FTM_WIN_ACTION_NONE);
+	assert(cellui_ftm_window_action(false, true, true, false, false, true) == CELLUI_FTM_WIN_ACTION_PRESENT);
+	assert(cellui_ftm_window_action(false, true, true, true, true, true) == CELLUI_FTM_WIN_ACTION_PRESENT);
+	assert(cellui_ftm_window_action(false, true, true, true, false, false) == CELLUI_FTM_WIN_ACTION_PRESENT);
+
+	int win1 = 1, win2 = 2, vc1 = 3, vc2 = 4;
+	assert(!cellui_ftm_should_handle_window_notification(&win1, &win1));
+	assert(cellui_ftm_should_handle_window_notification(&win2, &win1));
+	assert(cellui_ftm_should_handle_window_notification(&win1, NULL));
+
+	assert(!cellui_ftm_should_handle_vc_appear(&vc1, &vc1));
+	assert(cellui_ftm_should_handle_vc_appear(&vc2, &vc1));
+	assert(cellui_ftm_should_handle_vc_appear(&vc1, NULL));
+}
+
 int
 main(void)
 {
@@ -673,6 +696,7 @@ main(void)
 	test_manager_sim_and_apn_helpers();
 	test_ftminternal_rf_telemetry_and_redirect_helpers();
 	test_pdp_interface_and_ftm_dashboard_formatting();
+	test_ftminternal_window_reentrancy_guard();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

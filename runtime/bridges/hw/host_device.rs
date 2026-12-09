@@ -150,14 +150,14 @@ static TABLE: [HostDevice; 10] = [
     // ONEIOS_BRIGHT_MAX=2550 [I] (S25U Boot 3, panel0-backlight max 12750): SDR manual-top cap (matching One UI's SDR ceiling
     // without driving HBM current/heat); ONEIOS_AUDIO_PROBE_PREFILL=1: silent zero-PCM prefill before MMAP AU_PROBE start
     // (S25U Boot 3 had `speaker latency not measured (I/O error)` without prefill).
-    // Boot 3..11 tuning:
+    // Boot 3..12 tuning:
     // - display-zero-copy=0: use `display-present=ahb` AES tile diffing (~0.4 ms + unchanged-frame skip) instead of
     //   `XHDB`'s unconditional 9.64 MiB/frame CPU copy (`1.61-2.75 ms`).
-    // - ram-session-reserve=1536M, ram-view=auto, memory-class=auto, task-trim-idle=30, ram-tasks-awake=150: preserve
-    //   1.5 GiB One UI / return headroom while eliminating memory pressure trims on 12 GiB SM8750.
-    // - artwork-subtype=2868, corner-radius=17, width=1320, height=2860, scale=3, hz=60: Boot 10/11 iPhone 17 Pro Max
-    //   @3x scale (440x953.3 pt, matching iPhone18,2 geometry without 480 pt scaling shrinkage), combined with upstream's
-    //   60 Hz default to reduce heat (users can opt into display-hz=120 / display-resolution=native).
+    // - ram-session-reserve=2048M, ram-view=auto, memory-class=auto, task-trim-idle=30, ram-tasks-awake=150: preserve
+    //   2 GiB One UI / return headroom (matching S24U's proven 2048M) so 12 GiB SM8750 avoids the 640 s continuous
+    //   host swap-in / 13 s `tasks: trim` pressure storm seen at 1536M (`Boot 11A`: MemAvailable down to 1000 MiB).
+    // - artwork-subtype=2868, corner-radius=17, width=1320, height=2860, scale=3, hz=120: iPhone 17 Pro Max @3x
+    //   geometry at 120 Hz (`sheng-vsync=120` + `sheng-vsync-fixed=1`); users can still opt into `display-hz=60`.
     // - host-storage-statfs=1, cpufreq-classes=968 (`0x3c8` via DT property), wifi-cell-if-no-wifi=1, wifi-mac=host,
     //   cell-iradio=1, cell-pdp=1, display-bgrx-opaque=1, s25u-ui=1, cell-ui=1, container-fix=1, and DT identity
     //   properties (`product-*`, `board-id`, `soc-generation`, `island-notch-location`, `oled-display`,
@@ -176,10 +176,12 @@ static TABLE: [HostDevice; 10] = [
     //   native 120 Hz panel-fallback, S Pen, and hardware encoder stay enabled.
     // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log): maps up to 8 adjacent
     //   resident pages on a fill, cutting page-fault churn on SM8750.
-    // Heat & clock tuning (2026-12-08, issue #121 SM-S938B v0.1.64..v0.1.66 + SM-S938U Boots 1-11):
-    // - gpu-level=deadline (the built-in default): Adreno 830 draws a frame in 1.2-1.5 ms without pinning 1200 MHz hold.
-    // - ONEIOS_THERMAL_SKIN=39,42,44,46,47, thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, and
-    //   clocks-top=oneui: lower thermal step and One UI policy caps keep skin temperatures in range.
+    // GPU, clock, and thermal tuning (Boot 10 vs Boot 11A/11B, 2026-12-08):
+    // - gpu-level=hold + gpu-anim-hold-ms=1200: keeps Adreno 830 at PWR_MAX across frames (1.5-3.3 ms retirements vs
+    //   `deadline`'s Mid/Governor clock-drop spiral up to 141.5 ms fence retirements in Boot 11A).
+    // - clocks-top=hardware (default, not `oneui`): avoids freezing One UI's warm/idle `scaling_max_freq` ceilings for
+    //   the session; `ONEIOS_THERMAL_SKIN=41,44,46,48,50` + `thermal-cap-uclamp-max=512` + `thermal-cap-dwell-ms=120000`
+    //   keep normal 39-47 C use unthrottled while capping at 50% capacity (not 320 / <1.5 GHz) only at 50 C+ case temp.
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -192,7 +194,7 @@ static TABLE: [HostDevice; 10] = [
             "width=1320",
             "height=2860",
             "scale=3",
-            "hz=60",
+            "hz=120",
             "artwork-subtype=2868",
             "corner-radius=17",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
@@ -202,10 +204,11 @@ static TABLE: [HostDevice; 10] = [
             "session-mode=takeover",
             "display-ack=send",
             "display-zero-copy=0",
-            "gpu-level=deadline",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
-            "ram-session-reserve=1536M",
+            "ram-session-reserve=2048M",
             "ram-view=auto",
             "memory-class=auto",
             "task-trim-idle=30",
@@ -230,14 +233,13 @@ static TABLE: [HostDevice; 10] = [
             "s25u-ui=1",
             "cell-ui=1",
             "container-fix=1",
-            "thermal-cap-uclamp-max=320",
+            "thermal-cap-uclamp-max=512",
             "thermal-cap-dwell-ms=120000",
-            "clocks-top=oneui",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
-            "ONEIOS_THERMAL_SKIN=39,42,44,46,47",
+            "ONEIOS_THERMAL_SKIN=41,44,46,48,50",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",

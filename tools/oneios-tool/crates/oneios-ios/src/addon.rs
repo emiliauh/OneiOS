@@ -1,10 +1,10 @@
 //! NGPUADD2 boot addons, including the explicitly namespaced OneiOS service addon.
 //!
 //! Every file is installed by the kernel below `/private/var/ngpu`. A service addon carries only
-//! `oneios/services.d/NAME.conf`, `oneios/enabled/NAME`, payload below `oneios/sapd/`, and optionally the one
-//! signed arm64e `oneios/bin/oneios-init`; hosted 0121 unions those four directories over their counterparts below
-//! `/private/var/oneios`. It never carries or writes an Apple OS path. Metal (`addons/`) and camera (`camera/`) files
-//! remain independent and may share the same sidecar.
+//! `oneios/services.d/NAME.conf`, `oneios/enabled/NAME`, payload below `oneios/sapd/`, and signed arm64e
+//! `oneios/bin/{oneios-init,oneios-oslog,oneios-pdpd}`; hosted 0121 unions those four directories over their
+//! counterparts below `/private/var/oneios`. It never carries or writes an Apple OS path. Metal (`addons/`) and
+//! camera (`camera/`) files remain independent and may share the same sidecar.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
@@ -120,6 +120,13 @@ fn pad(value: &mut Vec<u8>) {
 pub fn pack(files: &[AddonFile]) -> Result<Vec<u8>> {
     if files.is_empty() || files.len() > FILES_MAX {
         bail!("an addon must hold 1..={FILES_MAX} files");
+    }
+    let has_pdpd = files.iter().any(|(name, _, _)| name == SERVICE_PDPD || name == "oneios/services.d/pdpd.conf");
+    let has_manager = files.iter().any(|(name, _, _)| name == SERVICE_MANAGER);
+    if has_pdpd && !has_manager {
+        bail!(
+            "{SERVICE_PDPD} / oneios/services.d/pdpd.conf requires {SERVICE_MANAGER} in the addon so oneios-init can launch oneios-pdpd (hosted 0121)"
+        );
     }
     let mut names = BTreeSet::new();
     let mut body = Vec::new();
@@ -537,5 +544,31 @@ mod tests {
         let service = 24 + 24 + "oneios/".len();
         bad[service..service + 5].copy_from_slice(b"bin/x");
         assert!(read(&bad).is_err(), "accepted mutated namespace: {:?}", read(&bad));
+    }
+
+    #[test]
+    fn pdpd_requires_service_manager_in_addon() {
+        let pdpd = signed_macho(true);
+        let conf = b"arg=/private/var/oneios/bin/oneios-pdpd\nkeepalive=1\nthrottle=5\nbootstrap=1\n".to_vec();
+        let enabled = Vec::new();
+        assert!(pack(&[(SERVICE_PDPD.into(), 0o755, pdpd.clone())]).is_err());
+        assert!(pack(&[
+            ("oneios/services.d/pdpd.conf".into(), 0o644, conf.clone()),
+            ("oneios/enabled/pdpd".into(), 0o644, enabled.clone())
+        ])
+        .is_err());
+
+        let manager = signed_macho(true);
+        let files = vec![
+            (SERVICE_MANAGER.into(), 0o755, manager),
+            (SERVICE_PDPD.into(), 0o755, pdpd),
+            ("oneios/services.d/pdpd.conf".into(), 0o644, conf),
+            ("oneios/enabled/pdpd".into(), 0o644, enabled),
+        ];
+        let blob = pack(&files).unwrap();
+        assert_eq!(read(&blob).unwrap(), files);
+        let hashes = cdhashes(&files);
+        assert!(hashes.contains(SERVICE_MANAGER), "{hashes}");
+        assert!(hashes.contains(SERVICE_PDPD), "{hashes}");
     }
 }

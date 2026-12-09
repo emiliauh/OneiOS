@@ -192,10 +192,17 @@ double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *b
         return 0.0;
     }
     double ov = 0.0;
-    if (s25u_ui_parse_jindo_dy_override(bootargs, &ov)) {
+    if (parse_jindo_dy_token(bootargs, "oneios-s25u-jindo-dy", &ov) ||
+        s25u_ui_parse_jindo_dy_override(bootargs, &ov)) {
         return ov;
     }
-    return (screen_w >= 420.0) ? 5.5 : 6.0;
+    if (screen_w >= 460.0) {
+        return 9.5;
+    }
+    if (screen_w >= 420.0) {
+        return 10.0;
+    }
+    return 8.0;
 }
 
 double s25u_ui_jindo_dy_for_pill(double pill_y,
@@ -214,14 +221,17 @@ double s25u_ui_jindo_dy_for_pill(double pill_y,
         return ov;
     }
     double short_pt = fmin(layout->screen_w, layout->screen_h);
-    double target_y = 8.0;
+    double target_y = 3.0;
+    double min_top = 3.0;
     if (short_pt >= 460.0) {
-        target_y = 10.5;
+        target_y = 4.5;
+        min_top = 3.5;
     } else if (short_pt >= 420.0) {
-        target_y = 9.8;
+        target_y = 4.0;
+        min_top = 3.5;
     }
     double dy = pill_y - target_y;
-    double max_dy = fmax(0.0, pill_y - 4.0);
+    double max_dy = fmax(0.0, pill_y - min_top);
     if (dy < 0.0) {
         dy = 0.0;
     }
@@ -231,21 +241,36 @@ double s25u_ui_jindo_dy_for_pill(double pill_y,
     return dy;
 }
 
-s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,
-                                          double container_w,
-                                          double container_h,
-                                          const s25u_ui_layout_t *layout) {
-    if (!layout || !layout->valid || layout->show_island) {
-        return item;
+s25u_edge_insets_t s25u_ui_dock_insets(const s25u_ui_layout_t *layout) {
+    s25u_edge_insets_t insets = {0.0, 0.0, 0.0, 0.0};
+    if (!layout || !layout->valid) {
+        return insets;
     }
+    if (!layout->show_island) {
+        insets.left = fmax(0.0, layout->safe_area.left);
+        insets.right = fmax(0.0, layout->safe_area.right);
+        insets.bottom = fmax(0.0, layout->safe_area.bottom);
+        return insets;
+    }
+    double horiz = fmax(16.0, ceil(layout->corner_radius));
+    insets.left = horiz;
+    insets.right = horiz;
+    insets.bottom = fmax(0.0, layout->safe_area.bottom);
+    return insets;
+}
+
+s25u_rect_t s25u_ui_clamp_rect_with_insets(s25u_rect_t item,
+                                           double container_w,
+                                           double container_h,
+                                           s25u_edge_insets_t insets) {
     if (!isfinite(item.x) || !isfinite(item.y) || !isfinite(item.w) || !isfinite(item.h) ||
         !isfinite(container_w) || !isfinite(container_h) ||
         container_w <= 0.0 || container_h <= 0.0 || item.w <= 0.0 || item.h <= 0.0) {
         return item;
     }
-    double left_inset = fmax(0.0, layout->safe_area.left);
-    double right_inset = fmax(0.0, layout->safe_area.right);
-    double bottom_inset = fmax(0.0, layout->safe_area.bottom);
+    double left_inset = isfinite(insets.left) ? fmax(0.0, insets.left) : 0.0;
+    double right_inset = isfinite(insets.right) ? fmax(0.0, insets.right) : 0.0;
+    double bottom_inset = isfinite(insets.bottom) ? fmax(0.0, insets.bottom) : 0.0;
 
     double min_x = left_inset;
     double max_x = container_w - right_inset - item.w;
@@ -264,6 +289,16 @@ s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,
         item.y = 0.0;
     }
     return item;
+}
+
+s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,
+                                          double container_w,
+                                          double container_h,
+                                          const s25u_ui_layout_t *layout) {
+    if (!layout || !layout->valid) {
+        return item;
+    }
+    return s25u_ui_clamp_rect_with_insets(item, container_w, container_h, s25u_ui_dock_insets(layout));
 }
 
 bool s25u_ui_is_island_rect(double x, double y, double w, double h, double screen_w, double screen_h) {
@@ -344,24 +379,24 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     }
 
     // Physical S25U front camera punch-hole + black ring geometry:
-    // QHD+ (480x1040 pt): dia ~23 pt, centered at x = 240.0 pt, y = 11..34 pt (DisplayCutout bottom = 32 pt).
-    // 1320x2860/2868 @3x (440 pt wide): exact 11/12x ratio -> dia ~21.08 pt, x = 220.0 pt, y = 10.08..31.17 pt.
-    // FHD+ (360x780 pt): proportional 0.75x ratio -> dia ~17.25 pt, x = 180.0 pt, y = 8.25..25.5 pt.
+    // QHD+ (480x1040 pt): dia ~23 pt, centered at x = 240.0 pt, y = 6.7..29.7 pt (DisplayCutout bottom = 32 pt / 96 px).
+    // 1320x2860/2868 @3x (440 pt wide): exact 11/12x ratio -> dia ~21.08 pt, x = 220.0 pt, y = 6.14..27.23 pt (DisplayCutout = 29.33 pt / 88 px).
+    // FHD+ (360x780 pt): proportional 0.75x ratio -> dia ~17.25 pt, x = 180.0 pt, y = 5.03..22.28 pt (DisplayCutout = 24 pt / 72 px).
     double ratio = is_qhd ? 1.0 : (is_pm ? (440.0 / 480.0) : 0.75);
     double hole_dia = 23.0 * ratio;
-    double hole_top = 11.0 * ratio;
+    double hole_top = 6.7 * ratio;
     out.punch_hole.x = (screen_w - hole_dia) * 0.5;
     out.punch_hole.y = hole_top;
     out.punch_hole.w = hole_dia;
     out.punch_hole.h = hole_dia;
 
     // Default compact iPhone Dynamic Island enclosing the punch-hole cleanly:
-    // QHD+: 120x34 pt at y = 8..42 pt (3 pt margin above 11 pt hole, 8 pt margin below 34 pt ring).
-    // 440 pt: 120x34 pt at y = 7.5..41.5 pt (2.58 pt margin above 10.08 pt hole, 10.33 pt below 31.17 pt ring).
-    // FHD+: 112x32 pt at y = 6..38 pt (2.25 pt above, 12.5 pt below).
+    // QHD+: 120x34 pt at y = 4.5..38.5 pt (2.2 pt margin above 6.7 pt hole, 8.8 pt margin below 29.7 pt ring).
+    // 440 pt: 120x34 pt at y = 4.0..38.0 pt (2.14 pt margin above 6.14 pt hole, 10.78 pt below 27.23 pt ring).
+    // FHD+: 112x32 pt at y = 3.0..35.0 pt (2.03 pt above, 12.73 pt below).
     double pill_w = is_qhd ? 120.0 : (is_pm ? 120.0 : 112.0);
     double pill_h = is_qhd ? 34.0 : (is_pm ? 34.0 : 32.0);
-    double pill_y = is_qhd ? 8.0 : (is_pm ? 7.5 : 6.0);
+    double pill_y = is_qhd ? 4.5 : (is_pm ? 4.0 : 3.0);
 
     double ov_w = 0.0, ov_h = 0.0, ov_y = 0.0;
     if (s25u_ui_parse_pill_override(bootargs, &ov_w, &ov_h, &ov_y)) {
@@ -393,7 +428,8 @@ s25u_ui_layout_t s25u_ui_compute_layout(double screen_w, double screen_h, double
     out.island_corner_radius = pill_h * 0.5;
 
     out.ear_center_y = pill_y + pill_h * 0.5;
-    out.status_bar_height = pill_y + pill_h + (is_qhd ? 9.0 : (is_pm ? 8.5 : 8.0));
+    double min_sb = is_qhd ? 51.0 : (is_pm ? 50.0 : 46.0);
+    out.status_bar_height = fmax(min_sb, pill_y + pill_h + (is_qhd ? 9.0 : (is_pm ? 8.5 : 8.0)));
 
     double side_margin = is_qhd ? 16.0 : (is_pm ? 15.0 : 12.0);
     double island_gap = is_qhd ? 8.0 : (is_pm ? 7.0 : 6.0);

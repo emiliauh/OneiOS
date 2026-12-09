@@ -422,7 +422,18 @@ pub fn service_addon_files(
         Vec::new()
     };
     files.extend(service_files(sapd_dir, service_manager, store_conf, enabled)?);
-    boot_addon::merge(&[], &files)
+    let merged = boot_addon::merge(&[], &files)?;
+    let has_pdpd =
+        merged.iter().any(|(name, _, _)| name == boot_addon::SERVICE_PDPD || name == "oneios/services.d/pdpd.conf");
+    let has_manager = merged.iter().any(|(name, _, _)| name == boot_addon::SERVICE_MANAGER);
+    if has_pdpd && !has_manager {
+        bail!(
+            "addon contains {} / oneios/services.d/pdpd.conf without {}; omit --no-service-manager or supply --service-manager",
+            boot_addon::SERVICE_PDPD,
+            boot_addon::SERVICE_MANAGER
+        );
+    }
+    Ok(merged)
 }
 
 /// Edit the OS-volume launchd compiled cache so the store/AMS daemons load the

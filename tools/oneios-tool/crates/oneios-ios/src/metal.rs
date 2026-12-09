@@ -1596,6 +1596,30 @@ pub fn addon_with(
     addon_with_ext(output, metal, camera, gl, merge, replace, service_tree, &[])
 }
 
+/// Default service configuration for `oneios-pdpd` under hosted 0121 (`/private/var/oneios/services.d/pdpd.conf`).
+pub const PDPD_SERVICE_CONF: &[u8] = b"# oneios-pdpd: cellular pdp_ip0 IPv4/MTU/routes/SCDynamicStore helper\n\
+arg=/private/var/oneios/bin/oneios-pdpd\n\
+keepalive=1\n\
+throttle=5\n\
+bootstrap=1\n";
+
+fn service_binary_file(path: &Path, dest: &str) -> Result<boot_addon::AddonFile> {
+    if !path.is_file() {
+        bail!("{}: missing required service binary ({dest})", path.display());
+    }
+    let data = std::fs::read(path).with_context(|| path.display().to_string())?;
+    boot_addon::validate_service_data(dest, 0o755, &data).with_context(|| format!("{} ({dest})", path.display()))?;
+    Ok((dest.into(), 0o755, data))
+}
+
+fn pdpd_service_files(pdpd_bin: &Path) -> Result<Vec<boot_addon::AddonFile>> {
+    Ok(vec![
+        service_binary_file(pdpd_bin, boot_addon::SERVICE_PDPD)?,
+        ("oneios/services.d/pdpd.conf".into(), 0o644, PDPD_SERVICE_CONF.to_vec()),
+        ("oneios/enabled/pdpd".into(), 0o644, Vec::new()),
+    ])
+}
+
 /// Composable [`addon_with`] plus repeatable `--ext-dylib` signed extension dylibs under `addons/`.
 pub fn addon_with_ext(
     output: &Path,
@@ -1607,8 +1631,64 @@ pub fn addon_with_ext(
     service_tree: Option<&Path>,
     ext_dylibs: &[std::path::PathBuf],
 ) -> Result<()> {
-    if metal.is_none() && camera.is_none() && merge.is_none() && service_tree.is_none() && ext_dylibs.is_empty() {
-        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --service-tree DIR, --ext-dylib FILE or --merge ADDON: nothing to put in it");
+    addon_with_service(output, metal, camera, gl, merge, replace, service_tree, ext_dylibs, None, None)
+}
+
+/// Composable [`addon_with_ext`] plus optional `--pdpd` cellular daemon and `--service-manager` (`oneios-init`).
+#[allow(clippy::too_many_arguments)]
+pub fn addon_with_service(
+    output: &Path,
+    metal: Option<&Path>,
+    camera: Option<&Path>,
+    gl: Option<&Path>,
+    merge: Option<&Path>,
+    replace: bool,
+    service_tree: Option<&Path>,
+    ext_dylibs: &[std::path::PathBuf],
+    pdpd: Option<&Path>,
+    service_manager: Option<&Path>,
+) -> Result<()> {
+    let default_manager = crate::repo().join("out/userland/helpers/oneios-init");
+    addon_with_options(
+        output,
+        metal,
+        camera,
+        gl,
+        merge,
+        replace,
+        service_tree,
+        ext_dylibs,
+        pdpd,
+        service_manager,
+        &default_manager,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn addon_with_options(
+    output: &Path,
+    metal: Option<&Path>,
+    camera: Option<&Path>,
+    gl: Option<&Path>,
+    merge: Option<&Path>,
+    replace: bool,
+    service_tree: Option<&Path>,
+    ext_dylibs: &[std::path::PathBuf],
+    pdpd: Option<&Path>,
+    service_manager: Option<&Path>,
+    default_manager: &Path,
+) -> Result<()> {
+    if metal.is_none()
+        && camera.is_none()
+        && merge.is_none()
+        && service_tree.is_none()
+        && ext_dylibs.is_empty()
+        && pdpd.is_none()
+        && service_manager.is_none()
+    {
+        bail!(
+            "ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --service-tree DIR, --pdpd FILE, --service-manager FILE, --ext-dylib FILE or --merge ADDON: nothing to put in it"
+        );
     }
     let mut files = if let Some(path) = merge {
         let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
@@ -1629,6 +1709,12 @@ pub fn addon_with_ext(
     if let Some(tree) = service_tree {
         added.extend(boot_addon::service_tree_files(tree)?);
     }
+    if let Some(pdpd_bin) = pdpd {
+        added.extend(pdpd_service_files(pdpd_bin)?);
+    }
+    if let Some(manager_bin) = service_manager {
+        added.push(service_binary_file(manager_bin, boot_addon::SERVICE_MANAGER)?);
+    }
     for dylib in ext_dylibs {
         added.push(ext_dylib_file(dylib)?);
     }
@@ -1645,6 +1731,26 @@ pub fn addon_with_ext(
     files.extend(added);
     // Refuse collisions before writing either output. A service addon must never displace a Metal/camera file.
     files = boot_addon::merge(&[], &files)?;
+    // Always bundle signed arm64e oneios/bin/oneios-init whenever oneios-pdpd or any service under
+    // oneios/services.d/ is staged into .gpuaddon, failing loudly if oneios-init is absent.
+    let needs_manager =
+        files.iter().any(|(name, _, _)| name == boot_addon::SERVICE_PDPD || name.starts_with("oneios/services.d/"));
+    let has_manager = files.iter().any(|(name, _, _)| name == boot_addon::SERVICE_MANAGER);
+    if needs_manager && !has_manager {
+        let sibling_manager = pdpd.map(|p| p.with_file_name("oneios-init"));
+        let manager_path = match sibling_manager.as_deref() {
+            Some(sibling) if sibling.is_file() => sibling,
+            _ => default_manager,
+        };
+        if !manager_path.is_file() {
+            bail!(
+                "addon stages OneiOS service(s) (oneios/services.d/ or oneios/bin/oneios-pdpd) without {}, and {} is missing; build signed arm64e helpers with `oneios-tool build helpers core out/userland/helpers`",
+                boot_addon::SERVICE_MANAGER,
+                manager_path.display()
+            );
+        }
+        files.push(service_binary_file(manager_path, boot_addon::SERVICE_MANAGER)?);
+    }
     let (blob, cdhashes) = boot_addon::write(output, &files)?;
     let list = format!("{}.cdhashes", output.display());
     let count = |prefix: &str| files.iter().filter(|(name, _, _)| name.starts_with(prefix)).count();
@@ -2314,6 +2420,203 @@ mod tests {
         let apple_id = dir.join("libapple.dylib");
         std::fs::write(&apple_id, fake_signed_macho(0x8000_0002, b"com.apple.bad")).unwrap();
         assert!(ext_dylib_file(&apple_id).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_tree_and_pdpd_always_bundle_oneios_init_or_fail_loudly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn fake_signed_exec(arch_subtype: u32, ident: &[u8]) -> Vec<u8> {
+            use sha2::Digest;
+            let payload = b"oneios test exec";
+            let mut ident_z = ident.to_vec();
+            ident_z.push(0);
+            let hash_offset = 44 + ident_z.len() as u32;
+            let code_hash = sha2::Sha256::digest(payload).to_vec();
+            let mut fields = Vec::new();
+            for value in [0x20400u32, 0x2, hash_offset, 44, 0, 1, payload.len() as u32] {
+                fields.extend_from_slice(&value.to_be_bytes());
+            }
+            fields.extend_from_slice(&[32, 2, 0, 12]);
+            fields.extend_from_slice(&0u32.to_be_bytes());
+            let mut directory = vec![0xFADE0C02u32.to_be_bytes().as_slice()].concat();
+            directory.extend_from_slice(&((8 + fields.len() + ident_z.len() + code_hash.len()) as u32).to_be_bytes());
+            directory.extend_from_slice(&fields);
+            directory.extend_from_slice(&ident_z);
+            directory.extend_from_slice(&code_hash);
+            let mut signature = Vec::new();
+            for value in [0xFADE0CC0u32, 20 + directory.len() as u32, 1, 0, 20] {
+                signature.extend_from_slice(&value.to_be_bytes());
+            }
+            signature.extend_from_slice(&directory);
+            let build: Vec<u8> =
+                [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            let commands_size = build.len() as u32 + 16;
+            let signature_offset = 32 + commands_size + payload.len() as u32;
+            let mut data = Vec::new();
+            for value in [0xFEEDFACFu32, 0x0100000C, arch_subtype, 2, 2, commands_size, 0, 0] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(&build);
+            for value in [0x1Du32, 16, signature_offset, signature.len() as u32] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(payload);
+            data.extend_from_slice(&signature);
+            data
+        }
+
+        let dir = std::env::temp_dir().join(format!("oneios-ios-service-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let metal_dir = dir.join("NativeAdrenoMetal.bundle");
+        std::fs::create_dir_all(&metal_dir).unwrap();
+        std::fs::write(metal_dir.join("Info.plist"), b"<plist/>").unwrap();
+        let base = dir.join("base.gpuaddon");
+        addon(&base, Some(&metal_dir), None, None).unwrap();
+
+        // 1. Service tree with pdpd (without oneios-init in tree) auto-bundles default signed arm64e oneios-init.
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("oneios/services.d")).unwrap();
+        std::fs::create_dir_all(tree.join("oneios/enabled")).unwrap();
+        std::fs::create_dir_all(tree.join("oneios/bin")).unwrap();
+        std::fs::write(tree.join("oneios/services.d/pdpd.conf"), PDPD_SERVICE_CONF).unwrap();
+        std::fs::write(tree.join("oneios/enabled/pdpd"), b"").unwrap();
+        let pdpd_path = tree.join("oneios/bin/oneios-pdpd");
+        std::fs::write(&pdpd_path, fake_signed_exec(0x8000_0002, b"com.oneios.oneios-pdpd")).unwrap();
+        std::fs::set_permissions(&pdpd_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let default_init = dir.join("helpers/oneios-init");
+        let missing_init = dir.join("helpers/missing-oneios-init");
+        std::fs::create_dir_all(default_init.parent().unwrap()).unwrap();
+        std::fs::write(&default_init, fake_signed_exec(0x8000_0002, b"com.oneios.oneios-init")).unwrap();
+
+        let out_tree = dir.join("tree-with-init.gpuaddon");
+        addon_with_options(
+            &out_tree,
+            None,
+            None,
+            None,
+            Some(&base),
+            false,
+            Some(&tree),
+            &[],
+            None,
+            None,
+            &default_init,
+        )
+        .unwrap();
+        let files = read_gpuaddon(&std::fs::read(&out_tree).unwrap()).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        assert!(names.contains(&boot_addon::SERVICE_MANAGER), "missing oneios-init: {names:?}");
+        assert!(names.contains(&boot_addon::SERVICE_PDPD), "missing oneios-pdpd: {names:?}");
+        assert!(names.contains(&"oneios/services.d/pdpd.conf"));
+        assert!(names.contains(&"oneios/enabled/pdpd"));
+        let hashes = std::fs::read_to_string(dir.join("tree-with-init.gpuaddon.cdhashes")).unwrap();
+        assert!(hashes.contains(boot_addon::SERVICE_MANAGER), "{hashes}");
+        assert!(hashes.contains(boot_addon::SERVICE_PDPD), "{hashes}");
+
+        // 2. Missing oneios-init fails loudly instead of creating a broken addon without oneios-init.
+        let out_missing = dir.join("tree-missing-init.gpuaddon");
+        let err = addon_with_options(
+            &out_missing,
+            None,
+            None,
+            None,
+            Some(&base),
+            false,
+            Some(&tree),
+            &[],
+            None,
+            None,
+            &missing_init,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("oneios/bin/oneios-init") && err.contains("missing"), "{err}");
+        assert!(!out_missing.exists());
+
+        // 3. Any service under oneios/services.d/ without oneios-init also requires oneios-init.
+        let custom_tree = dir.join("custom-tree");
+        std::fs::create_dir_all(custom_tree.join("oneios/services.d")).unwrap();
+        std::fs::create_dir_all(custom_tree.join("oneios/enabled")).unwrap();
+        std::fs::write(custom_tree.join("oneios/services.d/custom.conf"), b"arg=/private/var/oneios/bin/x\n").unwrap();
+        std::fs::write(custom_tree.join("oneios/enabled/custom"), b"").unwrap();
+        assert!(addon_with_options(
+            &dir.join("custom-missing.gpuaddon"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(&custom_tree),
+            &[],
+            None,
+            None,
+            &missing_init,
+        )
+        .is_err());
+
+        // 4. --pdpd bundles oneios-pdpd + pdpd.conf + enabled/pdpd + sibling/default oneios-init, and refuses non-arm64e.
+        let pdpd_standalone_dir = dir.join("pdpd-bin-only");
+        std::fs::create_dir_all(&pdpd_standalone_dir).unwrap();
+        let pdpd_bin = pdpd_standalone_dir.join("oneios-pdpd");
+        std::fs::write(&pdpd_bin, fake_signed_exec(0x8000_0002, b"com.oneios.oneios-pdpd")).unwrap();
+        let out_pdpd = dir.join("pdpd-only.gpuaddon");
+        assert!(addon_with_options(
+            &out_pdpd,
+            None,
+            None,
+            None,
+            Some(&base),
+            false,
+            None,
+            &[],
+            Some(&pdpd_bin),
+            None,
+            &missing_init,
+        )
+        .is_err());
+        addon_with_options(
+            &out_pdpd,
+            None,
+            None,
+            None,
+            Some(&base),
+            false,
+            None,
+            &[],
+            Some(&pdpd_bin),
+            None,
+            &default_init,
+        )
+        .unwrap();
+        let pdpd_files = read_gpuaddon(&std::fs::read(&out_pdpd).unwrap()).unwrap();
+        assert!(pdpd_files.iter().any(|(n, m, _)| n == boot_addon::SERVICE_MANAGER && *m == 0o755));
+        assert!(pdpd_files.iter().any(|(n, m, _)| n == boot_addon::SERVICE_PDPD && *m == 0o755));
+        let conf_bytes = pdpd_files.iter().find(|(n, _, _)| n == "oneios/services.d/pdpd.conf").map(|f| &f.2).unwrap();
+        let conf_text = std::str::from_utf8(conf_bytes).unwrap();
+        assert!(conf_text.contains("arg=/private/var/oneios/bin/oneios-pdpd"));
+        assert!(conf_text.contains("bootstrap=1"));
+
+        // Non-arm64e oneios-init is rejected.
+        let bad_init = dir.join("helpers/bad-arch-init");
+        std::fs::write(&bad_init, fake_signed_exec(0, b"com.oneios.oneios-init")).unwrap();
+        assert!(addon_with_options(
+            &dir.join("bad-arch.gpuaddon"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(&custom_tree),
+            &[],
+            None,
+            Some(&bad_init),
+            &default_init,
+        )
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

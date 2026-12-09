@@ -18,8 +18,9 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
     is drawn and native `SBSystemApertureWindow`s stay hidden (`alpha = 0.0`) while `corner-radius` (`19 pt` / `14 pt`)
     and `safeAreaInsets` (`safeTop = 51.0 pt`) stay active.
 - **Physical punch-hole & Dynamic Island alignment:** Measured from S25 Ultra `dumpsys display` (`insets.top = 96 px` =
-  `32.0 pt @3x`, `boundingRect = Rect(695, 0 - 747, 96)` at QHD+) and physical camera ring captures (`~21-23 pt` dia
-  centered at `(240.0, ~22.0) pt`, `y ≈ 11..34 pt`):
+  `32.0 pt @3x` at QHD+ / `88 px` = `29.33 pt @3x` at `1320x2860`, `boundingRect = Rect(695, 0 - 747, 96)` at QHD+) and
+  Boot 11A camera captures (`~21-23 pt` dia centered at `x = 240.0 pt`, `y ≈ 6.7..29.7 pt` QHD+ / `6.14..27.23 pt` at
+  `440 pt`):
   - Portrait-locked at the physical top-center camera punch hole (`OneiOSS25URootViewController` returns
     `UIInterfaceOrientationMaskPortrait` and `shouldAutorotate = NO`); `installOrUpdate` detects foreground landscape via
     `scene.effectiveGeometry.interfaceOrientation`, `scene.interfaceOrientation`, `[UIApplication sharedApplication]`
@@ -32,16 +33,19 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
   - Multi-scene aware: `activeMainWindowScene` iterates `connectedScenes`, skipping `SystemAperture`/`systemAperture`
     scenes and preferring the scene owning `SBStatusBarWindow`, while `installOrUpdate` inspects windows across all
     `connectedScenes` (`SBStatusBarWindow`, `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`).
-  - Covers the top physical punch hole under Apple's native Dynamic Island in **both portrait and landscape**: in portrait,
-    `s25u_ui_jindo_dy_for_pill` measures the live idle Dynamic Island pill `pill_y` and targets `y = 9.8 pt` at `440 pt`
-    (`1320x2860`), `10.5 pt` at QHD+ (`>= 460 pt`), and `8.0 pt` at FHD+ (`< 420 pt`, clamped to `[0, pill_y - 4]`,
-    overridable via `oneios-s25u-jindo-dy=<0..12>` or `oneios-s25u-ui-jindo-dy=<0..12>`, and `0.0` in landscape);
+  - Covers the top physical punch hole under Apple's native Dynamic Island in **both portrait and landscape**, whether
+    idle or expanded into a Live Activity pill (such as an active Call pill): in portrait, `s25u_ui_jindo_dy_for_pill`
+    measures the live `SBSystemApertureContainerView` (or Curtain/backdrop capsule) `pill_y` and targets `y = 4.0 pt` at
+    `440 pt` (`1320x2860`, `jindoDy = 10.0 pt` at `pill_y = 14.0 pt`), `4.5 pt` at QHD+ (`>= 460 pt`, `jindoDy = 9.5 pt`),
+    and `3.0 pt` at FHD+ (`< 420 pt`, `jindoDy = 8.0 pt`, clamped to `[0, pill_y - min_top]`, overridable via
+    `oneios-s25u-jindo-dy=<0..12>` or `oneios-s25u-ui-jindo-dy=<0..12>`, and `0.0` in landscape);
     `apply_aperture_windows_state` translates portrait-coordinate `SBSystemApertureWindow`s (`win.bounds.size.width <=
-    win.bounds.size.height`) upward by `-jindo_dy` and hooks `-[SBSystemApertureWindow setTransform:]`,
-    `-[SBSystemApertureWindow setAlpha:]` (with `g_applying_aperture_alpha` re-entrancy guard +
-    `g_desired_aperture_alpha`), and `-[SBSystemApertureWindow layoutSubviews]` (all installed strictly on concrete
-    `SBSystemApertureWindow`, never `UIWindow`).
-  - **Zero cyan corners & Dynamic Island subview masking (Boot 11 implemented / host-tested, pending phone verification):**
+    win.bounds.size.height`) upward by `-jindo_dy` (with a `0.05 pt` transform tolerance to prevent layout chatter) and
+    hooks `-[SBSystemApertureWindow setTransform:]`, `-[SBSystemApertureWindow setAlpha:]` (with
+    `g_applying_aperture_alpha` re-entrancy guard + `g_desired_aperture_alpha`), and
+    `-[SBSystemApertureWindow layoutSubviews]` (all installed strictly on concrete `SBSystemApertureWindow`, never
+    `UIWindow`).
+  - **Zero cyan corners & Dynamic Island subview masking (Boot 11A phone-verified):**
     `install_aperture_subview_hooks_once` hooks `layoutSubviews` on concrete `SBSystemApertureContainerView`,
     `_SBAdaptiveKeyLineBackdropView`, `_SBSystemApertureMagiciansCurtainView`, `_UILumaTrackingBackdropView`, and
     `_SBSystemApertureContentBorderView` (keeping both `Jindo Super High Level Window` and `Jindo Window` visible at
@@ -50,11 +54,12 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
     landscape, and `_SBAdaptiveKeyLineBackdropView` / `_UILumaTrackingBackdropView` receive persistent circular
     `CAShapeLayer` capsule masks (`apply_capsule_mask_to_layer`) alongside `kCACornerCurveCircular` rounding so square
     cyan backdrop corners never bleed around the capsule.
-  - **`InputUI` landscape keyboard dock clamping (Boot 11 implemented / host-tested, pending phone verification):**
-    `S25U_ROLE_INPUTUI` (injected into `InputUI` via `0128`) hooks `UIKeyboardDockView`'s `safeAreaInsets` and
-    `layoutSubviews` (`s25u_ui_clamp_dock_item_frame`) and applies unconditional horizontal/bottom safe insets on
-    `InputUI` / `UIRemoteKeyboardWindow` windows in landscape so bottom-left Emoji/Globe and bottom-right Dictation icons
-    clear the rounded corners instead of clipping.
+  - **`InputUI` portrait & landscape keyboard dock clamping (`s25u_ui_dock_insets`, `s25u_ui_clamp_dock_item_frame`):**
+    `S25U_ROLE_INPUTUI` (injected into `InputUI` via `0131`) hooks `UIKeyboardDockView`'s `safeAreaInsets` and
+    `layoutSubviews` (`s25u_ui_clamp_rect_with_insets`) and enforces safe insets on `InputUI` / `UIRemoteKeyboardWindow`
+    windows and `UIKeyboardDockView` in both **portrait** (`18/19/16 pt` horizontal, `24/26/22 pt` bottom so bottom-left
+    Emoji/Globe never clips at `x = 0` and bottom-right Dictation clears the corner) and **landscape** (`42/46/34 pt`
+    horizontal, `21 pt` bottom).
   - Suppresses duplication and clock overlap (`s25u_ui_clock_fallback_enabled`, `s25u_ui_overlay_visibility`,
     `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Dynamic Island is disabled (`!enable_island`) or
     Apple's native `SBSystemAperture` Dynamic Island pill is active (`!native_aperture`); disables the fallback left-ear
@@ -65,7 +70,8 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
     neither fallback pill nor fallback clock is needed, `self.window.hidden = YES` draws zero pixels while keeping
     `UIWindow.safeAreaInsets` and `UIScreen._displayCornerRadius` active.
   - When shown as a fallback, the `120 x 34 pt` (`cornerRadius = 17.0 pt`) capsule at
-    `x = 180.0..300.0 pt`, `y = 8.0..42.0 pt` (covering the `11..34 pt` punch hole with `3 pt` top / `8 pt` bottom margin)
+    `y = 4.0..38.0 pt` (`440 pt`) / `y = 4.5..38.5 pt` (`QHD+`) (enclosing the physical punch hole with `>= 2 pt` top /
+    `>= 8.8 pt` bottom margin)
     is rendered into a transparent `UIImageView` (`opaque = NO`, `layer.contentsFormat = kCAContentsFormatRGBA8Uint`)
     via an explicit 32-bit RGBA `CGBitmapContextCreate` (`kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big`)
     + `CGPathCreateWithRoundedRect` filled with near-black `(0.01, 0.01, 0.01, 1.0)` (`#030303`) whenever

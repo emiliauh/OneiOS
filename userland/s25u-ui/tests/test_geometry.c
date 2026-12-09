@@ -81,19 +81,19 @@ static void test_qhd_portrait_geometry(void) {
     assert(l.show_island);
     assert(approx(l.corner_radius, 19.0));
     assert(approx(l.punch_hole.x, 228.5));
-    assert(approx(l.punch_hole.y, 11.0));
+    assert(approx(l.punch_hole.y, 6.7));
     assert(approx(l.punch_hole.w, 23.0));
     assert(approx(l.punch_hole.h, 23.0));
     assert(approx(l.island_pill.x, 180.0));
-    assert(approx(l.island_pill.y, 8.0));
+    assert(approx(l.island_pill.y, 4.5));
     assert(approx(l.island_pill.w, 120.0));
     assert(approx(l.island_pill.h, 34.0));
     assert(approx(l.island_corner_radius, 17.0));
-    // Island pill strictly encloses physical camera hole + ring on every side.
+    // Island pill strictly encloses physical camera hole + ring on every side with margin.
     assert(l.island_pill.x < l.punch_hole.x);
-    assert(l.island_pill.y < l.punch_hole.y);
+    assert(l.island_pill.y <= l.punch_hole.y - 2.0 + 1e-6);
     assert(l.island_pill.x + l.island_pill.w > l.punch_hole.x + l.punch_hole.w);
-    assert(l.island_pill.y + l.island_pill.h > l.punch_hole.y + l.punch_hole.h);
+    assert(l.island_pill.y + l.island_pill.h >= l.punch_hole.y + l.punch_hole.h + 4.0 - 1e-6);
     // Symmetric ears with >= 150 pt each for left clock and right icons.
     assert(l.left_ear.w >= 150.0);
     assert(approx(l.left_ear.w, l.right_ear.w));
@@ -103,7 +103,7 @@ static void test_qhd_portrait_geometry(void) {
     assert(approx(l.safe_area.bottom, 26.0));
     assert(approx(l.safe_area.left, 0.0));
     assert(approx(l.safe_area.right, 0.0));
-    assert(approx(l.jindo_dy, 5.5));
+    assert(approx(l.jindo_dy, 9.5));
 
     // When `oneios-s25u-ui-island=0` is set, safe areas and corner radius remain active
     // while `s25u_ui_island_enabled` disables island drawing.
@@ -120,12 +120,13 @@ static void test_fhd_fallback_and_landscape(void) {
     assert(fhd.valid);
     assert(fhd.show_island);
     assert(approx(fhd.corner_radius, 14.0));
-    assert(fhd.island_pill.y < fhd.punch_hole.y);
-    assert(fhd.island_pill.y + fhd.island_pill.h > fhd.punch_hole.y + fhd.punch_hole.h);
+    assert(approx(fhd.island_pill.y, 3.0));
+    assert(fhd.island_pill.y <= fhd.punch_hole.y - 2.0 + 1e-6);
+    assert(fhd.island_pill.y + fhd.island_pill.h >= fhd.punch_hole.y + fhd.punch_hole.h + 4.0 - 1e-6);
     assert(fhd.left_ear.w >= 100.0);
     assert(approx(fhd.safe_area.top, 46.0));
     assert(approx(fhd.safe_area.bottom, 22.0));
-    assert(approx(fhd.jindo_dy, 6.0));
+    assert(approx(fhd.jindo_dy, 8.0));
 
     s25u_ui_layout_t land = s25u_ui_compute_layout(1040.0, 480.0, 3.0, "oneios-s25u-ui=1");
     assert(land.valid);
@@ -163,16 +164,17 @@ static void test_pm_dpi_geometry(void) {
         assert(approx(pm.punch_hole.x + pm.punch_hole.w * 0.5, 220.0));
         assert(approx(pm.punch_hole.w, 23.0 * ratio));
         assert(approx(pm.punch_hole.h, 23.0 * ratio));
-        assert(approx(pm.punch_hole.y, 11.0 * ratio));
+        assert(approx(pm.punch_hole.y, 6.7 * ratio));
+        assert(approx(pm.island_pill.y, 4.0));
         assert(pm.island_pill.x < pm.punch_hole.x);
-        assert(pm.island_pill.y < pm.punch_hole.y);
+        assert(pm.island_pill.y <= pm.punch_hole.y - 2.0 + 1e-6);
         assert(pm.island_pill.x + pm.island_pill.w > pm.punch_hole.x + pm.punch_hole.w);
-        assert(pm.island_pill.y + pm.island_pill.h > pm.punch_hole.y + pm.punch_hole.h);
+        assert(pm.island_pill.y + pm.island_pill.h >= pm.punch_hole.y + pm.punch_hole.h + 4.0 - 1e-6);
         assert(pm.left_ear.w >= 130.0);
         assert(approx(pm.left_ear.w, pm.right_ear.w));
         assert(approx(pm.safe_area.top, 50.0));
         assert(approx(pm.safe_area.bottom, 24.0));
-        assert(approx(pm.jindo_dy, 5.5));
+        assert(approx(pm.jindo_dy, 10.0));
     }
 
     s25u_ui_layout_t land = s25u_ui_compute_layout(2860.0 / 3.0, 440.0, 3.0, "oneios-s25u-ui=1");
@@ -322,12 +324,15 @@ static void test_jindo_dy_and_fallback_clock_collision(void) {
     assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=abc", &dy));
     assert(!s25u_ui_parse_jindo_dy_override("oneios-s25u-ui-jindo-dy=5pt", &dy));
 
-    // Portrait defaults: 5.5 pt for width >= 420 (QHD+), 6.0 pt for width < 420 (FHD+), 0.0 in landscape.
-    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, ""), 5.5));
-    assert(approx(s25u_ui_jindo_portrait_dy(420.0, 900.0, NULL), 5.5));
-    assert(approx(s25u_ui_jindo_portrait_dy(360.0, 780.0, ""), 6.0));
+    // Portrait defaults: 9.5 pt for QHD+ (>= 460), 10.0 pt for Pro Max DPI (>= 420),
+    // 8.0 pt for FHD+ (< 420), 0.0 in landscape.
+    assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, ""), 9.5));
+    assert(approx(s25u_ui_jindo_portrait_dy(440.0, 953.3333, NULL), 10.0));
+    assert(approx(s25u_ui_jindo_portrait_dy(420.0, 900.0, NULL), 10.0));
+    assert(approx(s25u_ui_jindo_portrait_dy(360.0, 780.0, ""), 8.0));
     assert(approx(s25u_ui_jindo_portrait_dy(1040.0, 480.0, "oneios-s25u-ui-jindo-dy=8"), 0.0));
     assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, "oneios-s25u-ui-jindo-dy=6.5"), 6.5));
+    assert(approx(s25u_ui_jindo_portrait_dy(440.0, 953.3333, "oneios-s25u-jindo-dy=9.25"), 9.25));
     assert(approx(s25u_ui_jindo_portrait_dy(480.0, 1040.0, "oneios-s25u-ui-jindo-dy=0"), 0.0));
 
     s25u_ui_layout_t qhd = s25u_ui_compute_layout(480.0, 1040.0, 3.0, "oneios-s25u-ui=1");
@@ -353,51 +358,108 @@ static void test_jindo_dy_and_fallback_clock_collision(void) {
     assert(!s25u_ui_fallback_clock_rect(&land, 0.0, &r));
     assert(!s25u_ui_fallback_clock_rect(NULL, 0.0, &r));
 
-    // Measured idle pill dy: 440x953 targets 9.8 pt (14.0 -> 4.2 pt), QHD+ 10.5 pt, FHD+ 8.0 pt.
+    // Measured idle and expanded pill dy:
+    // - 440x953 targets 4.0 pt (14.0 -> dy = 10.0 pt), enclosing punch_hole y=6.14..27.23 pt cleanly.
+    // - QHD+ targets 4.5 pt (14.0 -> dy = 9.5 pt), enclosing punch_hole y=6.7..29.7 pt cleanly.
+    // - FHD+ targets 3.0 pt (11.0 -> dy = 8.0 pt), enclosing punch_hole y=5.03..22.28 pt cleanly.
     s25u_ui_layout_t pm = s25u_ui_compute_layout(440.0, 2860.0 / 3.0, 3.0, "oneios-s25u-ui=1");
-    assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &pm, ""), 4.2));
-    assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &qhd, ""), 3.5));
-    assert(approx(s25u_ui_jindo_dy_for_pill(11.0, 34.0, &fhd, ""), 3.0));
-    // Landscape or already-high pill (e.g. 8.0 pt) clamps to 0.0 (never slams into top bezel).
-    assert(approx(s25u_ui_jindo_dy_for_pill(8.0, 36.6667, &pm, ""), 0.0));
+    double pm_dy = s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &pm, "");
+    assert(approx(pm_dy, 10.0));
+    assert(14.0 - pm_dy <= pm.punch_hole.y - 2.0 + 1e-6);
+    assert((14.0 - pm_dy) + 36.6667 >= pm.punch_hole.y + pm.punch_hole.h + 8.0 - 1e-6);
+
+    // Expanded green Call pill (220x36.7 @ y=14.0) and tall Live Activity card (370x160 @ y=11.0)
+    // keep top y = 4.0 pt without dropping down or clipping above top bezel.
+    double pm_call_dy = s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &pm, "");
+    assert(approx(pm_call_dy, 10.0));
+    double pm_tall_dy = s25u_ui_jindo_dy_for_pill(11.0, 160.0, &pm, "");
+    assert(approx(pm_tall_dy, 7.0));
+    assert(11.0 - pm_tall_dy <= pm.punch_hole.y - 2.0 + 1e-6);
+
+    double qhd_dy = s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &qhd, "");
+    assert(approx(qhd_dy, 9.5));
+    assert(14.0 - qhd_dy <= qhd.punch_hole.y - 2.0 + 1e-6);
+    assert((14.0 - qhd_dy) + 36.6667 >= qhd.punch_hole.y + qhd.punch_hole.h + 8.0 - 1e-6);
+
+    double fhd_dy = s25u_ui_jindo_dy_for_pill(11.0, 34.0, &fhd, "");
+    assert(approx(fhd_dy, 8.0));
+    assert(11.0 - fhd_dy <= fhd.punch_hole.y - 2.0 + 1e-6);
+    assert((11.0 - fhd_dy) + 34.0 >= fhd.punch_hole.y + fhd.punch_hole.h + 8.0 - 1e-6);
+
+    // Landscape or already-high pill (e.g. 3.0 pt) clamps to 0.0 (never slams into top bezel).
+    assert(approx(s25u_ui_jindo_dy_for_pill(3.0, 36.6667, &pm, ""), 0.0));
     assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &land, ""), 0.0));
     // Explicit bootarg override `oneios-s25u-jindo-dy=` honored in portrait, 0.0 in landscape.
     assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &pm, "oneios-s25u-jindo-dy=6.25"), 6.25));
     assert(approx(s25u_ui_jindo_dy_for_pill(14.0, 36.6667, &land, "oneios-s25u-jindo-dy=6.25"), 0.0));
-    // Upper clamp prevents pill top from going above 4.0 pt.
-    assert(approx(s25u_ui_jindo_dy_for_pill(12.0, 36.6667, &fhd, ""), 4.0));
-    assert(approx(s25u_ui_jindo_dy_for_pill(7.0, 36.6667, &fhd, ""), 0.0));
+    // Upper clamp prevents pill top from going above 3.5 pt (440/480) or 3.0 pt (360).
+    assert(approx(s25u_ui_jindo_dy_for_pill(6.0, 36.6667, &pm, "oneios-s25u-ui=1"), 2.0));
+    assert(approx(s25u_ui_jindo_dy_for_pill(3.4, 36.6667, &pm, ""), 0.0));
+    assert(approx(s25u_ui_jindo_dy_for_pill(12.0, 36.6667, &fhd, ""), 9.0));
+    assert(approx(s25u_ui_jindo_dy_for_pill(2.5, 36.6667, &fhd, ""), 0.0));
 }
 
 static void test_dock_item_clamping(void) {
     s25u_ui_layout_t pm_land = s25u_ui_compute_layout(2860.0 / 3.0, 440.0, 3.0, "oneios-s25u-ui=1");
     s25u_ui_layout_t pm_port = s25u_ui_compute_layout(440.0, 2860.0 / 3.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t qhd_port = s25u_ui_compute_layout(480.0, 1040.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t fhd_port = s25u_ui_compute_layout(360.0, 780.0, 3.0, "oneios-s25u-ui=1");
     assert(pm_land.valid && !pm_land.show_island);
     assert(approx(pm_land.safe_area.left, 42.0));
     assert(approx(pm_land.safe_area.right, 42.0));
     assert(approx(pm_land.safe_area.bottom, 21.0));
 
-    // Left emoji/globe dock button tucked inside left cutout/corner gets clamped inside {left:42, bottom:21}.
+    // Verify dock insets for landscape and all 3 portrait DPI profiles.
+    s25u_edge_insets_t in_land = s25u_ui_dock_insets(&pm_land);
+    assert(approx(in_land.left, 42.0) && approx(in_land.right, 42.0) && approx(in_land.bottom, 21.0));
+    s25u_edge_insets_t in_pm = s25u_ui_dock_insets(&pm_port);
+    assert(approx(in_pm.left, 18.0) && approx(in_pm.right, 18.0) && approx(in_pm.bottom, 24.0));
+    s25u_edge_insets_t in_qhd = s25u_ui_dock_insets(&qhd_port);
+    assert(approx(in_qhd.left, 19.0) && approx(in_qhd.right, 19.0) && approx(in_qhd.bottom, 26.0));
+    s25u_edge_insets_t in_fhd = s25u_ui_dock_insets(&fhd_port);
+    assert(approx(in_fhd.left, 16.0) && approx(in_fhd.right, 16.0) && approx(in_fhd.bottom, 22.0));
+
+    // Landscape: left emoji/globe dock button gets clamped inside {left:42, bottom:21}.
     s25u_rect_t left_emoji = { 8.0, 20.0, 44.0, 44.0 };
     s25u_rect_t clamped_l = s25u_ui_clamp_dock_item_frame(left_emoji, 953.3333, 75.0, &pm_land);
     assert(approx(clamped_l.x, 42.0));
     assert(approx(clamped_l.y, 10.0));
     assert(approx(clamped_l.w, 44.0) && approx(clamped_l.h, 44.0));
 
-    // Right dictation dock button clamped inside {right:42, bottom:21}.
+    // Landscape: right dictation dock button clamped inside {right:42, bottom:21}.
     s25u_rect_t right_mic = { 901.0, 12.0, 44.0, 44.0 };
     s25u_rect_t clamped_r = s25u_ui_clamp_dock_item_frame(right_mic, 953.3333, 75.0, &pm_land);
     assert(approx(clamped_r.x, 953.3333 - 42.0 - 44.0));
     assert(approx(clamped_r.y, 10.0));
 
-    // Already-safe center dock item remains untouched.
+    // Landscape: already-safe center dock item remains untouched.
     s25u_rect_t center_btn = { 450.0, 5.0, 44.0, 44.0 };
     s25u_rect_t clamped_c = s25u_ui_clamp_dock_item_frame(center_btn, 953.3333, 75.0, &pm_land);
     assert(approx(clamped_c.x, 450.0) && approx(clamped_c.y, 5.0));
 
-    // Portrait layout does not alter dock items.
-    s25u_rect_t port_kept = s25u_ui_clamp_dock_item_frame(left_emoji, 440.0, 75.0, &pm_port);
-    assert(approx(port_kept.x, 8.0) && approx(port_kept.y, 20.0));
+    // Portrait (440 pt): clipped left Emoji icon at x=-12 or x=0 gets clamped cleanly inside
+    // {left:18, bottom:24}, and clipped right Dictation icon inside {right:18, bottom:24}.
+    s25u_rect_t port_clipped_l = { -12.0, 20.0, 44.0, 44.0 };
+    s25u_rect_t port_clamped_l = s25u_ui_clamp_dock_item_frame(port_clipped_l, 440.0, 75.0, &pm_port);
+    assert(approx(port_clamped_l.x, 18.0) && approx(port_clamped_l.y, 7.0));
+
+    s25u_rect_t port_edge_l = { 0.0, 15.0, 44.0, 44.0 };
+    s25u_rect_t port_clamped_edge_l = s25u_ui_clamp_dock_item_frame(port_edge_l, 440.0, 75.0, &pm_port);
+    assert(approx(port_clamped_edge_l.x, 18.0) && approx(port_clamped_edge_l.y, 7.0));
+
+    s25u_rect_t port_clipped_r = { 404.0, 18.0, 44.0, 44.0 };
+    s25u_rect_t port_clamped_r = s25u_ui_clamp_dock_item_frame(port_clipped_r, 440.0, 75.0, &pm_port);
+    assert(approx(port_clamped_r.x, 440.0 - 18.0 - 44.0) && approx(port_clamped_r.y, 7.0));
+
+    // Portrait: already-safe center or inset item stays untouched.
+    s25u_rect_t port_safe = { 24.0, 4.0, 44.0, 44.0 };
+    s25u_rect_t port_kept = s25u_ui_clamp_dock_item_frame(port_safe, 440.0, 75.0, &pm_port);
+    assert(approx(port_kept.x, 24.0) && approx(port_kept.y, 4.0));
+
+    // Custom uncovered insets (when superview already absorbed bottom margin).
+    s25u_edge_insets_t uncovered = { 0.0, 18.0, 0.0, 18.0 };
+    s25u_rect_t custom = s25u_ui_clamp_rect_with_insets(port_edge_l, 440.0, 50.0, uncovered);
+    assert(approx(custom.x, 18.0) && approx(custom.y, 6.0));
 }
 
 static void test_island_rect_and_corner_radius(void) {

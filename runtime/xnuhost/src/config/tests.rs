@@ -1477,24 +1477,24 @@ fn host_device() {
         assert!(c.host.is_none() && c.host_line.contains("unknown phone (read: no property area)"));
         assert_eq!(host_clear(c), off);
     }
-    // The S25 Ultra: 1440x3120@120 panel fallback, a 1320x2860 @3x frame (subtype 2868, corner-radius 17) at 60 Hz,
+    // The S25 Ultra: 1440x3120@120 panel fallback, a 1320x2860 @3x frame (subtype 2868, corner-radius 17) at 120 Hz,
     // built-in side keys, deferred libmalloc reclaim, background job disables, oneios-fault-around=8, S Pen, hardware
-    // encoder, deadline A830 GPU pacing, opt-in V54 DT + UI/cell dylibs, 1536M reserve, auto data-store sizing, live
-    // host-storage statfs clamping, clocks-top=oneui, thermal-cap-uclamp-max=320, and SoC thermal + Oryon CPU
-    // placement environment defaults (set by the session, not here).
+    // encoder, hold A830 GPU pacing + 1200 ms anim hold, opt-in V54 DT + UI/cell dylibs, 2048M reserve, auto data-store
+    // sizing, live host-storage statfs clamping, clocks-top=hardware, thermal-cap-uclamp-max=512, and SoC thermal +
+    // Oryon CPU placement environment defaults (set by the session, not here).
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
-    assert_eq!((c.width, c.height, c.scale, c.hz), (1320, 2860, 3, 60));
+    assert_eq!((c.width, c.height, c.scale, c.hz), (1320, 2860, 3, 120));
     assert_eq!((c.artwork_subtype, c.corner_radius), (2868, 17));
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
-    assert!(c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Deadline);
-    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (0, 250, 20));
-    assert_eq!(c.ram_session_reserve, 1536 << 20);
+    assert!(c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Hold);
+    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 250, 20));
+    assert_eq!(c.ram_session_reserve, 2048 << 20);
     assert_eq!(c.ram_view, RAM_VIEW_AUTO);
     assert_eq!(c.memory_class, MemoryClass::Auto);
     assert_eq!(c.task_trim_idle, 30);
@@ -1531,8 +1531,8 @@ fn host_device() {
             && c.cell_ui
             && c.container_fix
     );
-    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 120_000));
-    assert!(c.clocks_top_oneui);
+    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(512), 120_000));
+    assert!(!c.clocks_top_oneui);
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
@@ -1544,15 +1544,28 @@ fn host_device() {
     assert!(c.disable_jobs_add.as_deref().is_some_and(|s| s.starts_with(".mediaanalysisd,") && s.contains(".gpsd")));
     assert!(
         c.host_line.contains(
-            "; defaults: panel-fallback=1440x3120@120, width=1320, height=2860, scale=3, hz=60, artwork-subtype=2868, corner-radius=17, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
+            "; defaults: panel-fallback=1440x3120@120, width=1320, height=2860, scale=3, hz=120, artwork-subtype=2868, corner-radius=17, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
         ) && c.host_line.contains("disable-jobs-add=.mediaanalysisd,")
+            && c.host_line.contains("gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M,")
             && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
-            && c.host_line.contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47")
+            && c.host_line.contains("thermal-cap-uclamp-max=512, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=41,44,46,48,50")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2550")
             && c.host_line.contains("ONEIOS_AUDIO_PROBE_PREFILL=1"),
         "{}",
         c.host_line
     );
+    // Default 120 Hz emits sheng-vsync=120 + sheng-vsync-fixed=1 + sheng-vsync-grid=1; display-hz=60 still opts down.
+    let mut s25u_disp_args = c.boot_args.clone();
+    display_boot_args(&mut s25u_disp_args, BOOT_ARGS_SIZE, c.scale, c.hz, c.display_format, c.display_ack_send)
+        .unwrap();
+    assert!(
+        s25u_disp_args.contains("sheng-vsync=120")
+            && s25u_disp_args.contains("sheng-vsync-fixed=1")
+            && s25u_disp_args.contains("sheng-vsync-grid=1"),
+        "{s25u_disp_args}"
+    );
+    let cool60 = rig.finish_sets(Some(&props), None, &["display-hz=60"]).unwrap();
+    assert_eq!(cool60.hz, 60);
     // Switches UI presets on S25 Ultra: display-resolution=native + display-hz=120 opt into full panel resolution & 120 Hz while keeping corner-radius=17.
     let native120 = rig.finish_sets(Some(&props), None, &["display-resolution=native", "display-hz=120"]).unwrap();
     assert_eq!((native120.width, native120.height, native120.scale, native120.hz), (0, 0, 3, 120));
@@ -2176,7 +2189,7 @@ fn session_mode() {
     );
     assert_eq!(
         host_info_line(&rig, &s25u, None),
-        "host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S938B)"
+        "host-info: device=galaxy-s25-ultra takeover=yes (matched by ro.product.model=SM-S938B)"
     );
     assert_eq!(
         host_info_line(&rig, &s25, None),

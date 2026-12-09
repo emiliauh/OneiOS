@@ -147,6 +147,12 @@ pub enum Command {
         /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
         #[arg(long, value_name = "DIR")]
         service_tree: Option<PathBuf>,
+        /// signed arm64e oneios-pdpd binary to stage as oneios/bin/oneios-pdpd with pdpd.conf + enabled/pdpd (0121)
+        #[arg(long, value_name = "FILE")]
+        pdpd: Option<PathBuf>,
+        /// signed arm64e oneios-init service manager binary (defaults to out/userland/helpers/oneios-init when services are staged)
+        #[arg(long, value_name = "FILE")]
+        service_manager: Option<PathBuf>,
         /// additional signed arm64e extension dylib(s) to stage under addons/NAME.dylib (e.g. liboneios-cellui.dylib)
         #[arg(long = "ext-dylib", value_name = "FILE")]
         ext_dylibs: Vec<PathBuf>,
@@ -204,19 +210,30 @@ fn run(command: Command) -> anyhow::Result<i32> {
             metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0)
         }
         Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
-        Command::Addon { output, metal, camera, gl, merge, replace, service_tree, ext_dylibs } => {
-            metal::addon_with_ext(
-                &output,
-                metal.as_deref(),
-                camera.as_deref(),
-                gl.as_deref(),
-                merge.as_deref(),
-                replace,
-                service_tree.as_deref(),
-                &ext_dylibs,
-            )
-            .map(|()| 0)
-        }
+        Command::Addon {
+            output,
+            metal,
+            camera,
+            gl,
+            merge,
+            replace,
+            service_tree,
+            pdpd,
+            service_manager,
+            ext_dylibs,
+        } => metal::addon_with_service(
+            &output,
+            metal.as_deref(),
+            camera.as_deref(),
+            gl.as_deref(),
+            merge.as_deref(),
+            replace,
+            service_tree.as_deref(),
+            &ext_dylibs,
+            pdpd.as_deref(),
+            service_manager.as_deref(),
+        )
+        .map(|()| 0),
     }
 }
 

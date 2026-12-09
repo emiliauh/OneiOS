@@ -1208,4 +1208,53 @@ cellui_ftm_format_sections(const struct ob_cell_rf_state *rf,
 	cellui_ftm_add_row(out, "Baseband", fw_val[0] != '\0' ? fw_val : "Unavailable");
 }
 
+enum {
+	CELLUI_FTM_WIN_ACTION_NONE = 0,
+	CELLUI_FTM_WIN_ACTION_CREATE = 1,
+	CELLUI_FTM_WIN_ACTION_PRESENT = 2,
+};
+
+/*
+ * Re-entrancy & presentation state machine for FTMInternal's dashboard UIWindow.
+ * Calling makeKeyAndVisible / setHidden:NO synchronously posts UIWindowDidBecomeVisibleNotification
+ * and/or invokes viewDidAppear:, so re-entrant calls and already-presented self-notifications must no-op.
+ */
+static inline int
+cellui_ftm_window_action(bool is_reentrant,
+                         bool has_scene,
+                         bool has_window,
+                         bool same_scene,
+                         bool is_hidden,
+                         bool is_key_window)
+{
+	if (is_reentrant || !has_scene) {
+		return CELLUI_FTM_WIN_ACTION_NONE;
+	}
+	if (!has_window) {
+		return CELLUI_FTM_WIN_ACTION_CREATE;
+	}
+	if (!same_scene || is_hidden || !is_key_window) {
+		return CELLUI_FTM_WIN_ACTION_PRESENT;
+	}
+	return CELLUI_FTM_WIN_ACTION_NONE;
+}
+
+static inline bool
+cellui_ftm_should_handle_window_notification(const void *note_object, const void *dashboard_window)
+{
+	if (dashboard_window != NULL && note_object == dashboard_window) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+cellui_ftm_should_handle_vc_appear(const void *vc, const void *dashboard_vc)
+{
+	if (dashboard_vc != NULL && vc == dashboard_vc) {
+		return false;
+	}
+	return true;
+}
+
 #endif

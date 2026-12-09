@@ -213,14 +213,20 @@ pub fn trim_poll_sleep_s(base_idle: u32, pressed: bool) -> u32 {
     trim_idle_s(base_idle, pressed).min(cap)
 }
 
-/// Host `MemAvailable` threshold (1536 MiB) at or below which trims run immediately even during UI touch/scroll.
+/// Host `MemAvailable` threshold (1536 MiB) at or below which trims run immediately without UI deferral or sweep caps.
 pub const TRIM_EMERGENCY_MEM_AVAIL_BYTES: u64 = 1536 << 20;
 /// Maximum `XS_OP_UNMAP` trims performed in a single non-critical `trim_main` sweep.
 pub const TRIM_SWEEP_MAX_UNMAPS: u32 = 4;
 /// Maximum wall time budget (ms) spent in a single non-critical `trim_main` sweep.
 pub const TRIM_SWEEP_BUDGET_MS: u64 = 32;
+/// Maximum `XS_OP_UNMAP` trims performed in a single soft-pressure sweep (`pressed` while `MemAvailable > 1536 MiB`).
+pub const TRIM_SWEEP_PRESSED_MAX_UNMAPS: u32 = 16;
+/// Maximum wall time budget (ms) spent in a single soft-pressure sweep (`pressed` while `MemAvailable > 1536 MiB`).
+pub const TRIM_SWEEP_PRESSED_BUDGET_MS: u64 = 100;
 /// Brief pacing pause (ms) between consecutive non-critical `trim_one` unmaps inside a sweep.
 pub const TRIM_INTER_UNMAP_PAUSE_MS: u64 = 8;
+/// Pacing pause (ms) between consecutive soft-pressure `trim_one` unmaps (`pressed` while `MemAvailable > 1536 MiB`).
+pub const TRIM_PRESSED_INTER_UNMAP_PAUSE_MS: u64 = 4;
 
 /// Monotonic deadline (`xh_core::time::monotonic_ms()`) until which UI touch/scroll defers non-emergency trims.
 static UI_HOLD_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -256,6 +262,13 @@ pub fn trim_pressure_critical(pressed: bool, mem_available_bytes: Option<u64>) -
     pressed || mem_available_bytes.is_some_and(|avail| avail <= TRIM_EMERGENCY_MEM_AVAIL_BYTES)
 }
 
+/// Returns `true` when host `MemAvailable` is at or below [`TRIM_EMERGENCY_MEM_AVAIL_BYTES`] (1536 MiB).
+/// When `ram-session-reserve=2048M` sets `pressed` at 1537..2047 MiB, sweeps stay paced and UI-deferred instead of
+/// running a 13 s unmap storm over 200+ tasks at once.
+pub fn trim_pressure_emergency(mem_available_bytes: Option<u64>) -> bool {
+    mem_available_bytes.is_some_and(|avail| avail <= TRIM_EMERGENCY_MEM_AVAIL_BYTES)
+}
+
 /// Returns `true` when active UI touch/scrolling should defer a non-emergency `trim_main` trim.
 pub fn trim_should_defer(ui_active: bool, pressure_critical: bool) -> bool {
     ui_active && !pressure_critical
@@ -264,6 +277,23 @@ pub fn trim_should_defer(ui_active: bool, pressure_critical: bool) -> bool {
 /// Returns `true` when a non-critical `trim_main` sweep has reached its per-sweep unmap count or time budget.
 pub fn trim_sweep_budget_exhausted(unmaps_done: u32, sweep_elapsed_ms: u64, pressure_critical: bool) -> bool {
     !pressure_critical && (unmaps_done >= TRIM_SWEEP_MAX_UNMAPS || sweep_elapsed_ms >= TRIM_SWEEP_BUDGET_MS)
+}
+
+/// Sweep budget check distinguishing soft pressure (`pressed` above 1536 MiB: capped at 16 unmaps / 100 ms) from
+/// emergency pressure (`MemAvailable <= 1536 MiB`: unbounded).
+pub fn trim_sweep_budget_exhausted_for(
+    unmaps_done: u32,
+    sweep_elapsed_ms: u64,
+    pressed: bool,
+    emergency: bool,
+) -> bool {
+    if emergency {
+        false
+    } else if pressed {
+        unmaps_done >= TRIM_SWEEP_PRESSED_MAX_UNMAPS || sweep_elapsed_ms >= TRIM_SWEEP_PRESSED_BUDGET_MS
+    } else {
+        unmaps_done >= TRIM_SWEEP_MAX_UNMAPS || sweep_elapsed_ms >= TRIM_SWEEP_BUDGET_MS
+    }
 }
 
 /// What the trim did, summed from the session's start (the trim's 60 s line).
@@ -1427,8 +1457,8 @@ mod machine {
             }
             let pressed = TRIM_PRESSED.load(Relaxed);
             let mem_avail = crate::config::meminfo("/proc/meminfo").map(|(_, avail)| avail);
-            let critical = trim_pressure_critical(pressed, mem_avail);
-            let mut deferred = trim_should_defer(ui_activity_active(), critical);
+            let emergency = trim_pressure_emergency(mem_avail);
+            let mut deferred = trim_should_defer(ui_activity_active(), emergency);
             let base_idle_s = TRIM_IDLE_S.load(Relaxed);
             let idle_s = trim_idle_s(base_idle_s, pressed);
             let idle = u64::from(idle_s) * hz;
@@ -1453,14 +1483,21 @@ mod machine {
                 let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
                 let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
                 if !deferred
-                    && !trim_sweep_budget_exhausted(unmaps_done, sweep_began.elapsed().as_millis() as u64, critical)
+                    && !trim_sweep_budget_exhausted_for(
+                        unmaps_done,
+                        sweep_began.elapsed().as_millis() as u64,
+                        pressed,
+                        emergency,
+                    )
                     && trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown)
                 {
-                    if trim_should_defer(ui_activity_active(), critical) {
+                    if trim_should_defer(ui_activity_active(), emergency) {
                         deferred = true;
                     } else {
-                        if !critical && unmaps_done > 0 {
-                            std::thread::sleep(Duration::from_millis(TRIM_INTER_UNMAP_PAUSE_MS));
+                        if !emergency && unmaps_done > 0 {
+                            let pause_ms =
+                                if pressed { TRIM_PRESSED_INTER_UNMAP_PAUSE_MS } else { TRIM_INTER_UNMAP_PAUSE_MS };
+                            std::thread::sleep(Duration::from_millis(pause_ms));
                             if SOCK.load(Acquire) < 0 {
                                 return;
                             }
@@ -3135,5 +3172,15 @@ mod tests {
         assert!(trim_sweep_budget_exhausted(TRIM_SWEEP_MAX_UNMAPS, 0, false));
         assert!(trim_sweep_budget_exhausted(1, TRIM_SWEEP_BUDGET_MS, false));
         assert!(!trim_sweep_budget_exhausted(TRIM_SWEEP_MAX_UNMAPS + 10, 500, true));
+
+        // Soft pressure (`pressed` above 1536 MiB) stays paced & UI-deferred; only <= 1536 MiB is emergency.
+        assert!(trim_pressure_emergency(Some(TRIM_EMERGENCY_MEM_AVAIL_BYTES)));
+        assert!(trim_pressure_emergency(Some(1000 << 20)));
+        assert!(!trim_pressure_emergency(Some(TRIM_EMERGENCY_MEM_AVAIL_BYTES + 1)));
+        assert!(!trim_pressure_emergency(None));
+        assert!(!trim_sweep_budget_exhausted_for(TRIM_SWEEP_MAX_UNMAPS, 32, true, false));
+        assert!(trim_sweep_budget_exhausted_for(TRIM_SWEEP_PRESSED_MAX_UNMAPS, 0, true, false));
+        assert!(trim_sweep_budget_exhausted_for(1, TRIM_SWEEP_PRESSED_BUDGET_MS, true, false));
+        assert!(!trim_sweep_budget_exhausted_for(TRIM_SWEEP_PRESSED_MAX_UNMAPS + 100, 10_000, true, true));
     }
 }

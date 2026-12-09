@@ -373,6 +373,57 @@ pdpd_merge_service_order(const char *const *existing,
 	return n;
 }
 
+static size_t
+pdpd_find_str_index(const char *const *list, size_t count, const char *target)
+{
+	if (!list || !target) {
+		return SIZE_MAX;
+	}
+	for (size_t i = 0u; i < count; i++) {
+		if (list[i] && strcmp(list[i], target) == 0) {
+			return i;
+		}
+	}
+	return SIZE_MAX;
+}
+
+static bool
+pdpd_service_order_needs_update(const char *const *current,
+                                size_t current_count,
+                                const char *const *wifi_services,
+                                size_t wifi_count,
+                                const char *pdp_service_id,
+                                bool include_pdp)
+{
+	if (!pdp_service_id || pdp_service_id[0] == '\0') {
+		return false;
+	}
+	size_t pdp_idx = pdpd_find_str_index(current, current_count, pdp_service_id);
+	if (!include_pdp) {
+		return pdp_idx != SIZE_MAX;
+	}
+	if (pdp_idx == SIZE_MAX) {
+		return true;
+	}
+	for (size_t i = 0u; i < wifi_count; i++) {
+		const char *w = wifi_services[i];
+		if (!w || w[0] == '\0' || strcmp(w, pdp_service_id) == 0) {
+			continue;
+		}
+		size_t w_idx = pdpd_find_str_index(current, current_count, w);
+		if (w_idx == SIZE_MAX || w_idx > pdp_idx) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+pdpd_global_ipv4_has_other_primary(const char *primary_if)
+{
+	return primary_if && primary_if[0] != '\0' && strcmp(primary_if, PDPD_IFNAME) != 0;
+}
+
 /* ---- Guest runtime implementation (iOS arm64e) ---- */
 #if defined(__APPLE__) && !defined(ONEIOS_HOST_TEST)
 
@@ -660,11 +711,11 @@ collect_wifi_service_ids(NSMutableArray<NSString *> *wifiOut)
 	}
 }
 
-static void
+static bool
 update_service_order(bool include_pdp)
 {
 	if (!ensure_sc_store()) {
-		return;
+		return false;
 	}
 	CFStringRef globalKey = CFSTR("Setup:/Network/Global/IPv4");
 	CFPropertyListRef curVal = g_sc.copy_value(g_sc.store, globalKey);
@@ -691,7 +742,7 @@ update_service_order(bool include_pdp)
 		free(exPtrs);
 		free(wfPtrs);
 		free(outPtrs);
-		return;
+		return false;
 	}
 	size_t exValid = 0u;
 	for (id item in existingOrder) {
@@ -717,14 +768,88 @@ update_service_order(bool include_pdp)
 	free(outPtrs);
 
 	nextDict[@"ServiceOrder"] = merged;
-	(void)g_sc.set_value(g_sc.store, globalKey, (__bridge CFDictionaryRef)nextDict);
+	return g_sc.set_value(g_sc.store, globalKey, (__bridge CFDictionaryRef)nextDict) != false;
+}
+
+static bool
+service_order_needs_refresh(void)
+{
+	if (!ensure_sc_store()) {
+		return true;
+	}
+	CFPropertyListRef curVal = g_sc.copy_value(g_sc.store, CFSTR("Setup:/Network/Global/IPv4"));
+	NSDictionary *curDict = curVal ? CFBridgingRelease(curVal) : nil;
+	NSArray *existingOrder = ([curDict isKindOfClass:[NSDictionary class]] &&
+	                          [curDict[@"ServiceOrder"] isKindOfClass:[NSArray class]])
+	    ? curDict[@"ServiceOrder"]
+	    : @[];
+	NSMutableArray<NSString *> *wifiServices = [NSMutableArray array];
+	collect_wifi_service_ids(wifiServices);
+
+	size_t exCount = existingOrder.count;
+	size_t wfCount = wifiServices.count;
+	const char **exPtrs = exCount ? (const char **)calloc(exCount, sizeof(char *)) : NULL;
+	const char **wfPtrs = wfCount ? (const char **)calloc(wfCount, sizeof(char *)) : NULL;
+	if ((exCount && !exPtrs) || (wfCount && !wfPtrs)) {
+		free(exPtrs);
+		free(wfPtrs);
+		return false;
+	}
+	size_t exValid = 0u;
+	for (id item in existingOrder) {
+		if ([item isKindOfClass:[NSString class]]) {
+			exPtrs[exValid++] = [(NSString *)item UTF8String];
+		}
+	}
+	size_t wfValid = 0u;
+	for (NSString *s in wifiServices) {
+		wfPtrs[wfValid++] = [s UTF8String];
+	}
+	bool needs = pdpd_service_order_needs_update(exPtrs, exValid, wfPtrs, wfValid, PDPD_SERVICE_ID, true);
+	free(exPtrs);
+	free(wfPtrs);
+	return needs;
+}
+
+static bool
+global_ipv4_has_other_primary(void)
+{
+	if (!ensure_sc_store()) {
+		return false;
+	}
+	CFPropertyListRef val = g_sc.copy_value(g_sc.store, CFSTR("State:/Network/Global/IPv4"));
+	NSDictionary *dict = val ? CFBridgingRelease(val) : nil;
+	if (![dict isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	NSString *primaryIf = [dict[@"PrimaryInterface"] isKindOfClass:[NSString class]] ? dict[@"PrimaryInterface"] : nil;
+	return pdpd_global_ipv4_has_other_primary(primaryIf ? [primaryIf UTF8String] : NULL);
 }
 
 static void
+ensure_unscoped_default_route(const struct ob_cell_pdp_config *cfg, uint16_t ifindex)
+{
+	if (!cfg || ifindex == 0u || global_ipv4_has_other_primary()) {
+		return;
+	}
+	int rs = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+	if (rs < 0) {
+		return;
+	}
+	uint8_t msgbuf[256];
+	size_t len = pdpd_build_route_msg(
+	    msgbuf, sizeof(msgbuf), RTM_ADD, ifindex, PDPD_IFNAME, cfg->gw_ipv4_be, false, getpid(), g_route_seq++);
+	if (len > 0u) {
+		(void)write(rs, msgbuf, len);
+	}
+	close(rs);
+}
+
+static bool
 publish_sc_dynamic_store(const struct ob_cell_pdp_config *cfg)
 {
 	if (!ensure_sc_store()) {
-		return;
+		return false;
 	}
 	char ipStr[INET_ADDRSTRLEN];
 	char maskStr[INET_ADDRSTRLEN];
@@ -768,8 +893,8 @@ publish_sc_dynamic_store(const struct ob_cell_pdp_config *cfg)
 	if (cfg->gw_ipv4_be != 0u) {
 		svcIPv4Dict[@"Router"] = gwNS;
 	}
-	(void)g_sc.set_value(
-	    g_sc.store, CFSTR("State:/Network/Service/com.oneios.pdp_ip0/IPv4"), (__bridge CFDictionaryRef)svcIPv4Dict);
+	bool ok_ipv4 = g_sc.set_value(
+	    g_sc.store, CFSTR("State:/Network/Service/com.oneios.pdp_ip0/IPv4"), (__bridge CFDictionaryRef)svcIPv4Dict) != false;
 
 	NSMutableArray<NSString *> *dnsAddrs = [NSMutableArray array];
 	for (size_t i = 0u; i < 2u; i++) {
@@ -782,7 +907,6 @@ publish_sc_dynamic_store(const struct ob_cell_pdp_config *cfg)
 	if (dnsAddrs.count > 0u) {
 		NSDictionary *dnsDict = @{
 			@"ServerAddresses" : dnsAddrs,
-			@"SupplementalMatchDomains" : @[ @"" ],
 		};
 		(void)g_sc.set_value(
 		    g_sc.store, CFSTR("State:/Network/Service/com.oneios.pdp_ip0/DNS"), (__bridge CFDictionaryRef)dnsDict);
@@ -790,7 +914,8 @@ publish_sc_dynamic_store(const struct ob_cell_pdp_config *cfg)
 		(void)g_sc.remove_value(g_sc.store, CFSTR("State:/Network/Service/com.oneios.pdp_ip0/DNS"));
 	}
 
-	update_service_order(true);
+	bool ok_order = update_service_order(true);
+	return ok_ipv4 && ok_order;
 }
 
 static void
@@ -827,6 +952,8 @@ main(int argc, char **argv)
 	}
 
 	bool active = false;
+	bool sc_published = false;
+	bool other_primary_was_active = false;
 	uint32_t last_seq = 0u;
 	bool have_seq = false;
 
@@ -840,6 +967,8 @@ main(int argc, char **argv)
 					clear_sc_dynamic_store();
 					pdpd_log("oneios-pdpd: pdp_ip0 down (interface/sysctl unavailable)");
 					active = false;
+					sc_published = false;
+					other_primary_was_active = false;
 					have_seq = false;
 				}
 				usleep(PDPD_POLL_USEC);
@@ -850,7 +979,8 @@ main(int argc, char **argv)
 			if (link_up) {
 				if (!active || !have_seq || cfg.seq != last_seq) {
 					if (configure_pdp_ipv4_interface(&cfg, (uint16_t)ifindex)) {
-						publish_sc_dynamic_store(&cfg);
+						sc_published = publish_sc_dynamic_store(&cfg);
+						other_primary_was_active = global_ipv4_has_other_primary();
 						char ipStr[INET_ADDRSTRLEN];
 						char gwStr[INET_ADDRSTRLEN];
 						pdpd_format_ipv4(cfg.ipv4_be, ipStr, sizeof(ipStr));
@@ -870,6 +1000,15 @@ main(int argc, char **argv)
 						last_seq = cfg.seq;
 						have_seq = true;
 					}
+				} else {
+					if (!sc_published || service_order_needs_refresh()) {
+						sc_published = publish_sc_dynamic_store(&cfg);
+					}
+					bool other_primary = global_ipv4_has_other_primary();
+					if (!other_primary && other_primary_was_active) {
+						ensure_unscoped_default_route(&cfg, (uint16_t)ifindex);
+					}
+					other_primary_was_active = other_primary;
 				}
 			} else if (active || (!have_seq && cfg.seq != 0u)) {
 				teardown_pdp_ipv4_interface((uint16_t)ifindex);
@@ -878,6 +1017,8 @@ main(int argc, char **argv)
 					pdpd_log("oneios-pdpd: pdp_ip0 down");
 				}
 				active = false;
+				sc_published = false;
+				other_primary_was_active = false;
 				last_seq = cfg.seq;
 				have_seq = true;
 			}
@@ -998,6 +1139,21 @@ test_route_msg_and_service_order(void)
 	for (size_t i = 0u; i < n; i++) {
 		assert(strcmp(merged[i], PDPD_SERVICE_ID) != 0);
 	}
+
+	/* ServiceOrder drift detection: missing pdp, missing wifi, or pdp ahead of wifi. */
+	const char *good_order[] = { "wifi-uuid-1", "en0-extra", PDPD_SERVICE_ID };
+	assert(!pdpd_service_order_needs_update(good_order, 3u, wifi, 2u, PDPD_SERVICE_ID, true));
+	const char *dropped_pdp[] = { "wifi-uuid-1", "en0-extra" };
+	assert(pdpd_service_order_needs_update(dropped_pdp, 2u, wifi, 2u, PDPD_SERVICE_ID, true));
+	const char *pdp_first[] = { PDPD_SERVICE_ID, "wifi-uuid-1", "en0-extra" };
+	assert(pdpd_service_order_needs_update(pdp_first, 3u, wifi, 2u, PDPD_SERVICE_ID, true));
+	assert(!pdpd_service_order_needs_update(dropped_pdp, 2u, wifi, 2u, PDPD_SERVICE_ID, false));
+	assert(pdpd_service_order_needs_update(good_order, 3u, wifi, 2u, PDPD_SERVICE_ID, false));
+
+	assert(pdpd_global_ipv4_has_other_primary("en0"));
+	assert(!pdpd_global_ipv4_has_other_primary(PDPD_IFNAME));
+	assert(!pdpd_global_ipv4_has_other_primary(""));
+	assert(!pdpd_global_ipv4_has_other_primary(NULL));
 }
 
 int

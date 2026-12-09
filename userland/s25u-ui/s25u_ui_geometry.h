@@ -85,26 +85,39 @@ bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *he
 // translation in UIKit points for SBSystemApertureWindow). Returns true when valid.
 bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out);
 
-// Computes the upward vertical shift in UIKit points (>= 0.0, applied as -dy)
-// for SBSystemApertureWindow so Apple's Dynamic Island pill covers S25U's top camera lens:
-// 0.0 when landscape bounds (width > height) or invalid, otherwise 5.5 pt for width >= 420 pt
-// (QHD+ 480 pt and Pro Max DPI 440 pt) or 6.0 pt for width < 420 pt (FHD+ 360 pt),
-// overridable via `oneios-s25u-ui-jindo-dy=<0..12>`.
+// Computes the default upward vertical shift in UIKit points (>= 0.0, applied as -dy)
+// for SBSystemApertureWindow when no live container rect is available yet:
+// 0.0 when landscape bounds (width > height) or invalid, otherwise 9.5 pt for QHD+ (>= 460 pt),
+// 10.0 pt for Pro Max DPI (>= 420 pt), or 8.0 pt for FHD+ (< 420 pt),
+// overridable via `oneios-s25u-jindo-dy=<0..12>` or `oneios-s25u-ui-jindo-dy=<0..12>`.
 double s25u_ui_jindo_portrait_dy(double screen_w, double screen_h, const char *bootargs);
 
 // Computes the upward vertical shift in UIKit points (>= 0.0, applied as -dy) for a measured
-// idle Dynamic Island pill at `pill_y` (height `pill_h`). Honors explicit
+// idle or expanded Dynamic Island pill at `pill_y` (height `pill_h`). Honors explicit
 // `oneios-s25u-jindo-dy=<0..12>` (or `oneios-s25u-ui-jindo-dy=<0..12>`). Otherwise targets
-// top y = 9.8 pt on 440 pt Pro Max DPI, 10.5 pt on QHD+, and 8.0 pt on FHD+, clamped to
-// [0.0, max(0.0, pill_y - 4.0)] (and 0.0 in landscape).
+// top y = 4.0 pt on 440 pt Pro Max DPI, 4.5 pt on QHD+, and 3.0 pt on FHD+ so the pill
+// completely encloses S25U's physical top punch-hole with margin above and below, clamped to
+// [0.0, max(0.0, pill_y - min_top)] (min_top = 3.0 pt FHD+, 3.5 pt otherwise; 0.0 in landscape).
 double s25u_ui_jindo_dy_for_pill(double pill_y,
                                  double pill_h,
                                  const s25u_ui_layout_t *layout,
                                  const char *bootargs);
 
+// Returns the safe-area edge insets enforced on UIKeyboardDockView and its left/right dock
+// buttons (Emoji/Globe and Dictation/Mic) in both portrait and landscape:
+// - Landscape (!show_island): {0, safe_area.left, safe_area.bottom, safe_area.right}
+// - Portrait (show_island): {0, max(16, ceil(corner_radius)), safe_area.bottom, max(16, ceil(corner_radius))}
+//   (19/18/16 pt horizontal so left Emoji and right Dictation clear the bottom bezel corners).
+s25u_edge_insets_t s25u_ui_dock_insets(const s25u_ui_layout_t *layout);
+
+// Clamps a rectangle (`item` in `container_w x container_h`) inside explicit edge `insets`.
+s25u_rect_t s25u_ui_clamp_rect_with_insets(s25u_rect_t item,
+                                           double container_w,
+                                           double container_h,
+                                           s25u_edge_insets_t insets);
+
 // Clamps a keyboard dock item frame (`item` in `container_w x container_h`) inside
-// `{left: layout->safe_area.left, right: layout->safe_area.right, bottom: layout->safe_area.bottom}`
-// when `layout` is valid landscape (`!layout->show_island`). Unchanged in portrait.
+// `s25u_ui_dock_insets(layout)` for both portrait and landscape layouts.
 s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,
                                           double container_w,
                                           double container_h,

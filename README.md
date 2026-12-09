@@ -54,7 +54,7 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 
 [Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) · [Kernel patch series](kernel/patches/oneios-hosted/README.md)
 
-### Live SM-S938U bringup & HAL work (Boots 1–10 live, Boot 11 host-tested; S24 Ultra defaults unchanged)
+### Live SM-S938U bringup & HAL work (Boots 1–15 live on `feat/s25u-gaps-and-bridges`; S24 Ultra defaults unchanged)
 
 Outside the synced S24 Ultra tracker block above, the following hardware and guest subsystems were implemented,
 host-tested, and exercised in live iOS 27.2.1 (`24B156`) sessions on a rooted Galaxy S25 Ultra (`SM-S938U`, `pa3q`,
@@ -64,23 +64,32 @@ SM8750, Android 17 / One UI 9.0) while keeping all S24 Ultra defaults untouched:
   Ran `1154.5 s` with `0` kernel panics, `0` task deaths, and `5888/5888 MiB` locked RAM at `1320x2860 @3x 120Hz`
   (`440x953 pt`, `safeTop=50.0`, `corner=17.5`, `jindoDy=5.5`, `nativeTime=1`), sustaining `28 fps` WebGL2 Aquarium and
   `1.3/3.1 ms` GPU `p50/p95` (`submission -> retired`; `117.4/s` active UI scroll at `1.0/3.1 ms`).
-- **Cellular UI, Passcode, Biometrics, FairPlay/Anisette & Container Fix (`Boot 10` live + `Boot 11` pending):**
+- **Cellular UI, Passcode, Biometrics, FairPlay/Anisette & Container Fix (`Boot 10` live):**
   Boot 10 proved `Settings -> Cellular` UI, `Settings -> Passcode` keypad (`oneios-acm: AppleCredentialManager started`),
   `ONEIOS BIO` (`/dev/oneios-bio`) + `biometrickitd` (`liboneios-bio.dylib`), `0129` container + `0133` (was `0130`)
   statfs fixes, `fairplayd.H2` (`liboneios-fairplay.dylib`), and `akd` (`liboneios-anisette.dylib`, falling back to
   `-43004`/`-8004` without an external Anisette host), while exposing a `rild` `SIGSEGV` tombstone at
-  `SemRadioNetwork::setResponseFunctions+476` from `setResponseFunctions(null, null)` on teardown (leaving `IRadio*/slot1`
-  absent in Boot 10).
-- **Boot 11 implemented / host-tested only (pending Boot 11 phone verification):**
-  - **Cellular & modem (`docs/cellular.md`):** `rild` `SIGSEGV` fix (binder handle drop via `AIBinder_linkToDeath` instead
-    of `setResponseFunctions(null, null)`), Phase 1 `pdp_ip0` (`IFT_CELLULAR` / `oneios-pdp=1` + `oneios-pdpd`),
-    read-only X80 `AF_QIPCRTR` (`QMI_NAS`) RF telemetry sidecar (`qrtr_rf.rs`), opt-in Phase 2 `cell-baseband=1`
-    (`oneios-baseband=1` + `/baseband` `AppleBaseband` + `qmux1` / `qmi_emu.rs`), VoLTE `Via: port_s` + SLAAC IPv6 /
-    P-CSCF retry fixes, and `FTMInternal` `UIWindowScene` dashboard (`userland/cellui/`).
-  - **UI & Graphics (`docs/gpu.md`, `userland/s25u-ui/`):** Dynamic Island pill-measured alignment + zero cyan corners
-    (`_SBGainMapView` hidden + `CAShapeLayer` capsule masks), `InputUI` landscape Emoji/Dictation dock clamping,
-    opt-in opaque `BGRX` scanout (`ONEIOS_BGRX_OPAQUE=1`), and WebGPU `requestAdapter()` fixes (`FamilyCallerWebGPU` /
-    `ONEIOS_RT_WEBGPU_CAPS=1`).
+  `SemRadioNetwork::setResponseFunctions+476` from `setResponseFunctions(null, null)` on teardown (fixed in Boot 12–15).
+- **Boots 12–15 live-verified (`v0.1.68-s25u.12`..`15`, `f1508a66`..`1b87f6b2`, `1348.6 s`, `0` panics, `0` new tombstones):**
+  - **120 Hz Metal, Animations & Memory Stability:** `1320x2860 @3x 120Hz` (`440x953.3 pt`, `gpu-level=hold`,
+    `gpu-anim-hold-ms=1200`, `ram-session-reserve=2048M`, `thermal-cap-uclamp-max=512`, `ONEIOS_THERMAL_SKIN=41,44,46,48,50`,
+    and soft vs emergency `tasks: trim` pacing) ran `1348.6 s` with `0` kernel panics, `0` HID drops (`3,439` events),
+    `5376/5376 MiB` locked RAM (`0` major faults, `0` give-back refusals), `94.9/s` peak guest frame rate, and `78 fps`
+    WebGL2 Aquarium (`500` fish, `1024x1024`) with zero cyan corners.
+  - **Dynamic Island Cutout & Portrait Keyboard DPI (`userland/s25u-ui/`):** `target_y = 4.0 pt` (`jindoDy = 10.0 pt`)
+    across both idle and expanded Live Activity pills eliminated top-edge camera cutout bleed on white backgrounds
+    (Settings, Safari, expanded green `0:00` Call pill); deferred animation-safe `SBSystemApertureWindow` updates
+    eliminated Boot 11A `SpringBoard` freezes (plus `0` crashes through dialing `611` -> active Call pill -> Safari -> hang
+    up); `UIScreen._nativePointsPerMillimeter` (`6.0367 pt/mm`, `460 ppi`) + `_pointsPerInch` + glyph-only dock clamping
+    restored unclipped portrait Safari Emoji/Dictation icons (`clamped=0`).
+  - **5G Cellular Data (`pdp_ip0`), VoLTE/IMS & `FTMInternal` (`docs/cellular.md`):** mandatory `oneios-init` +
+    `oneios-pdpd` in `.gpuaddon`, `IFNET_FAMILY_CELLULAR` protocol plumber + `mbuf_pkthdr_setrcvif` (`drivers/net/oneios_pdp.c`),
+    host `oneios0` TAP MAC query + ARP reply (`runtime/bridges/net/net.rs`), and `ip rule 11050 iif lo`
+    (`runtime/xnuhost/src/session/bridges.rs`) proved live 5G cellular Safari browsing (`https://example.com` and
+    `https://1.1.1.1` with Wi-Fi OFF; `2671` TX / `2529` RX packets on `oneios0 <-> rmnet_data0`), `VoLTE / IMS Registered`
+    in Settings -> Cellular, `rild` handle-drop fix (`0` new tombstones), and `*3001#12345#*` `FTMInternal` rendering an
+    8-card Snapdragon X80 `5G SA n77` Field Test dashboard (`0` `SIGSEGV`, `0` watchdogs, `0` KVC errors). Opt-in
+    Phase 2 `cell-baseband=1` (`oneios-baseband=1` + `AppleBaseband` + `qmux1`) remains host-tested only (off by default).
 - **QHD+ 120 Hz Metal, Wave 3 A/B, Cellular Stage 4/5, Storage & Sensors (Boots 7–8 live-verified, `v0.1.61-s25u.8`):**
   `1440x3120 @120` Hz (`safeTop=51.0`, `corner=19.0`, `jindoDy=7.5`, `p50 8.4 ms`), Stage 4 `OB_CH_CELL` (`5G` / bars /
   `Carrier: AT&T` + `Modem Firmware: S938USQUDDZJB`), opt-in Stage 5 `cell-sms=1` & `cell-voice=1` (`0` Seatbelt `poll()`
@@ -166,14 +175,14 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 
 | Area | Current status | Details |
 |---|---|---|
-| **Thermals under load** | High CPU/SoC heat under sustained load on SM8750 (`v0.1.65`–`v0.1.68` `clocks-top=oneui` & `1179x2556@60` pending Boot 11 verification; S24 Ultra stable at 30.2 C idle); `backboardd` GPU memory growth and paging still being tuned | [docs/gpu.md](docs/gpu.md) · [docs/s25.md](docs/s25.md) · [docs/releases.md](docs/releases.md) |
+| **Thermals under load** | High CPU/SoC heat under sustained load on SM8750 (`feat/s25u-gaps-and-bridges` `v0.1.68-s25u.15` Boot 15 ran `1348.6 s` at `1320x2860 @3x 120Hz` with `thermal-cap-uclamp-max=512` and `ONEIOS_THERMAL_SKIN=41,44,46,48,50`, cooling from `46 C` battery after the 22 min stress run; `main`'s `v0.1.65`–`v0.1.68` `clocks-top=oneui` & `1179x2556@60` row stays pending upstream S25U A/B verification; S24 Ultra stable at 30.2 C idle); `backboardd` GPU memory growth and paging still being tuned | [docs/gpu.md](docs/gpu.md) · [docs/s25.md](docs/s25.md) · [docs/releases.md](docs/releases.md) |
 | **Camera preview** | Camera app opens to a black preview; capture bridge & Metal heap work still in progress (sensor ID, format table, `pb_is_in_use()`, torch/AE/AWB/telephoto, and SM-S938U v3 AIDL verification landed; phone boot pending) | [docs/hardware.md](docs/hardware.md) §7 |
 | **App Store / Apple ID** | FairPlay bridge active & App Store launches; compat shims + activation guard ([PR #140](https://github.com/akshaynexus/OneiOS/pull/140), `0127` Data VFS ops) and SM-S938U Boot 10 `fairplayd.H2`/`akd` (`liboneios-fairplay.dylib`, `liboneios-anisette.dylib`, `0129` container fix) pending full App Store sign-in verification | [docs/userland.md](docs/userland.md) |
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned (`libaudiobase.so` fallback added for Android 17 volume-index lookup) | [docs/hardware.md](docs/hardware.md) §6 |
 | **Auto-brightness & motion sensors** | Auto-brightness & flashlight work on S24 Ultra; motion, SPU ALS, barometer, and proximity proved on S24 Ultra (Boot 15j fixed `{0xff0c, 3}` CoreMotion crash) and 39 HID sensor services ran live in SM-S938U Boot 8; `ISensors` v2 FMQ (`sensorctl hal`), `onegnss` `IGnss` v4, `oneios-motion-demand=1`, and `oneios_bl_aab=1` are host-tested / SM-S938U HAL-probed (not yet iOS-booted) | [docs/hardware.md](docs/hardware.md) §7i · [docs/sensors-gnss.md](docs/sensors-gnss.md) |
 | **Wi-Fi scan / join latency** | Joins and transfers data; initial scan and join remain slower than native | [docs/hardware.md](docs/hardware.md) |
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |
-| **Cellular, Biometrics & Out of scope** | Face ID, Apple Wallet / Apple Pay, and mainline S24 Ultra cellular calls/SMS are not planned; on `feat/s25u-gaps-and-bridges`, SM-S938U Boot 10 proved `Settings -> Cellular` UI, `Settings -> Passcode` (`AppleCredentialManager`), and `ONEIOS BIO` (`/dev/oneios-bio`), while `rild` `SIGSEGV` fix, `pdp_ip0` (`IFT_CELLULAR`), `qrtr_rf`, opt-in `cell-baseband=1` (`AppleBaseband` + `qmux1`), opt-in `cell-sms=1`/`cell-voice=1` (`0134`), GPS (`IGnss` v4), and KeyMint passcode (`oneios-aks-passcode=1`) are host-tested pending Boot 11 verification | [docs/cellular.md](docs/cellular.md) · [docs/sensors-gnss.md](docs/sensors-gnss.md) · [docs/keystore-tee.md](docs/keystore-tee.md) |
+| **Cellular, Biometrics & Out of scope** | Face ID, Apple Wallet / Apple Pay, and mainline S24 Ultra cellular calls/SMS are not planned; on `feat/s25u-gaps-and-bridges`, SM-S938U Boot 15 (`v0.1.68-s25u.15`) live-verified `pdp_ip0` 5G cellular browsing (`example.com` and `1.1.1.1` with Wi-Fi OFF), `Settings -> Cellular` (`VoLTE / IMS Registered`), `FTMInternal` (`*3001#12345#*`) 8-card Snapdragon X80 `5G SA n77` dashboard, `rild` handle-drop fix (`0` new tombstones), and `611` CallKit call/Dynamic Island pill stability beside Boot 10 `Settings -> Passcode` (`AppleCredentialManager`) and `ONEIOS BIO`; opt-in `cell-baseband=1` (`AppleBaseband` + `qmux1`), GPS (`IGnss` v4), and KeyMint wrapping remain host-tested only | [docs/cellular.md](docs/cellular.md) · [docs/sensors-gnss.md](docs/sensors-gnss.md) · [docs/keystore-tee.md](docs/keystore-tee.md) |
 
 Resolved historical bringup issues and per-release test notes are tracked in [docs/releases.md](docs/releases.md) and [docs/hardware.md](docs/hardware.md).
 

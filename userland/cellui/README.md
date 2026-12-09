@@ -26,20 +26,21 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
      `WIFI_ADDRESS`/`BLUETOOTH_ADDRESS`/`SERIAL_NUMBER` (falling back to `NAME`/`MODEL_NUMBER`, or end only if none
      exist) ahead of late-loading bottom sections.
 
-3. **Field Test (`FTMInternal`, Boot 10 injected; Boot 15 watchdog & blank-screen fixes host-tested, pending phone
-   verification):** hooks `CoreTelephonyClient` (`CTCellInfo` via `setLegacyInfo:`, `CTIMSRegistrationStatus` voice/SMS
-   bool setters, `CTXPCServiceSubscriptionContext` `initWithUUID:andSlot:`/`initWithSlot:`) and presents a
-   `UIWindowScene`-bound (`initWithWindowScene:`, `UISceneWillConnectNotification`, `UISceneWillEnterForegroundNotification`,
+3. **Field Test (`FTMInternal`, `*3001#12345#*`, Boot 15 live-verified on SM-S938U, `v0.1.68-s25u.15`, `1b87f6b2`):**
+   hooks `CoreTelephonyClient` (`CTCellInfo` via `setLegacyInfo:`, `CTIMSRegistrationStatus` voice/SMS bool setters,
+   `CTXPCServiceSubscriptionContext` `initWithUUID:andSlot:`/`initWithSlot:`) and presents a `UIWindowScene`-bound
+   (`initWithWindowScene:`, `UISceneWillConnectNotification`, `UISceneWillEnterForegroundNotification`,
    `UISceneDidActivateNotification`, `UIWindowDidBecomeVisibleNotification`, `UIApplicationDidFinishLaunchingNotification`,
    `UIApplicationDidBecomeActiveNotification`, plus a 1 Hz fallback/refresh timer started in `start_ftminternal_hooks()`
-   with `allowInactive=YES` during `ForegroundInactive` launch) Snapdragon X80 dashboard (`cellui_ftm_format_sections`:
-   Operator, Deployment, RF band/bandwidth, Signal via `cellui_signal_display_with_rf`, Data uplink interface `pdp_ip0` vs
-   `en1` via `cellui_pdp_interface_name` reading `kern.oneios_cell_pdp`, VoLTE/IMS). Dynamically neutralizes all own
-   `ABMWrapper` methods (`class_copyMethodList` + `cellui_ftm_abm_method_action`, including `init`/`initWith*` when
-   inheriting directly from `NSObject`) and fast-fails baseband/ABM XPC (`xpc_connection_create_mach_service` redirect
-   to `com.oneios.disabled.basebandd.xpc`, `dispatch_activate` `OS_xpc_connection` cancel,
-   `xpc_connection_send_message_with_reply` async `XPC_ERROR_CONNECTION_INVALID`, plus `xpc_connection_activate` /
-   `xpc_connection_resume` / `xpc_connection_send_message_with_reply_sync`).
+   with `allowInactive=YES` during `ForegroundInactive` launch) Snapdragon X80 8-card dashboard (`cellui_ftm_format_sections`:
+   Operator `AT&T (PLMN 310-410)`, `5G SA`, `n77 • NR-ARFCN 43200`, `-97 dBm`, Data Link `pdp_ip0 | 192.168.77.2/24 | MTU 1430`,
+   `VoLTE / IMS Registered`, `Slot 1 (pSIM, Ready)`, `S938USQUDDZJB`) with `0` `SIGSEGV`, `0` KVC errors, and `0`
+   `FTMInternal` watchdogs. Dynamically neutralizes all own `ABMWrapper` methods (`class_copyMethodList` +
+   `cellui_ftm_abm_method_action`, including `init`/`initWith*` when inheriting directly from `NSObject`) and fast-fails
+   baseband/ABM XPC (`xpc_connection_create_mach_service` redirect to `com.oneios.disabled.basebandd.xpc`,
+   `dispatch_activate` `OS_xpc_connection` cancel, `xpc_connection_send_message_with_reply` async
+   `XPC_ERROR_CONNECTION_INVALID`, plus `xpc_connection_activate` / `xpc_connection_resume` /
+   `xpc_connection_send_message_with_reply_sync`).
 
 ## Safety & Zero-PII Guarantees
 

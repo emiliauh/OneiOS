@@ -24,9 +24,11 @@ Exposes `VIRTIO_NET_F_MAC` (`OEV_F_MAC`), `VIRTIO_NET_F_STATUS` (`OEV_F_STATUS`)
 stays inert), plus raw-IP packet framing (`oneios_eth_virtio_set_raw_ip`, `OEV_RAW_IP_MIN = 20` .. `OEV_RAW_IP_MAX`) when
 Phase 1 `pdp_ip0` is active.
 
-`oneios_pdp.{c,h}` (Boot 11 implemented / host-tested only, pending phone verification; wired in `drivers/sources.txt`):
+`oneios_pdp.{c,h}` (wired in `drivers/sources.txt`, unit-tested by `drivers/tests/test_pdp.c`, **live-verified on SM-S938U Boot 15** with `kernel-s25u14` `d6827e2a`):
 opt-in Phase 1 true cellular interface `pdp_ip0` (`IFT_CELLULAR`, `IFNET_FAMILY_CELLULAR`, `IFEF_EXPENSIVE |
-IFEF_NOAUTOIPV6LL | IFEF_NOACKPRI`, `IFNET_INIT_LEGACY` so XNU attaches Skywalk compat netif + `fsw_cellular`). Gated
-strictly by boot-arg `oneios-pdp=1` (default `0` leaves `OneiOSEthernet.cpp` `en1` and S24 Ultra untouched), driven by
-`OB_CELL_PDP_CONFIG` (`kern.oneios_cell_pdp`) and guest root daemon `userland/helpers/oneios-pdpd.m`. The design and
-what was tested: `docs/cellular.md` and `docs/hardware.md` sections 3 and 4a.
+IFEF_NOAUTOIPV6LL | IFEF_NOACKPRI`, `IFNET_INIT_LEGACY` so XNU attaches Skywalk compat netif + `fsw_cellular`).
+Registers `proto_register_plumber(PF_INET/PF_INET6, IFNET_FAMILY_CELLULAR, ...)` + `pdp_framer`, sets
+`mbuf_pkthdr_setrcvif(m, ifp)` before `ifnet_input()`, loops `mbuf_nextpkt` in `pdp_output()`, and supports
+`SIOCADDMULTI`/`SIOCDELMULTI`. Gated strictly by boot-arg `oneios-pdp=1` (default `0` leaves `OneiOSEthernet.cpp` `en1`
+and S24 Ultra untouched), driven by `OB_CELL_PDP_CONFIG` (`kern.oneios_cell_pdp`) and guest root daemon
+`userland/helpers/oneios-pdpd.m`. The design and what was tested: `docs/cellular.md` and `docs/hardware.md` sections 3 and 4a.

@@ -96,11 +96,13 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
 
 ## Build, Test & Verification Status
 
-- **Boot 10 phone-booted (`v0.1.61-s25u.10`, `0fb0e529`):** verified `1320x2860 @3x 120Hz` (`440x953.3 pt`),
-  `safeTop=50.0`, `corner=17.5`, `jindoDy=5.5`, `nativeAperture=1`, `nativeTime=1`.
-- **Boot 11 implemented / host-tested only (pending Boot 11 phone verification):** `s25u_ui_jindo_dy_for_pill`,
-  gain-map hiding + `CAShapeLayer` capsule masks for zero cyan corners, and `InputUI` landscape Emoji/Dictation dock
-  clamping.
+- **Boots 10–15 phone-booted on `SM-S938U` (`v0.1.68-s25u.15`, `1b87f6b2`, `1348.6 s`, `0` panics):**
+  verified `1320x2860 @3x 120Hz` (`440x953.3 pt`, `safeTop=50.0`, `corner=17.5`), `s25u_ui_jindo_dy_for_pill`
+  (`target_y = 4.0 pt`, `jindoDy = 10.0 pt`) eliminating top-edge camera cutout bleed across both idle white
+  backgrounds (Settings, Safari) and expanded green `0:00` Call pills, deferred animation-safe `SBSystemApertureWindow`
+  transforms (`0` `SpringBoard` freezes), gain-map hiding + `CAShapeLayer` capsule masks with `0` cyan corners
+  (`78 fps` WebGL2 Aquarium), and `UIScreen._nativePointsPerMillimeter` (`6.0367 pt/mm`, `460 ppi`) +
+  `UIScreen._pointsPerInch` + glyph-only dock clamping unclipping portrait Safari Emoji icons (`clamped=0`).
 
 Host C geometry tests (runs under CI `*/tests/host.sh`) + macOS `arm64e` dylib compile & sign:
 

@@ -917,11 +917,15 @@ without touching S24 Ultra (`S24U` defaults and non-matching screen geometries r
   nativeAperture=1 jindoDy=7.5` centered the physical S25U punch hole inside the Dynamic Island pill, and rotated
   `MobileSMS` showed no Curtain black rectangle. **Boot 10 (`v0.1.61-s25u.10`, `0fb0e529`) live-verified**
   `1320x2860 @3x 120Hz` (`440x953.3 pt`, `safeTop=50.0`, `corner=17.5`, `jindoDy=5.5`, `nativeAperture=1`, `nativeTime=1`).
-  **Boot 11 implemented / host-tested only (pending Boot 11 phone verification):** `s25u_ui_jindo_dy_for_pill`
-  (targeting `y = 9.8/10.5/8.0 pt` from measured `pill_y`), zero cyan corners (`_SBGainMapView` /
-  `_SBSystemApertureGainMapView` hidden and `CAShapeLayer` capsule masks on `_SBAdaptiveKeyLineBackdropView` /
-  `_UILumaTrackingBackdropView` via concrete `layoutSubviews` hooks), and `InputUI` (`S25U_ROLE_INPUTUI`, `0128`)
-  landscape `UIKeyboardDockView` Emoji/Dictation icon clamping (`s25u_ui_clamp_dock_item_frame`).
+  **Boots 12–15 live-verified (`v0.1.68-s25u.12`..`15`, `f1508a66`, `7cfb5f9c`, `1b87f6b2`):**
+  `s25u_ui_jindo_dy_for_pill` targeting `y = 4.0 pt` (`jindoDy = 10.0 pt` at `440 pt`, idle & expanded Call pill)
+  eliminated top-edge camera cutout bleed on white Settings/Safari backgrounds and active Call pills; deferred
+  animation-safe `SBSystemApertureWindow` transforms (`layer_or_window_is_animating`) eliminated Boot 11A
+  `SpringBoard` freezes; `_SBGainMapView` / `_SBSystemApertureGainMapView` hiding + `CAShapeLayer` capsule masks
+  eliminated cyan corners (confirmed beside `78 fps` WebGL2 Aquarium); and `-[UIScreen _nativePointsPerMillimeter]`
+  (`6.0367 pt/mm`, `460 ppi`) + `-[UIScreen _pointsPerInch]` DPI hooks + glyph-only `UIKeyboardDockView` clamping
+  across `SpringBoard`, UI apps (`MobileSafari`), and `InputUI` (`s25u_ui_adjust_dock_item_for_glyph`) rendered the
+  portrait Safari Emoji/Dictation dock icons unclipped (`clamped=0`).
 
 ### 7.6 Cellular UI & Settings About hook (`userland/cellui`)
 
@@ -937,13 +941,16 @@ empty/placeholder `"Not Available"` text in place and in Preferences-only `@try/
 performGetter]`, `-[PSGAboutDataSource valueForSpecifier:]`, `-[PSGAboutDataSource _carrierVersion:]`). **Boot 7
 (`R5CXC3LHCEZ`, `df44575f`) live-verified** `About` with **0** `Preferences` crashes and rendered `Carrier: AT&T`
 (`PSGAboutDataSource -_carrierVersion: overrode Carrier -> AT&T`) alongside `Modem Firmware: S938USQUDDZJB` (and
-`137 GB` / `131.72 GB` capacity, `5.7 GB of 138 GB used` in iPhone Storage via `0130` `oneios-host-statfs`). **Boot 10
+`137 GB` / `131.72 GB` capacity, `5.7 GB of 138 GB used` in iPhone Storage via `0133` `oneios-host-statfs`). **Boot 10
 (`v0.1.61-s25u.10`, `0fb0e529`) live-verified** `Settings -> Cellular` UI and `FTMInternal` `liboneios-cellui.dylib`
-injection. **Boot 11 (`FTMInternal` `UIWindowScene` dashboard, implemented / host-tested only):** presents a
-`UIWindowScene`-bound Snapdragon X80 dashboard (`cellui_ftm_format_sections`, `pdp_ip0` vs `en1` uplink label from
-`kern.oneios_cell_pdp`) and guards `ABMWrapper` main-thread blocking calls.
+injection. **Boot 15 (`v0.1.68-s25u.15`, `1b87f6b2`) live-verified `FTMInternal` (`*3001#12345#*`)**: dynamic
+`ABMWrapper` method neutralization (`class_copyMethodList` + `cellui_ftm_abm_method_action`), baseband/ABM XPC fast-fail
+(`xpc_connection_create_mach_service`, `dispatch_activate`, `xpc_connection_send_message_with_reply`), fixed CoreTelephony
+setters (`setLegacyInfo:`, `initWithUUID:andSlot:`), and 1 Hz `UIWindowScene` presentation rendered the 8-card Snapdragon
+X80 `5G SA n77` Field Test dashboard (`pdp_ip0`, `MTU 1430`, `VoLTE / IMS Registered`, `S938USQUDDZJB`) with `0`
+`SIGSEGV`, `0` KVC errors, and `0` `FTMInternal` watchdogs.
 
-### 7.7 Opt-in SMS, VoLTE/CallKit, and `pdp_ip0` helpers (`userland/cellsms`, `userland/cellvoice`, `userland/helpers/oneios-pdpd.m`) & Boot 6–11 status
+### 7.7 Opt-in SMS, VoLTE/CallKit, and `pdp_ip0` helpers (`userland/cellsms`, `userland/cellvoice`, `userland/helpers/oneios-pdpd.m`) & Boot 6–15 status
 
 Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{cell-sms,cell-voice}=1`,
 `oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**):
@@ -968,11 +975,12 @@ Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{c
 - **Boot 10 (`v0.1.61-s25u.10`, `0fb0e529`, `1154.5 s`):** `Settings -> Cellular` UI, `Settings -> Passcode` keypad,
   `ONEIOS BIO` (`/dev/oneios-bio`) + `biometrickitd` (`liboneios-bio.dylib`), `fairplayd.H2`, and `akd`
   (`liboneios-anisette.dylib`) ran live with `0` panics and `0` task deaths.
-- **Boot 11 `oneios-pdpd` (`userland/helpers/oneios-pdpd.m`, built by `oneios-tool build helpers core`, implemented / host-tested only):**
-  Phase 1 guest root daemon (`com.oneios.pdpd`, staged via `0121` into `/private/var/oneios/bin/oneios-pdpd`, sysctl-gated
-  via `0131`) polling `kern.oneios_cell_pdp` (`500 ms` `usleep`, zero `poll()`) to configure `pdp_ip0` IPv4, MTU, routes,
-  and `SCDynamicStore` while keeping `en0` above `pdp_ip0` in `Setup:/Network/Global/IPv4` `ServiceOrder`. Stays idle when
-  `pdp_ip0` is absent or `oneios-baseband=1` (`CommCenter` owns `pdp_ip0`).
+- **Boot 15 `oneios-pdpd` (`userland/helpers/oneios-pdpd.m`, built by `oneios-tool build helpers core`, live-verified):**
+  Phase 1 guest root daemon (`com.oneios.pdpd`, staged alongside mandatory signed `arm64e` `oneios-init` via `0121` into
+  `/private/var/oneios/bin/`, sysctl-gated via `0134`) reading `kern.oneios_cell_pdp` (`500 ms` `usleep`, zero `poll()`) to
+  configure `pdp_ip0` IPv4, MTU, fallback default routes, and `SCDynamicStore` (retrying `publish_sc_dynamic_store`, healing
+  `ServiceOrder` drift, and keeping `en0` ranked above `pdp_ip0`). Boot 15 proved live 5G Safari browsing (`https://example.com`
+  and `https://1.1.1.1` with Wi-Fi OFF). Stays idle when `pdp_ip0` is absent or `oneios-baseband=1` (`CommCenter` owns `pdp_ip0`).
 
 ## 8. What launchd, backboardd and SpringBoard need
 

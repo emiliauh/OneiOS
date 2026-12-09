@@ -8,8 +8,7 @@
  
     struct drm_timeline timelines[];
  };
-@@ -1399,34 +1401,113 @@
-       drm_context_retrieve_object_from_blob_id(&kctx->base, blob_id);
+@@ -1400,33 +1402,112 @@
     return dobj ? to_kgsl_object(dobj) : NULL;
  }
  
@@ -338,9 +337,7 @@
     drm_context_object_set_res_id(dctx, &obj->base, res_id);
  
     /* Paged arena BOs have no backing fd of their own, but the guest still
-@@ -3594,6 +3685,141 @@
-    obj->exportable = !!(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE);
-    if (kgsl_diag_enabled())
+@@ -3596,4 +3687,139 @@
        p_atomic_inc(&g_kgsl_diag.stats.dmabuf_blob_exports);
  
 +   return 0;

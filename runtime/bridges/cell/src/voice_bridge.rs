@@ -1447,9 +1447,11 @@ mod tests {
     fn volte_tick_timers_15s_active_keepalive_failed_recovery_and_be_amr_wb_silence() {
         use crate::ims::rtp::{RtpPacket, AMR_SILENCE_NO_DATA_BE};
 
+        type SharedRxQueue = Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>>;
+
         struct SharedVoiceSip {
             sent: Arc<Mutex<Vec<Vec<u8>>>>,
-            rx: Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>>,
+            rx: SharedRxQueue,
         }
         impl SipTransport for SharedVoiceSip {
             fn send_to(&mut self, bytes: &[u8], _remote: SocketAddr) -> Result<(), String> {

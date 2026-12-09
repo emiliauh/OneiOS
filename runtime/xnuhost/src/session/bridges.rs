@@ -528,6 +528,7 @@ struct En1Desired {
 
 type CellIpcFrame = (u16, Vec<u8>);
 type CellIpcSenderSlot = Arc<Mutex<Option<Sender<CellIpcFrame>>>>;
+type CellIpcCallback = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
 
 struct CellIpcWorker {
     tx: CellIpcSenderSlot,
@@ -551,7 +552,7 @@ impl CellIpcWorker {
         Self { tx: Arc::new(Mutex::new(Some(tx))), thread }
     }
 
-    fn callback(&self) -> Arc<dyn Fn(u16, &[u8]) + Send + Sync> {
+    fn callback(&self) -> CellIpcCallback {
         let tx_slot = Arc::clone(&self.tx);
         Arc::new(move |msg_type, payload| {
             let sender = tx_slot.lock().unwrap_or_else(PoisonError::into_inner).clone();

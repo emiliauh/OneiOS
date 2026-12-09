@@ -907,14 +907,18 @@ impl onecell::ims::rtp::RtpAudioHook for VoiceHelperAudioHook {
         if retry {
             if let Some(path) = self.helper_path.as_deref() {
                 st.helper = AudioHelper::spawn_voice(path);
+                let mut restarted = None;
                 if let Some(h) = st.helper.as_ref() {
                     if let Some(codec) = active_codec {
                         let (rate, codec_id) = Self::codec_wire(codec);
                         if h.voice_start(rate, codec_id, u32::from(route)).is_ok() {
-                            st.active = Some((codec, route));
+                            restarted = Some((codec, route));
                         }
                     }
                     let _ = h.voice_route(u32::from(route));
+                }
+                if let Some(active) = restarted {
+                    st.active = Some(active);
                 }
             }
         }

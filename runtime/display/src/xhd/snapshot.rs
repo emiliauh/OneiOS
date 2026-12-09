@@ -29,6 +29,9 @@ struct StripGeom {
     use_aes: bool,
 }
 
+type StripBounds = (u32, u32, u32, u32);
+type StripOut = (Option<StripBounds>, Result<()>);
+
 struct StripTask<'a> {
     walk: Walk<'a>,
     pixels: &'a mut [u8],
@@ -36,7 +39,7 @@ struct StripTask<'a> {
     y_start: u32,
     y_end: u32,
     geom: StripGeom,
-    out: (Option<(u32, u32, u32, u32)>, Result<()>),
+    out: StripOut,
 }
 
 impl StripTask<'_> {
@@ -465,7 +468,7 @@ fn process_strip(
     y_start: u32,
     y_end: u32,
     geom: StripGeom,
-) -> (Option<(u32, u32, u32, u32)>, Result<()>) {
+) -> StripOut {
     let row_bytes = geom.width as usize * 4;
     let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0u32, u32::MAX, 0u32);
     for row in y_start..y_end {

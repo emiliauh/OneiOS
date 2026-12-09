@@ -2691,6 +2691,8 @@ struct VoiceHostVolume {
     saved: Vec<VoiceSavedVolume>,
 }
 
+type MicDoneSignal = Arc<(Mutex<bool>, Condvar)>;
+
 /// Host-side voice call audio helper (`oneios-audio --voice FD`).
 pub struct VoiceHelper {
     sock: OwnedFd,
@@ -2701,7 +2703,7 @@ pub struct VoiceHelper {
     rx_cv: Condvar,
     spk_thread: Mutex<Option<JoinHandle<()>>>,
     mic_thread: Mutex<Option<JoinHandle<()>>>,
-    mic_done: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
+    mic_done: Mutex<Option<MicDoneSignal>>,
     stats: VoiceStats,
     host_volume: Mutex<VoiceHostVolume>,
     phone_state_set: AtomicBool,

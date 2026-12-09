@@ -153,6 +153,66 @@ cellui_rat_to_statusbar_type(const struct ob_cell_state *st)
 	}
 }
 
+/* Maps registered RAT to CTDataStatus.indicator / indicatorOverride. */
+static inline long
+cellui_rat_to_data_status_indicator(const struct ob_cell_state *st)
+{
+	if (!cellui_is_registered(st)) {
+		return 0L;
+	}
+	switch (st->rat) {
+	case OB_CELL_RAT_5G_NR:  return 8L; /* 5G */
+	case OB_CELL_RAT_LTE_CA: return 7L; /* LTE */
+	case OB_CELL_RAT_LTE:    return 7L; /* LTE */
+	case OB_CELL_RAT_3G:     return 3L; /* 3G */
+	case OB_CELL_RAT_EDGE:   return 2L; /* EDGE */
+	case OB_CELL_RAT_GSM:    return 1L; /* GSM / GPRS */
+	default:                 return 0L;
+	}
+}
+
+/* Maps registered RAT to CTDataStatus.radioTechnology. */
+static inline long
+cellui_rat_to_data_status_radio_tech(const struct ob_cell_state *st)
+{
+	if (!cellui_is_registered(st)) {
+		return 0L;
+	}
+	switch (st->rat) {
+	case OB_CELL_RAT_5G_NR:  return 10L; /* NR */
+	case OB_CELL_RAT_LTE_CA: return 7L;  /* LTE */
+	case OB_CELL_RAT_LTE:    return 7L;  /* LTE */
+	case OB_CELL_RAT_3G:     return 2L;  /* UTRAN / 3G */
+	case OB_CELL_RAT_EDGE:   return 0L;
+	case OB_CELL_RAT_GSM:    return 0L;
+	default:                 return 0L;
+	}
+}
+
+/* Maps registered RAT + optional RF SA/NSA flags to CTDataStatus.dataBearerTechnology. */
+static inline long
+cellui_rat_to_data_status_bearer_tech(const struct ob_cell_state *st, const struct ob_cell_rf_state *rf)
+{
+	if (!cellui_is_registered(st)) {
+		return 0L;
+	}
+	switch (st->rat) {
+	case OB_CELL_RAT_5G_NR:
+		if (rf && rf->valid &&
+		    (rf->flags & OB_CELL_RF_FLAG_NR_NSA) != 0u &&
+		    (rf->flags & OB_CELL_RF_FLAG_NR_SA) == 0u) {
+			return 5L; /* NR NSA */
+		}
+		return 6L; /* NR SA */
+	case OB_CELL_RAT_LTE_CA: return 4L; /* LTE */
+	case OB_CELL_RAT_LTE:    return 4L; /* LTE */
+	case OB_CELL_RAT_3G:     return 1L; /* 3G */
+	case OB_CELL_RAT_EDGE:   return 0L;
+	case OB_CELL_RAT_GSM:    return 0L;
+	default:                 return 0L;
+	}
+}
+
 /* Status bar cellular entry state: 5 = active service/searching bar display, 0 = off/disabled. */
 static inline long
 cellui_statusbar_status(const struct ob_cell_state *st)
@@ -1012,16 +1072,16 @@ static inline const char *
 cellui_rf_band_info_key_symbol(const struct ob_cell_rf_state *rf, const struct ob_cell_state *st)
 {
 	if (cellui_rf_is_nr(rf) || (st && st->rat == OB_CELL_RAT_5G_NR)) {
-		return "kCTBandInfo5GBand";
+		return "kCTRegistrationRadioAccessTechnologyNR";
 	}
 	uint8_t rat = (rf && rf->valid) ? rf->rat : (st ? st->rat : OB_CELL_RAT_NONE);
 	if (rat == OB_CELL_RAT_LTE || rat == OB_CELL_RAT_LTE_CA) {
-		return "kCTBandInfoLTEBand";
+		return "kCTRegistrationRadioAccessTechnologyLTE";
 	}
 	if (rat == OB_CELL_RAT_3G) {
-		return "kCTBandInfoUTRANBand";
+		return "kCTRegistrationRadioAccessTechnologyUTRAN";
 	}
-	return "kCTBandInfoGSMBand";
+	return "kCTRegistrationRadioAccessTechnologyGSM";
 }
 
 static inline void

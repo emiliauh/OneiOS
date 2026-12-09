@@ -114,6 +114,40 @@ pub fn opaque_bgrx() -> bool {
     });
     OPAQUE_BGRX.load(Ordering::Acquire)
 }
+
+/// Opt-in identical no-GPU flush skip (`ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1`), off by default so S24 Ultra is unchanged.
+static SKIP_SAME_NO_GPU_FLUSH: OnceLock<bool> = OnceLock::new();
+
+fn skip_same_no_gpu_flush() -> bool {
+    *SKIP_SAME_NO_GPU_FLUSH.get_or_init(|| std::env::var_os("ONEIOS_SKIP_SAME_NO_GPU_FLUSH").is_some_and(|v| v == "1"))
+}
+
+/// Returns `true` only when a blob scanout flush repeats the exact same scanout resource, geometry/format, and GPU/2D
+/// generation within 250 ms after the first guest frame has already appeared.
+#[allow(clippy::too_many_arguments)]
+fn should_skip_same_no_gpu_flush(
+    enabled: bool,
+    first_frame: bool,
+    id: u32,
+    scan: Scan,
+    gpu_gen: u64,
+    xfer_gen: u64,
+    last_id: u32,
+    last_scan: Scan,
+    last_gpu_gen: u64,
+    last_xfer_gen: u64,
+    now_ns: u64,
+    last_ns: u64,
+) -> bool {
+    enabled
+        && first_frame
+        && gpu_gen > 0
+        && id == last_id
+        && scan == last_scan
+        && gpu_gen == last_gpu_gen
+        && xfer_gen == last_xfer_gen
+        && now_ns.saturating_sub(last_ns) < 250_000_000
+}
 /// The live blobs at most (C: an open-addressed table of 1 << 15 slots, three quarters full at most).
 const MAX_BLOBS: usize = (1 << 15) / 4 * 3;
 const WORKER_IOV: usize = 256;
@@ -397,7 +431,7 @@ struct Ctx {
 }
 
 /// The scanout when it is a blob.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Scan {
     width: u32,
     height: u32,
@@ -990,6 +1024,14 @@ struct Core {
     noted_unref: u64,
     scan: Scan,
     display_seq: u64,
+    gpu_submit_gen: u64,
+    transfer_2d_gen: u64,
+    last_flushed_id: u32,
+    last_flushed_scan: Scan,
+    last_flushed_gpu_gen: u64,
+    last_flushed_2d_gen: u64,
+    last_flushed_ns: u64,
+    no_gpu_skips: u64,
     flush_note: FlushNote,
     /// Scratch buffers for synchronous 2D `handle()` on queue 0.
     scratch: Scratch,
@@ -1267,8 +1309,30 @@ impl Gpu {
         if w == 0 || hgt == 0 {
             return OffLock::Done(RESP_OK_NODATA);
         }
-        let entries = c.blobs.as_ref().unwrap().get(&id).unwrap().entries.clone();
         let start_ns = time::monotonic_ns();
+        if should_skip_same_no_gpu_flush(
+            skip_same_no_gpu_flush(),
+            c.first_frame,
+            id,
+            c.scan,
+            c.gpu_submit_gen,
+            c.transfer_2d_gen,
+            c.last_flushed_id,
+            c.last_flushed_scan,
+            c.last_flushed_gpu_gen,
+            c.last_flushed_2d_gen,
+            start_ns,
+            c.last_flushed_ns,
+        ) {
+            c.no_gpu_skips += 1;
+            return OffLock::Done(RESP_OK_NODATA);
+        }
+        let entries = c.blobs.as_ref().unwrap().get(&id).unwrap().entries.clone();
+        c.last_flushed_id = id;
+        c.last_flushed_scan = c.scan;
+        c.last_flushed_gpu_gen = c.gpu_submit_gen;
+        c.last_flushed_2d_gen = c.transfer_2d_gen;
+        c.last_flushed_ns = start_ns;
         crate::frame_path::flush(start_ns / 1000);
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
         if self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct() {
@@ -1543,6 +1607,7 @@ impl Gpu {
                     return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 b?;
+                c.gpu_submit_gen = c.gpu_submit_gen.wrapping_add(1);
                 (OffLock::Submit3d { ctx: h.ctx, hint: h.pad, off: HDR + 8, len: size }, HDR)
             }
             CMD_RESOURCE_CREATE_BLOB => return Some((self.plan_create_blob(c, h, body), HDR)),
@@ -1971,6 +2036,7 @@ impl Gpu {
                     let to = ((rect.y + y) as usize * r.width as usize + rect.x as usize) * r.dbpp as usize;
                     convert_to(&mut r.pixels[to..], r.dformat, row, r.format, rect.w as usize);
                 }
+                c.transfer_2d_gen = c.transfer_2d_gen.wrapping_add(1);
                 status
             }
             CMD_RESOURCE_FLUSH => {
@@ -2099,6 +2165,7 @@ impl Gpu {
         c.res.clear();
         c.scanout_resource = 0;
         c.scan.width = 0;
+        c.last_flushed_id = 0;
         let Some(blobs) = c.blobs.as_mut() else {
             lock(&self.lanes).fences.clear();
             return;
@@ -2802,6 +2869,14 @@ pub fn create_in(
         noted_unref: 0,
         scan: Scan::default(),
         display_seq: 0,
+        gpu_submit_gen: 0,
+        transfer_2d_gen: 0,
+        last_flushed_id: 0,
+        last_flushed_scan: Scan::default(),
+        last_flushed_gpu_gen: 0,
+        last_flushed_2d_gen: 0,
+        last_flushed_ns: 0,
+        no_gpu_skips: 0,
         flush_note: FlushNote::default(),
         scratch: Scratch::default(),
     };
@@ -3195,5 +3270,47 @@ mod opaque_bgrx_tests {
 
         convert_with_opaque(&mut out, &src, FMT_BGRA, 2, true);
         assert_eq!(out, src);
+    }
+
+    #[test]
+    fn skip_same_no_gpu_flush_conditions() {
+        let scan = Scan { width: 1320, height: 2860, format: FMT_BGRX, stride: 5376, offset: 0 };
+        let last_ns = 1_000_000_000u64;
+        let within_ns = last_ns + 249_999_999;
+
+        // Happy path: all conditions match within 250 ms.
+        assert!(should_skip_same_no_gpu_flush(true, true, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+
+        // Disabled (S24U default).
+        assert!(!should_skip_same_no_gpu_flush(false, true, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        // Before first guest frame.
+        assert!(!should_skip_same_no_gpu_flush(true, false, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        // No GPU submit yet (gpu_gen == 0).
+        assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 0, 3, 7, scan, 0, 3, within_ns, last_ns));
+        // Different resource id.
+        assert!(!should_skip_same_no_gpu_flush(true, true, 8, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        // Changed scan geometry/format/stride/offset.
+        let mut diff_scan = scan;
+        diff_scan.offset = 4096;
+        assert!(!should_skip_same_no_gpu_flush(true, true, 7, diff_scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        // New GPU submit.
+        assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 43, 3, 7, scan, 42, 3, within_ns, last_ns));
+        // New 2D transfer.
+        assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 42, 4, 7, scan, 42, 3, within_ns, last_ns));
+        // 250 ms safety refresh boundary (>= 250_000_000 ns).
+        assert!(!should_skip_same_no_gpu_flush(
+            true,
+            true,
+            7,
+            scan,
+            42,
+            3,
+            7,
+            scan,
+            42,
+            3,
+            last_ns + 250_000_000,
+            last_ns
+        ));
     }
 }

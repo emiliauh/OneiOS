@@ -892,21 +892,72 @@ test_native_ct_band_sim_and_radio_helpers(void)
 	rf.valid = 1u;
 	rf.rat = OB_CELL_RAT_5G_NR;
 	rf.flags = OB_CELL_RF_FLAG_NR_SA;
-	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfo5GBand") == 0);
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTRegistrationRadioAccessTechnologyNR") == 0);
 
 	ob_cell_rf_state_init(&rf);
 	rf.valid = 1u;
 	rf.rat = OB_CELL_RAT_LTE_CA;
 	st.rat = OB_CELL_RAT_LTE_CA;
-	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfoLTEBand") == 0);
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTRegistrationRadioAccessTechnologyLTE") == 0);
 
 	rf.rat = OB_CELL_RAT_3G;
 	st.rat = OB_CELL_RAT_3G;
-	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfoUTRANBand") == 0);
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTRegistrationRadioAccessTechnologyUTRAN") == 0);
 
 	rf.rat = OB_CELL_RAT_GSM;
 	st.rat = OB_CELL_RAT_GSM;
-	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfoGSMBand") == 0);
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTRegistrationRadioAccessTechnologyGSM") == 0);
+
+	/* CTDataStatus indicator / radioTechnology / dataBearerTechnology enum mappings. */
+	assert(cellui_rat_to_data_status_indicator(NULL) == 0L);
+	assert(cellui_rat_to_data_status_radio_tech(NULL) == 0L);
+	assert(cellui_rat_to_data_status_bearer_tech(NULL, NULL) == 0L);
+
+	st.reg_state = OB_CELL_REG_SEARCHING;
+	st.rat = OB_CELL_RAT_5G_NR;
+	assert(cellui_rat_to_data_status_indicator(&st) == 0L);
+	assert(cellui_rat_to_data_status_radio_tech(&st) == 0L);
+	assert(cellui_rat_to_data_status_bearer_tech(&st, NULL) == 0L);
+
+	st.reg_state = OB_CELL_REG_HOME;
+	st.rat = OB_CELL_RAT_5G_NR;
+	assert(cellui_rat_to_data_status_indicator(&st) == 8L);
+	assert(cellui_rat_to_data_status_radio_tech(&st) == 10L);
+	assert(cellui_rat_to_data_status_bearer_tech(&st, NULL) == 6L);
+
+	ob_cell_rf_state_init(&rf);
+	rf.valid = 1u;
+	rf.rat = OB_CELL_RAT_5G_NR;
+	rf.flags = OB_CELL_RF_FLAG_NR_SA;
+	assert(cellui_rat_to_data_status_bearer_tech(&st, &rf) == 6L);
+
+	rf.flags = OB_CELL_RF_FLAG_NR_NSA;
+	assert(cellui_rat_to_data_status_bearer_tech(&st, &rf) == 5L);
+
+	st.rat = OB_CELL_RAT_LTE;
+	assert(cellui_rat_to_data_status_indicator(&st) == 7L);
+	assert(cellui_rat_to_data_status_radio_tech(&st) == 7L);
+	assert(cellui_rat_to_data_status_bearer_tech(&st, &rf) == 4L);
+
+	st.rat = OB_CELL_RAT_LTE_CA;
+	assert(cellui_rat_to_data_status_indicator(&st) == 7L);
+	assert(cellui_rat_to_data_status_radio_tech(&st) == 7L);
+	assert(cellui_rat_to_data_status_bearer_tech(&st, &rf) == 4L);
+
+	st.rat = OB_CELL_RAT_3G;
+	assert(cellui_rat_to_data_status_indicator(&st) == 3L);
+	assert(cellui_rat_to_data_status_radio_tech(&st) == 2L);
+	assert(cellui_rat_to_data_status_bearer_tech(&st, NULL) == 1L);
+
+	st.rat = OB_CELL_RAT_EDGE;
+	assert(cellui_rat_to_data_status_indicator(&st) == 2L);
+	assert(cellui_rat_to_data_status_radio_tech(&st) == 0L);
+	assert(cellui_rat_to_data_status_bearer_tech(&st, NULL) == 0L);
+
+	st.rat = OB_CELL_RAT_GSM;
+	assert(cellui_rat_to_data_status_indicator(&st) == 1L);
+	assert(cellui_rat_to_data_status_radio_tech(&st) == 0L);
+	assert(cellui_rat_to_data_status_bearer_tech(&st, NULL) == 0L);
 }
 
 int

@@ -2461,15 +2461,22 @@ mod machine {
             // cpu-ui-hold-ms (fix/120fps-latency): an interactive (realtime/UI) turn latches its clamp as the idle
             // thread's held clamp and extends the hold (cpu::stamp_ui_turn); idle()'s drop to 0 waits it out.
             cpu::stamp_ui_turn(v, class, entered, lo);
+            let th_lo = cpu::quantize_uclamp(cpu::thread_active_uclamp_floor(
+                lo,
+                cpu::idle_clamp(v, entered),
+                class == 3,
+                cpu::UI_HOLD_THREAD.load(Relaxed),
+            ))
+            .min(hi);
             let cached = th.uclamp.load(Relaxed);
             let hold_ticks = cpu::counter_hz() / 500;
             let elapsed = entered.saturating_sub(th.uclamp_at.load(Relaxed));
-            let (need_sys, want) = should_apply_thread_uclamp(cached, lo, hi, class == 3, elapsed, hold_ticks);
+            let (need_sys, want) = should_apply_thread_uclamp(cached, th_lo, hi, class == 3, elapsed, hold_ticks);
             if need_sys {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
                     // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN | UTIL_CLAMP_MAX
-                    if sched_setattr_uclamp(tid as i32, 0x18 | 0x20 | 0x40, lo, hi) == 0 || errno() != libc::EINTR {
+                    if sched_setattr_uclamp(tid as i32, 0x18 | 0x20 | 0x40, th_lo, hi) == 0 || errno() != libc::EINTR {
                         th.uclamp.store(want, Relaxed);
                         th.uclamp_at.store(entered, Relaxed);
                     }
@@ -2477,7 +2484,7 @@ mod machine {
                 }
             } else if cached == 0 {
                 th.uclamp.store(want, Relaxed);
-            } else if cached == want && lo != 0 {
+            } else if cached == want && th_lo != 0 {
                 th.uclamp_at.store(entered, Relaxed);
             }
         }

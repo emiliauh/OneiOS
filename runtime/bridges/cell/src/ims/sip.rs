@@ -56,6 +56,12 @@ impl SipTransportKind {
             Self::Tcp => "tcp",
         }
     }
+    pub fn via_rport_suffix(self) -> &'static str {
+        match self {
+            Self::Udp => ";rport",
+            Self::Tcp => "",
+        }
+    }
 }
 
 pub fn format_sip_host(ip: IpAddr) -> String {
@@ -140,15 +146,32 @@ impl SipMessage {
         self.headers.push((name.to_owned(), value.into()));
     }
 
-    /// Updates the topmost `Via` sent-by protocol token (`SIP/2.0/UDP` <-> `SIP/2.0/TCP`) to match the actual wire transport.
+    /// Updates the topmost `Via` sent-by protocol token (`SIP/2.0/UDP` <-> `SIP/2.0/TCP`), strips/restores
+    /// `;rport`, and aligns `Contact` `;transport=tcp` / `;transport=udp` to match the actual wire transport.
     pub fn set_top_via_transport(&mut self, tp: SipTransportKind) {
+        let mut updated_via = false;
+        let want_param = format!(";transport={}", tp.uri_param());
         for (k, v) in &mut self.headers {
-            if canonical_header_name(k).eq_ignore_ascii_case("Via") {
+            let canon = canonical_header_name(k);
+            if !updated_via && canon.eq_ignore_ascii_case("Via") {
                 let want = format!("SIP/2.0/{} ", tp.via_proto());
                 if let Some(rest) = v.strip_prefix("SIP/2.0/UDP ").or_else(|| v.strip_prefix("SIP/2.0/TCP ")) {
-                    *v = format!("{want}{rest}");
+                    let mut parts: Vec<&str> = rest
+                        .split(';')
+                        .filter(|p| {
+                            let pt = p.trim();
+                            !pt.eq_ignore_ascii_case("rport")
+                                && !pt.split_once('=').is_some_and(|(pk, _)| pk.trim().eq_ignore_ascii_case("rport"))
+                        })
+                        .collect();
+                    if tp == SipTransportKind::Udp {
+                        parts.push("rport");
+                    }
+                    *v = format!("{want}{}", parts.join(";"));
                 }
-                break;
+                updated_via = true;
+            } else if canon.eq_ignore_ascii_case("Contact") {
+                *v = replace_contact_transport(v, &want_param);
             }
         }
     }
@@ -317,6 +340,51 @@ fn split_csv_preserving_angles(val: &str) -> Vec<String> {
         out.push(t);
     }
     out
+}
+
+fn replace_contact_transport(hdr: &str, want_param: &str) -> String {
+    let lower = hdr.to_ascii_lowercase();
+    for needle in [";transport=udp", ";transport=tcp"] {
+        if let Some(pos) = lower.find(needle) {
+            let mut out = String::with_capacity(hdr.len() + want_param.len());
+            out.push_str(&hdr[..pos]);
+            out.push_str(want_param);
+            out.push_str(&hdr[pos + needle.len()..]);
+            return out;
+        }
+    }
+    hdr.to_owned()
+}
+
+fn contact_matches_ue(contact: &str, ue_ip: IpAddr, port_s: u16) -> bool {
+    let addr = extract_addr_spec(contact);
+    let no_scheme = addr
+        .strip_prefix("sip:")
+        .or_else(|| addr.strip_prefix("sips:"))
+        .or_else(|| addr.strip_prefix("SIP:"))
+        .or_else(|| addr.strip_prefix("SIPS:"))
+        .unwrap_or(addr.as_str());
+    let before_params = no_scheme.split([';', '?']).next().unwrap_or(no_scheme).trim();
+    let hostport = before_params.rsplit_once('@').map_or(before_params, |(_, hp)| hp).trim();
+    if let Some(rest) = hostport.strip_prefix('[') {
+        if let Some((ip_s, tail)) = rest.split_once(']') {
+            if let Some(port_s_str) = tail.strip_prefix(':') {
+                if let (Ok(ip), Ok(port)) = (ip_s.parse::<IpAddr>(), port_s_str.parse::<u16>()) {
+                    return ip == ue_ip && port == port_s;
+                }
+            }
+        }
+    } else if let Some((ip_s, port_s_str)) = hostport.rsplit_once(':') {
+        if let (Ok(ip), Ok(port)) = (ip_s.parse::<IpAddr>(), port_s_str.parse::<u16>()) {
+            return ip == ue_ip && port == port_s;
+        }
+    }
+    let ue_host_port = format!("{}:{port_s}", format_sip_host(ue_ip));
+    if let Some(idx) = addr.find(&ue_host_port) {
+        let tail = &addr[idx + ue_host_port.len()..];
+        return tail.is_empty() || !tail.as_bytes()[0].is_ascii_digit();
+    }
+    false
 }
 
 fn extract_addr_spec(hdr: &str) -> String {
@@ -873,7 +941,12 @@ impl SipUa {
         let branch = self.next_branch();
         msg.push_header(
             "Via",
-            format!("SIP/2.0/{} {host}:{};branch={branch};rport", self.cfg.transport.via_proto(), self.cfg.port_s),
+            format!(
+                "SIP/2.0/{} {host}:{};branch={branch}{}",
+                self.cfg.transport.via_proto(),
+                self.cfg.port_s,
+                self.cfg.transport.via_rport_suffix()
+            ),
         );
         msg.push_header("Max-Forwards", "70");
         msg.push_header("Route", self.active_pcscf_route_header());
@@ -911,7 +984,12 @@ impl SipUa {
         let branch = self.next_branch();
         msg.push_header(
             "Via",
-            format!("SIP/2.0/{} {host}:{};branch={branch};rport", self.cfg.transport.via_proto(), self.cfg.port_c),
+            format!(
+                "SIP/2.0/{} {host}:{};branch={branch}{}",
+                self.cfg.transport.via_proto(),
+                self.cfg.port_c,
+                self.cfg.transport.via_rport_suffix()
+            ),
         );
         msg.push_header("Max-Forwards", "70");
         msg.push_header("Route", self.pcscf_route_header());
@@ -967,11 +1045,15 @@ impl SipUa {
                     }
                 }
             }
-            let parsed_exp = resp
-                .headers_all("Contact")
-                .into_iter()
-                .flat_map(split_csv_preserving_angles)
-                .find_map(|c| extract_uri_param(&c, "expires").and_then(|v| v.parse::<u64>().ok()))
+            let contacts: Vec<String> =
+                resp.headers_all("Contact").into_iter().flat_map(split_csv_preserving_angles).collect();
+            let parsed_exp = contacts
+                .iter()
+                .filter(|c| contact_matches_ue(c, self.cfg.ue_ip, self.cfg.port_s))
+                .find_map(|c| extract_uri_param(c, "expires").and_then(|v| v.parse::<u64>().ok()))
+                .or_else(|| {
+                    contacts.iter().find_map(|c| extract_uri_param(c, "expires").and_then(|v| v.parse::<u64>().ok()))
+                })
                 .or_else(|| resp.header("Expires").and_then(|v| v.trim().parse::<u64>().ok()))
                 .unwrap_or(3600);
             self.reg_expires_secs = parsed_exp.clamp(60, 3600);
@@ -984,14 +1066,17 @@ impl SipUa {
                 resp.header("WWW-Authenticate").ok_or(SipError::Aka(AkaError::MissingField("WWW-Authenticate")))?;
             let ch = parse_www_authenticate(www_auth).map_err(SipError::Aka)?;
             let sec_srv_vals = resp.headers_all("Security-Server");
-            let sec = if sec_srv_vals.is_empty() {
-                self.negotiated_sec.clone().ok_or(SipError::NoSecurityServer)?
+            let (sec, sec_verify) = if sec_srv_vals.is_empty() {
+                let sec = self.negotiated_sec.clone().ok_or(SipError::NoSecurityServer)?;
+                let sv = self.security_verify.clone().unwrap_or_else(|| format_security_verify(&sec));
+                (sec, sv)
             } else {
-                let sec_srv_hdr = sec_srv_vals.join(", ");
+                let sec_srv_hdr =
+                    sec_srv_vals.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
                 let sec_offers = parse_security_server(&sec_srv_hdr);
-                sec_offers.into_iter().next().ok_or(SipError::NoSecurityServer)?
+                let sec = sec_offers.into_iter().next().ok_or(SipError::NoSecurityServer)?;
+                (sec, sec_srv_hdr)
             };
-            let sec_verify = format_security_verify(&sec);
             self.security_verify = Some(sec_verify.clone());
             self.negotiated_sec = Some(sec.clone());
 
@@ -1011,7 +1096,11 @@ impl SipUa {
             let mut msg = SipMessage::request("REGISTER", &uri);
             msg.push_header(
                 "Via",
-                format!("SIP/2.0/{} {host}:{via_port};branch={branch};rport", self.cfg.transport.via_proto()),
+                format!(
+                    "SIP/2.0/{} {host}:{via_port};branch={branch}{}",
+                    self.cfg.transport.via_proto(),
+                    self.cfg.transport.via_rport_suffix()
+                ),
             );
             msg.push_header("Max-Forwards", "70");
             msg.push_header("Route", self.pcscf_route_header());
@@ -1110,7 +1199,12 @@ impl SipUa {
         let mut msg = SipMessage::request("INVITE", &target_uri);
         msg.push_header(
             "Via",
-            format!("SIP/2.0/{} {host}:{};branch={branch};rport", self.cfg.transport.via_proto(), self.cfg.port_s),
+            format!(
+                "SIP/2.0/{} {host}:{};branch={branch}{}",
+                self.cfg.transport.via_proto(),
+                self.cfg.port_s,
+                self.cfg.transport.via_rport_suffix()
+            ),
         );
         msg.push_header("Max-Forwards", "70");
         for sr in &initial_routes {
@@ -1123,7 +1217,6 @@ impl SipUa {
         msg.push_header("CSeq", "1 INVITE");
         msg.push_header("Contact", self.contact_header(self.cfg.port_s, false));
         msg.push_header("Supported", "100rel, precondition");
-        msg.push_header("Require", "sec-agree");
         msg.push_header("Proxy-Require", "sec-agree");
         msg.push_header("P-Access-Network-Info", self.p_access_network_info());
         msg.push_header("P-Preferred-Service", "urn:urn-7:3gpp-service.ims.icsi.mmtel");
@@ -1181,6 +1274,7 @@ impl SipUa {
         let branch_update = self.next_branch();
         let host = format_sip_host(self.cfg.ue_ip);
         let via_proto = self.cfg.transport.via_proto();
+        let via_rport = self.cfg.transport.via_rport_suffix();
         let port_s = self.cfg.port_s;
         let sv = self.security_verify.clone();
         let pub_uri = self.preferred_public_uri().to_owned();
@@ -1214,7 +1308,7 @@ impl SipUa {
             None => format!("<{}>", dlg.remote_uri),
         };
         let push_common_headers = |msg: &mut SipMessage, branch: &str, cseq: String| {
-            msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={branch};rport"));
+            msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={branch}{via_rport}"));
             msg.push_header("Max-Forwards", "70");
             for r in &dlg.route_set {
                 msg.push_header("Route", r.clone());
@@ -1357,6 +1451,7 @@ impl SipUa {
         let branch = self.next_branch();
         let host = format_sip_host(self.cfg.ue_ip);
         let via_proto = self.cfg.transport.via_proto();
+        let via_rport = self.cfg.transport.via_rport_suffix();
         let port_s = self.cfg.port_s;
         let sv = self.security_verify.clone();
         let contact = self.contact_header(self.cfg.port_s, false);
@@ -1373,7 +1468,7 @@ impl SipUa {
 
         let req_uri = dlg.remote_target.clone().unwrap_or_else(|| dlg.remote_uri.clone());
         let mut msg = SipMessage::request("INVITE", &req_uri);
-        msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={branch};rport"));
+        msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={branch}{via_rport}"));
         msg.push_header("Max-Forwards", "70");
         for r in &dlg.route_set {
             msg.push_header("Route", r.clone());
@@ -1400,6 +1495,7 @@ impl SipUa {
         let branch = self.next_branch();
         let host = format_sip_host(self.cfg.ue_ip);
         let via_proto = self.cfg.transport.via_proto();
+        let via_rport = self.cfg.transport.via_rport_suffix();
         let port_s = self.cfg.port_s;
         let sv = self.security_verify.clone();
         let pub_uri = self.preferred_public_uri().to_owned();
@@ -1414,7 +1510,7 @@ impl SipUa {
         };
         let req_uri = dlg.remote_target.clone().unwrap_or_else(|| dlg.remote_uri.clone());
         let mut msg = SipMessage::request(method, &req_uri);
-        msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={branch};rport"));
+        msg.push_header("Via", format!("SIP/2.0/{via_proto} {host}:{port_s};branch={branch}{via_rport}"));
         msg.push_header("Max-Forwards", "70");
         for r in &dlg.route_set {
             msg.push_header("Route", r.clone());
@@ -1586,7 +1682,12 @@ impl SipUa {
         let mut msg = SipMessage::request("MESSAGE", &uri);
         msg.push_header(
             "Via",
-            format!("SIP/2.0/{} {host}:{};branch={branch};rport", self.cfg.transport.via_proto(), self.cfg.port_s),
+            format!(
+                "SIP/2.0/{} {host}:{};branch={branch}{}",
+                self.cfg.transport.via_proto(),
+                self.cfg.port_s,
+                self.cfg.transport.via_rport_suffix()
+            ),
         );
         msg.push_header("Max-Forwards", "70");
         for sr in &routes {
@@ -1764,7 +1865,7 @@ mod tests {
         assert_eq!(routes.len(), 2);
         assert!(routes[0].contains("2001:1890:1001:2::1") && routes[0].contains(":6101;"));
         assert!(routes[1].contains("scscf.att.net"));
-        assert_eq!(invite.header("Require"), Some("sec-agree"));
+        assert_eq!(invite.header("Require"), None);
         assert_eq!(invite.header("Proxy-Require"), Some("sec-agree"));
         assert_eq!(invite.header("P-Access-Network-Info"), Some("3GPP-NR-FDD"));
         assert_eq!(invite.header("P-Preferred-Service"), Some("urn:urn-7:3gpp-service.ims.icsi.mmtel"));
@@ -1866,6 +1967,8 @@ mod tests {
         assert!(refresh.header("Via").unwrap().starts_with("SIP/2.0/UDP "));
         refresh.set_top_via_transport(SipTransportKind::Tcp);
         assert!(refresh.header("Via").unwrap().starts_with("SIP/2.0/TCP "));
+        assert!(!refresh.header("Via").unwrap().contains(";rport"));
+        assert!(refresh.header("Contact").unwrap().contains(";transport=tcp>"));
     }
 
     #[test]
@@ -1899,5 +2002,89 @@ mod tests {
         let parsed = SipMessage::parse(&msg.encode()).unwrap();
         assert_eq!(parsed.header("Content-Type"), Some("application/vnd.3gpp.sms"));
         assert_eq!(parsed.body, rp);
+    }
+
+    #[test]
+    fn ue_matched_contact_expires_and_multi_clause_security_verify_and_tcp_via_contact() {
+        let cfg = SipUaConfig {
+            ue_ip: "2600:387:1:2::5".parse().unwrap(),
+            pcscf_ip: "2001:1890:1001:2::1".parse().unwrap(),
+            pcscf_port: 5060,
+            port_c: 6100,
+            port_s: 6101,
+            spi_c: 0x2001,
+            spi_s: 0x2002,
+            impi: "310280123456789@ims.mnc280.mcc310.3gppnetwork.org".into(),
+            impu: "sip:310280123456789@ims.mnc280.mcc310.3gppnetwork.org".into(),
+            domain: "ims.mnc280.mcc310.3gppnetwork.org".into(),
+            transport: SipTransportKind::Udp,
+        };
+        let mut ua = SipUa::new(cfg);
+        let sim = MockSimAka { autn_calls: Mutex::new(0), force_auts_first: false };
+
+        let nonce_b64 = base64_encode(&[0x4bu8; 32]);
+        let clause_tls = "tls;q=0.1";
+        let clause_aes =
+            "ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;spi-c=9001;spi-s=9002;port-c=6100;port-s=6101;q=0.9";
+        let clause_null =
+            "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=9003;spi-s=9004;port-c=6100;port-s=6101;q=0.5";
+
+        let mut resp401 = SipMessage::response(401, "Unauthorized");
+        resp401.push_header("CSeq", "1 REGISTER");
+        resp401.push_header(
+            "WWW-Authenticate",
+            format!("Digest realm=\"ims.mnc280.mcc310.3gppnetwork.org\", nonce=\"{nonce_b64}\", algorithm=AKAv1-MD5, qop=\"auth\""),
+        );
+        resp401.push_header("Security-Server", format!("{clause_tls}, {clause_aes}"));
+        resp401.push_header("Security-Server", clause_null);
+
+        let step = ua.handle_register_response(&resp401, &sim, Duration::from_secs(1)).unwrap();
+        let expected_sv = format!("{clause_tls}, {clause_aes}, {clause_null}");
+        assert_eq!(ua.security_verify.as_deref(), Some(expected_sv.as_str()));
+        match step {
+            RegisterStep::NeedIpsecAndAuth { register_msg, .. } => {
+                assert_eq!(register_msg.header("Security-Verify"), Some(expected_sv.as_str()));
+            }
+            other => panic!("expected NeedIpsecAndAuth, got {other:?}"),
+        }
+
+        // First Contact belongs to a stale UE registration (expires=60), second is our [ue_ip]:port_s (expires=1800).
+        let mut resp200 = SipMessage::response(200, "OK");
+        resp200.push_header("CSeq", "2 REGISTER");
+        resp200.push_header("Contact", "<sip:u@[2600:387:1:2::99]:5060;transport=udp>;expires=60");
+        resp200.push_header("Contact", "<sip:u@[2600:387:1:2::5]:6101;transport=udp>;expires=1800");
+        resp200.push_header("Expires", "90");
+        ua.handle_register_response(&resp200, &sim, Duration::from_secs(1)).unwrap();
+        assert_eq!(ua.reg_expires_secs, 1800);
+
+        // Generic Contact / Expires fallback when UE Contact has no expires=.
+        let mut resp200_fallback = SipMessage::response(200, "OK");
+        resp200_fallback.push_header("CSeq", "3 REGISTER");
+        resp200_fallback.push_header("Contact", "<sip:u@[2600:387:1:2::5]:6101;transport=udp>");
+        resp200_fallback.push_header("Expires", "420");
+        ua.handle_register_response(&resp200_fallback, &sim, Duration::from_secs(1)).unwrap();
+        assert_eq!(ua.reg_expires_secs, 420);
+
+        // INVITE omits Require: sec-agree while keeping Proxy-Require: sec-agree and full Security-Verify.
+        let mut invite = ua.start_outgoing_invite(7, "611", 40000);
+        assert_eq!(invite.header("Require"), None);
+        assert_eq!(invite.header("Proxy-Require"), Some("sec-agree"));
+        assert_eq!(invite.header("Security-Verify"), Some(expected_sv.as_str()));
+        assert!(invite.header("Via").unwrap().contains(";rport"));
+        assert!(invite.header("Contact").unwrap().contains(";transport=udp>"));
+
+        // Switching to TCP strips ;rport from Via and aligns Contact ;transport=tcp.
+        invite.set_top_via_transport(SipTransportKind::Tcp);
+        let tcp_via = invite.header("Via").unwrap();
+        assert!(tcp_via.starts_with("SIP/2.0/TCP "));
+        assert!(!tcp_via.contains(";rport"), "{tcp_via}");
+        assert!(invite.header("Contact").unwrap().contains(";transport=tcp>"));
+        assert!(!invite.header("Contact").unwrap().contains(";transport=udp>"));
+
+        // Switching back to UDP restores ;rport and ;transport=udp.
+        invite.set_top_via_transport(SipTransportKind::Udp);
+        assert!(invite.header("Via").unwrap().starts_with("SIP/2.0/UDP "));
+        assert!(invite.header("Via").unwrap().contains(";rport"));
+        assert!(invite.header("Contact").unwrap().contains(";transport=udp>"));
     }
 }

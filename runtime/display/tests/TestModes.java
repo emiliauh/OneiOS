@@ -578,5 +578,15 @@ public final class TestModes {
                 && OneiOSDisplay.parseMinHz("bad") == 0
                 && OneiOSDisplay.parseMinHz(null) == 0,
                 "parseMinHz validates positive integers cleanly");
+
+        check(OneiOSDisplay.defaultMinHz("0", "SM-S938B", "pa3q") == 0
+                && OneiOSDisplay.defaultMinHz("90", "SM-S928B", "e3q") == 90
+                && OneiOSDisplay.defaultMinHz(null, "SM-S938B", "e3q") == 120
+                && OneiOSDisplay.defaultMinHz("", "SM-S938U", "") == 120
+                && OneiOSDisplay.defaultMinHz("", "custom", "pa3q") == 120
+                && OneiOSDisplay.defaultMinHz(null, "SM-S928B", "e3q") == 0
+                && OneiOSDisplay.defaultMinHz("", "", "") == 0
+                && "".equals(OneiOSDisplay.readSystemProp("ro.product.model")),
+                "defaultMinHz auto-locks 120 Hz on SM-S938*/pa3q unless env overrides, leaves S24U at 0, and readSystemProp is safe on host JVM");
     }
 }

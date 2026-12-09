@@ -16,7 +16,7 @@ use self::sip::{
     SipMessage, SipStartLine, SipTransportKind, SipUa, SipUaConfig,
 };
 use self::xfrm::{ImsIpsecGuard, NetlinkXfrmClient, XfrmBackend};
-use crate::iradio::RadioTech;
+use crate::iradio::{zeroize_string, RadioTech};
 use crate::iradio_voice::{IsimIdentity, SimAkaBackend};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -321,7 +321,7 @@ impl TcpSipTransport {
         Ok(Self { stream, peer, rx_buf: Vec::with_capacity(TCP_SIP_BUF_CAP) })
     }
 
-    /// Connects to `remote` bound to `local_ip:local_port` (falling back to ephemeral port on `EADDRINUSE`) and `ifname`.
+    /// Connects to `remote` strictly bound to `local_ip:local_port` and `ifname` (never falls back to ephemeral port).
     pub fn connect_bound(
         local_ip: IpAddr,
         local_port: u16,
@@ -354,15 +354,16 @@ impl TcpSipTransport {
         let (local_ss, local_len) = to_sockaddr_storage(SocketAddr::new(local_ip, local_port));
         // SAFETY: `local_ss` is a valid initialized sockaddr of length `local_len`.
         let bind_rc = unsafe { libc::bind(fd, (&local_ss as *const libc::sockaddr_storage).cast(), local_len) };
-        if bind_rc != 0 && local_port != 0 {
-            let (ephem_ss, ephem_len) = to_sockaddr_storage(SocketAddr::new(local_ip, 0));
-            // SAFETY: fallback bind to ephemeral local port on the same interface IP.
-            if unsafe { libc::bind(fd, (&ephem_ss as *const libc::sockaddr_storage).cast(), ephem_len) } != 0 {
-                let err = std::io::Error::last_os_error();
-                // SAFETY: `fd` has not been wrapped in `TcpStream` yet.
-                unsafe { libc::close(fd) };
-                return Err(err);
-            }
+        if bind_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let errno = err.raw_os_error().unwrap_or(0);
+            onebridges::log::log(
+                onebridges::log::Level::Info,
+                &format!("cell: ims: tcp bind port={local_port} failed errno={errno}: {err}"),
+            );
+            // SAFETY: `fd` has not been wrapped in `TcpStream` yet.
+            unsafe { libc::close(fd) };
+            return Err(err);
         }
         // SAFETY: `fd` is an open, valid TCP socket descriptor transferred to `TcpStream`.
         let stream = unsafe { TcpStream::from_raw_fd(fd) };
@@ -655,7 +656,7 @@ pub struct ImsSmsSendResult {
     pub rp_mr: u8,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct PendingInviteTx {
     msg: SipMessage,
     remote: SocketAddr,
@@ -664,6 +665,53 @@ struct PendingInviteTx {
     next_retransmit_at: Instant,
     interval: Duration,
     got_provisional: bool,
+    sa_retried: bool,
+    callee: String,
+    rtp_port: u16,
+    silent_test: bool,
+}
+
+impl fmt::Debug for PendingInviteTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingInviteTx")
+            .field("via_tcp", &self.via_tcp)
+            .field("got_provisional", &self.got_provisional)
+            .field("sa_retried", &self.sa_retried)
+            .field("callee_len", &self.callee.len())
+            .field("rtp_port", &self.rtp_port)
+            .finish()
+    }
+}
+
+impl Drop for PendingInviteTx {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.callee);
+    }
+}
+
+fn parse_nonzero_xfrm_stats(contents: &str) -> Vec<(&str, u64)> {
+    contents
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let name = parts.next()?;
+            let val = parts.next()?.parse::<u64>().ok()?;
+            (val > 0).then_some((name, val))
+        })
+        .collect()
+}
+
+fn log_nonzero_xfrm_stats(reason: &str) {
+    let Ok(raw) = std::fs::read_to_string("/proc/net/xfrm_stat") else {
+        return;
+    };
+    let nonzero = parse_nonzero_xfrm_stats(&raw);
+    if nonzero.is_empty() {
+        onebridges::log::log(onebridges::log::Level::Info, &format!("cell: ims: xfrm_stat ({reason}): all zero"));
+    } else {
+        let summary = nonzero.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        onebridges::log::log(onebridges::log::Level::Info, &format!("cell: ims: xfrm_stat ({reason}): {summary}"));
+    }
 }
 
 fn log_sip_summary(dir: &str, msg: &SipMessage, local_call_id: Option<u32>, via: &str, bytes: usize) {
@@ -690,6 +738,10 @@ fn log_sip_summary(dir: &str, msg: &SipMessage, local_call_id: Option<u32>, via:
     }
 }
 
+pub type XfrmFactory = Arc<dyn Fn() -> Box<dyn XfrmBackend> + Send + Sync>;
+pub type TransportFactory =
+    Arc<dyn Fn(IpAddr, u16, u16, Option<&str>) -> std::io::Result<Box<dyn SipTransport>> + Send + Sync>;
+
 /// Stateful VoLTE/VoNR IMS engine combining PDN probe, SIP UA, AKAv1, Netlink XFRM guard, and RTP sessions.
 pub struct ImsEngine {
     pub probe: Option<ImsProbeResult>,
@@ -701,6 +753,8 @@ pub struct ImsEngine {
     pub silent_test_default: bool,
     pub active_rat: RadioTech,
     pub invite_timeout: Duration,
+    pub refresh_timeout: Duration,
+    pub sa_max_age: Duration,
     pub port_c: u16,
     pub port_s: u16,
     pub spi_c: u32,
@@ -709,8 +763,12 @@ pub struct ImsEngine {
     pub last_registered_at: Option<Instant>,
     pub reg_status_dirty: bool,
     refresh_in_flight: bool,
+    refresh_started_at: Option<Instant>,
+    uses_live_transport: bool,
     active_sec: Option<SecurityAgreement>,
     sim_aka: Option<Arc<dyn SimAkaBackend>>,
+    xfrm_factory: Option<XfrmFactory>,
+    transport_factory: Option<TransportFactory>,
 }
 
 impl fmt::Debug for ImsEngine {
@@ -745,6 +803,8 @@ impl ImsEngine {
             silent_test_default: false,
             active_rat: RadioTech::Lte,
             invite_timeout: Duration::from_secs(16),
+            refresh_timeout: Duration::from_secs(8),
+            sa_max_age: Duration::from_secs(240),
             port_c,
             port_s,
             spi_c,
@@ -753,13 +813,25 @@ impl ImsEngine {
             last_registered_at: None,
             reg_status_dirty: false,
             refresh_in_flight: false,
+            refresh_started_at: None,
+            uses_live_transport: false,
             active_sec: None,
             sim_aka: None,
+            xfrm_factory: None,
+            transport_factory: None,
         }
     }
 
     pub fn set_sim_aka(&mut self, sim_aka: Option<Arc<dyn SimAkaBackend>>) {
         self.sim_aka = sim_aka;
+    }
+
+    pub fn set_xfrm_factory(&mut self, factory: Option<XfrmFactory>) {
+        self.xfrm_factory = factory;
+    }
+
+    pub fn set_transport_factory(&mut self, factory: Option<TransportFactory>) {
+        self.transport_factory = factory;
     }
 
     pub fn set_active_rat(&mut self, rat: RadioTech) {
@@ -828,8 +900,106 @@ impl ImsEngine {
         self.pending_invites.clear();
         self.last_registered_at = None;
         self.refresh_in_flight = false;
+        self.refresh_started_at = None;
+        self.uses_live_transport = false;
         self.active_sec = None;
         Ok(())
+    }
+
+    fn on_register_200_ok(&mut self, now: Instant) {
+        self.last_registered_at = Some(now);
+        self.refresh_in_flight = false;
+        self.refresh_started_at = None;
+        self.reg_status_dirty = true;
+        if let Some(ua) = &self.ua {
+            let (alg, ealg, pcscf_port_s) = ua
+                .negotiated_sec
+                .as_ref()
+                .map_or(("none", "none", ua.cfg.pcscf_port), |s| (s.alg.sip_name(), s.ealg.sip_name(), s.port_s));
+            onebridges::log::log(
+                onebridges::log::Level::Info,
+                &format!(
+                    "cell: ims: REGISTER 200 OK expires={} service_route_count={} alg={alg} ealg={ealg} port_s={} pcscf_port_s={pcscf_port_s}",
+                    ua.reg_expires_secs,
+                    ua.service_routes.len(),
+                    ua.cfg.port_s,
+                ),
+            );
+        }
+    }
+
+    fn rotate_ports_and_spis(&mut self) {
+        let (old_pc, old_ps, old_sc, old_ss) = (self.port_c, self.port_s, self.spi_c, self.spi_s);
+        let mut next = generate_session_ports_and_spis();
+        for _ in 0..8 {
+            if next.0 != old_pc && next.1 != old_ps && next.2 != old_sc && next.3 != old_ss {
+                break;
+            }
+            next = generate_session_ports_and_spis();
+        }
+        (self.port_c, self.port_s, self.spi_c, self.spi_s) = next;
+    }
+
+    /// Tears down stale XFRM SAs, rotates `(port_c, port_s, spi_c, spi_s)`, rebinds transport if live/factory-backed,
+    /// and runs a fresh unprotected `:5060` `REGISTER` flow.
+    pub fn recover_sa_and_reregister(&mut self, timeout: Duration) -> Result<i32, ImsEngineError> {
+        let sim_aka = self.sim_aka.clone().ok_or(ImsEngineError::NoIdentity)?;
+        let mut new_cfg = self.ua.as_ref().ok_or(ImsEngineError::NoIdentity)?.cfg.clone();
+        let ifname = self.probe.as_ref().and_then(|p| p.ifname.clone());
+
+        if let Some(mut guard) = self.ipsec_guard.take() {
+            guard.teardown();
+        }
+        self.active_sec = None;
+        self.refresh_in_flight = false;
+        self.refresh_started_at = None;
+
+        if self.uses_live_transport || self.transport_factory.is_some() {
+            self.transport = None;
+        }
+
+        self.rotate_ports_and_spis();
+        new_cfg.port_c = self.port_c;
+        new_cfg.port_s = self.port_s;
+        new_cfg.spi_c = self.spi_c;
+        new_cfg.spi_s = self.spi_s;
+        new_cfg.pcscf_port = 5060;
+
+        let mut new_ua = SipUa::new(new_cfg.clone());
+        new_ua.set_active_rat(self.active_rat);
+        self.ua = Some(new_ua);
+
+        if let Some(factory) = &self.transport_factory {
+            let tp = factory(new_cfg.ue_ip, self.port_c, self.port_s, ifname.as_deref())
+                .map_err(|e| ImsEngineError::Io(e.to_string()))?;
+            self.transport = Some(tp);
+        } else if self.uses_live_transport || self.transport.is_none() {
+            let tp = LiveSipTransport::bind(new_cfg.ue_ip, self.port_c, self.port_s, ifname.as_deref())
+                .map_err(|e| ImsEngineError::Io(e.to_string()))?;
+            self.transport = Some(Box::new(tp));
+            self.uses_live_transport = true;
+        }
+
+        onebridges::log::log(
+            onebridges::log::Level::Info,
+            &format!(
+                "cell: ims: SA recovery rotated port_c={} port_s={} -> fresh :5060 REGISTER",
+                self.port_c, self.port_s
+            ),
+        );
+
+        let xfrm_fac = self.xfrm_factory.clone();
+        let res = match xfrm_fac {
+            Some(f) => self.register(sim_aka.as_ref(), &|| f(), timeout),
+            None => self.register(sim_aka.as_ref(), &|| Box::new(NetlinkXfrmClient::new()), timeout),
+        };
+        if res.is_err() {
+            if let Some(ua) = &mut self.ua {
+                ua.reg_state = ImsRegState::Failed;
+            }
+            self.reg_status_dirty = true;
+        }
+        res
     }
 
     fn send_sip_msg(
@@ -900,13 +1070,12 @@ impl ImsEngine {
                     Self::send_sip_msg(&mut **tp, &mut register_msg, current_remote, None, false)?;
                 }
                 RegisterStep::Registered { sip_code } => {
-                    self.last_registered_at = Some(Instant::now());
-                    self.refresh_in_flight = false;
-                    self.reg_status_dirty = true;
+                    self.on_register_200_ok(Instant::now());
                     return Ok(sip_code);
                 }
                 RegisterStep::Failed { sip_code } => {
                     self.refresh_in_flight = false;
+                    self.refresh_started_at = None;
                     self.reg_status_dirty = true;
                     return Ok(sip_code);
                 }
@@ -922,49 +1091,80 @@ impl ImsEngine {
             let tp = LiveSipTransport::bind(ue_ip, self.port_c, self.port_s, ifname)
                 .map_err(|e| ImsEngineError::Io(e.to_string()))?;
             self.transport = Some(Box::new(tp));
+            self.uses_live_transport = true;
         }
-        self.register(sim_aka, &|| Box::new(NetlinkXfrmClient::new()), timeout)
+        let xfrm_fac = self.xfrm_factory.clone();
+        match xfrm_fac {
+            Some(f) => self.register(sim_aka, &|| f(), timeout),
+            None => self.register(sim_aka, &|| Box::new(NetlinkXfrmClient::new()), timeout),
+        }
     }
 
-    /// Sends a periodic re-`REGISTER` at ~50% of the negotiated TTL when due.
+    /// Sends a periodic re-`REGISTER` at `min(reg_expires_secs / 2, 240)` seconds when due,
+    /// and recovers/rotates stale SAs if an in-flight refresh times out (`refresh_timeout`).
     pub fn maybe_refresh_register(&mut self, now: Instant) -> Result<bool, ImsEngineError> {
-        let Some(ua) = self.ua.as_mut() else {
+        let Some(reg_state) = self.ua.as_ref().map(|u| u.reg_state) else {
             return Ok(false);
         };
-        if ua.reg_state != ImsRegState::Registered || self.refresh_in_flight {
+        if reg_state != ImsRegState::Registered {
+            return Ok(false);
+        }
+        if self.refresh_in_flight {
+            if let Some(started) = self.refresh_started_at {
+                if now.saturating_duration_since(started) >= self.refresh_timeout {
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!(
+                            "cell: ims: re-REGISTER timed out after {}s; rotating SA and running fresh :5060 REGISTER",
+                            self.refresh_timeout.as_secs()
+                        ),
+                    );
+                    self.refresh_in_flight = false;
+                    self.refresh_started_at = None;
+                    let code = self.recover_sa_and_reregister(Duration::from_secs(3))?;
+                    return Ok((200..300).contains(&code));
+                }
+            }
             return Ok(false);
         }
         let Some(last) = self.last_registered_at else {
             return Ok(false);
         };
-        let half_ttl = Duration::from_secs((ua.reg_expires_secs / 2).max(30));
-        if now.duration_since(last) < half_ttl {
+        let reg_expires = self.ua.as_ref().map_or(3600, |u| u.reg_expires_secs);
+        let half_ttl = Duration::from_secs((reg_expires / 2).clamp(30, 240));
+        if now.saturating_duration_since(last) < half_ttl {
             return Ok(false);
         }
+        let ua = self.ua.as_mut().expect("checked above");
         let remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port());
         let mut msg = ua.build_refresh_register();
         let tp = self.transport.as_mut().ok_or_else(|| ImsEngineError::Io("missing SIP transport".into()))?;
         let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
         Self::send_sip_msg(&mut **tp, &mut msg, remote, None, force_tcp)?;
         self.refresh_in_flight = true;
+        self.refresh_started_at = Some(now);
         Ok(true)
     }
 
-    /// Sends an outgoing VoLTE/VoNR `INVITE` for `call_id` and arms RFC 3261 Timer A/B retransmission.
-    pub fn dial(&mut self, call_id: u32, callee: &str, rtp_port: u16, silent_test: bool) -> Result<(), ImsEngineError> {
+    fn send_invite_attempt(
+        &mut self,
+        call_id: u32,
+        callee: &str,
+        rtp_port: u16,
+        silent_test: bool,
+        sa_retried: bool,
+        now: Instant,
+    ) -> Result<(), ImsEngineError> {
         let ua = self.ua.as_mut().ok_or(ImsEngineError::NotRegistered)?;
         if ua.reg_state != ImsRegState::Registered {
             return Err(ImsEngineError::NotRegistered);
         }
-        let ue_ip = ua.cfg.ue_ip;
-        let ifname = self.probe.as_ref().and_then(|p| p.ifname.as_deref());
         let remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port());
         let mut msg = ua.start_outgoing_invite(call_id, callee, rtp_port);
         let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
         let tp = self.transport.as_mut().ok_or_else(|| ImsEngineError::Io("missing SIP transport".into()))?;
         let via_tcp = Self::send_sip_msg(&mut **tp, &mut msg, remote, Some(call_id), force_tcp)?;
 
-        let now = Instant::now();
         let initial_t1 = Duration::from_millis(500);
         self.pending_invites.insert(
             call_id,
@@ -976,8 +1176,45 @@ impl ImsEngine {
                 next_retransmit_at: now + initial_t1,
                 interval: initial_t1,
                 got_provisional: false,
+                sa_retried,
+                callee: callee.to_owned(),
+                rtp_port,
+                silent_test,
             },
         );
+        Ok(())
+    }
+
+    /// Sends an outgoing VoLTE/VoNR `INVITE` for `call_id` and arms RFC 3261 Timer A/B retransmission.
+    pub fn dial(&mut self, call_id: u32, callee: &str, rtp_port: u16, silent_test: bool) -> Result<(), ImsEngineError> {
+        let reg_state = self.ua.as_ref().ok_or(ImsEngineError::NotRegistered)?.reg_state;
+        if reg_state != ImsRegState::Registered {
+            return Err(ImsEngineError::NotRegistered);
+        }
+        let now = Instant::now();
+        let sa_stale = self.last_registered_at.is_some_and(|t| now.saturating_duration_since(t) > self.sa_max_age);
+        let mut sa_retried = false;
+        if sa_stale {
+            log_nonzero_xfrm_stats("dial-stale-sa");
+            if self.sim_aka.is_some() {
+                onebridges::log::log(
+                    onebridges::log::Level::Info,
+                    &format!(
+                        "cell: ims: dial call={call_id} detected stale SA (>{}s); rotating SA and re-registering",
+                        self.sa_max_age.as_secs()
+                    ),
+                );
+                let code = self.recover_sa_and_reregister(Duration::from_secs(3))?;
+                if !(200..300).contains(&code) {
+                    return Err(ImsEngineError::NotRegistered);
+                }
+                sa_retried = true;
+            }
+        }
+
+        self.send_invite_attempt(call_id, callee, rtp_port, silent_test, sa_retried, Instant::now())?;
+        let ue_ip = self.ua.as_ref().ok_or(ImsEngineError::NotRegistered)?.cfg.ue_ip;
+        let ifname = self.probe.as_ref().and_then(|p| p.ifname.as_deref());
 
         let mut sess = RtpMediaSession::new(
             ImsCodec::AmrWb,
@@ -1025,7 +1262,42 @@ impl ImsEngine {
             }
         }
         for call_id in expired {
-            self.pending_invites.remove(&call_id);
+            let Some(tx) = self.pending_invites.remove(&call_id) else {
+                continue;
+            };
+            if !tx.sa_retried && self.sim_aka.is_some() {
+                log_nonzero_xfrm_stats("invite-408-no-provisional");
+                onebridges::log::log(
+                    onebridges::log::Level::Info,
+                    &format!("cell: ims: INVITE call={call_id} 408 (no provisional); rotating SA and retrying once"),
+                );
+                match self.recover_sa_and_reregister(Duration::from_secs(3)) {
+                    Ok(code) if (200..300).contains(&code) => {
+                        if let Err(e) =
+                            self.send_invite_attempt(call_id, &tx.callee, tx.rtp_port, tx.silent_test, true, now)
+                        {
+                            onebridges::log::log(
+                                onebridges::log::Level::Info,
+                                &format!("cell: ims: INVITE retry failed call={call_id}: {e}"),
+                            );
+                        } else {
+                            continue;
+                        }
+                    }
+                    Ok(code) => {
+                        onebridges::log::log(
+                            onebridges::log::Level::Info,
+                            &format!("cell: ims: SA recovery REGISTER returned SIP {code} for call={call_id}"),
+                        );
+                    }
+                    Err(e) => {
+                        onebridges::log::log(
+                            onebridges::log::Level::Info,
+                            &format!("cell: ims: SA recovery failed for call={call_id}: {e}"),
+                        );
+                    }
+                }
+            }
             self.rtp_sessions.remove(&call_id);
             if let Some(ua) = &mut self.ua {
                 if let Some(act) = ua.mark_call_failed(call_id, 408) {
@@ -1136,6 +1408,9 @@ impl ImsEngine {
                     {
                         RegisterStep::Provisional { .. } => {}
                         RegisterStep::SendAuthRetry { mut register_msg } => {
+                            if self.refresh_in_flight {
+                                self.refresh_started_at = Some(Instant::now());
+                            }
                             if let Some(tp) = self.transport.as_mut() {
                                 Self::send_sip_msg(&mut **tp, &mut register_msg, remote, None, false)?;
                             }
@@ -1144,10 +1419,17 @@ impl ImsEngine {
                             let sec_changed = self.active_sec.as_ref() != ua.negotiated_sec.as_ref();
                             if sec_changed || self.ipsec_guard.is_none() {
                                 self.ipsec_guard = None;
-                                let guard = ImsIpsecGuard::install(Box::new(NetlinkXfrmClient::new()), &bundle)
-                                    .map_err(ImsEngineError::Xfrm)?;
+                                let xfrm_backend = match &self.xfrm_factory {
+                                    Some(f) => f(),
+                                    None => Box::new(NetlinkXfrmClient::new()),
+                                };
+                                let guard =
+                                    ImsIpsecGuard::install(xfrm_backend, &bundle).map_err(ImsEngineError::Xfrm)?;
                                 self.ipsec_guard = Some(guard);
                                 self.active_sec = ua.negotiated_sec.clone();
+                            }
+                            if self.refresh_in_flight {
+                                self.refresh_started_at = Some(Instant::now());
                             }
                             let reg_remote = SocketAddr::new(ua.cfg.pcscf_ip, pcscf_port_s);
                             if let Some(tp) = self.transport.as_mut() {
@@ -1155,12 +1437,11 @@ impl ImsEngine {
                             }
                         }
                         RegisterStep::Registered { .. } => {
-                            self.last_registered_at = Some(Instant::now());
-                            self.refresh_in_flight = false;
-                            self.reg_status_dirty = true;
+                            self.on_register_200_ok(Instant::now());
                         }
                         RegisterStep::Failed { .. } => {
                             self.refresh_in_flight = false;
+                            self.refresh_started_at = None;
                             self.reg_status_dirty = true;
                         }
                     }
@@ -1172,13 +1453,21 @@ impl ImsEngine {
                     return Ok((Vec::new(), None));
                 };
                 log_sip_summary("rx", &msg, Some(call_id), "DLG", bytes.len());
+                let mut dead_sa_retry_tx: Option<PendingInviteTx> = None;
                 if msg.cseq().is_some_and(|(_, m)| m == "INVITE") {
                     if (100..200).contains(code) {
                         if let Some(tx) = self.pending_invites.get_mut(&call_id) {
                             tx.got_provisional = true;
                         }
                     } else if *code >= 200 {
-                        self.pending_invites.remove(&call_id);
+                        let removed = self.pending_invites.remove(&call_id);
+                        if *code == 408 && self.sim_aka.is_some() {
+                            if let Some(tx) = removed {
+                                if !tx.got_provisional && !tx.sa_retried {
+                                    dead_sa_retry_tx = Some(tx);
+                                }
+                            }
+                        }
                     }
                 }
                 let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
@@ -1207,10 +1496,28 @@ impl ImsEngine {
                                 }
                             } else if matches!(phase, SipCallPhase::Ended | SipCallPhase::Failed) {
                                 self.pending_invites.remove(call_id);
-                                self.rtp_sessions.remove(call_id);
+                                if dead_sa_retry_tx.is_none() {
+                                    self.rtp_sessions.remove(call_id);
+                                }
                             }
                         }
                     }
+                }
+                if let Some(tx) = dead_sa_retry_tx {
+                    log_nonzero_xfrm_stats("sip-408-no-provisional");
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!("cell: ims: SIP 408 (no provisional) call={call_id}; rotating SA and retrying once"),
+                    );
+                    if let Ok(200..=299) = self.recover_sa_and_reregister(Duration::from_secs(3)) {
+                        if self
+                            .send_invite_attempt(call_id, &tx.callee, tx.rtp_port, tx.silent_test, true, Instant::now())
+                            .is_ok()
+                        {
+                            return Ok((Vec::new(), None));
+                        }
+                    }
+                    self.rtp_sessions.remove(&call_id);
                 }
                 Ok((actions, None))
             }
@@ -1635,5 +1942,231 @@ mod tests {
             expired,
             vec![SipCallAction::StateChanged { call_id: 9, phase: SipCallPhase::Failed, sip_code: 408, media: None }]
         );
+    }
+
+    fn make_register_401_and_200(expires: &str, cseq_ok: &str) -> (SipMessage, SipMessage) {
+        let mut r401 = SipMessage::response(401, "Unauthorized");
+        r401.push_header("CSeq", "1 REGISTER");
+        r401.push_header(
+            "WWW-Authenticate",
+            format!(
+                "Digest realm=\"ims.mnc280.mcc310.3gppnetwork.org\", nonce=\"{}\", algorithm=AKAv1-MD5, qop=\"auth\"",
+                base64_encode(&[9u8; 32])
+            ),
+        );
+        r401.push_header(
+            "Security-Server",
+            "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=7001;spi-s=7002;port-c=6100;port-s=6101",
+        );
+        let mut r200 = SipMessage::response(200, "OK");
+        r200.push_header("CSeq", cseq_ok);
+        r200.push_header("Service-Route", "<sip:orig@scscf.att.net;lr>");
+        r200.push_header("Expires", expires);
+        (r401, r200)
+    }
+
+    fn make_test_probe_and_id() -> (ImsProbeResult, IsimIdentity, IpAddr) {
+        let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
+        let probe = ImsProbeResult {
+            ims_pdn_up: true,
+            local_ipv6: vec!["2600:387:1:2::5".parse().unwrap()],
+            pcscf_addrs: vec![pcscf],
+            ..Default::default()
+        };
+        let id = IsimIdentity {
+            impi: "310280123456789@ims.mnc280.mcc310.3gppnetwork.org".into(),
+            domain: "ims.mnc280.mcc310.3gppnetwork.org".into(),
+            impu: vec!["sip:310280123456789@ims.mnc280.mcc310.3gppnetwork.org".into()],
+            from_isim: true,
+        };
+        (probe, id, pcscf)
+    }
+
+    #[test]
+    fn tcp_connect_bound_refuses_ephemeral_fallback_on_busy_port() {
+        use std::net::TcpListener;
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = peer.local_addr().unwrap();
+        let occupier = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupier.local_addr().unwrap().port();
+        let err = TcpSipTransport::connect_bound(lo, busy_port, remote, None, Duration::from_millis(200))
+            .err()
+            .expect("binding to an already-bound local port must fail instead of falling back to port 0");
+        assert!(
+            err.kind() == std::io::ErrorKind::AddrInUse || err.raw_os_error().is_some(),
+            "unexpected bind error: {err}"
+        );
+
+        let stats = parse_nonzero_xfrm_stats("XfrmInError 0\nXfrmInNoStates 4\nXfrmOutNoStates 2\n");
+        assert_eq!(stats, vec![("XfrmInNoStates", 4), ("XfrmOutNoStates", 2)]);
+    }
+
+    type RxQueue = Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>>;
+
+    struct SharedMockTransport {
+        sent: SentLog,
+        rx: RxQueue,
+    }
+    impl SipTransport for SharedMockTransport {
+        fn send_to(&mut self, bytes: &[u8], remote: SocketAddr) -> Result<(), String> {
+            self.sent.lock().unwrap().push((bytes.to_vec(), remote));
+            Ok(())
+        }
+        fn recv_from(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<Option<(usize, SocketAddr)>, String> {
+            let Some((msg, addr)) = self.rx.lock().unwrap().pop_front() else {
+                return Ok(None);
+            };
+            let n = msg.len().min(buf.len());
+            buf[..n].copy_from_slice(&msg[..n]);
+            Ok(Some((n, addr)))
+        }
+    }
+
+    #[test]
+    fn capped_240s_refresh_and_timeout_triggers_sa_rotation_and_5060_register() {
+        let (probe, id, pcscf) = make_test_probe_and_id();
+        let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let xfrm_log = Arc::new(Mutex::new(Vec::new()));
+        let rebinds = Arc::new(Mutex::new(Vec::<(u16, u16)>::new()));
+        let rx: RxQueue = Arc::new(Mutex::new(VecDeque::from(vec![
+            (r401.encode(), SocketAddr::new(pcscf, 5060)),
+            (r200.encode(), SocketAddr::new(pcscf, 6101)),
+        ])));
+
+        let mut eng = ImsEngine::new();
+        eng.set_sim_aka(Some(Arc::new(TestSim)));
+        let xf = Arc::clone(&xfrm_log);
+        eng.set_xfrm_factory(Some(Arc::new(move || Box::new(MockXfrmBackend(Arc::clone(&xf))))));
+        let sent_fac = Arc::clone(&sent);
+        let rx_fac = Arc::clone(&rx);
+        let reb_fac = Arc::clone(&rebinds);
+        eng.set_transport_factory(Some(Arc::new(move |_ip, pc, ps, _ifn| {
+            reb_fac.lock().unwrap().push((pc, ps));
+            Ok(Box::new(SharedMockTransport { sent: Arc::clone(&sent_fac), rx: Arc::clone(&rx_fac) }))
+        })));
+
+        eng.configure(probe, id, Some(Box::new(SharedMockTransport { sent: Arc::clone(&sent), rx: Arc::clone(&rx) })))
+            .unwrap();
+        let initial_ports_spis = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
+        assert_eq!(eng.register_live(&TestSim, Duration::from_secs(1)).unwrap(), 200);
+
+        // Even with Expires: 3600 (half=1800s), periodic refresh is capped at 240s.
+        let reg_at = eng.last_registered_at.unwrap();
+        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(239)).unwrap());
+        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(240)).unwrap());
+        assert!(eng.refresh_in_flight);
+
+        // Before 8s timeout, refresh remains in flight without rotation.
+        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(247)).unwrap());
+        assert_eq!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), initial_ports_spis);
+
+        // Enqueue fresh 401 + 200 for the recovery :5060 REGISTER, then cross the 8s refresh timeout.
+        {
+            let mut q = rx.lock().unwrap();
+            q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
+            q.push_back((r200.encode(), SocketAddr::new(pcscf, 6101)));
+        }
+        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(248)).unwrap());
+        assert!(!eng.refresh_in_flight);
+        assert_eq!(eng.reg_state(), ImsRegState::Registered);
+
+        // Ports & SPIs rotated, transport rebound with new (port_c, port_s), old XFRM SAs torn down, fresh :5060 REGISTER sent.
+        assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), initial_ports_spis);
+        assert_eq!(*rebinds.lock().unwrap(), vec![(eng.port_c, eng.port_s)]);
+        let xlog = xfrm_log.lock().unwrap();
+        assert!(xlog.iter().any(|op| op.starts_with("del_sa:")), "stale XFRM SAs must be torn down: {xlog:?}");
+        let sent_log = sent.lock().unwrap();
+        let last_two_regs: Vec<_> = sent_log
+            .iter()
+            .filter_map(|(b, addr)| SipMessage::parse(b).map(|m| (m, *addr)))
+            .filter(|(m, _)| matches!(&m.start, SipStartLine::Request { method, .. } if method == "REGISTER"))
+            .collect();
+        let fresh_init = &last_two_regs[last_two_regs.len() - 2];
+        assert_eq!(fresh_init.1.port(), 5060, "recovery REGISTER must start unprotected on :5060");
+        assert!(fresh_init.0.header("Via").unwrap().contains(&format!(":{}", eng.port_c)));
+    }
+
+    #[test]
+    fn dead_sa_invite_408_and_stale_sa_dial_rotate_reregister_and_retry_invite_once() {
+        let (probe, id, pcscf) = make_test_probe_and_id();
+        let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let xfrm_log = Arc::new(Mutex::new(Vec::new()));
+        let rx: RxQueue = Arc::new(Mutex::new(VecDeque::from(vec![
+            (r401.encode(), SocketAddr::new(pcscf, 5060)),
+            (r200.encode(), SocketAddr::new(pcscf, 6101)),
+        ])));
+
+        let mut eng = ImsEngine::new();
+        eng.invite_timeout = Duration::from_secs(4);
+        eng.set_sim_aka(Some(Arc::new(TestSim)));
+        let xf = Arc::clone(&xfrm_log);
+        eng.set_xfrm_factory(Some(Arc::new(move || Box::new(MockXfrmBackend(Arc::clone(&xf))))));
+        let sent_fac = Arc::clone(&sent);
+        let rx_fac = Arc::clone(&rx);
+        eng.set_transport_factory(Some(Arc::new(move |_ip, _pc, _ps, _ifn| {
+            Ok(Box::new(SharedMockTransport { sent: Arc::clone(&sent_fac), rx: Arc::clone(&rx_fac) }))
+        })));
+
+        eng.configure(
+            probe.clone(),
+            id.clone(),
+            Some(Box::new(SharedMockTransport { sent: Arc::clone(&sent), rx: Arc::clone(&rx) })),
+        )
+        .unwrap();
+        assert_eq!(eng.register_live(&TestSim, Duration::from_secs(1)).unwrap(), 200);
+        let orig_tuple = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
+
+        // Dial call 1; no 1xx arrives -> Timer B (408, got_provisional == false) triggers SA rotation + :5060 re-REGISTER + 1 INVITE retry.
+        eng.dial(1, "611", 40000, true).unwrap();
+        let t_dial = eng.pending_invites[&1].started_at;
+        {
+            let mut q = rx.lock().unwrap();
+            q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
+            q.push_back((r200.encode(), SocketAddr::new(pcscf, 6101)));
+        }
+        let first_timeout_actions = eng.tick_timers(t_dial + Duration::from_secs(5));
+        assert!(
+            first_timeout_actions.is_empty(),
+            "first 408 without provisional must auto-retry instead of failing call: {first_timeout_actions:?}"
+        );
+        assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), orig_tuple);
+        assert_eq!(eng.reg_state(), ImsRegState::Registered);
+        assert!(eng.pending_invites.get(&1).is_some_and(|tx| tx.sa_retried));
+
+        // Verify fresh :5060 REGISTER and retried INVITE on the new port_s were both sent.
+        let inv_count = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(b, _)| SipMessage::parse(b))
+            .filter(|m| matches!(&m.start, SipStartLine::Request { method, .. } if method == "INVITE"))
+            .count();
+        assert_eq!(inv_count, 2, "expected initial INVITE + 1 automatic retry after SA rotation");
+
+        // If the retried INVITE also times out with 408, report Call Failed (no second recovery loop).
+        let retry_started = eng.pending_invites[&1].started_at;
+        let second_timeout_actions = eng.tick_timers(retry_started + Duration::from_secs(5));
+        assert_eq!(
+            second_timeout_actions,
+            vec![SipCallAction::StateChanged { call_id: 1, phase: SipCallPhase::Failed, sip_code: 408, media: None }]
+        );
+
+        // Stale SA (> 240s) at dial() time triggers rotation + :5060 re-REGISTER proactively before INVITE.
+        eng.sa_max_age = Duration::from_millis(1);
+        eng.last_registered_at = Instant::now().checked_sub(Duration::from_secs(1));
+        let pre_stale_tuple = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
+        {
+            let mut q = rx.lock().unwrap();
+            q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
+            q.push_back((r200.encode(), SocketAddr::new(pcscf, 6101)));
+        }
+        eng.dial(2, "611", 40002, true).unwrap();
+        assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), pre_stale_tuple);
+        assert!(eng.pending_invites.get(&2).is_some_and(|tx| tx.sa_retried));
     }
 }

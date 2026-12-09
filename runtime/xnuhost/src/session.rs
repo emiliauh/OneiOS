@@ -596,6 +596,10 @@ fn set_switches(config: &Config) {
     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
     crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
     crate::cpu::set_ui_hold(u64::from(config.cpu_ui_hold_ms));
+    crate::cpu::UI_HOLD_THREAD.store(
+        std::env::var_os("ONEIOS_CPU_UI_HOLD_THREAD").as_deref() == Some(std::ffi::OsStr::new("1")),
+        Ordering::Relaxed,
+    );
     let trim_hold = if config.cpu_ui_hold_ms > 0 { u64::from(config.cpu_ui_hold_ms).max(500) } else { 0 };
     crate::input::UI_TRIM_HOLD_MS.store(trim_hold, Ordering::Relaxed);
     crate::frame_path::set_probe(config.frame_gap_probe);

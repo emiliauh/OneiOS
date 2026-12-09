@@ -2564,13 +2564,12 @@ impl Bridges {
                                         if let Some(dc) = ims_dc {
                                             let ipv4 = host_ipv4();
                                             let ipv6 = host_ipv6();
-                                            if let Some(guard) = ensure_ims_data_call_link(dc, &ipv4, &ipv6) {
-                                                let mut slot =
-                                                    ims_route_slot.lock().unwrap_or_else(PoisonError::into_inner);
-                                                if let Some(old) = slot.replace(guard) {
-                                                    old.teardown();
-                                                }
+                                            let mut slot =
+                                                ims_route_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                            if let Some(old) = slot.take() {
+                                                old.teardown();
                                             }
+                                            *slot = ensure_ims_data_call_link(dc, &ipv4, &ipv6);
                                         }
                                     }
                                     logi!(

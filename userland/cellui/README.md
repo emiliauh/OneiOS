@@ -26,14 +26,20 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
        with `PSDataUsageStatisticsCache` (`CTDeviceDataUsage`), SIMs, Cellular Data Options, Network Selection, and APN
        Editor (`AllowEDGEEditing` / `ShowAPNEditor` / `Supports5G`). Opt-in `oneios-cell-custom-ui=1` in `kern.bootargs`
        restores the legacy `build_cellular_page_specifiers` (`OneiOSCellDetailController`) fallback.
-     - Interposes `_CTServerConnectionGetRadioModuleIsDead` (`*isDead = false`), `_CTServerConnectionGetSIMStatus`,
-       `_CTServerConnectionGetSIMTrayStatus`, `_CTServerConnectionCopyDualSimCapability`,
-       `_CTServerConnectionCopyOperatorName`, `_CTServerConnectionCopyFirmwareVersion`, and
+     - Interposes `_CTServerConnectionGetRadioModuleIsDead` (`*isDead = false`), `_CTServerConnectionGetSIMStatus`
+       (with immortal constant string fallbacks), `_CTServerConnectionGetSIMTrayStatus` (with immortal constant string
+       fallbacks), `_CTServerConnectionCopyOperatorName`, `_CTServerConnectionCopyFirmwareVersion`, and
        `_CTServerConnection{Get,Set}CellularData*`, plus MobileGestalt bool & string overrides (`BasebandChipset` =
        `mav25`, `BasebandRegionSKU` = `LL/A`, `BasebandFirmwareVersion` = sanitized `baseband_version`).
-     - Lazily hooks (at launch, via `_dyld_register_func_for_add_image`, and on `NSBundleDidLoadNotification`) shared
-       `CoreTelephonyClient` methods plus `PSSimStatusCache`, `PSUICellularPlanManagerCache` (with tagged zero-PII
-       `CTCellularPlanItem` / `CTUserLabel` using `label = "Primary"` / `"Secondary"`, dummy UUID, `iccid = nil`,
+     - Synchronously hooks (at launch, via mutex-guarded `_dyld_register_func_for_add_image` checking
+       `objc_lookUpClass`, and on `NSBundleDidLoadNotification`) shared `CoreTelephonyClient` methods plus
+       `PSSimStatusCache`, `CTCellularPlanManager` (`planItemsWithCompletion:`, `planItemsShouldUpdate:completion:`,
+       `danglingPlanItemsShouldUpdate:completion:`, `didSelectPlanItem:isEnable:completion:`,
+       `didSelectPlanForData:completion:`), `PSUICellularPlanManagerCache` (`shouldShowPlanSection[:]`,
+       `isAnyLocalFlowTypeSupported`, `isWebUIFlowSupported`, `isActivationCodeFlowSupported`,
+       `isCarrierItemFlowSupported` -> `NO`, and cached stable zero-PII `CTCellularPlanItem` / `CTUserLabel`
+       instances with `label = "Primary"` / `"Secondary"`, `shouldDisplay` / `isSelectable` = `YES`,
+       `isTransferred` / `isLocalTransfer` / `isCheckingCellularConnectivity` = `NO`, dummy UUID, `iccid = nil`,
        `phoneNumber = nil`), `PSUICarrierSpaceManager` (`capabilities` -> `nil`), `PSUICoreTelephonyDataCache` (wired to
        `kern.oneios_cell_data_enabled` and `kern.oneios_cell_roaming`), and `PSUICoreTelephonyRegistrationCache`.
 
@@ -43,15 +49,26 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
      tests and opt-in fallback).
    - Feeds Apple's native `FTMInternal-4` via MobileGestalt (`BasebandChipset` = `mav25` -> `isMavDevice: 1`,
      `BasebandRegionSKU` = `LL/A`, `BasebandFirmwareVersion`, `HasBaseband`, `contains-cellular-radio`, `cellular-data`)
-     and shared `CoreTelephonyClient` hooks (`getBandInfo:error:` -> `CTBandInfo`, `getSystemConfiguration:withError:`,
-     `copyCarrierBundleValue:...` including `NRSlicing = @NO` / `Supports5G = @YES`, `getCurrentCellInfo:`,
+     and shared `CoreTelephonyClient` hooks (final-arg `^` vs `@?` signature-matched, with `ns_returns_retained` `+1`
+     semantics and `CFBridgingRelease` original invocation on all `id`-returning `copy*` hooks: `getBandInfo:error:`,
+     `getBandInfo:completion:`, `copyBandInfo:completion:` -> `CTBandInfo` via `initWithSupported:andActiveBands:` with
+     `kCTRegistrationRadioAccessTechnology*` keys and `NSNumber` band values, `getSystemConfiguration:withError:`,
+     `getSystemConfiguration:completion:` -> `CTLazuliSystemConfiguration` with `featureSupported = NO` /
+     `featureEnabledByDefault = NO` and `nil` fallback, `copyCarrierBundleValue:...` including `NRSlicing = @NO` /
+     `Supports5G = @YES`, `getCurrentCellInfo:`, `getSignalStrengthMeasurements:error:`,
      `getSignalStrengthMeasurements:completion:`, `getSignalStrengthInfo:`, `getSubscriptionInfo*` with `"Primary"` /
-     `"Secondary"` zero-PII contexts, `getActiveContexts:`, `getCurrentDataSubscriptionContextSync:`,
-     `getPreferredDataSubscriptionContextSync:`, `getUserDefaultVoiceSubscriptionContext:`, `getSIMStatus:error:`,
-     `getSIMTrayStatus:`, `getDualSimCapability:`, `getDataStatus:error:`, `getSupports5G*:error:`,
-     `getInternationalDataAccessStatus:error:`, `setInternationalDataAccessStatus:status:error:`,
-     `getRatSelection:error:`, `setRatSelection:selection:completion:`, `copyOperatorName:*`,
-     `copyRegistrationDisplayStatus:error:`, `getIMSRegistrationStatus:*`, `getConnectionState:*`, `getRoamingStatus:*`).
+     `"Secondary"` zero-PII contexts including `labelID` / `NSNumber` `userDataPreferred` & `userDefaultVoice`,
+     `getActiveContexts:`, `getActiveContextsWithCallback:`, `getActiveContextsWithError:` with
+     `existingUserSubscriptions`, `getCurrentDataSubscriptionContext:`, `getCurrentDataSubscriptionContextSync:`,
+     `getPreferredDataSubscriptionContext:`, `getPreferredDataSubscriptionContextSync:`,
+     `getUserDefaultVoiceSubscriptionContext:`, `getSIMStatus:error:`, `getSIMStatus:completion:`, `getSIMTrayStatus:`,
+     `getDualSimCapability:`, `getDataStatus:error:`, `getDataStatus:completion:`, `getDataStatusBasic:error:`,
+     `getDataStatusBasic:completion:` using `CTDataStatus` / `CTDataStatusBasic` indicator/radio/bearer tech and
+     `isInHomeCountry`, `getSupports5G*:error:`, `getInternationalDataAccessStatus:error:`,
+     `getInternationalDataAccessStatusSync:`, `setInternationalDataAccessStatus:status:error:`, `getRatSelection:error:`,
+     `getRatSelection:completion:`, `setRatSelection:selection:completion:`, `getOperatorName:error:`,
+     `getLocalizedOperatorName:error:`, `copyOperatorName:*`, `copyRegistrationStatus:error:`,
+     `copyRegistrationDisplayStatus:*`, `getIMSRegistrationStatus:*`, `getConnectionState:*`, `getRoamingStatus:*`).
    - Dynamically neutralizes all own `ABMWrapper` methods (`class_copyMethodList` + `cellui_ftm_abm_method_action`)
      and fast-fails baseband/ABM XPC (`xpc_connection_create_mach_service` redirect to `com.oneios.disabled.basebandd.xpc`,
      `dispatch_activate`, `xpc_connection_send_message_with_reply*`, `xpc_connection_activate` / `resume`) so

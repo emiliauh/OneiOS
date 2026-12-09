@@ -1119,21 +1119,52 @@ hook_csdmgr_pick_route_err(id self_obj, SEL _cmd, id route, id *errOut)
 	return NO;
 }
 
+static dispatch_queue_t
+csd_controller_serial_queue(id ctrl)
+{
+	if (!ctrl) {
+		return nil;
+	}
+	static const char *const kQueueSelectors[] = { "queue", "callServicesQueue", "serialQueue" };
+	Class queueCls = NSClassFromString(@"OS_dispatch_queue");
+	@try {
+		for (size_t i = 0; i < sizeof(kQueueSelectors) / sizeof(kQueueSelectors[0]); i++) {
+			SEL sel = sel_registerName(kQueueSelectors[i]);
+			if ([ctrl respondsToSelector:sel]) {
+				id obj = ((id(*)(id, SEL))objc_msgSend)(ctrl, sel);
+				if (obj && (!queueCls || [obj isKindOfClass:queueCls])) {
+					return (dispatch_queue_t)obj;
+				}
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return nil;
+}
+
 static void
 csd_dismiss_native_calls_on_remote_end(void)
 {
-	dispatch_async(dispatch_get_main_queue(), ^{
-		id ctrl = g_csd_controller;
-		if (ctrl) {
-			if (orig_csd_disconnect_all) {
-				orig_csd_disconnect_all(ctrl, NSSelectorFromString(@"disconnectAllCalls"));
-			} else if (orig_csd_disconnect_cur_held) {
-				orig_csd_disconnect_cur_held(
-				    ctrl, NSSelectorFromString(@"disconnectCurrentCallAndActivateHeld"));
-			} else if (orig_csd_disconnect_cur) {
-				orig_csd_disconnect_cur(ctrl, NSSelectorFromString(@"disconnectCurrentCall"));
+	id ctrl = g_csd_controller;
+	dispatch_queue_t csdQueue = csd_controller_serial_queue(ctrl);
+	if (ctrl && csdQueue) {
+		dispatch_async(csdQueue, ^{
+			@try {
+				if (orig_csd_disconnect_all) {
+					orig_csd_disconnect_all(ctrl, NSSelectorFromString(@"disconnectAllCalls"));
+				} else if (orig_csd_disconnect_cur_held) {
+					orig_csd_disconnect_cur_held(
+					    ctrl, NSSelectorFromString(@"disconnectCurrentCallAndActivateHeld"));
+				} else if (orig_csd_disconnect_cur) {
+					orig_csd_disconnect_cur(ctrl, NSSelectorFromString(@"disconnectCurrentCall"));
+				}
+			} @catch (NSException *ex) {
+				(void)ex;
 			}
-		}
+		});
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{
 		[[NSNotificationCenter defaultCenter] postNotificationName:@"OneiOSCallEndedNotification" object:nil];
 	});
 }

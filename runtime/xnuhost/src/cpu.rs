@@ -547,6 +547,21 @@ pub const fn active_uclamp_floor(lo: u32, held: u32) -> u32 {
     }
 }
 
+/// Opt-in flag (`ONEIOS_CPU_UI_HOLD_THREAD=1`) that carries the active `cpu-ui-hold-ms` floor onto the running iOS
+/// user thread across bursty default/UI turns; background threads (`class == 3`) remain unclamped.
+pub static UI_HOLD_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// Effective `uclamp.min` floor for an iOS user thread at release: returns `lo` unchanged when `!hold_thread || is_bg`,
+/// else raises `lo` to `held` via [`active_uclamp_floor`].
+#[inline]
+pub const fn thread_active_uclamp_floor(lo: u32, held: u32, is_bg: bool, hold_thread: bool) -> u32 {
+    if !hold_thread || is_bg {
+        lo
+    } else {
+        active_uclamp_floor(lo, held)
+    }
+}
+
 /// Target `own_uclamp` when entering guest WFI: applies `held` (`cpu-ui-hold-ms`) only when it lowers or preserves
 /// `current`, never boosting a sleeping vCPU from `0` back up to `ui_clamp` after a background/default turn already
 /// dropped the active vCPU clamp past the 2 ms hold.
@@ -2424,5 +2439,24 @@ int main(void)
         v.ui_until.store(0, Relaxed);
         THERMAL_UCLAMP_MAX.store(prev_max, Relaxed);
         UCLAMP_ALL.store(prev_all, Relaxed);
+    }
+
+    #[test]
+    fn thread_active_uclamp_floor_respects_flag_and_bg() {
+        use super::thread_active_uclamp_floor;
+
+        // Disabled (S24U default): always preserves lo.
+        assert_eq!(thread_active_uclamp_floor(0, 768, false, false), 0);
+        assert_eq!(thread_active_uclamp_floor(256, 768, false, false), 256);
+
+        // Background thread: always preserves lo even when hold_thread is enabled.
+        assert_eq!(thread_active_uclamp_floor(0, 768, true, true), 0);
+        assert_eq!(thread_active_uclamp_floor(128, 768, true, true), 128);
+
+        // Enabled + non-background: carries active hold floor without lowering higher lo.
+        assert_eq!(thread_active_uclamp_floor(0, 768, false, true), 768);
+        assert_eq!(thread_active_uclamp_floor(320, 768, false, true), 768);
+        assert_eq!(thread_active_uclamp_floor(1024, 768, false, true), 1024);
+        assert_eq!(thread_active_uclamp_floor(320, 0, false, true), 320);
     }
 }

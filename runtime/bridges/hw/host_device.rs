@@ -153,9 +153,9 @@ static TABLE: [HostDevice; 10] = [
     // Boot 3..12 tuning:
     // - display-zero-copy=0: use `display-present=ahb` AES tile diffing (~0.4 ms + unchanged-frame skip) instead of
     //   `XHDB`'s unconditional 9.64 MiB/frame CPU copy (`1.61-2.75 ms`).
-    // - ram-session-reserve=1536M, ram-view=auto, memory-class=auto, task-trim-idle=30, ram-tasks-awake=150: preserve
-    //   1.5 GiB One UI / return headroom (Boot 10's 5888 MiB guest RAM kept MemAvailable above reserve without the
-    //   565 s continuous `tasks: trim` pressure storm seen at 2048M in Boot 15).
+    // - ram-session-reserve=2048M, ram-view=auto, memory-class=auto, task-trim-idle=60, ram-tasks-awake=150: preserve
+    //   2 GiB One UI / return headroom (fixing Boot 16's 265 s host shortage, 806.7 MiB swap-outs, and 10,360 major
+    //   faults seen at 1536M) while 60 s idle trim avoids 30 s periodic-daemon trim/refault churn.
     // - artwork-subtype=2868, corner-radius=17, width=1320, height=2860, scale=3, hz=120: iPhone 17 Pro Max @3x
     //   geometry at 120 Hz (`sheng-vsync=120` + `sheng-vsync-fixed=1`); users can still opt into `display-hz=60`.
     // - host-storage-statfs=1, cpufreq-classes=968 (`0x3c8` via DT property), wifi-cell-if-no-wifi=1, wifi-mac=host,
@@ -175,8 +175,9 @@ static TABLE: [HostDevice; 10] = [
     //   via 0125's leading '.' -> com.apple. shorthand). Camera stays enabled (metal2vulkan-rt, not legacy 624bab3),
     //   native 120 Hz panel-fallback, S Pen, and hardware encoder stay enabled.
     // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log): maps up to 8 adjacent
-    //   resident pages on a fill, cutting page-fault churn on SM8750.
-    // GPU, clock, and thermal tuning (Boot 10 vs Boot 11A/11B, 2026-12-08):
+    //   resident pages on a fill, cutting page-fault churn on SM8750 (dropping it in 2e9613dc doubled table-fill faults
+    //   2.20x).
+    // GPU, clock, and thermal tuning (Boot 10..17, 2026-12-08..09):
     // - gpu-level=hold + gpu-anim-hold-ms=1200: keeps Adreno 830 at PWR_MAX across frames (1.5-3.3 ms retirements vs
     //   `deadline`'s Mid/Governor clock-drop spiral up to 141.5 ms fence retirements in Boot 11A).
     // - clocks-top=hardware (default, not `oneui`): avoids freezing One UI's warm/idle `scaling_max_freq` ceilings for
@@ -184,6 +185,9 @@ static TABLE: [HostDevice; 10] = [
     //   keep normal 39-47 C use unthrottled while capping at 62.5% capacity only at 51 C+ case temp.
     // - ONEIOS_DISPLAY_MIN_HZ=120: lock Samsung LTPO refresh range to 120..120 Hz so the panel stays at 120 Hz
     //   between bursty UI frames (propagated to `oneios-display` / `OneiOSDisplay` by `oneios_switch.sh`).
+    // - ONEIOS_CPU_UI_HOLD_THREAD=1: carries the active `cpu-ui-hold-ms` floor onto running non-background iOS threads
+    //   across bursty default/UI turns; ONEIOS_MLOCK_SELF=1: mlocks xnuhost's own exe/heap/stack mappings (up to 128 MiB)
+    //   after guest RAM lock; ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1: skips identical unchanged no-GPU scanout flushes (< 250 ms).
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -199,7 +203,7 @@ static TABLE: [HostDevice; 10] = [
             "hz=120",
             "artwork-subtype=2868",
             "corner-radius=17",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
             "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd",
             "pen=auto",
             "encoder=auto",
@@ -210,10 +214,10 @@ static TABLE: [HostDevice; 10] = [
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=500",
             "sensors-hz=20",
-            "ram-session-reserve=1536M",
+            "ram-session-reserve=2048M",
             "ram-view=auto",
             "memory-class=auto",
-            "task-trim-idle=30",
+            "task-trim-idle=60",
             "ram-tasks-awake=150",
             "data-store-size=auto",
             "host-storage-statfs=1",
@@ -245,6 +249,9 @@ static TABLE: [HostDevice; 10] = [
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
+            "ONEIOS_CPU_UI_HOLD_THREAD=1",
+            "ONEIOS_MLOCK_SELF=1",
+            "ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1",
             "ONEIOS_BRIGHT_MAX=2550",
             "ONEIOS_AUDIO_PROBE_PREFILL=1",
             "ONEIOS_DISPLAY_MIN_HZ=120",

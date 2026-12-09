@@ -233,6 +233,35 @@ fn copy_with_opaque(
 
 /// B,G,R,X pixels into B,G,R,A ones, alpha 0xff (without swapping R and B).
 pub fn copy_bgrx_opaque(to: &mut [u8], from: &[u8]) {
+    let n = (to.len() / 4).min(from.len() / 4);
+    let (to, from) = (&mut to[..n * 4], &from[..n * 4]);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{uint8x16_t, vld1q_u8, vorrq_u8, vst1q_u8};
+        const ALPHA_MASK: [u8; 16] = [0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff];
+        let chunks = n / 4;
+        if chunks > 0 {
+            // SAFETY: `to` and `from` are non-overlapping slices of at least `chunks * 16` bytes;
+            // `vld1q_u8` and `vst1q_u8` allow unaligned pointers.
+            unsafe {
+                let mask: uint8x16_t = vld1q_u8(ALPHA_MASK.as_ptr());
+                let mut src = from.as_ptr();
+                let mut dst = to.as_mut_ptr();
+                for _ in 0..chunks {
+                    let v = vld1q_u8(src);
+                    vst1q_u8(dst, vorrq_u8(v, mask));
+                    src = src.add(16);
+                    dst = dst.add(16);
+                }
+            }
+        }
+        let tail = chunks * 16;
+        for (d, s) in to[tail..].chunks_exact_mut(4).zip(from[tail..].chunks_exact(4)) {
+            d.copy_from_slice(&[s[0], s[1], s[2], 0xff]);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
         d.copy_from_slice(&[s[0], s[1], s[2], 0xff]);
     }
@@ -297,5 +326,22 @@ mod opaque_bgrx_tests {
         let mut direct = [0u8; 8];
         copy_bgrx_opaque(&mut direct, &src);
         assert_eq!(direct, [10, 20, 30, 0xff, 40, 50, 60, 0xff]);
+    }
+
+    #[test]
+    fn copy_bgrx_opaque_matches_scalar_across_lengths() {
+        for pixels in [0usize, 1, 3, 4, 7, 17] {
+            let mut src = vec![0u8; pixels * 4];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = ((i * 37 + 11) & 0xff) as u8;
+            }
+            let mut expected = vec![0u8; pixels * 4];
+            for (d, s) in expected.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                d.copy_from_slice(&[s[0], s[1], s[2], 0xff]);
+            }
+            let mut got = vec![0u8; pixels * 4];
+            copy_bgrx_opaque(&mut got, &src);
+            assert_eq!(got, expected, "mismatch at {pixels} pixels");
+        }
     }
 }

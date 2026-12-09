@@ -71,6 +71,22 @@ public final class OneiOSDisplay {
         }
     }
 
+    static String readSystemProp(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Object val = sp.getMethod("get", String.class, String.class).invoke(null, key, "");
+            return val instanceof String ? (String) val : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static int defaultMinHz(String envVal, String model, String device) {
+        if (envVal != null && !envVal.isEmpty()) return parseMinHz(envVal);
+        if ((model != null && model.startsWith("SM-S938")) || "pa3q".equals(device)) return 120;
+        return 0;
+    }
+
     /** The value of a --dataspace name; -2 for a name that is not one. */
     static int dataspace(String name) {
         for (int i = 0; i < DATASPACE_NAMES.length; i++) if (DATASPACE_NAMES[i].equals(name)) return DATASPACES[i];
@@ -112,7 +128,13 @@ public final class OneiOSDisplay {
             else return usage();
         }
         if (socket == null || lib == null) return usage();
-        if (minHz < 0) minHz = parseMinHz(System.getenv("ONEIOS_DISPLAY_MIN_HZ"));
+        if (minHz < 0) {
+            minHz = defaultMinHz(
+                System.getenv("ONEIOS_DISPLAY_MIN_HZ"),
+                readSystemProp("ro.product.model"),
+                readSystemProp("ro.product.device"));
+        }
+        if (hz > 0 && minHz > hz) minHz = hz;
         System.load(lib);
         SC = Class.forName("android.view.SurfaceControl");
         TX = Class.forName("android.view.SurfaceControl$Transaction");

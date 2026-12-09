@@ -337,6 +337,88 @@ pub fn lock_on_fault(at: *const u8, len: usize) -> Result<(), i32> {
     }
 }
 
+/// Parses `/proc/self/maps` and selects private `r-xp` and `rw-p` mappings of `xnuhost` itself (skipping the guest RAM
+/// range `[guest_base, guest_base + guest_len)`, shared `s` mappings, `[vvar]`/`[vdso]`/`[vsyscall]`, `/dev/`, and
+/// `dmabuf` mappings) with size `<= max_each` up to `max_total` total bytes.
+pub fn parse_self_lock_ranges(
+    maps: &str,
+    guest_base: usize,
+    guest_len: usize,
+    max_each: usize,
+    max_total: usize,
+) -> Vec<(usize, usize)> {
+    let guest_end = guest_base.saturating_add(guest_len);
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else { continue };
+        let Some(perms) = fields.next() else { continue };
+        if perms != "r-xp" && perms != "rw-p" {
+            continue;
+        }
+        let Some((lo_s, hi_s)) = range.split_once('-') else { continue };
+        let (Ok(start), Ok(end)) = (usize::from_str_radix(lo_s, 16), usize::from_str_radix(hi_s, 16)) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        if guest_len > 0 && end > guest_base && start < guest_end {
+            continue;
+        }
+        // Skip offset, dev, inode (fields 3, 4, 5), then inspect pathname tokens if any.
+        let _ = (fields.next(), fields.next(), fields.next());
+        let path0 = fields.next().unwrap_or("");
+        if path0.starts_with("/dev/")
+            || std::iter::once(path0).chain(fields).any(|p| {
+                p.contains("[vvar]") || p.contains("[vdso]") || p.contains("[vsyscall]") || p.contains("dmabuf")
+            })
+        {
+            continue;
+        }
+        let len = end - start;
+        if len > max_each || total.saturating_add(len) > max_total {
+            continue;
+        }
+        total += len;
+        out.push((start, len));
+    }
+    out
+}
+
+/// Locks `xnuhost`'s own executable/heap/stack mappings when `ONEIOS_MLOCK_SELF=1` (after guest RAM lock finishes).
+pub fn lock_self_mappings(guest_base: usize, guest_len: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if std::env::var_os("ONEIOS_MLOCK_SELF").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            return;
+        };
+        let ranges = parse_self_lock_ranges(&maps, guest_base, guest_len, 64 << 20, 128 << 20);
+        let mut locked_bytes = 0u64;
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        for (start, len) in ranges {
+            // SAFETY: `start..start+len` came from `/proc/self/maps` private executable/writable mappings of our own
+            // process; `mlock` validates the range and returns an error if unmapped or past limits.
+            if unsafe { libc::mlock(start as *const libc::c_void, len) } == 0 {
+                locked_bytes += len as u64;
+                ok += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        logi!("memory: xnuhost self-locked {} MiB ({} mappings, {} failed)", locked_bytes >> 20, ok, failed);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (guest_base, guest_len);
+    }
+}
+
 /// The prefault on a thread of its own at nice 19 (SCHED_OTHER); the thread ends with the prefault.
 pub fn start(r: &'static Ramfix, base: *mut u8, size: u64) -> Result<(), crate::mem::SetupFailed> {
     let base = base as usize;
@@ -348,6 +430,7 @@ pub fn start(r: &'static Ramfix, base: *mut u8, size: u64) -> Result<(), crate::
         r.prefault(base as *mut u8, size);
         if !r.stop.load(Relaxed) {
             r.say_done();
+            lock_self_mappings(base, size as usize);
         }
     });
     match spawned {
@@ -1037,5 +1120,45 @@ mod tests {
             );
         }
         assert!(back);
+    }
+
+    #[test]
+    fn self_lock_ranges_filters_guest_shared_special_and_caps() {
+        let guest_base = 0x1_0000_0000usize;
+        let guest_len = 0x1_0000_0000usize; // 4 GiB
+        let max_each = 64 << 20;
+        let max_total = 128 << 20;
+        let maps = "\
+5500000000-5501000000 r-xp 00000000 fc:01 100 /data/local/tmp/oneios/bin/xnuhost
+5501000000-5502000000 r--p 01000000 fc:01 100 /data/local/tmp/oneios/bin/xnuhost
+5502000000-5503000000 rw-p 01000000 00:00 0   [heap]
+100000000-200000000 rw-s 00000000 00:01 200   /memfd:guest-ram (deleted)
+180000000-181000000 rw-p 00000000 00:00 0     [anon:overlap-guest]
+6000000000-6004000000 rw-s 00000000 00:01 201 /memfd:shared-frame
+6100000000-6105000000 rw-p 00000000 00:00 0   [anon:too-big-80m]
+7000000000-7000002000 r-xp 00000000 00:00 0   [vdso]
+7000002000-7000004000 rw-p 00000000 00:00 0   [vvar]
+7000004000-7000005000 r-xp 00000000 00:00 0   [vsyscall]
+7000005000-7000010000 rw-p 00000000 00:0e 300 /dev/kgsl-3d0
+7000010000-7000020000 rw-p 00000000 00:0e 301 anon_inode:dmabuf
+7100000000-7104000000 rw-p 00000000 00:00 0   [stack:1]
+7200000000-7204000000 rw-p 00000000 00:00 0   [stack:2]
+7300000000-7301000000 rw-p 00000000 00:00 0   [stack:3]
+";
+        let got = parse_self_lock_ranges(maps, guest_base, guest_len, max_each, max_total);
+        // 5500..5501 (16 MiB) + 5502..5503 (16 MiB) + 7100..7104 (64 MiB) = 96 MiB;
+        // 7200..7204 (64 MiB) would push total to 160 MiB > 128 MiB so skipped;
+        // 7300..7301 (16 MiB) fits (96 + 16 = 112 MiB <= 128 MiB).
+        assert_eq!(
+            got,
+            vec![
+                (0x5500000000, 16 << 20),
+                (0x5502000000, 16 << 20),
+                (0x7100000000, 64 << 20),
+                (0x7300000000, 16 << 20),
+            ]
+        );
+        let sum: usize = got.iter().map(|&(_, len)| len).sum();
+        assert!(sum <= max_total);
     }
 }

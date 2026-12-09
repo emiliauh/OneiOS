@@ -76,6 +76,7 @@ pub struct XfrmSelectorSpec {
     pub saddr: IpAddr,
     pub daddr: IpAddr,
     pub sport: u16,
+    pub sport_mask: u16,
     pub dport: u16,
     pub proto: u8,
 }
@@ -92,7 +93,7 @@ impl XfrmSelectorSpec {
         out[32..34].copy_from_slice(&self.dport.to_be_bytes());
         out[34..36].copy_from_slice(&0xffffu16.to_be_bytes());
         out[36..38].copy_from_slice(&self.sport.to_be_bytes());
-        out[38..40].copy_from_slice(&0xffffu16.to_be_bytes());
+        out[38..40].copy_from_slice(&self.sport_mask.to_be_bytes());
         out[40..42].copy_from_slice(&family.to_ne_bytes());
         out[42] = plen_d;
         out[43] = plen_s;
@@ -115,6 +116,7 @@ pub struct IpsecSaSpec {
     pub saddr: IpAddr,
     pub daddr: IpAddr,
     pub sport: u16,
+    pub sport_mask: u16,
     pub dport: u16,
     pub spi: u32,
     pub reqid: u32,
@@ -139,6 +141,7 @@ impl fmt::Debug for IpsecSaSpec {
             .field("saddr_family", &ip_family_tag(self.saddr))
             .field("daddr_family", &ip_family_tag(self.daddr))
             .field("sport", &self.sport)
+            .field("sport_mask", &format_args!("0x{:04x}", self.sport_mask))
             .field("dport", &self.dport)
             .field("spi", &format_args!("0x{:08x}", self.spi))
             .field("reqid", &self.reqid)
@@ -162,6 +165,7 @@ pub struct IpsecPolicySpec {
     pub saddr: IpAddr,
     pub daddr: IpAddr,
     pub sport: u16,
+    pub sport_mask: u16,
     pub dport: u16,
     pub dir: u8, // XFRM_POLICY_IN or XFRM_POLICY_OUT
     pub spi: u32,
@@ -175,6 +179,7 @@ impl fmt::Debug for IpsecPolicySpec {
             .field("saddr_family", &ip_family_tag(self.saddr))
             .field("daddr_family", &ip_family_tag(self.daddr))
             .field("sport", &self.sport)
+            .field("sport_mask", &format_args!("0x{:04x}", self.sport_mask))
             .field("dport", &self.dport)
             .field("dir", &self.dir)
             .field("spi", &format_args!("0x{:08x}", self.spi))
@@ -213,10 +218,11 @@ impl ImsIpsecBundle {
         let auth_key = auth_alg.derive_esp_key(ik);
         let enc_key = enc_alg.derive_esp_key(ck);
 
-        let make_sa = |saddr, daddr, sport, dport, spi, reqid| IpsecSaSpec {
+        let make_sa = |saddr, daddr, sport, sport_mask, dport, spi, reqid| IpsecSaSpec {
             saddr,
             daddr,
             sport,
+            sport_mask,
             dport,
             spi,
             reqid,
@@ -226,10 +232,11 @@ impl ImsIpsecBundle {
             enc_key: enc_key.clone(),
             replay_window: 32,
         };
-        let make_pol = |saddr, daddr, sport, dport, dir, spi, reqid| IpsecPolicySpec {
+        let make_pol = |saddr, daddr, sport, sport_mask, dport, dir, spi, reqid| IpsecPolicySpec {
             saddr,
             daddr,
             sport,
+            sport_mask,
             dport,
             dir,
             spi,
@@ -237,22 +244,22 @@ impl ImsIpsecBundle {
             priority: 1000,
         };
 
-        // TS 33.203 Section 7.1 4 unidirectional SAs:
-        // 1. OUT: UE port_c -> P-CSCF port_s (SPI = pcscf_spi_s)
-        // 2. IN:  P-CSCF port_s -> UE port_c (SPI = ue_spi_c)
-        // 3. IN:  P-CSCF port_c -> UE port_s (SPI = ue_spi_s)
-        // 4. OUT: UE port_s -> P-CSCF port_c (SPI = pcscf_spi_c)
+        // TS 33.203 Section 7.1 Table 1 — 4 unidirectional SAs (inbound SAs/policies use sport_any):
+        // 0. OUT: UE port_c -> P-CSCF port_s (SPI = pcscf_spi_s)
+        // 1. IN:  P-CSCF any -> UE port_c (SPI = ue_spi_c)
+        // 2. IN:  P-CSCF any -> UE port_s (SPI = ue_spi_s)
+        // 3. OUT: UE port_s -> P-CSCF port_c (SPI = pcscf_spi_c)
         let sas = [
-            make_sa(ue_ip, pcscf_ip, ue_port_c, pcscf_port_s, pcscf_spi_s, reqid_base),
-            make_sa(pcscf_ip, ue_ip, pcscf_port_s, ue_port_c, ue_spi_c, reqid_base + 1),
-            make_sa(pcscf_ip, ue_ip, pcscf_port_c, ue_port_s, ue_spi_s, reqid_base + 2),
-            make_sa(ue_ip, pcscf_ip, ue_port_s, pcscf_port_c, pcscf_spi_c, reqid_base + 3),
+            make_sa(ue_ip, pcscf_ip, ue_port_c, 0xffff, pcscf_port_s, pcscf_spi_s, reqid_base),
+            make_sa(pcscf_ip, ue_ip, 0, 0, ue_port_c, ue_spi_c, reqid_base + 1),
+            make_sa(pcscf_ip, ue_ip, 0, 0, ue_port_s, ue_spi_s, reqid_base + 2),
+            make_sa(ue_ip, pcscf_ip, ue_port_s, 0xffff, pcscf_port_c, pcscf_spi_c, reqid_base + 3),
         ];
         let policies = [
-            make_pol(ue_ip, pcscf_ip, ue_port_c, pcscf_port_s, XFRM_POLICY_OUT, pcscf_spi_s, reqid_base),
-            make_pol(pcscf_ip, ue_ip, pcscf_port_s, ue_port_c, XFRM_POLICY_IN, ue_spi_c, reqid_base + 1),
-            make_pol(pcscf_ip, ue_ip, pcscf_port_c, ue_port_s, XFRM_POLICY_IN, ue_spi_s, reqid_base + 2),
-            make_pol(ue_ip, pcscf_ip, ue_port_s, pcscf_port_c, XFRM_POLICY_OUT, pcscf_spi_c, reqid_base + 3),
+            make_pol(ue_ip, pcscf_ip, ue_port_c, 0xffff, pcscf_port_s, XFRM_POLICY_OUT, pcscf_spi_s, reqid_base),
+            make_pol(pcscf_ip, ue_ip, 0, 0, ue_port_c, XFRM_POLICY_IN, ue_spi_c, reqid_base + 1),
+            make_pol(pcscf_ip, ue_ip, 0, 0, ue_port_s, XFRM_POLICY_IN, ue_spi_s, reqid_base + 2),
+            make_pol(ue_ip, pcscf_ip, ue_port_s, 0xffff, pcscf_port_c, XFRM_POLICY_OUT, pcscf_spi_c, reqid_base + 3),
         ];
         Self { sas, policies }
     }
@@ -310,8 +317,15 @@ fn encode_algo_auth_trunc(name: &str, trunc_bits: u32, key: &[u8]) -> Vec<u8> {
 
 fn build_sa_msg_with(msg_type: u16, flags: u16, seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
     let mut body = vec![0u8; XFRM_USERSA_INFO_SIZE];
-    let sel =
-        XfrmSelectorSpec { saddr: sa.saddr, daddr: sa.daddr, sport: sa.sport, dport: sa.dport, proto: 0 }.to_bytes();
+    let sel = XfrmSelectorSpec {
+        saddr: sa.saddr,
+        daddr: sa.daddr,
+        sport: sa.sport,
+        sport_mask: sa.sport_mask,
+        dport: sa.dport,
+        proto: 0,
+    }
+    .to_bytes();
     body[0..56].copy_from_slice(&sel);
 
     // xfrm_id (24 bytes at 56..80): daddr (16), spi (be32), proto (u8)
@@ -370,8 +384,15 @@ pub fn build_delsa_msg(seq: u32, saddr_ignored: IpAddr, daddr: IpAddr, spi: u32)
 
 fn build_policy_msg_with(msg_type: u16, flags: u16, seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
     let mut body = vec![0u8; XFRM_USERPOLICY_INFO_SIZE];
-    let sel = XfrmSelectorSpec { saddr: pol.saddr, daddr: pol.daddr, sport: pol.sport, dport: pol.dport, proto: 0 }
-        .to_bytes();
+    let sel = XfrmSelectorSpec {
+        saddr: pol.saddr,
+        daddr: pol.daddr,
+        sport: pol.sport,
+        sport_mask: pol.sport_mask,
+        dport: pol.dport,
+        proto: 0,
+    }
+    .to_bytes();
     body[0..56].copy_from_slice(&sel);
     write_infinite_lifetime(&mut body[56..120]);
     body[152..156].copy_from_slice(&pol.priority.to_ne_bytes());
@@ -414,8 +435,15 @@ pub fn build_updpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
 /// Serializes `XFRM_MSG_DELPOLICY` (`nlmsghdr` + `xfrm_userpolicy_id` (64B)).
 pub fn build_delpolicy_msg(seq: u32, pol: &IpsecPolicySpec) -> Vec<u8> {
     let mut body = [0u8; XFRM_USERPOLICY_ID_SIZE];
-    let sel = XfrmSelectorSpec { saddr: pol.saddr, daddr: pol.daddr, sport: pol.sport, dport: pol.dport, proto: 0 }
-        .to_bytes();
+    let sel = XfrmSelectorSpec {
+        saddr: pol.saddr,
+        daddr: pol.daddr,
+        sport: pol.sport,
+        sport_mask: pol.sport_mask,
+        dport: pol.dport,
+        proto: 0,
+    }
+    .to_bytes();
     body[0..56].copy_from_slice(&sel);
     body[56..60].copy_from_slice(&0u32.to_ne_bytes()); // index = 0 (match by selector+dir)
     body[60] = pol.dir;
@@ -709,6 +737,37 @@ mod tests {
         // Redacted Debug check on SA and bundle (no keys or raw carrier/P-CSCF IPs)
         let dbg = format!("{bundle:?}");
         assert!(!dbg.contains("121212") && !dbg.contains("2600:387") && !dbg.contains("1890:1001"), "{dbg}");
+
+        // TS 33.203 §7.1 Table 1: inbound SA1/POL1 and SA2/POL2 use sport = 0, sport_mask = 0 (sport_any)
+        assert_eq!(bundle.sas[0].sport, 6100);
+        assert_eq!(bundle.sas[0].sport_mask, 0xffff);
+        assert_eq!(bundle.sas[3].sport, 6101);
+        assert_eq!(bundle.sas[3].sport_mask, 0xffff);
+        for (idx, exp_dport, exp_spi, exp_reqid) in
+            [(1usize, 6100u16, 0x1122_3344u32, 101u32), (2usize, 6101u16, 0x5566_7788u32, 102u32)]
+        {
+            let sa = &bundle.sas[idx];
+            let pol = &bundle.policies[idx];
+            assert_eq!(
+                (sa.saddr, sa.daddr, sa.sport, sa.sport_mask, sa.dport, sa.spi, sa.reqid),
+                (pcscf, ue, 0, 0, exp_dport, exp_spi, exp_reqid)
+            );
+            assert_eq!(
+                (pol.saddr, pol.daddr, pol.sport, pol.sport_mask, pol.dport, pol.dir, pol.spi, pol.reqid),
+                (pcscf, ue, 0, 0, exp_dport, XFRM_POLICY_IN, exp_spi, exp_reqid)
+            );
+            let in_sa_msg = build_newsa_msg(11, sa);
+            // Selector sport at payload 36..38 (msg 52..54), sport_mask at payload 38..40 (msg 54..56).
+            assert_eq!(&in_sa_msg[48..50], &exp_dport.to_be_bytes());
+            assert_eq!(&in_sa_msg[50..52], &[0xff, 0xff]);
+            assert_eq!(&in_sa_msg[52..54], &[0, 0]);
+            assert_eq!(&in_sa_msg[54..56], &[0, 0]);
+            let in_pol_msg = build_newpolicy_msg(12, pol);
+            assert_eq!(&in_pol_msg[48..50], &exp_dport.to_be_bytes());
+            assert_eq!(&in_pol_msg[52..56], &[0, 0, 0, 0]);
+            let in_delpol_msg = build_delpolicy_msg(13, pol);
+            assert_eq!(&in_delpol_msg[52..56], &[0, 0, 0, 0]);
+        }
     }
 
     #[derive(Default)]

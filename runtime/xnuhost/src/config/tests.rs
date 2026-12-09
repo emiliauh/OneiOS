@@ -1478,10 +1478,11 @@ fn host_device() {
         assert_eq!(host_clear(c), off);
     }
     // The S25 Ultra: 1440x3120@120 panel fallback, a 1320x2860 @3x frame (subtype 2868, corner-radius 17) at 120 Hz,
-    // built-in side keys, deferred libmalloc reclaim, background job disables, S Pen, hardware encoder, hold A830 GPU
-    // pacing + 1200 ms anim hold, 500 ms CPU UI hold, opt-in V54 DT + UI/cell dylibs, 1536M reserve, auto data-store
-    // sizing, live host-storage statfs clamping, clocks-top=hardware, thermal-cap-uclamp-max=640, and SoC thermal +
-    // Oryon CPU placement + 120 Hz LTPO min-Hz environment defaults (set by the session, not here).
+    // built-in side keys, deferred libmalloc reclaim, background job disables, oneios-fault-around=8, S Pen, hardware
+    // encoder, hold A830 GPU pacing + 1200 ms anim hold, 500 ms CPU UI hold, opt-in V54 DT + UI/cell dylibs, 2048M
+    // reserve, 60 s idle trim, auto data-store sizing, live host-storage statfs clamping, clocks-top=hardware,
+    // thermal-cap-uclamp-max=640, and SoC thermal + Oryon CPU placement + UI thread hold + self-mlock + unchanged flush
+    // skip + 120 Hz LTPO min-Hz environment defaults (set by the session, not here).
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
@@ -1494,10 +1495,10 @@ fn host_device() {
     assert!(c.touch_exclusive);
     assert!(c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Hold);
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 500, 20));
-    assert_eq!(c.ram_session_reserve, 1536 << 20);
+    assert_eq!(c.ram_session_reserve, 2048 << 20);
     assert_eq!(c.ram_view, RAM_VIEW_AUTO);
     assert_eq!(c.memory_class, MemoryClass::Auto);
-    assert_eq!(c.task_trim_idle, 30);
+    assert_eq!(c.task_trim_idle, 60);
     assert_eq!(c.ram_tasks_awake, 150);
     assert_eq!(c.data_store_size, DataStoreSize::Auto);
     assert!(c.host_storage_statfs);
@@ -1537,7 +1538,7 @@ fn host_device() {
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
             && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
-            && !c.boot_args.contains("oneios-fault-around=")
+            && c.boot_args.contains("oneios-fault-around=8")
             && !c.boot_args.contains("oneios-disable-jobs-add=")
             && !c.boot_args.contains("oneios-cpufreq-classes=")
     );
@@ -1545,10 +1546,15 @@ fn host_device() {
     assert!(
         c.host_line.contains(
             "; defaults: panel-fallback=1440x3120@120, width=1320, height=2860, scale=3, hz=120, artwork-subtype=2868, corner-radius=17, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
-        ) && c.host_line.contains("disable-jobs-add=.mediaanalysisd,")
-            && c.host_line.contains("gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=500, sensors-hz=20, ram-session-reserve=1536M,")
+        ) && c.host_line.contains("oneios-fault-around=8")
+            && c.host_line.contains("disable-jobs-add=.mediaanalysisd,")
+            && c.host_line.contains("gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=500, sensors-hz=20, ram-session-reserve=2048M,")
+            && c.host_line.contains("task-trim-idle=60,")
             && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
             && c.host_line.contains("thermal-cap-uclamp-max=640, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=41,44,46,48,51")
+            && c.host_line.contains("ONEIOS_CPU_UI_HOLD_THREAD=1")
+            && c.host_line.contains("ONEIOS_MLOCK_SELF=1")
+            && c.host_line.contains("ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2550")
             && c.host_line.contains("ONEIOS_AUDIO_PROBE_PREFILL=1")
             && c.host_line.contains("ONEIOS_DISPLAY_MIN_HZ=120"),

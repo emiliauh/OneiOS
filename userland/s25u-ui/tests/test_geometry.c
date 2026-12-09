@@ -73,6 +73,13 @@ static void test_process_roles(void) {
     assert(s25u_ui_process_role("MobileSMS") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("Maps") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("MobilePhone") == S25U_ROLE_UI_APP);
+
+    // Keyboard dock hooks must attach in SpringBoard, UI apps (MobileSafari/Preferences/etc.),
+    // and InputUI, never in non-UI daemons.
+    assert(!s25u_ui_role_hosts_keyboard_dock(S25U_ROLE_NONE));
+    assert(s25u_ui_role_hosts_keyboard_dock(S25U_ROLE_SPRINGBOARD));
+    assert(s25u_ui_role_hosts_keyboard_dock(S25U_ROLE_UI_APP));
+    assert(s25u_ui_role_hosts_keyboard_dock(S25U_ROLE_INPUTUI));
 }
 
 static void test_qhd_portrait_geometry(void) {
@@ -460,6 +467,35 @@ static void test_dock_item_clamping(void) {
     s25u_edge_insets_t uncovered = { 0.0, 18.0, 0.0, 18.0 };
     s25u_rect_t custom = s25u_ui_clamp_rect_with_insets(port_edge_l, 440.0, 50.0, uncovered);
     assert(approx(custom.x, 18.0) && approx(custom.y, 6.0));
+
+    // Glyph-aware dock adjustment (440x953.33 portrait): handles both standard centered icons
+    // and negative imageEdgeInsets where the UIImageView glyph overhangs button.bounds.
+    s25u_rect_t centered_glyph = { 10.0, 10.0, 24.0, 24.0 };
+    s25u_rect_t adj_centered = s25u_ui_adjust_dock_item_for_glyph(port_edge_l, centered_glyph, 440.0, 75.0, in_pm);
+    assert(approx(adj_centered.x, 18.0) && approx(adj_centered.y, 7.0));
+    assert(adj_centered.x + centered_glyph.x >= 18.0);
+    assert(adj_centered.y + centered_glyph.y + centered_glyph.h <= 75.0 - 24.0 + 1e-6);
+
+    s25u_rect_t small_left_btn = { 4.0, 22.0, 28.0, 28.0 };
+    s25u_rect_t neg_left_glyph = { -4.0, 2.0, 30.0, 30.0 };
+    s25u_rect_t adj_left = s25u_ui_adjust_dock_item_for_glyph(small_left_btn, neg_left_glyph, 440.0, 75.0, in_pm);
+    assert(approx(adj_left.x, 22.0) && approx(adj_left.y, 19.0));
+    assert(approx(adj_left.x + neg_left_glyph.x, 18.0));
+    assert(approx(adj_left.y + neg_left_glyph.y + neg_left_glyph.h, 75.0 - 24.0));
+
+    s25u_rect_t small_right_btn = { 408.0, 22.0, 28.0, 28.0 };
+    s25u_rect_t neg_right_glyph = { 2.0, 2.0, 30.0, 30.0 };
+    s25u_rect_t adj_right = s25u_ui_adjust_dock_item_for_glyph(small_right_btn, neg_right_glyph, 440.0, 75.0, in_pm);
+    assert(approx(adj_right.x, 390.0) && approx(adj_right.y, 19.0));
+    assert(approx(adj_right.x + neg_right_glyph.x + neg_right_glyph.w, 440.0 - 18.0));
+    assert(approx(adj_right.y + neg_right_glyph.y + neg_right_glyph.h, 75.0 - 24.0));
+
+    // Landscape glyph overhang clears 42 pt bezel cutout and 21 pt bottom margin.
+    s25u_rect_t land_left_btn = { 8.0, 12.0, 28.0, 28.0 };
+    s25u_rect_t adj_land = s25u_ui_adjust_dock_item_for_glyph(land_left_btn, neg_left_glyph, 953.3333, 75.0, in_land);
+    assert(approx(adj_land.x, 46.0));
+    assert(approx(adj_land.x + neg_left_glyph.x, 42.0));
+    assert(adj_land.y + neg_left_glyph.y + neg_left_glyph.h <= 75.0 - 21.0 + 1e-6);
 }
 
 static void test_island_rect_and_corner_radius(void) {

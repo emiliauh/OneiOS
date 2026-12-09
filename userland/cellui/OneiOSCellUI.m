@@ -23,6 +23,7 @@
 #import <os/log.h>
 #import <pthread.h>
 #import <stdatomic.h>
+#import <xpc/xpc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -526,6 +527,56 @@ hook_CTServerConnectionCopyFirmwareVersion(CTServerConnectionRef conn, CFStringR
 	return _CTServerConnectionCopyFirmwareVersion(conn, version);
 }
 ONEIOS_INTERPOSE(hook_CTServerConnectionCopyFirmwareVersion, _CTServerConnectionCopyFirmwareVersion);
+
+static void
+hook_xpc_connection_activate(xpc_connection_t conn)
+{
+	const char *name = conn ? xpc_connection_get_name(conn) : NULL;
+	if (cellui_effective_proc_kind() == CELLUI_PROCESS_FTMINTERNAL &&
+	    cellui_ftm_is_blocked_xpc_service(name)) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: FTMInternal fast-cancelling baseband XPC %{public}s",
+		       name);
+		xpc_connection_activate(conn);
+		xpc_connection_cancel(conn);
+		return;
+	}
+	xpc_connection_activate(conn);
+}
+ONEIOS_INTERPOSE(hook_xpc_connection_activate, xpc_connection_activate);
+
+static void
+hook_xpc_connection_resume(xpc_connection_t conn)
+{
+	const char *name = conn ? xpc_connection_get_name(conn) : NULL;
+	if (cellui_effective_proc_kind() == CELLUI_PROCESS_FTMINTERNAL &&
+	    cellui_ftm_is_blocked_xpc_service(name)) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: FTMInternal fast-cancelling resumed baseband XPC %{public}s",
+		       name);
+		xpc_connection_resume(conn);
+		xpc_connection_cancel(conn);
+		return;
+	}
+	xpc_connection_resume(conn);
+}
+ONEIOS_INTERPOSE(hook_xpc_connection_resume, xpc_connection_resume);
+
+static XPC_RETURNS_RETAINED xpc_object_t
+hook_xpc_connection_send_message_with_reply_sync(xpc_connection_t conn, xpc_object_t msg)
+{
+	const char *name = conn ? xpc_connection_get_name(conn) : NULL;
+	if (cellui_effective_proc_kind() == CELLUI_PROCESS_FTMINTERNAL &&
+	    cellui_ftm_is_blocked_xpc_service(name)) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: FTMInternal skipped sync XPC to %{public}s",
+		       name);
+		return XPC_ERROR_CONNECTION_INVALID;
+	}
+	return xpc_connection_send_message_with_reply_sync(conn, msg);
+}
+ONEIOS_INTERPOSE(hook_xpc_connection_send_message_with_reply_sync,
+                 xpc_connection_send_message_with_reply_sync);
 
 /* ---- Shared ObjC runtime helpers ---- */
 
@@ -2713,7 +2764,12 @@ cellui_kvc_set(id obj, NSString *key, id value)
 	@try {
 		[obj setValue:value forKey:key];
 	} @catch (NSException *ex) {
-		(void)ex;
+		const char *k = [key UTF8String];
+		const char *reason = (ex && ex.reason) ? [ex.reason UTF8String] : "unknown";
+		os_log_error(OS_LOG_DEFAULT,
+		             "oneios-cellui: KVC set failed key=%{public}s reason=%{public}s",
+		             k ? k : "unknown",
+		             reason ? reason : "unknown");
 	}
 }
 
@@ -3339,9 +3395,150 @@ static id g_ftm_footer_label = nil;
 static NSMutableArray *g_ftm_card_views = nil;
 static NSMutableArray *g_ftm_title_labels = nil;
 static NSMutableArray *g_ftm_value_labels = nil;
+static dispatch_source_t g_ftm_refresh_timer = nil;
+static NSMutableSet *g_ftm_guarded_abm_classes = nil;
 static atomic_bool g_ftm_timer_started = false;
 static atomic_bool g_ftm_window_logged = false;
 static atomic_bool g_ftm_abm_guarded = false;
+static atomic_bool g_ftm_abm_scan_needed = true;
+static atomic_bool g_ftm_dyld_dispatch_pending = false;
+
+static void
+ftm_log_exception(const char *where, NSException *ex)
+{
+	const char *name = (ex && ex.name) ? [ex.name UTF8String] : "unknown";
+	const char *reason = (ex && ex.reason) ? [ex.reason UTF8String] : "unknown";
+	os_log_error(OS_LOG_DEFAULT,
+	             "oneios-cellui: FTMInternal %{public}s exception %{public}s: %{public}s",
+	             where ? where : "unknown",
+	             name ? name : "unknown",
+	             reason ? reason : "unknown");
+}
+
+static void
+ftm_set_obj(id obj, const char *selName, id val)
+{
+	if (!obj || !selName) {
+		return;
+	}
+	SEL s = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+	if ([obj respondsToSelector:s]) {
+		((void (*)(id, SEL, id))objc_msgSend)(obj, s, val);
+	}
+}
+
+static void
+ftm_set_bool(id obj, const char *selName, BOOL val)
+{
+	if (!obj || !selName) {
+		return;
+	}
+	SEL s = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+	if ([obj respondsToSelector:s]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(obj, s, val);
+	}
+}
+
+static void
+ftm_set_double(id obj, const char *selName, double val)
+{
+	if (!obj || !selName) {
+		return;
+	}
+	SEL s = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+	if ([obj respondsToSelector:s]) {
+		((void (*)(id, SEL, double))objc_msgSend)(obj, s, val);
+	}
+}
+
+static void
+ftm_set_long(id obj, const char *selName, long val)
+{
+	if (!obj || !selName) {
+		return;
+	}
+	SEL s = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+	if ([obj respondsToSelector:s]) {
+		((void (*)(id, SEL, long))objc_msgSend)(obj, s, val);
+	}
+}
+
+static void
+ftm_set_ulong(id obj, const char *selName, unsigned long val)
+{
+	if (!obj || !selName) {
+		return;
+	}
+	SEL s = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+	if ([obj respondsToSelector:s]) {
+		((void (*)(id, SEL, unsigned long))objc_msgSend)(obj, s, val);
+	}
+}
+
+static void
+ftm_set_frame(id obj, CellUIRect frame)
+{
+	if (!obj) {
+		return;
+	}
+	SEL s = NSSelectorFromString(@"setFrame:");
+	if ([obj respondsToSelector:s]) {
+		((void (*)(id, SEL, CellUIRect))objc_msgSend)(obj, s, frame);
+	}
+}
+
+static CellUIRect
+ftm_get_rect(id obj, const char *selName)
+{
+	CellUIRect zero = { 0.0, 0.0, 0.0, 0.0 };
+	if (!obj || !selName) {
+		return zero;
+	}
+	SEL s = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+	if ([obj respondsToSelector:s]) {
+		return ((CellUIRect(*)(id, SEL))objc_msgSend)(obj, s);
+	}
+	return zero;
+}
+
+static CellUIRect
+resolve_ftm_scene_bounds(id scene)
+{
+	CellUIRect b = { 0.0, 0.0, 0.0, 0.0 };
+	if (scene) {
+		SEL egSel = NSSelectorFromString(@"effectiveGeometry");
+		SEL csSel = NSSelectorFromString(@"coordinateSpace");
+		if ([scene respondsToSelector:egSel]) {
+			id eg = ((id(*)(id, SEL))objc_msgSend)(scene, egSel);
+			if (eg && [eg respondsToSelector:csSel]) {
+				id cs = ((id(*)(id, SEL))objc_msgSend)(eg, csSel);
+				b = ftm_get_rect(cs, "bounds");
+			}
+		}
+		if (!cellui_ftm_rect_is_valid(b.width, b.height) && [scene respondsToSelector:csSel]) {
+			id cs = ((id(*)(id, SEL))objc_msgSend)(scene, csSel);
+			b = ftm_get_rect(cs, "bounds");
+		}
+		if (!cellui_ftm_rect_is_valid(b.width, b.height)) {
+			SEL scrSel = NSSelectorFromString(@"screen");
+			if ([scene respondsToSelector:scrSel]) {
+				id scr = ((id(*)(id, SEL))objc_msgSend)(scene, scrSel);
+				b = ftm_get_rect(scr, "bounds");
+			}
+		}
+	}
+	if (!cellui_ftm_rect_is_valid(b.width, b.height)) {
+		Class scrCls = NSClassFromString(@"UIScreen");
+		SEL mainSel = NSSelectorFromString(@"mainScreen");
+		if (scrCls && [scrCls respondsToSelector:mainSel]) {
+			id scr = ((id(*)(Class, SEL))objc_msgSend)(scrCls, mainSel);
+			b = ftm_get_rect(scr, "bounds");
+		}
+	}
+	b.x = 0.0;
+	b.y = 0.0;
+	return b;
+}
 
 static id
 ftm_uicolor(const char *selName, id fallback)
@@ -3355,6 +3552,18 @@ ftm_uicolor(const char *selName, id fallback)
 		return ((id(*)(Class, SEL))objc_msgSend)(colorCls, s);
 	}
 	return fallback;
+}
+
+static id
+ftm_dashboard_bg_color(void)
+{
+	Class colorCls = NSClassFromString(@"UIColor");
+	if (!colorCls) {
+		return nil;
+	}
+	id fallbackBg = ((id(*)(Class, SEL, double, double))objc_msgSend)(
+	    colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.08, 1.0);
+	return ftm_uicolor("systemGroupedBackgroundColor", fallbackBg);
 }
 
 static id
@@ -3384,89 +3593,108 @@ ftm_uifont(double size, double weight, BOOL mono, BOOL bold)
 	    fontCls, NSSelectorFromString(@"systemFontOfSize:"), size);
 }
 
+static id find_ftm_window_scene(BOOL allowInactive);
+
 static void
 layout_ftm_dashboard_vc(id vc)
 {
-	if (!vc) {
+	static BOOL s_laying_out = NO;
+	if (!vc || s_laying_out) {
 		return;
 	}
-	SEL viewSel = NSSelectorFromString(@"view");
-	if (![vc respondsToSelector:viewSel]) {
-		return;
-	}
-	id view = ((id(*)(id, SEL))objc_msgSend)(vc, viewSel);
-	if (!view || !g_ftm_scroll_view) {
-		return;
-	}
-	CellUIRect bounds = ((CellUIRect(*)(id, SEL))objc_msgSend)(view, NSSelectorFromString(@"bounds"));
-	if (bounds.width < 120.0 || bounds.height < 120.0) {
-		return;
-	}
-	CellUIEdgeInsets safe = { 0.0, 0.0, 0.0, 0.0 };
-	SEL saSel = NSSelectorFromString(@"safeAreaInsets");
-	if ([view respondsToSelector:saSel]) {
-		safe = ((CellUIEdgeInsets(*)(id, SEL))objc_msgSend)(view, saSel);
-	}
-	/* Keep portrait header strictly below S25U Dynamic Island / status bar even before initial window inset sync. */
-	if (bounds.height > bounds.width && safe.top < 50.0) {
-		safe.top = 52.0;
-	}
-	SEL setFrameSel = NSSelectorFromString(@"setFrame:");
-	((void (*)(id, SEL, CellUIRect))objc_msgSend)(g_ftm_scroll_view, setFrameSel, bounds);
-
-	double leftPad = (safe.left > 0.0 ? safe.left : 0.0) + 16.0;
-	double rightPad = (safe.right > 0.0 ? safe.right : 0.0) + 16.0;
-	double bottomPad = (safe.bottom > 16.0 ? safe.bottom : 16.0);
-	double contentW = bounds.width - leftPad - rightPad;
-	if (contentW < 120.0) {
-		contentW = 120.0;
-	}
-
-	double y = safe.top + 12.0;
-	if (g_ftm_header_label) {
-		CellUIRect f = { leftPad, y, contentW, 28.0 };
-		((void (*)(id, SEL, CellUIRect))objc_msgSend)(g_ftm_header_label, setFrameSel, f);
-		y += 30.0;
-	}
-	if (g_ftm_subheader_label) {
-		CellUIRect f = { leftPad, y, contentW, 20.0 };
-		((void (*)(id, SEL, CellUIRect))objc_msgSend)(g_ftm_subheader_label, setFrameSel, f);
-		y += 28.0;
-	}
-
-	NSUInteger cardCount = g_ftm_card_views ? g_ftm_card_views.count : 0u;
-	for (NSUInteger i = 0u; i < cardCount; i++) {
-		id card = g_ftm_card_views[i];
-		id titleLbl = (i < g_ftm_title_labels.count) ? g_ftm_title_labels[i] : nil;
-		id valLbl = (i < g_ftm_value_labels.count) ? g_ftm_value_labels[i] : nil;
-		BOOL hidden = [card respondsToSelector:NSSelectorFromString(@"isHidden")]
-		    ? ((BOOL(*)(id, SEL))objc_msgSend)(card, NSSelectorFromString(@"isHidden"))
-		    : NO;
-		if (hidden) {
-			continue;
+	s_laying_out = YES;
+	@try {
+		SEL viewSel = NSSelectorFromString(@"view");
+		if (![vc respondsToSelector:viewSel]) {
+			return;
 		}
-		CellUIRect cf = { leftPad, y, contentW, 56.0 };
-		((void (*)(id, SEL, CellUIRect))objc_msgSend)(card, setFrameSel, cf);
-		if (titleLbl) {
-			CellUIRect tf = { 14.0, 8.0, contentW - 28.0, 16.0 };
-			((void (*)(id, SEL, CellUIRect))objc_msgSend)(titleLbl, setFrameSel, tf);
+		id view = ((id(*)(id, SEL))objc_msgSend)(vc, viewSel);
+		if (!view || !g_ftm_scroll_view) {
+			return;
 		}
-		if (valLbl) {
-			CellUIRect vf = { 14.0, 26.0, contentW - 28.0, 22.0 };
-			((void (*)(id, SEL, CellUIRect))objc_msgSend)(valLbl, setFrameSel, vf);
+		CellUIRect bounds = ftm_get_rect(view, "bounds");
+		if (!cellui_ftm_rect_is_valid(bounds.width, bounds.height)) {
+			CellUIRect fallback = g_ftm_dashboard_window
+			    ? ftm_get_rect(g_ftm_dashboard_window, "bounds")
+			    : resolve_ftm_scene_bounds(find_ftm_window_scene(YES));
+			if (!cellui_ftm_rect_is_valid(fallback.width, fallback.height)) {
+				return;
+			}
+			fallback.x = 0.0;
+			fallback.y = 0.0;
+			ftm_set_frame(view, fallback);
+			bounds = fallback;
 		}
-		y += 64.0;
-	}
-	if (g_ftm_footer_label) {
-		CellUIRect ff = { leftPad, y + 4.0, contentW, 18.0 };
-		((void (*)(id, SEL, CellUIRect))objc_msgSend)(g_ftm_footer_label, setFrameSel, ff);
-		y += 28.0;
-	}
+		CellUIEdgeInsets safe = { 0.0, 0.0, 0.0, 0.0 };
+		SEL saSel = NSSelectorFromString(@"safeAreaInsets");
+		if ([view respondsToSelector:saSel]) {
+			safe = ((CellUIEdgeInsets(*)(id, SEL))objc_msgSend)(view, saSel);
+		}
+		/* Keep portrait header strictly below S25U Dynamic Island / status bar / breadcrumb. */
+		if (bounds.height > bounds.width && safe.top < 54.0) {
+			safe.top = 54.0;
+		}
+		CellUIRect scrollFrame = { 0.0, 0.0, bounds.width, bounds.height };
+		ftm_set_frame(g_ftm_scroll_view, scrollFrame);
 
-	SEL setContentSizeSel = NSSelectorFromString(@"setContentSize:");
-	if ([g_ftm_scroll_view respondsToSelector:setContentSizeSel]) {
-		CellUISize cs = { bounds.width, y + bottomPad };
-		((void (*)(id, SEL, CellUISize))objc_msgSend)(g_ftm_scroll_view, setContentSizeSel, cs);
+		double leftPad = (safe.left > 0.0 ? safe.left : 0.0) + 16.0;
+		double rightPad = (safe.right > 0.0 ? safe.right : 0.0) + 16.0;
+		double bottomPad = (safe.bottom > 16.0 ? safe.bottom : 16.0);
+		double contentW = bounds.width - leftPad - rightPad;
+		if (contentW < 120.0) {
+			contentW = 120.0;
+		}
+
+		double y = safe.top + 12.0;
+		if (g_ftm_header_label) {
+			CellUIRect f = { leftPad, y, contentW, 28.0 };
+			ftm_set_frame(g_ftm_header_label, f);
+			y += 30.0;
+		}
+		if (g_ftm_subheader_label) {
+			CellUIRect f = { leftPad, y, contentW, 20.0 };
+			ftm_set_frame(g_ftm_subheader_label, f);
+			y += 28.0;
+		}
+
+		NSUInteger cardCount = g_ftm_card_views ? g_ftm_card_views.count : 0u;
+		for (NSUInteger i = 0u; i < cardCount; i++) {
+			id card = g_ftm_card_views[i];
+			id titleLbl = (i < g_ftm_title_labels.count) ? g_ftm_title_labels[i] : nil;
+			id valLbl = (i < g_ftm_value_labels.count) ? g_ftm_value_labels[i] : nil;
+			BOOL hidden = [card respondsToSelector:NSSelectorFromString(@"isHidden")]
+			    ? ((BOOL(*)(id, SEL))objc_msgSend)(card, NSSelectorFromString(@"isHidden"))
+			    : NO;
+			if (hidden) {
+				continue;
+			}
+			CellUIRect cf = { leftPad, y, contentW, 56.0 };
+			ftm_set_frame(card, cf);
+			if (titleLbl) {
+				CellUIRect tf = { 14.0, 8.0, contentW - 28.0, 16.0 };
+				ftm_set_frame(titleLbl, tf);
+			}
+			if (valLbl) {
+				CellUIRect vf = { 14.0, 26.0, contentW - 28.0, 22.0 };
+				ftm_set_frame(valLbl, vf);
+			}
+			y += 64.0;
+		}
+		if (g_ftm_footer_label) {
+			CellUIRect ff = { leftPad, y + 4.0, contentW, 18.0 };
+			ftm_set_frame(g_ftm_footer_label, ff);
+			y += 28.0;
+		}
+
+		SEL setContentSizeSel = NSSelectorFromString(@"setContentSize:");
+		if ([g_ftm_scroll_view respondsToSelector:setContentSizeSel]) {
+			CellUISize cs = { bounds.width, y + bottomPad };
+			((void (*)(id, SEL, CellUISize))objc_msgSend)(g_ftm_scroll_view, setContentSizeSel, cs);
+		}
+	} @catch (NSException *ex) {
+		ftm_log_exception("layout_ftm_dashboard_vc", ex);
+	} @finally {
+		s_laying_out = NO;
 	}
 }
 
@@ -3476,45 +3704,56 @@ refresh_ftm_dashboard_ui(void)
 	if (!g_ftm_dashboard_vc) {
 		return;
 	}
-	struct ob_cell_rf_state rf;
-	struct ob_cell_state st;
-	struct ob_cell_manager_state mgr;
-	struct ob_cell_pdp_config pdp;
-	ftm_read_snapshot(&rf, &st, &mgr);
-	memset(&pdp, 0, sizeof(pdp));
-	(void)read_cell_pdp_config(&pdp);
+	@try {
+		struct ob_cell_rf_state rf;
+		struct ob_cell_state st;
+		struct ob_cell_manager_state mgr;
+		struct ob_cell_pdp_config pdp;
+		ftm_read_snapshot(&rf, &st, &mgr);
+		memset(&pdp, 0, sizeof(pdp));
+		(void)read_cell_pdp_config(&pdp);
 
-	struct cellui_ftm_dashboard dash;
-	cellui_ftm_format_sections(&rf, &st, &mgr, &pdp, &dash);
+		struct cellui_ftm_dashboard dash;
+		cellui_ftm_format_sections(&rf, &st, &mgr, &pdp, &dash);
 
-	SEL setTextSel = NSSelectorFromString(@"setText:");
-	if (g_ftm_subheader_label && [g_ftm_subheader_label respondsToSelector:setTextSel]) {
-		((void (*)(id, SEL, NSString *))objc_msgSend)(
-		    g_ftm_subheader_label, setTextSel, ns_string_or_empty(dash.header));
-	}
-	NSUInteger cardCount = g_ftm_card_views ? g_ftm_card_views.count : 0u;
-	for (NSUInteger i = 0u; i < cardCount; i++) {
-		id card = g_ftm_card_views[i];
-		id titleLbl = (i < g_ftm_title_labels.count) ? g_ftm_title_labels[i] : nil;
-		id valLbl = (i < g_ftm_value_labels.count) ? g_ftm_value_labels[i] : nil;
-		if (i < dash.count) {
-			cellui_kvc_set(card, @"hidden", @NO);
-			if (titleLbl && [titleLbl respondsToSelector:setTextSel]) {
-				((void (*)(id, SEL, NSString *))objc_msgSend)(
-				    titleLbl, setTextSel, ns_string_or_empty(dash.rows[i].title));
-			}
-			if (valLbl && [valLbl respondsToSelector:setTextSel]) {
-				((void (*)(id, SEL, NSString *))objc_msgSend)(
-				    valLbl, setTextSel, ns_string_or_empty(dash.rows[i].value));
-			}
-		} else {
-			cellui_kvc_set(card, @"hidden", @YES);
+		if (g_ftm_subheader_label) {
+			ftm_set_obj(g_ftm_subheader_label, "setText:", ns_string_or_empty(dash.header));
 		}
-	}
-	if (g_ftm_footer_label && [g_ftm_footer_label respondsToSelector:setTextSel]) {
-		NSString *foot = [NSString stringWithFormat:@"Live 1 Hz • Zero PII • rf_seq=%u pdp_seq=%u",
-		                  (unsigned)rf.seq, (unsigned)pdp.seq];
-		((void (*)(id, SEL, NSString *))objc_msgSend)(g_ftm_footer_label, setTextSel, foot);
+		NSUInteger cardCount = g_ftm_card_views ? g_ftm_card_views.count : 0u;
+		for (NSUInteger i = 0u; i < cardCount; i++) {
+			id card = g_ftm_card_views[i];
+			id titleLbl = (i < g_ftm_title_labels.count) ? g_ftm_title_labels[i] : nil;
+			id valLbl = (i < g_ftm_value_labels.count) ? g_ftm_value_labels[i] : nil;
+			if (i < dash.count) {
+				ftm_set_bool(card, "setHidden:", NO);
+				ftm_set_obj(titleLbl, "setText:", ns_string_or_empty(dash.rows[i].title));
+				ftm_set_obj(valLbl, "setText:", ns_string_or_empty(dash.rows[i].value));
+			} else {
+				ftm_set_bool(card, "setHidden:", YES);
+			}
+		}
+		if (g_ftm_footer_label) {
+			NSString *foot = [NSString stringWithFormat:@"Live 1 Hz • Zero PII • rf_seq=%u pdp_seq=%u",
+			                  (unsigned)rf.seq, (unsigned)pdp.seq];
+			ftm_set_obj(g_ftm_footer_label, "setText:", foot);
+		}
+		layout_ftm_dashboard_vc(g_ftm_dashboard_vc);
+
+		if (g_ftm_dashboard_window && dash.count > 0u) {
+			CellUIRect wb = ftm_get_rect(g_ftm_dashboard_window, "bounds");
+			if (cellui_ftm_rect_is_valid(wb.width, wb.height) &&
+			    !atomic_exchange(&g_ftm_window_logged, true)) {
+				os_log(OS_LOG_DEFAULT,
+				       "oneios-cellui: FTMInternal dashboard presented bounds=%.0fx%.0f cards=%lu rf=%u pdp=%{public}s",
+				       wb.width,
+				       wb.height,
+				       (unsigned long)dash.count,
+				       (unsigned)rf.valid,
+				       cellui_pdp_interface_name(&pdp));
+			}
+		}
+	} @catch (NSException *ex) {
+		ftm_log_exception("refresh_ftm_dashboard_ui", ex);
 	}
 }
 
@@ -3524,98 +3763,137 @@ build_ftm_dashboard_views(id vc)
 	if (g_ftm_scroll_view) {
 		return;
 	}
-	Class viewCls = NSClassFromString(@"UIView");
-	Class scrollCls = NSClassFromString(@"UIScrollView");
-	Class labelCls = NSClassFromString(@"UILabel");
-	Class colorCls = NSClassFromString(@"UIColor");
-	if (!vc || !viewCls || !scrollCls || !labelCls || !colorCls) {
-		return;
-	}
-	id rootView = ((id(*)(id, SEL))objc_msgSend)(vc, NSSelectorFromString(@"view"));
-	if (!rootView) {
-		return;
-	}
-	id fallbackBg = ((id(*)(Class, SEL, double, double))objc_msgSend)(
-	    colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.08, 1.0);
-	id fallbackCard = ((id(*)(Class, SEL, double, double))objc_msgSend)(
-	    colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.16, 1.0);
-	id fallbackText = ((id(*)(Class, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor"));
-	id fallbackSub = ((id(*)(Class, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"lightGrayColor"));
-
-	id bgCol = ftm_uicolor("systemGroupedBackgroundColor", fallbackBg);
-	id cardCol = ftm_uicolor("secondarySystemGroupedBackgroundColor", fallbackCard);
-	id labelCol = ftm_uicolor("labelColor", fallbackText);
-	id secLabelCol = ftm_uicolor("secondaryLabelColor", fallbackSub);
-	id accentCol = ftm_uicolor("systemBlueColor", labelCol);
-
-	cellui_kvc_set(rootView, @"backgroundColor", bgCol);
-
-	CellUIRect b = ((CellUIRect(*)(id, SEL))objc_msgSend)(rootView, NSSelectorFromString(@"bounds"));
-	id scroll = [[scrollCls alloc] init];
-	((void (*)(id, SEL, CellUIRect))objc_msgSend)(scroll, NSSelectorFromString(@"setFrame:"), b);
-	cellui_kvc_set(scroll, @"alwaysBounceVertical", @YES);
-	cellui_kvc_set(scroll, @"backgroundColor", bgCol);
-	((void (*)(id, SEL, id))objc_msgSend)(rootView, NSSelectorFromString(@"addSubview:"), scroll);
-	g_ftm_scroll_view = scroll;
-
-	SEL addSubSel = NSSelectorFromString(@"addSubview:");
-
-	id headerLbl = [[labelCls alloc] init];
-	cellui_kvc_set(headerLbl, @"text", @"Field Test Mode");
-	cellui_kvc_set(headerLbl, @"font", ftm_uifont(24.0, 0.4, NO, YES));
-	cellui_kvc_set(headerLbl, @"textColor", labelCol);
-	((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, headerLbl);
-	g_ftm_header_label = headerLbl;
-
-	id subLbl = [[labelCls alloc] init];
-	cellui_kvc_set(subLbl, @"font", ftm_uifont(13.0, 0.15, YES, NO));
-	cellui_kvc_set(subLbl, @"textColor", accentCol);
-	cellui_kvc_set(subLbl, @"adjustsFontSizeToFitWidth", @YES);
-	cellui_kvc_set(subLbl, @"minimumScaleFactor", @0.75);
-	((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, subLbl);
-	g_ftm_subheader_label = subLbl;
-
-	g_ftm_card_views = [NSMutableArray arrayWithCapacity:CELLUI_FTM_MAX_ROWS];
-	g_ftm_title_labels = [NSMutableArray arrayWithCapacity:CELLUI_FTM_MAX_ROWS];
-	g_ftm_value_labels = [NSMutableArray arrayWithCapacity:CELLUI_FTM_MAX_ROWS];
-
-	for (NSUInteger i = 0u; i < CELLUI_FTM_MAX_ROWS; i++) {
-		id card = [[viewCls alloc] init];
-		cellui_kvc_set(card, @"backgroundColor", cardCol);
-		id layer = [card respondsToSelector:NSSelectorFromString(@"layer")]
-		    ? ((id(*)(id, SEL))objc_msgSend)(card, NSSelectorFromString(@"layer"))
-		    : nil;
-		if (layer) {
-			cellui_kvc_set(layer, @"cornerRadius", @12.0);
-			cellui_kvc_set(layer, @"masksToBounds", @YES);
+	@try {
+		Class viewCls = NSClassFromString(@"UIView");
+		Class scrollCls = NSClassFromString(@"UIScrollView");
+		Class labelCls = NSClassFromString(@"UILabel");
+		Class colorCls = NSClassFromString(@"UIColor");
+		if (!vc || !viewCls || !scrollCls || !labelCls || !colorCls) {
+			return;
 		}
-		id tLbl = [[labelCls alloc] init];
-		cellui_kvc_set(tLbl, @"font", ftm_uifont(12.0, 0.1, NO, NO));
-		cellui_kvc_set(tLbl, @"textColor", secLabelCol);
-		((void (*)(id, SEL, id))objc_msgSend)(card, addSubSel, tLbl);
+		id rootView = ((id(*)(id, SEL))objc_msgSend)(vc, NSSelectorFromString(@"view"));
+		if (!rootView) {
+			return;
+		}
+		id fallbackBg = ((id(*)(Class, SEL, double, double))objc_msgSend)(
+		    colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.08, 1.0);
+		id fallbackCard = ((id(*)(Class, SEL, double, double))objc_msgSend)(
+		    colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.16, 1.0);
+		id fallbackText = ((id(*)(Class, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor"));
+		id fallbackSub = ((id(*)(Class, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"lightGrayColor"));
+		id borderUiCol = ((id(*)(Class, SEL, double, double))objc_msgSend)(
+		    colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.5, 0.25);
 
-		id vLbl = [[labelCls alloc] init];
-		cellui_kvc_set(vLbl, @"font", ftm_uifont(15.0, 0.2, YES, NO));
-		cellui_kvc_set(vLbl, @"textColor", labelCol);
-		cellui_kvc_set(vLbl, @"adjustsFontSizeToFitWidth", @YES);
-		cellui_kvc_set(vLbl, @"minimumScaleFactor", @0.7);
-		((void (*)(id, SEL, id))objc_msgSend)(card, addSubSel, vLbl);
+		id bgCol = ftm_uicolor("systemGroupedBackgroundColor", fallbackBg);
+		id cardCol = ftm_uicolor("secondarySystemGroupedBackgroundColor", fallbackCard);
+		id labelCol = ftm_uicolor("labelColor", fallbackText);
+		id secLabelCol = ftm_uicolor("secondaryLabelColor", fallbackSub);
+		id accentCol = ftm_uicolor("systemBlueColor", labelCol);
 
-		((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, card);
-		[g_ftm_card_views addObject:card];
-		[g_ftm_title_labels addObject:tLbl];
-		[g_ftm_value_labels addObject:vLbl];
+		ftm_set_obj(rootView, "setBackgroundColor:", bgCol);
+		ftm_set_bool(rootView, "setOpaque:", YES);
+		ftm_set_bool(rootView, "setUserInteractionEnabled:", YES);
+		ftm_set_ulong(rootView, "setAutoresizingMask:", 18UL);
+
+		CellUIRect b = ftm_get_rect(rootView, "bounds");
+		if (!cellui_ftm_rect_is_valid(b.width, b.height)) {
+			b = g_ftm_dashboard_window
+			    ? ftm_get_rect(g_ftm_dashboard_window, "bounds")
+			    : resolve_ftm_scene_bounds(find_ftm_window_scene(YES));
+			b.x = 0.0;
+			b.y = 0.0;
+			if (cellui_ftm_rect_is_valid(b.width, b.height)) {
+				ftm_set_frame(rootView, b);
+			}
+		}
+
+		id scroll = [[scrollCls alloc] init];
+		ftm_set_frame(scroll, b);
+		ftm_set_ulong(scroll, "setAutoresizingMask:", 18UL);
+		ftm_set_bool(scroll, "setAlwaysBounceVertical:", YES);
+		ftm_set_bool(scroll, "setUserInteractionEnabled:", YES);
+		ftm_set_obj(scroll, "setBackgroundColor:", bgCol);
+		((void (*)(id, SEL, id))objc_msgSend)(rootView, NSSelectorFromString(@"addSubview:"), scroll);
+		g_ftm_scroll_view = scroll;
+
+		SEL addSubSel = NSSelectorFromString(@"addSubview:");
+
+		id headerLbl = [[labelCls alloc] init];
+		ftm_set_obj(headerLbl, "setText:", @"Field Test Mode");
+		ftm_set_obj(headerLbl, "setFont:", ftm_uifont(24.0, 0.4, NO, YES));
+		ftm_set_obj(headerLbl, "setTextColor:", labelCol);
+		ftm_set_long(headerLbl, "setNumberOfLines:", 1L);
+		((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, headerLbl);
+		g_ftm_header_label = headerLbl;
+
+		id subLbl = [[labelCls alloc] init];
+		ftm_set_obj(subLbl, "setFont:", ftm_uifont(13.0, 0.15, YES, NO));
+		ftm_set_obj(subLbl, "setTextColor:", accentCol);
+		ftm_set_long(subLbl, "setNumberOfLines:", 1L);
+		ftm_set_bool(subLbl, "setAdjustsFontSizeToFitWidth:", YES);
+		ftm_set_double(subLbl, "setMinimumScaleFactor:", 0.75);
+		((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, subLbl);
+		g_ftm_subheader_label = subLbl;
+
+		g_ftm_card_views = [NSMutableArray arrayWithCapacity:CELLUI_FTM_MAX_ROWS];
+		g_ftm_title_labels = [NSMutableArray arrayWithCapacity:CELLUI_FTM_MAX_ROWS];
+		g_ftm_value_labels = [NSMutableArray arrayWithCapacity:CELLUI_FTM_MAX_ROWS];
+
+		SEL cgColorSel = NSSelectorFromString(@"CGColor");
+		CFTypeRef borderCg = (borderUiCol && [borderUiCol respondsToSelector:cgColorSel])
+		    ? ((CFTypeRef(*)(id, SEL))objc_msgSend)(borderUiCol, cgColorSel)
+		    : NULL;
+
+		for (NSUInteger i = 0u; i < CELLUI_FTM_MAX_ROWS; i++) {
+			id card = [[viewCls alloc] init];
+			ftm_set_obj(card, "setBackgroundColor:", cardCol);
+			ftm_set_bool(card, "setOpaque:", YES);
+			id layer = [card respondsToSelector:NSSelectorFromString(@"layer")]
+			    ? ((id(*)(id, SEL))objc_msgSend)(card, NSSelectorFromString(@"layer"))
+			    : nil;
+			if (layer) {
+				ftm_set_double(layer, "setCornerRadius:", 12.0);
+				ftm_set_bool(layer, "setMasksToBounds:", YES);
+				if (borderCg) {
+					ftm_set_double(layer, "setBorderWidth:", 0.5);
+					SEL bcSel = NSSelectorFromString(@"setBorderColor:");
+					if ([layer respondsToSelector:bcSel]) {
+						((void (*)(id, SEL, CFTypeRef))objc_msgSend)(layer, bcSel, borderCg);
+					}
+				}
+			}
+			id tLbl = [[labelCls alloc] init];
+			ftm_set_obj(tLbl, "setFont:", ftm_uifont(12.0, 0.1, NO, NO));
+			ftm_set_obj(tLbl, "setTextColor:", secLabelCol);
+			ftm_set_long(tLbl, "setNumberOfLines:", 1L);
+			((void (*)(id, SEL, id))objc_msgSend)(card, addSubSel, tLbl);
+
+			id vLbl = [[labelCls alloc] init];
+			ftm_set_obj(vLbl, "setFont:", ftm_uifont(15.0, 0.2, YES, NO));
+			ftm_set_obj(vLbl, "setTextColor:", labelCol);
+			ftm_set_long(vLbl, "setNumberOfLines:", 1L);
+			ftm_set_bool(vLbl, "setAdjustsFontSizeToFitWidth:", YES);
+			ftm_set_double(vLbl, "setMinimumScaleFactor:", 0.7);
+			((void (*)(id, SEL, id))objc_msgSend)(card, addSubSel, vLbl);
+
+			((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, card);
+			[g_ftm_card_views addObject:card];
+			[g_ftm_title_labels addObject:tLbl];
+			[g_ftm_value_labels addObject:vLbl];
+		}
+
+		id footLbl = [[labelCls alloc] init];
+		ftm_set_obj(footLbl, "setFont:", ftm_uifont(11.0, 0.0, YES, NO));
+		ftm_set_obj(footLbl, "setTextColor:", secLabelCol);
+		ftm_set_long(footLbl, "setTextAlignment:", 1L);
+		ftm_set_long(footLbl, "setNumberOfLines:", 1L);
+		((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, footLbl);
+		g_ftm_footer_label = footLbl;
+
+		refresh_ftm_dashboard_ui();
+	} @catch (NSException *ex) {
+		ftm_log_exception("build_ftm_dashboard_views", ex);
 	}
-
-	id footLbl = [[labelCls alloc] init];
-	cellui_kvc_set(footLbl, @"font", ftm_uifont(11.0, 0.0, YES, NO));
-	cellui_kvc_set(footLbl, @"textColor", secLabelCol);
-	cellui_kvc_set(footLbl, @"textAlignment", @1);
-	((void (*)(id, SEL, id))objc_msgSend)(scroll, addSubSel, footLbl);
-	g_ftm_footer_label = footLbl;
-
-	refresh_ftm_dashboard_ui();
-	layout_ftm_dashboard_vc(vc);
 }
 
 static Class
@@ -3666,7 +3944,7 @@ ensure_ftm_dashboard_vc_class(void)
 }
 
 static id
-find_ftm_window_scene(void)
+find_ftm_window_scene(BOOL allowInactive)
 {
 	Class appCls = NSClassFromString(@"UIApplication");
 	Class sceneCls = NSClassFromString(@"UIWindowScene");
@@ -3683,7 +3961,6 @@ find_ftm_window_scene(void)
 	}
 	NSSet *scenes = ((id(*)(id, SEL))objc_msgSend)(app, NSSelectorFromString(@"connectedScenes"));
 	id inactiveCandidate = nil;
-	id anyCandidate = nil;
 	for (id s in scenes) {
 		if (![s isKindOfClass:sceneCls]) {
 			continue;
@@ -3691,17 +3968,17 @@ find_ftm_window_scene(void)
 		long state = [s respondsToSelector:NSSelectorFromString(@"activationState")]
 		    ? ((long (*)(id, SEL))objc_msgSend)(s, NSSelectorFromString(@"activationState"))
 		    : -1L;
+		if (!cellui_ftm_scene_is_acceptable(state, allowInactive)) {
+			continue;
+		}
 		if (state == 0L) {
 			return s;
 		}
-		if (state == 1L && !inactiveCandidate) {
+		if (!inactiveCandidate) {
 			inactiveCandidate = s;
 		}
-		if (!anyCandidate) {
-			anyCandidate = s;
-		}
 	}
-	return inactiveCandidate ? inactiveCandidate : anyCandidate;
+	return inactiveCandidate;
 }
 
 @interface NSObject (OneiOSCellUIWindowSceneCompat)
@@ -3709,11 +3986,11 @@ find_ftm_window_scene(void)
 @end
 
 static void
-ensure_ftm_dashboard_window(void)
+ensure_ftm_dashboard_window(BOOL allowInactive)
 {
 	if (![NSThread isMainThread]) {
 		dispatch_async(dispatch_get_main_queue(), ^{
-			ensure_ftm_dashboard_window();
+			ensure_ftm_dashboard_window(allowInactive);
 		});
 		return;
 	}
@@ -3723,7 +4000,10 @@ ensure_ftm_dashboard_window(void)
 	}
 	s_presenting_window = YES;
 	@try {
-		id scene = find_ftm_window_scene();
+		id scene = find_ftm_window_scene(allowInactive);
+		CellUIRect targetBounds = resolve_ftm_scene_bounds(scene);
+		BOOL hasValidBounds = cellui_ftm_rect_is_valid(targetBounds.width, targetBounds.height);
+
 		SEL wsSel = NSSelectorFromString(@"windowScene");
 		id curScene = (g_ftm_dashboard_window && [g_ftm_dashboard_window respondsToSelector:wsSel])
 		    ? ((id(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, wsSel)
@@ -3736,9 +4016,21 @@ ensure_ftm_dashboard_window(void)
 		BOOL isKey = (g_ftm_dashboard_window && [g_ftm_dashboard_window respondsToSelector:keySel])
 		    ? ((BOOL(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, keySel)
 		    : NO;
+		CellUIRect curBounds = g_ftm_dashboard_window
+		    ? ftm_get_rect(g_ftm_dashboard_window, "bounds")
+		    : (CellUIRect){ 0.0, 0.0, 0.0, 0.0 };
+		BOOL boundsMismatch = g_ftm_dashboard_window &&
+		    cellui_ftm_rect_needs_update(curBounds.width, curBounds.height, targetBounds.width, targetBounds.height);
 
-		int action = cellui_ftm_window_action(
-		    false, scene != nil, g_ftm_dashboard_window != nil, curScene == scene, isHidden, isKey);
+		int action = cellui_ftm_window_action_with_bounds(
+		    false,
+		    scene != nil,
+		    hasValidBounds,
+		    g_ftm_dashboard_window != nil,
+		    curScene == scene,
+		    isHidden,
+		    isKey,
+		    boundsMismatch);
 		if (action == CELLUI_FTM_WIN_ACTION_NONE) {
 			return;
 		}
@@ -3760,24 +4052,46 @@ ensure_ftm_dashboard_window(void)
 			if (!win) {
 				return;
 			}
-			cellui_kvc_set(win, @"windowLevel", @10.0);
-			cellui_kvc_set(win, @"rootViewController", g_ftm_dashboard_vc);
+			ftm_set_frame(win, targetBounds);
+			ftm_set_double(win, "setWindowLevel:", 10.0);
+			ftm_set_bool(win, "setOpaque:", YES);
+			ftm_set_obj(win, "setBackgroundColor:", ftm_dashboard_bg_color());
+			ftm_set_obj(win, "setRootViewController:", g_ftm_dashboard_vc);
+			id rootView = ((id(*)(id, SEL))objc_msgSend)(
+			    g_ftm_dashboard_vc, NSSelectorFromString(@"view"));
+			if (rootView) {
+				ftm_set_frame(rootView, targetBounds);
+				build_ftm_dashboard_views(g_ftm_dashboard_vc);
+			}
 			/* Publish g_ftm_dashboard_window BEFORE presenting so synchronous UIWindowDidBecomeVisibleNotification
 			 * and viewDidAppear: hooks never allocate a second UIWindow with the same rootViewController. */
 			g_ftm_dashboard_window = win;
-			cellui_kvc_set(win, @"hidden", @NO);
+			ftm_set_bool(win, "setHidden:", NO);
 			if ([win respondsToSelector:NSSelectorFromString(@"makeKeyAndVisible")]) {
 				((void (*)(id, SEL))objc_msgSend)(win, NSSelectorFromString(@"makeKeyAndVisible"));
 			}
-			if (!atomic_exchange(&g_ftm_window_logged, true)) {
-				os_log(OS_LOG_DEFAULT, "oneios-cellui: FTMInternal dashboard window presented");
+			if (rootView) {
+				if ([rootView respondsToSelector:NSSelectorFromString(@"setNeedsLayout")]) {
+					((void (*)(id, SEL))objc_msgSend)(rootView, NSSelectorFromString(@"setNeedsLayout"));
+				}
+				if ([rootView respondsToSelector:NSSelectorFromString(@"layoutIfNeeded")]) {
+					((void (*)(id, SEL))objc_msgSend)(rootView, NSSelectorFromString(@"layoutIfNeeded"));
+				}
 			}
 		} else if (action == CELLUI_FTM_WIN_ACTION_PRESENT) {
 			if (curScene != scene) {
-				cellui_kvc_set(g_ftm_dashboard_window, @"windowScene", scene);
+				ftm_set_obj(g_ftm_dashboard_window, "setWindowScene:", scene);
+			}
+			if (boundsMismatch) {
+				ftm_set_frame(g_ftm_dashboard_window, targetBounds);
+				id rootView = ((id(*)(id, SEL))objc_msgSend)(
+				    g_ftm_dashboard_vc, NSSelectorFromString(@"view"));
+				if (rootView) {
+					ftm_set_frame(rootView, targetBounds);
+				}
 			}
 			if (isHidden) {
-				cellui_kvc_set(g_ftm_dashboard_window, @"hidden", @NO);
+				ftm_set_bool(g_ftm_dashboard_window, "setHidden:", NO);
 			}
 			if (!isKey && [g_ftm_dashboard_window respondsToSelector:NSSelectorFromString(@"makeKeyAndVisible")]) {
 				((void (*)(id, SEL))objc_msgSend)(
@@ -3790,18 +4104,26 @@ ensure_ftm_dashboard_window(void)
 			dispatch_queue_t q = dispatch_queue_create("com.oneios.cellui.ftm", DISPATCH_QUEUE_SERIAL);
 			dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
 			if (timer) {
+				g_ftm_refresh_timer = timer;
 				dispatch_source_set_timer(
 				    timer, DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
 				dispatch_source_set_event_handler(timer, ^{
 					dispatch_async(dispatch_get_main_queue(), ^{
-						refresh_ftm_dashboard_ui();
+						if (g_ftm_dashboard_window) {
+							BOOL winHidden = [g_ftm_dashboard_window respondsToSelector:hiddenSel]
+							    ? ((BOOL(*)(id, SEL))objc_msgSend)(g_ftm_dashboard_window, hiddenSel)
+							    : NO;
+							if (!winHidden) {
+								refresh_ftm_dashboard_ui();
+							}
+						}
 					});
 				});
 				dispatch_resume(timer);
 			}
 		}
 	} @catch (NSException *ex) {
-		(void)ex;
+		ftm_log_exception("ensure_ftm_dashboard_window", ex);
 	} @finally {
 		s_presenting_window = NO;
 	}
@@ -3817,7 +4139,7 @@ hook_ftm_vc_viewDidAppear(id self, SEL _cmd, BOOL animated)
 	        (__bridge const void *)self, (__bridge const void *)g_ftm_dashboard_vc)) {
 		return;
 	}
-	ensure_ftm_dashboard_window();
+	ensure_ftm_dashboard_window(NO);
 }
 
 static void
@@ -3858,20 +4180,43 @@ guard_abm_wrapper_class(Class abmCls)
 	if (!abmCls) {
 		return;
 	}
-	static IMP orig_abm[10];
+	const char *clsName = class_getName(abmCls);
+	if (!clsName) {
+		return;
+	}
+	if (!g_ftm_guarded_abm_classes) {
+		g_ftm_guarded_abm_classes = [NSMutableSet set];
+	}
+	NSString *clsKey = [NSString stringWithUTF8String:clsName];
+	if (clsKey && [g_ftm_guarded_abm_classes containsObject:clsKey]) {
+		return;
+	}
+	if (clsKey) {
+		[g_ftm_guarded_abm_classes addObject:clsKey];
+	}
+
 	const char *selNames[] = {
 		"start",
 		"start:",
+		"startListening",
+		"stopListening",
+		"stop",
+		"stop:",
 		"checkin",
 		"checkIn",
 		"checkin:",
+		"checkIn:",
 		"connect",
 		"connect:",
 		"registerForNotifications",
+		"registerForNotifications:",
+		"unregisterForNotifications",
+		"unregisterForNotifications:",
+		"unregisterAll",
 		"isAvailable",
 		"waitForService",
 	};
-	BOOL hookedAny = NO;
+	unsigned int hookedCount = 0u;
 	for (size_t i = 0u; i < sizeof(selNames) / sizeof(selNames[0]); i++) {
 		SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selNames[i]]);
 		Method m = class_getInstanceMethod(abmCls, sel);
@@ -3891,13 +4236,44 @@ guard_abm_wrapper_class(Class abmCls)
 		} else if ((retType[0] == 'B' || retType[0] == 'c') && nargs == 3u) {
 			imp = (IMP)hook_abm_noop_bool1;
 		}
-		if (imp && cellui_hook_method_own(abmCls, sel, imp, &orig_abm[i])) {
-			hookedAny = YES;
+		IMP origTmp = NULL;
+		if (imp && cellui_hook_method_own(abmCls, sel, imp, &origTmp)) {
+			hookedCount++;
 		}
 	}
-	if (hookedAny && !atomic_exchange(&g_ftm_abm_guarded, true)) {
-		os_log(OS_LOG_DEFAULT, "oneios-cellui: guarded ABMWrapper main-thread blocking hooks");
+	if (hookedCount > 0u) {
+		atomic_store(&g_ftm_abm_guarded, true);
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: guarded %{public}s (%u blocking selectors)",
+		       clsName,
+		       hookedCount);
 	}
+}
+
+static void
+guard_ftm_abm_classes(void)
+{
+	if (!atomic_exchange(&g_ftm_abm_scan_needed, false)) {
+		return;
+	}
+	Class abmCls = NSClassFromString(@"ABMWrapper");
+	if (abmCls) {
+		guard_abm_wrapper_class(abmCls);
+	}
+	unsigned int clsCount = 0u;
+	Class *classes = objc_copyClassList(&clsCount);
+	if (!classes) {
+		return;
+	}
+	for (unsigned int i = 0u; i < clsCount; i++) {
+		Class c = classes[i];
+		const char *name = class_getName(c);
+		const char *img = class_getImageName(c);
+		if (cellui_ftm_is_abm_class_name(name, img)) {
+			guard_abm_wrapper_class(c);
+		}
+	}
+	free(classes);
 }
 
 static void
@@ -3953,10 +4329,7 @@ install_ftminternal_dynamic_hooks(void)
 		(void)cellui_hook_method_own(
 		    vcCls, NSSelectorFromString(@"viewDidAppear:"), (IMP)hook_ftm_vc_viewDidAppear, &orig_ftm_vc_viewDidAppear);
 	}
-	Class abmCls = NSClassFromString(@"ABMWrapper");
-	if (abmCls) {
-		guard_abm_wrapper_class(abmCls);
-	}
+	guard_ftm_abm_classes();
 }
 
 static void
@@ -3964,15 +4337,15 @@ ftminternal_dyld_add_image(const struct mach_header *mh, intptr_t slide)
 {
 	(void)mh;
 	(void)slide;
+	atomic_store(&g_ftm_abm_scan_needed, true);
 	if (orig_ct_get_cell_info_comp != NULL &&
 	    orig_ftm_vc_viewDidAppear != NULL &&
 	    atomic_load(&g_ftm_abm_guarded)) {
 		return;
 	}
-	if (pthread_main_np() != 0) {
-		install_ftminternal_dynamic_hooks();
-	} else {
+	if (!atomic_exchange(&g_ftm_dyld_dispatch_pending, true)) {
 		dispatch_async(dispatch_get_main_queue(), ^{
+			atomic_store(&g_ftm_dyld_dispatch_pending, false);
 			install_ftminternal_dynamic_hooks();
 		});
 	}
@@ -4003,12 +4376,16 @@ start_ftminternal_hooks(void)
 				                  return;
 			                  }
 			                  install_ftminternal_dynamic_hooks();
-			                  ensure_ftm_dashboard_window();
+			                  ensure_ftm_dashboard_window(NO);
 		                  }];
 	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		install_ftminternal_dynamic_hooks();
-		ensure_ftm_dashboard_window();
+		ensure_ftm_dashboard_window(NO);
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		install_ftminternal_dynamic_hooks();
+		ensure_ftm_dashboard_window(YES);
 	});
 }
 

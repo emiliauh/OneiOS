@@ -39,7 +39,7 @@ typedef void (*LayoutSubviewsIMP)(id, SEL);
 static SafeAreaIMP g_orig_window_safe_area = NULL;
 static SafeAreaIMP g_orig_kbd_dock_safe_area = NULL;
 static LayoutSubviewsIMP g_orig_kbd_dock_layout_subviews = NULL;
-static BOOL g_inputui_hooks_installed = NO;
+static BOOL g_kbd_dock_hooks_installed = NO;
 static CornerRadiusIMP g_orig_screen_corner_radius = NULL;
 static SetTransformIMP g_orig_aperture_set_transform = NULL;
 static SetAlphaIMP g_orig_aperture_set_alpha = NULL;
@@ -300,7 +300,7 @@ static s25u_edge_insets_t dock_effective_insets(UIView *dockView, const s25u_ui_
 
 static UIEdgeInsets hook_kbd_dock_safe_area(id self_obj, SEL _cmd) {
     UIEdgeInsets orig = g_orig_kbd_dock_safe_area ? g_orig_kbd_dock_safe_area(self_obj, _cmd) : UIEdgeInsetsZero;
-    if (g_role != S25U_ROLE_INPUTUI || ![self_obj isKindOfClass:[UIView class]]) {
+    if (!s25u_ui_role_hosts_keyboard_dock(g_role) || ![self_obj isKindOfClass:[UIView class]]) {
         return orig;
     }
     UIView *dockView = (UIView *)self_obj;
@@ -333,6 +333,9 @@ static void clamp_dock_item_view(UIView *sub,
     CGRect bounds = container.bounds;
     CGRect f = sub.frame;
     NSString *clsName = NSStringFromClass([sub class]);
+    if (clsName && [clsName containsString:@"ModeSwitcher"]) {
+        return;
+    }
     BOOL isDockItem = clsName && ([clsName containsString:@"DockItem"] || [clsName containsString:@"Button"]);
     BOOL isSmallItem = f.size.width > 0.0 && f.size.width <= fmin(120.0, bounds.size.width * 0.35) &&
                        f.size.height > 0.0 && f.size.height <= 96.0;
@@ -343,33 +346,35 @@ static void clamp_dock_item_view(UIView *sub,
         return;
     }
 
-    s25u_rect_t item = { f.origin.x, f.origin.y, f.size.width, f.size.height };
-    s25u_rect_t clamped = s25u_ui_clamp_rect_with_insets(
-        item, bounds.size.width, bounds.size.height, eff);
-
-    // If a wide dock button places its icon glyph off-center near a bezel edge, nudge within
-    // the safe horizontal span so the glyph itself clears `eff.left` / `eff.right`.
+    if (sub.window != nil) {
+        [sub layoutIfNeeded];
+    }
+    s25u_rect_t glyph = {0.0, 0.0, 0.0, 0.0};
     for (UIView *child in sub.subviews) {
-        if (child.hidden || child.alpha < 0.01 || ![child isKindOfClass:[UIImageView class]]) {
+        if (child.hidden || child.alpha < 0.01) {
+            continue;
+        }
+        NSString *childCls = NSStringFromClass([child class]);
+        BOOL isGlyphView = [child isKindOfClass:[UIImageView class]] ||
+                           (childCls && [childCls containsString:@"SlotView"]);
+        if (!isGlyphView) {
             continue;
         }
         CGRect cf = child.frame;
-        if (cf.size.width <= 0.0 || cf.size.width > 64.0) {
+        if (cf.size.width <= 0.0 || cf.size.width > 64.0 ||
+            cf.size.height <= 0.0 || cf.size.height > 64.0) {
             continue;
         }
-        double glyphMinX = clamped.x + (double)cf.origin.x;
-        double glyphMaxX = glyphMinX + (double)cf.size.width;
-        double rightLimit = (double)bounds.size.width - eff.right;
-        double maxX = (double)bounds.size.width - eff.right - clamped.w;
-        if (glyphMinX < eff.left && maxX >= eff.left) {
-            double shift = fmin(16.0, eff.left - glyphMinX);
-            clamped.x = fmin(maxX, clamped.x + shift);
-        } else if (glyphMaxX > rightLimit && maxX >= eff.left) {
-            double shift = fmin(16.0, glyphMaxX - rightLimit);
-            clamped.x = fmax(eff.left, clamped.x - shift);
-        }
+        glyph.x = (double)cf.origin.x;
+        glyph.y = (double)cf.origin.y;
+        glyph.w = (double)cf.size.width;
+        glyph.h = (double)cf.size.height;
         break;
     }
+
+    s25u_rect_t item = { f.origin.x, f.origin.y, f.size.width, f.size.height };
+    s25u_rect_t clamped = s25u_ui_adjust_dock_item_for_glyph(
+        item, glyph, bounds.size.width, bounds.size.height, eff);
 
     BOOL changed = fabs(clamped.x - f.origin.x) > 0.25 ||
                    fabs(clamped.y - f.origin.y) > 0.25;
@@ -377,13 +382,20 @@ static void clamp_dock_item_view(UIView *sub,
         sub.frame = CGRectMake(clamped.x, clamped.y, clamped.w, clamped.h);
     }
 
-    static BOOL s_logged_port = NO;
-    static BOOL s_logged_land = NO;
-    BOOL *logged = isPortrait ? &s_logged_port : &s_logged_land;
-    if (!*logged) {
-        *logged = YES;
+    static BOOL s_logged_port_clamped = NO;
+    static BOOL s_logged_port_seen = NO;
+    static BOOL s_logged_land_clamped = NO;
+    static BOOL s_logged_land_seen = NO;
+    BOOL *loggedClamped = isPortrait ? &s_logged_port_clamped : &s_logged_land_clamped;
+    BOOL *loggedSeen = isPortrait ? &s_logged_port_seen : &s_logged_land_seen;
+    BOOL shouldLog = changed ? !*loggedClamped : (!*loggedClamped && !*loggedSeen);
+    if (shouldLog) {
+        if (changed) {
+            *loggedClamped = YES;
+        }
+        *loggedSeen = YES;
         os_log(OS_LOG_DEFAULT,
-               "oneios-s25u-ui: kbd-dock port=%d clamped=%d cls=%{public}@ item=(%.1f,%.1f %.1fx%.1f)->(%.1f,%.1f) container=%.0fx%.0f win=%.0fx%.0f safe=(L%.1f,R%.1f,B%.1f)",
+               "oneios-s25u-ui: kbd-dock dock=UIKeyboardDockView port=%d clamped=%d cls=%{public}@ item=(%.1f,%.1f %.1fx%.1f)->(%.1f,%.1f) container=%.0fx%.0f win=%.0fx%.0f safe=(L%.1f,R%.1f,B%.1f)",
                isPortrait ? 1 : 0,
                changed ? 1 : 0,
                clsName ?: @"?",
@@ -400,7 +412,8 @@ static void hook_kbd_dock_layout_subviews(id self_obj, SEL _cmd) {
     if (g_orig_kbd_dock_layout_subviews) {
         g_orig_kbd_dock_layout_subviews(self_obj, _cmd);
     }
-    if (g_role != S25U_ROLE_INPUTUI || g_in_dock_layout_subviews || ![self_obj isKindOfClass:[UIView class]]) {
+    if (!s25u_ui_role_hosts_keyboard_dock(g_role) || g_in_dock_layout_subviews ||
+        ![self_obj isKindOfClass:[UIView class]]) {
         return;
     }
     UIView *dockView = (UIView *)self_obj;
@@ -439,8 +452,8 @@ static void hook_kbd_dock_layout_subviews(id self_obj, SEL _cmd) {
     g_in_dock_layout_subviews = NO;
 }
 
-static void install_inputui_hooks_once(void) {
-    if (g_role != S25U_ROLE_INPUTUI || g_inputui_hooks_installed) {
+static void install_kbd_dock_hooks_once(BOOL fromLazyNotification) {
+    if (!s25u_ui_role_hosts_keyboard_dock(g_role) || g_kbd_dock_hooks_installed) {
         return;
     }
     Class dock_cls = objc_getClass("UIKeyboardDockView");
@@ -459,19 +472,30 @@ static void install_inputui_hooks_once(void) {
             }
         }
     }
+    BOOL layoutHooked = NO;
     SEL ls_sel = @selector(layoutSubviews);
     Method ls_m = class_getInstanceMethod(dock_cls, ls_sel);
     const char *ls_enc = ls_m ? method_getTypeEncoding(ls_m) : NULL;
     if (ls_m && ls_enc && ls_enc[0] == 'v') {
         IMP ls_orig = method_getImplementation(ls_m);
-        if (ls_orig && ls_orig != (IMP)hook_kbd_dock_layout_subviews) {
+        if (ls_orig == (IMP)hook_kbd_dock_layout_subviews) {
+            layoutHooked = YES;
+        } else if (ls_orig) {
             g_orig_kbd_dock_layout_subviews = (LayoutSubviewsIMP)ls_orig;
             if (!class_addMethod(dock_cls, ls_sel, (IMP)hook_kbd_dock_layout_subviews, ls_enc)) {
                 method_setImplementation(ls_m, (IMP)hook_kbd_dock_layout_subviews);
             }
+            layoutHooked = YES;
         }
     }
-    g_inputui_hooks_installed = YES;
+    if (layoutHooked) {
+        g_kbd_dock_hooks_installed = YES;
+        if (fromLazyNotification) {
+            os_log(OS_LOG_DEFAULT,
+                   "oneios-s25u-ui: kbd-dock-hook installed lazily cls=UIKeyboardDockView role=%d",
+                   (int)g_role);
+        }
+    }
 }
 
 static CGFloat hook_screen_display_corner_radius(id self_obj, SEL _cmd) {
@@ -804,8 +828,9 @@ static void install_uikit_hooks_once(void) {
     if (g_role == S25U_ROLE_SPRINGBOARD) {
         install_aperture_window_hook_once(Nil);
         install_aperture_subview_hooks_once();
-    } else if (g_role == S25U_ROLE_INPUTUI) {
-        install_inputui_hooks_once();
+    }
+    if (s25u_ui_role_hosts_keyboard_dock(g_role)) {
+        install_kbd_dock_hooks_once(NO);
     }
     g_hooks_installed = YES;
 }
@@ -2288,9 +2313,11 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
 
     install_uikit_hooks_once();
     os_log(OS_LOG_DEFAULT,
-           "oneios-s25u-ui: hooked in %s (role=%d dt=%d dtIsland=%d island=%d)",
+           "oneios-s25u-ui: hooked in %s (role=%d dt=%d env=%d dtIsland=%d island=%d kbdDock=%d)",
            prog ? prog : "?", (int)g_role, dt_flag ? 1 : 0,
-           dt_has_island ? 1 : 0, g_island_enabled ? 1 : 0);
+           (env_flag && strcmp(env_flag, "1") == 0) ? 1 : 0,
+           dt_has_island ? 1 : 0, g_island_enabled ? 1 : 0,
+           g_kbd_dock_hooks_installed ? 1 : 0);
 
     if (g_role == S25U_ROLE_SPRINGBOARD) {
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -2317,6 +2344,7 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
                              queue:mq
                         usingBlock:^(__unused NSNotification *note) {
                             install_aperture_subview_hooks_once();
+                            install_kbd_dock_hooks_once(YES);
                             OneiOSS25UIslandOverlay *overlay = [OneiOSS25UIslandOverlay sharedOverlay];
                             [overlay scheduleRefresh];
                             if (!overlay.minuteTimer) {
@@ -2324,21 +2352,22 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
                             }
                         }];
         }
-    } else if (g_role == S25U_ROLE_INPUTUI) {
+    } else if (s25u_ui_role_hosts_keyboard_dock(g_role)) {
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         NSOperationQueue *mq = [NSOperationQueue mainQueue];
         NSArray<NSNotificationName> *names = @[
             NSBundleDidLoadNotification,
+            UIApplicationDidFinishLaunchingNotification,
+            UIApplicationDidBecomeActiveNotification,
             UISceneDidActivateNotification,
             UIWindowDidBecomeVisibleNotification,
-            UIApplicationDidBecomeActiveNotification,
         ];
         for (NSNotificationName name in names) {
             [nc addObserverForName:name
                             object:nil
                              queue:mq
                         usingBlock:^(__unused NSNotification *note) {
-                            install_inputui_hooks_once();
+                            install_kbd_dock_hooks_once(YES);
                         }];
         }
     }

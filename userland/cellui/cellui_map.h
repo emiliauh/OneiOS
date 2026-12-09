@@ -1075,6 +1075,9 @@ cellui_ftm_format_sections(const struct ob_cell_rf_state *rf,
 			snprintf(out->header, sizeof(out->header), "Snapdragon X80 • %s",
 			         cellui_rf_deployment_label(rf));
 		}
+	} else if (st && cellui_is_registered(st)) {
+		snprintf(out->header, sizeof(out->header), "Snapdragon X80 • %s • Awaiting RF Telemetry",
+		         ob_cell_rat_name(st->rat));
 	} else {
 		snprintf(out->header, sizeof(out->header), "Snapdragon X80 • Awaiting RF Telemetry");
 	}
@@ -1158,7 +1161,12 @@ cellui_ftm_format_sections(const struct ob_cell_rf_state *rf,
 		snprintf(sig_val, sizeof(sig_val), "%d dBm (%ld/4 bars, RF pending)",
 		         (int)st->signal_dbm, cellui_effective_bars(st));
 	} else {
-		snprintf(sig_val, sizeof(sig_val), "Unavailable (0/4 bars)");
+		long bars = cellui_effective_bars(st);
+		if (bars > 0L) {
+			snprintf(sig_val, sizeof(sig_val), "%ld/4 bars (RF telemetry pending)", bars);
+		} else {
+			snprintf(sig_val, sizeof(sig_val), "Unavailable (0/4 bars)");
+		}
 	}
 	cellui_ftm_add_row(out, "RSRP / RSRQ / SINR", sig_val);
 
@@ -1208,6 +1216,77 @@ cellui_ftm_format_sections(const struct ob_cell_rf_state *rf,
 	cellui_ftm_add_row(out, "Baseband", fw_val[0] != '\0' ? fw_val : "Unavailable");
 }
 
+static inline bool
+cellui_ftm_rect_is_valid(double width, double height)
+{
+	return width >= 120.0 && height >= 120.0;
+}
+
+static inline bool
+cellui_ftm_rect_needs_update(double cur_w, double cur_h, double target_w, double target_h)
+{
+	if (!cellui_ftm_rect_is_valid(target_w, target_h)) {
+		return false;
+	}
+	if (!cellui_ftm_rect_is_valid(cur_w, cur_h)) {
+		return true;
+	}
+	double dw = (cur_w > target_w) ? (cur_w - target_w) : (target_w - cur_w);
+	double dh = (cur_h > target_h) ? (cur_h - target_h) : (target_h - cur_h);
+	return dw > 0.5 || dh > 0.5;
+}
+
+static inline bool
+cellui_ftm_scene_is_acceptable(long activation_state, bool allow_inactive)
+{
+	if (activation_state == 0L) {
+		return true;
+	}
+	if (activation_state == 1L && allow_inactive) {
+		return true;
+	}
+	return false;
+}
+
+static inline bool
+cellui_ftm_is_blocked_xpc_service(const char *service_name)
+{
+	if (!service_name || service_name[0] == '\0') {
+		return false;
+	}
+	return strcmp(service_name, "com.apple.basebandd.xpc") == 0 ||
+	       strncmp(service_name, "com.apple.basebandd.", 20) == 0 ||
+	       strncmp(service_name, "com.apple.abm.", 14) == 0 ||
+	       strncmp(service_name, "com.apple.ABM.", 14) == 0;
+}
+
+static inline bool
+cellui_ftm_is_abm_class_name(const char *cls_name, const char *img_name)
+{
+	if (!cls_name || cls_name[0] == '\0') {
+		return false;
+	}
+	if (strcmp(cls_name, "ABMWrapper") == 0 || strstr(cls_name, "ABMWrapper") != NULL) {
+		return true;
+	}
+	if (strstr(cls_name, "ABM") == NULL) {
+		return false;
+	}
+	if (strstr(cls_name, "ViewController") != NULL ||
+	    strstr(cls_name, "View") != NULL ||
+	    strstr(cls_name, "Scene") != NULL ||
+	    strstr(cls_name, "Cell") != NULL) {
+		return false;
+	}
+	if (!img_name) {
+		return false;
+	}
+	return strstr(img_name, "FTMInternal") != NULL ||
+	       strstr(img_name, "Baseband") != NULL ||
+	       strstr(img_name, "Telephony") != NULL ||
+	       strstr(img_name, "ABM") != NULL;
+}
+
 enum {
 	CELLUI_FTM_WIN_ACTION_NONE = 0,
 	CELLUI_FTM_WIN_ACTION_CREATE = 1,
@@ -1220,6 +1299,28 @@ enum {
  * and/or invokes viewDidAppear:, so re-entrant calls and already-presented self-notifications must no-op.
  */
 static inline int
+cellui_ftm_window_action_with_bounds(bool is_reentrant,
+                                     bool has_scene,
+                                     bool has_valid_bounds,
+                                     bool has_window,
+                                     bool same_scene,
+                                     bool is_hidden,
+                                     bool is_key_window,
+                                     bool bounds_mismatch)
+{
+	if (is_reentrant || !has_scene || !has_valid_bounds) {
+		return CELLUI_FTM_WIN_ACTION_NONE;
+	}
+	if (!has_window) {
+		return CELLUI_FTM_WIN_ACTION_CREATE;
+	}
+	if (!same_scene || is_hidden || !is_key_window || bounds_mismatch) {
+		return CELLUI_FTM_WIN_ACTION_PRESENT;
+	}
+	return CELLUI_FTM_WIN_ACTION_NONE;
+}
+
+static inline int
 cellui_ftm_window_action(bool is_reentrant,
                          bool has_scene,
                          bool has_window,
@@ -1227,16 +1328,8 @@ cellui_ftm_window_action(bool is_reentrant,
                          bool is_hidden,
                          bool is_key_window)
 {
-	if (is_reentrant || !has_scene) {
-		return CELLUI_FTM_WIN_ACTION_NONE;
-	}
-	if (!has_window) {
-		return CELLUI_FTM_WIN_ACTION_CREATE;
-	}
-	if (!same_scene || is_hidden || !is_key_window) {
-		return CELLUI_FTM_WIN_ACTION_PRESENT;
-	}
-	return CELLUI_FTM_WIN_ACTION_NONE;
+	return cellui_ftm_window_action_with_bounds(
+	    is_reentrant, has_scene, true, has_window, same_scene, is_hidden, is_key_window, false);
 }
 
 static inline bool

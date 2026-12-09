@@ -222,6 +222,7 @@ pub struct Net {
     config: NetConfig,
     fd: Arc<OwnedFd>,
     rx: RxFn,
+    tap_mac: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     wake: OwnedFd,
     thread: Option<JoinHandle<()>>,
@@ -295,9 +296,14 @@ fn mac_value(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0u64, |m, &b| m << 8 | u64::from(b))
 }
 
-fn mac_text(mac: u64) -> String {
+fn mac_bytes(mac: u64) -> [u8; 6] {
     let b = mac.to_be_bytes();
-    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[2], b[3], b[4], b[5], b[6], b[7])
+    [b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+fn mac_text(mac: u64) -> String {
+    let b = mac_bytes(mac);
+    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2], b[3], b[4], b[5])
 }
 
 impl Counts {
@@ -465,7 +471,7 @@ impl std::fmt::Debug for Net {
 /// Seconds between two `net:` lines (a line only when something moved).
 const COUNTS_PERIOD_S: u64 = 60;
 
-fn encapsulate_raw_ip(guest_mac: [u8; 6], pkt: &[u8]) -> Result<Vec<u8>, i32> {
+fn encapsulate_raw_ip(dst_mac: [u8; 6], guest_mac: [u8; 6], pkt: &[u8]) -> Result<Vec<u8>, i32> {
     if pkt.len() > FRAME_MAX - 14 {
         return Err(libc::EINVAL);
     }
@@ -477,11 +483,70 @@ fn encapsulate_raw_ip(guest_mac: [u8; 6], pkt: &[u8]) -> Result<Vec<u8>, i32> {
         return Err(libc::EINVAL);
     };
     let mut eth = Vec::with_capacity(14 + pkt.len());
-    eth.extend_from_slice(&HOST_MAC);
+    eth.extend_from_slice(&dst_mac);
     eth.extend_from_slice(&guest_mac);
     eth.extend_from_slice(&ethertype.to_be_bytes());
     eth.extend_from_slice(pkt);
     Ok(eth)
+}
+
+const DEFAULT_PDP_GUEST_MAC: [u8; 6] = [0x02, 0x4f, 0x69, 0x4f, 0x53, 0x02];
+
+/// Answers an Ethernet IPv4 ARP request from the TAP interface for `c.guest_ip` when `pdp_raw_ip` is active
+/// (`pdp_ip0` is `IFF_NOARP | IFF_POINTOPOINT`, so Linux would otherwise fail neighbor resolution for return traffic).
+/// Returns `(requester_mac, reply_frame)`.
+fn pdp_arp_reply(c: &NetConfig, frame: &[u8]) -> Option<([u8; 6], Vec<u8>)> {
+    if frame.len() < 42 || be::u16(frame, 12) != 0x0806 {
+        return None;
+    }
+    let arp = &frame[14..42];
+    if be::u16(arp, 0) != 1 || be::u16(arp, 2) != 0x0800 || arp[4] != 6 || arp[5] != 4 || be::u16(arp, 6) != 1 {
+        return None;
+    }
+    if arp[24..28] != c.guest_ip.to_be_bytes() {
+        return None;
+    }
+    let mut sha = [0u8; 6];
+    sha.copy_from_slice(&arp[8..14]);
+    let guest_mac =
+        if c.guest_mac == [0; 6] || (c.guest_mac[0] & 1) != 0 { DEFAULT_PDP_GUEST_MAC } else { c.guest_mac };
+    let mut out = Vec::with_capacity(42);
+    out.extend_from_slice(&sha);
+    out.extend_from_slice(&guest_mac);
+    out.extend_from_slice(&0x0806u16.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x02]);
+    out.extend_from_slice(&guest_mac);
+    out.extend_from_slice(&c.guest_ip.to_be_bytes());
+    out.extend_from_slice(&sha);
+    out.extend_from_slice(&arp[14..18]);
+    Some((sha, out))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn query_tap_mac(ifname: &str) -> Option<[u8; 6]> {
+    const SIOCGIFHWADDR: u32 = 0x8927;
+    // SAFETY: socket(2) with constant arguments; wrapped in `OwnedFd` below.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a newly created AF_INET socket descriptor.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut r = [0u8; 40];
+    let name = crate::log::truncate(ifname, 15).as_bytes();
+    r[..name.len()].copy_from_slice(name);
+    // SAFETY: `r` is a 40-byte `struct ifreq` buffer for `SIOCGIFHWADDR`.
+    if unsafe { xh_core::ioctl::ioctl(sock.as_raw_fd(), SIOCGIFHWADDR, r.as_mut_ptr()) }.is_err() {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&r[18..24]);
+    (mac != [0; 6] && (mac[0] & 1) == 0).then_some(mac)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn query_tap_mac(_ifname: &str) -> Option<[u8; 6]> {
+    None
 }
 
 fn deliver_rx_frame(pdp_raw_ip: bool, rx: &RxFn, frame: &[u8]) -> Option<bool> {
@@ -506,7 +571,8 @@ fn receiver(
     running: Arc<AtomicBool>,
     rx: RxFn,
     counts: Arc<Counts>,
-    pdp_raw_ip: bool,
+    config: NetConfig,
+    tap_mac: Arc<AtomicU64>,
 ) {
     let mut frame = [0u8; FRAME_MAX + 64];
     let mut fds = [
@@ -539,9 +605,25 @@ fn receiver(
         // SAFETY: `frame` is a writable buffer of its length.
         let got = unsafe { libc::read(fd.as_raw_fd(), frame.as_mut_ptr().cast(), frame.len()) };
         if got > 0 {
+            let n = got as usize;
             counts.from_tap.fetch_add(1, Ordering::Relaxed);
-            counts.back_frame(&mut frame[..got as usize]);
-            match deliver_rx_frame(pdp_raw_ip, &rx, &frame[..got as usize]) {
+            counts.back_frame(&mut frame[..n]);
+            if config.pdp_raw_ip {
+                if let Some((req_mac, reply)) = pdp_arp_reply(&config, &frame[..n]) {
+                    if req_mac != [0; 6] && (req_mac[0] & 1) == 0 {
+                        tap_mac.store(mac_value(&req_mac), Ordering::Relaxed);
+                    }
+                    // SAFETY: `reply` is a valid buffer of its length.
+                    if unsafe { libc::write(fd.as_raw_fd(), reply.as_ptr().cast(), reply.len()) } < 0 {
+                        let e = errno();
+                        counts.tap_errors.fetch_add(1, Ordering::Relaxed);
+                        counts.tap_last_errno.store(e as u64, Ordering::Relaxed);
+                    } else {
+                        counts.to_tap.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            match deliver_rx_frame(config.pdp_raw_ip, &rx, &frame[..n]) {
                 Some(true) => {
                     counts.to_guest.fetch_add(1, Ordering::Relaxed);
                 }
@@ -909,19 +991,25 @@ fn relay_receiver(
 }
 
 impl Net {
-    /// A backend over a descriptor that carries one frame per read/write (tests: a socketpair).
-    pub fn open_fd(c: &NetConfig, fd: OwnedFd, rx: RxFn) -> io::Result<Net> {
+    fn open_fd_inner(c: &NetConfig, fd: OwnedFd, rx: RxFn, initial_tap_mac: [u8; 6]) -> io::Result<Net> {
         let (wake_rx, wake_tx) = xh_core::fd::pipe(libc::O_CLOEXEC)?;
         let fd = Arc::new(fd);
+        let tap_mac = Arc::new(AtomicU64::new(mac_value(&initial_tap_mac)));
         let running = Arc::new(AtomicBool::new(true));
         let counts = Arc::new(Counts::default());
         let pdp_raw_ip = c.pdp_raw_ip;
         let thread = {
-            let (fd, running, rx, counts) =
-                (Arc::clone(&fd), Arc::clone(&running), Arc::clone(&rx), Arc::clone(&counts));
+            let (fd, running, rx, counts, cfg, tap_mac) = (
+                Arc::clone(&fd),
+                Arc::clone(&running),
+                Arc::clone(&rx),
+                Arc::clone(&counts),
+                c.clone(),
+                Arc::clone(&tap_mac),
+            );
             std::thread::Builder::new()
                 .name("net-rx".into())
-                .spawn(move || receiver(fd, wake_rx, running, rx, counts, pdp_raw_ip))?
+                .spawn(move || receiver(fd, wake_rx, running, rx, counts, cfg, tap_mac))?
         };
         let relay = if c.dns_relay {
             let relay_rx: RxFn = if pdp_raw_ip {
@@ -934,7 +1022,12 @@ impl Net {
         } else {
             None
         };
-        Ok(Net { config: c.clone(), fd, rx, running, wake: wake_tx, thread: Some(thread), counts, relay })
+        Ok(Net { config: c.clone(), fd, rx, tap_mac, running, wake: wake_tx, thread: Some(thread), counts, relay })
+    }
+
+    /// A backend over a descriptor that carries one frame per read/write (tests: a socketpair).
+    pub fn open_fd(c: &NetConfig, fd: OwnedFd, rx: RxFn) -> io::Result<Net> {
+        Net::open_fd_inner(c, fd, rx, HOST_MAC)
     }
 
     /// Opens the tap (does not configure addresses or routes: net/oneios-net.sh does) and starts the receive thread,
@@ -966,10 +1059,12 @@ impl Net {
             crate::br_error!("net: off: TUNSETIFF {}: {}", c.ifname, strerror(errno()));
             return None;
         }
-        let n = Net::open_fd(c, fd, rx).ok()?;
+        let ifname = xh_core::text::nul_text(&request.name).to_owned();
+        let tap_mac = query_tap_mac(&ifname).unwrap_or(HOST_MAC);
+        let n = Net::open_fd_inner(c, fd, rx, tap_mac).ok()?;
         crate::br_info!(
             "net: on: tap {} (run net/oneios-net.sh up to route it){}",
-            xh_core::text::nul_text(&request.name),
+            ifname,
             if n.relay.is_some() { "; dns relay on (the gateway, then the configured servers)" } else { "" }
         );
         Some(n)
@@ -1015,7 +1110,8 @@ impl NetBackend for Net {
     /// When `pdp_raw_ip` is enabled, raw IPv4/IPv6 packets from `pdp_ip0` are wrapped in an Ethernet header.
     fn send(&self, frame: &[u8]) -> Result<(), i32> {
         if self.config.pdp_raw_ip {
-            let eth = encapsulate_raw_ip(self.config.guest_mac, frame)?;
+            let tap_mac = mac_bytes(self.tap_mac.load(Ordering::Relaxed));
+            let eth = encapsulate_raw_ip(tap_mac, self.config.guest_mac, frame)?;
             return self.send_eth(&eth);
         }
         if frame.len() < 14 || frame.len() > FRAME_MAX {
@@ -1196,6 +1292,77 @@ mod counts_tests {
         let got2 = got.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         assert_eq!(got2, ip6);
         assert!(got.try_recv().is_err());
+
+        drop(net);
+    }
+
+    fn arp_request(sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) -> Vec<u8> {
+        let mut f = vec![0xff; 6];
+        f.extend_from_slice(&sha);
+        f.extend_from_slice(&0x0806u16.to_be_bytes());
+        f.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01]);
+        f.extend_from_slice(&sha);
+        f.extend_from_slice(&spa);
+        f.extend_from_slice(&[0; 6]);
+        f.extend_from_slice(&tpa);
+        f
+    }
+
+    #[test]
+    fn pdp_raw_ip_answers_tap_arp_and_learns_tap_mac() {
+        let guest_mac = [0x02, 0xd7, 0xf5, 0x7c, 0xb2, 0xe8];
+        let tap_mac = [0x5e, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let cfg = NetConfig { guest_mac, pdp_raw_ip: true, ..NetConfig::default() };
+
+        // Pure helper checks: wrong target IP, reply opcode, and short frames return None.
+        assert!(pdp_arp_reply(&cfg, &arp_request(tap_mac, [192, 168, 77, 1], [192, 168, 77, 99])).is_none());
+        let mut not_req = arp_request(tap_mac, [192, 168, 77, 1], [192, 168, 77, 2]);
+        not_req[21] = 2;
+        assert!(pdp_arp_reply(&cfg, &not_req).is_none());
+        assert!(pdp_arp_reply(&cfg, &not_req[..41]).is_none());
+
+        // Fallback guest MAC when cfg.guest_mac is zero.
+        let zero_cfg = NetConfig { guest_mac: [0; 6], pdp_raw_ip: true, ..NetConfig::default() };
+        let (_, zero_reply) =
+            pdp_arp_reply(&zero_cfg, &arp_request(tap_mac, [192, 168, 77, 1], [192, 168, 77, 2])).unwrap();
+        assert_eq!(&zero_reply[6..12], &DEFAULT_PDP_GUEST_MAC);
+        assert_eq!(&zero_reply[22..28], &DEFAULT_PDP_GUEST_MAC);
+
+        // Live fd loop: ARP request from tap -> ARP reply sent back on wire, dropped from guest RX, and tap_mac learned for TX.
+        let (mine, wire) = xh_core::fd::socket_pair(libc::SOCK_DGRAM | libc::SOCK_CLOEXEC).unwrap();
+        let (tx, got) = std::sync::mpsc::channel::<Vec<u8>>();
+        let tx = std::sync::Mutex::new(tx);
+        let net = Net::open_fd(&cfg, mine, Arc::new(move |pkt: &[u8]| tx.lock().unwrap().send(pkt.to_vec()).is_ok()))
+            .unwrap();
+
+        let req = arp_request(tap_mac, [192, 168, 77, 1], [192, 168, 77, 2]);
+        // SAFETY: `req` is valid for its length.
+        assert_eq!(unsafe { libc::send(wire.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) }, req.len() as isize);
+
+        let mut wire_buf = [0u8; 2048];
+        // SAFETY: `wire_buf` is valid for its full length.
+        let n = unsafe { libc::recv(wire.as_raw_fd(), wire_buf.as_mut_ptr().cast(), wire_buf.len(), 0) };
+        assert_eq!(n as usize, 42);
+        assert_eq!(&wire_buf[..6], &tap_mac);
+        assert_eq!(&wire_buf[6..12], &guest_mac);
+        assert_eq!(&wire_buf[12..14], &0x0806u16.to_be_bytes());
+        assert_eq!(&wire_buf[14..22], &[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x02]);
+        assert_eq!(&wire_buf[22..28], &guest_mac);
+        assert_eq!(&wire_buf[28..32], &[192, 168, 77, 2]);
+        assert_eq!(&wire_buf[32..38], &tap_mac);
+        assert_eq!(&wire_buf[38..42], &[192, 168, 77, 1]);
+        assert!(got.try_recv().is_err());
+
+        // Subsequent raw IPv4 TX uses the learned tap_mac as Ethernet dst (never PACKET_OTHERHOST).
+        let mut ip4 = vec![0x45u8, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x60, 0xc0, 192, 168, 77, 2, 1, 1, 1, 1];
+        ip4.extend_from_slice(&[0u8; 8]);
+        assert_eq!(net.send(&ip4), Ok(()));
+        // SAFETY: `wire_buf` is valid for its full length.
+        let n = unsafe { libc::recv(wire.as_raw_fd(), wire_buf.as_mut_ptr().cast(), wire_buf.len(), 0) };
+        assert_eq!(n as usize, 14 + ip4.len());
+        assert_eq!(&wire_buf[..6], &tap_mac);
+        assert_eq!(&wire_buf[6..12], &guest_mac);
+        assert_eq!(&wire_buf[12..14], &0x0800u16.to_be_bytes());
 
         drop(net);
     }

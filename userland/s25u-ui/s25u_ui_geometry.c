@@ -124,6 +124,10 @@ s25u_process_role_t s25u_ui_process_role(const char *progname) {
     return S25U_ROLE_NONE;
 }
 
+bool s25u_ui_role_hosts_keyboard_dock(s25u_process_role_t role) {
+    return role == S25U_ROLE_SPRINGBOARD || role == S25U_ROLE_UI_APP || role == S25U_ROLE_INPUTUI;
+}
+
 bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *height, double *top_y) {
     const char *val = NULL;
     size_t len = 0;
@@ -289,6 +293,48 @@ s25u_rect_t s25u_ui_clamp_rect_with_insets(s25u_rect_t item,
         item.y = 0.0;
     }
     return item;
+}
+
+s25u_rect_t s25u_ui_adjust_dock_item_for_glyph(s25u_rect_t item,
+                                               s25u_rect_t glyph_in_item,
+                                               double container_w,
+                                               double container_h,
+                                               s25u_edge_insets_t insets) {
+    s25u_rect_t clamped = s25u_ui_clamp_rect_with_insets(item, container_w, container_h, insets);
+    if (!isfinite(clamped.x) || !isfinite(clamped.y) || !isfinite(clamped.w) || !isfinite(clamped.h) ||
+        !isfinite(glyph_in_item.x) || !isfinite(glyph_in_item.y) ||
+        !isfinite(glyph_in_item.w) || !isfinite(glyph_in_item.h) ||
+        !isfinite(container_w) || !isfinite(container_h) ||
+        glyph_in_item.w <= 0.0 || glyph_in_item.h <= 0.0) {
+        return clamped;
+    }
+
+    double left_inset = isfinite(insets.left) ? fmax(0.0, insets.left) : 0.0;
+    double right_inset = isfinite(insets.right) ? fmax(0.0, insets.right) : 0.0;
+    double bottom_inset = isfinite(insets.bottom) ? fmax(0.0, insets.bottom) : 0.0;
+
+    double glyph_min_x = clamped.x + glyph_in_item.x;
+    double glyph_max_x = glyph_min_x + glyph_in_item.w;
+    double right_limit = container_w - right_inset;
+    double max_x = right_limit - clamped.w;
+    if (max_x >= left_inset) {
+        if (glyph_min_x < left_inset) {
+            double shift = fmin(16.0, left_inset - glyph_min_x);
+            clamped.x = fmin(max_x, clamped.x + shift);
+        } else if (glyph_max_x > right_limit) {
+            double shift = fmin(16.0, glyph_max_x - right_limit);
+            clamped.x = fmax(left_inset, clamped.x - shift);
+        }
+    }
+
+    double glyph_max_y = clamped.y + glyph_in_item.y + glyph_in_item.h;
+    double bottom_limit = container_h - bottom_inset;
+    if (glyph_max_y > bottom_limit && clamped.y > 0.0) {
+        double shift_y = fmin(16.0, glyph_max_y - bottom_limit);
+        clamped.y = fmax(0.0, clamped.y - shift_y);
+    }
+
+    return clamped;
 }
 
 s25u_rect_t s25u_ui_clamp_dock_item_frame(s25u_rect_t item,

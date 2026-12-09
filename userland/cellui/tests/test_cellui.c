@@ -649,14 +649,28 @@ test_pdp_interface_and_ftm_dashboard_formatting(void)
 	assert(strcmp(dash.rows[7].title, "Baseband") == 0);
 	assert(strcmp(dash.rows[7].value, "S938USQUDDZJB") == 0);
 
-	/* Fallback formatting when rf.valid == 0 and pdp link is down. */
+	/* Fallback formatting when rf.valid == 0 and pdp link is down (0 bars). */
 	ob_cell_rf_state_init(&rf);
 	pdp.flags = 0u;
 	cellui_ftm_format_sections(&rf, &st, &mgr, &pdp, &dash);
+	assert(strstr(dash.header, "5G NR") != NULL);
 	assert(strstr(dash.header, "Awaiting RF Telemetry") != NULL);
 	assert(strstr(dash.rows[2].value, "Unavailable") != NULL);
 	assert(strstr(dash.rows[3].value, "Unavailable") != NULL);
 	assert(strstr(dash.rows[4].value, "en1") != NULL);
+
+	/* Boot 12 case: cell-baseband=0, rf.valid == 0, registered 5G NR 2/4 bars + pdp_ip0 up. */
+	st.bars = 2u;
+	st.signal_dbm = OB_CELL_SIGNAL_UNKNOWN;
+	snprintf(st.operator_name, sizeof(st.operator_name), "AT&T");
+	pdp.flags = OB_CELL_PDP_FLAG_LINK_UP | OB_CELL_PDP_FLAG_IPV4;
+	cellui_ftm_format_sections(&rf, &st, &mgr, &pdp, &dash);
+	assert(dash.count == 8u);
+	assert(strstr(dash.header, "5G NR") != NULL);
+	assert(strcmp(dash.rows[0].value, "AT&T") == 0);
+	assert(strstr(dash.rows[1].value, "5G NR") != NULL);
+	assert(strcmp(dash.rows[3].value, "2/4 bars (RF telemetry pending)") == 0);
+	assert(strstr(dash.rows[4].value, "pdp_ip0") != NULL);
 }
 
 static void
@@ -672,6 +686,32 @@ test_ftminternal_window_reentrancy_guard(void)
 	assert(cellui_ftm_window_action(false, true, true, true, true, true) == CELLUI_FTM_WIN_ACTION_PRESENT);
 	assert(cellui_ftm_window_action(false, true, true, true, false, false) == CELLUI_FTM_WIN_ACTION_PRESENT);
 
+	/* Bounds validation & resize transitions prevent 0x0 blank dashboard windows. */
+	assert(!cellui_ftm_rect_is_valid(0.0, 0.0));
+	assert(!cellui_ftm_rect_is_valid(119.0, 953.0));
+	assert(cellui_ftm_rect_is_valid(440.0, 953.333));
+	assert(cellui_ftm_rect_needs_update(0.0, 0.0, 440.0, 953.333));
+	assert(cellui_ftm_rect_needs_update(440.0, 953.333, 953.333, 440.0));
+	assert(!cellui_ftm_rect_needs_update(440.0, 953.333, 440.1, 953.2));
+	assert(!cellui_ftm_rect_needs_update(440.0, 953.333, 0.0, 0.0));
+
+	assert(cellui_ftm_window_action_with_bounds(
+	           false, true, false, false, false, false, false, false) == CELLUI_FTM_WIN_ACTION_NONE);
+	assert(cellui_ftm_window_action_with_bounds(
+	           false, true, true, false, false, false, false, false) == CELLUI_FTM_WIN_ACTION_CREATE);
+	assert(cellui_ftm_window_action_with_bounds(
+	           false, true, true, true, true, false, true, true) == CELLUI_FTM_WIN_ACTION_PRESENT);
+	assert(cellui_ftm_window_action_with_bounds(
+	           false, true, true, true, true, false, true, false) == CELLUI_FTM_WIN_ACTION_NONE);
+
+	/* Scene activation gating avoids stealing key window mid-connect unless fallback is enabled. */
+	assert(cellui_ftm_scene_is_acceptable(0L, false));
+	assert(cellui_ftm_scene_is_acceptable(0L, true));
+	assert(!cellui_ftm_scene_is_acceptable(1L, false));
+	assert(cellui_ftm_scene_is_acceptable(1L, true));
+	assert(!cellui_ftm_scene_is_acceptable(2L, true));
+	assert(!cellui_ftm_scene_is_acceptable(-1L, true));
+
 	int win1 = 1, win2 = 2, vc1 = 3, vc2 = 4;
 	assert(!cellui_ftm_should_handle_window_notification(&win1, &win1));
 	assert(cellui_ftm_should_handle_window_notification(&win2, &win1));
@@ -680,6 +720,31 @@ test_ftminternal_window_reentrancy_guard(void)
 	assert(!cellui_ftm_should_handle_vc_appear(&vc1, &vc1));
 	assert(cellui_ftm_should_handle_vc_appear(&vc2, &vc1));
 	assert(cellui_ftm_should_handle_vc_appear(&vc1, NULL));
+}
+
+static void
+test_ftminternal_xpc_and_abm_guards(void)
+{
+	/* Blocked XPC services must fast-cancel only baseband/ABM services, never CoreTelephony/FrontBoard. */
+	assert(cellui_ftm_is_blocked_xpc_service("com.apple.basebandd.xpc"));
+	assert(cellui_ftm_is_blocked_xpc_service("com.apple.basebandd.debug"));
+	assert(cellui_ftm_is_blocked_xpc_service("com.apple.abm.helper"));
+	assert(cellui_ftm_is_blocked_xpc_service("com.apple.ABM.service"));
+	assert(!cellui_ftm_is_blocked_xpc_service("com.apple.commcenter.coretelephony.xpc"));
+	assert(!cellui_ftm_is_blocked_xpc_service("com.apple.frontboard.workspace"));
+	assert(!cellui_ftm_is_blocked_xpc_service(""));
+	assert(!cellui_ftm_is_blocked_xpc_service(NULL));
+
+	/* ABM class filter must catch ObjC/Swift ABM wrappers in FTMInternal/Telephony, never UI/unrelated modules. */
+	assert(cellui_ftm_is_abm_class_name("ABMWrapper", "/Applications/FTMInternal.app/FTMInternal"));
+	assert(cellui_ftm_is_abm_class_name("_TtC11FTMInternal10ABMWrapper", "/Applications/FTMInternal.app/FTMInternal"));
+	assert(cellui_ftm_is_abm_class_name("FTMInternal.ABMClient", "/Applications/FTMInternal.app/FTMInternal"));
+	assert(cellui_ftm_is_abm_class_name("ABMManager", "/System/Library/PrivateFrameworks/BasebandSettings.framework/BasebandSettings"));
+	assert(!cellui_ftm_is_abm_class_name("FTMInternal.ABMStatusViewController", "/Applications/FTMInternal.app/FTMInternal"));
+	assert(!cellui_ftm_is_abm_class_name("FTMInternal.ABMCardView", "/Applications/FTMInternal.app/FTMInternal"));
+	assert(!cellui_ftm_is_abm_class_name("LACCompanionABMMonitor", "/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication"));
+	assert(!cellui_ftm_is_abm_class_name("CBABModuleiOS", "/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness"));
+	assert(!cellui_ftm_is_abm_class_name(NULL, NULL));
 }
 
 int
@@ -697,6 +762,7 @@ main(void)
 	test_ftminternal_rf_telemetry_and_redirect_helpers();
 	test_pdp_interface_and_ftm_dashboard_formatting();
 	test_ftminternal_window_reentrancy_guard();
+	test_ftminternal_xpc_and_abm_guards();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

@@ -77,6 +77,10 @@ bool s25u_ui_island_enabled(const char *bootargs, bool dt_has_island);
 // (Dynamic Island pill window, ZStack/SystemAperture hooks) never run inside apps.
 s25u_process_role_t s25u_ui_process_role(const char *progname);
 
+// Returns true iff `role` can host an in-process or remote UIKeyboardDockView
+// (`SpringBoard`, `S25U_ROLE_UI_APP` such as `MobileSafari`/`Preferences`, or `InputUI`).
+bool s25u_ui_role_hosts_keyboard_dock(s25u_process_role_t role);
+
 // Parses an optional `oneios-s25u-ui-pill=WxH@Y` bootarg override; returns true
 // when valid positive bounds are supplied.
 bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *height, double *top_y);
@@ -115,6 +119,16 @@ s25u_rect_t s25u_ui_clamp_rect_with_insets(s25u_rect_t item,
                                            double container_w,
                                            double container_h,
                                            s25u_edge_insets_t insets);
+
+// Clamps `item` inside `insets` and, when `glyph_in_item` has positive dimensions
+// (e.g. a UIImageView shifted by negative imageEdgeInsets), nudges `item` within the
+// safe span so the rendered glyph itself clears `insets.left`, `insets.right`, and
+// `insets.bottom`.
+s25u_rect_t s25u_ui_adjust_dock_item_for_glyph(s25u_rect_t item,
+                                               s25u_rect_t glyph_in_item,
+                                               double container_w,
+                                               double container_h,
+                                               s25u_edge_insets_t insets);
 
 // Clamps a keyboard dock item frame (`item` in `container_w x container_h`) inside
 // `s25u_ui_dock_insets(layout)` for both portrait and landscape layouts.

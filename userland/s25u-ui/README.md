@@ -54,12 +54,14 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
     landscape, and `_SBAdaptiveKeyLineBackdropView` / `_UILumaTrackingBackdropView` receive persistent circular
     `CAShapeLayer` capsule masks (`apply_capsule_mask_to_layer`) alongside `kCACornerCurveCircular` rounding so square
     cyan backdrop corners never bleed around the capsule.
-  - **`InputUI` portrait & landscape keyboard dock clamping (`s25u_ui_dock_insets`, `s25u_ui_clamp_dock_item_frame`):**
-    `S25U_ROLE_INPUTUI` (injected into `InputUI` via `0131`) hooks `UIKeyboardDockView`'s `safeAreaInsets` and
-    `layoutSubviews` (`s25u_ui_clamp_rect_with_insets`) and enforces safe insets on `InputUI` / `UIRemoteKeyboardWindow`
-    windows and `UIKeyboardDockView` in both **portrait** (`18/19/16 pt` horizontal, `24/26/22 pt` bottom so bottom-left
-    Emoji/Globe never clips at `x = 0` and bottom-right Dictation clears the corner) and **landscape** (`42/46/34 pt`
-    horizontal, `21 pt` bottom).
+  - **Keyboard dock clamping in `SpringBoard`, UI apps, and `InputUI` (`s25u_ui_role_hosts_keyboard_dock`, `s25u_ui_dock_insets`, `s25u_ui_adjust_dock_item_for_glyph`):**
+    Because iOS 27 apps (`MobileSafari`, `Preferences`, `SpringBoard`, etc.) render `UIRemoteKeyboardWindow` and
+    `UIKeyboardDockView` in-process (while `InputUI` hosts `TUIInputSessionManager` and candidate scenes), `UIKeyboardDockView`'s
+    `safeAreaInsets` and `layoutSubviews` are hooked across all keyboard-hosting roles (`SpringBoard`, `S25U_ROLE_UI_APP`,
+    and `InputUI`, both at init and lazily on `NSBundleDidLoadNotification` / app/scene/window notifications).
+    `clamp_dock_item_view` skips `UIKeyboardModeSwitcherView`, forces child glyph layout, and enforces safe dock insets
+    in both **portrait** (`18/19/16 pt` horizontal, `24/26/22 pt` bottom so bottom-left Emoji/Globe never clips at `x = 0`
+    and bottom-right Dictation clears the corner) and **landscape** (`42/46/34 pt` horizontal, `21 pt` bottom).
   - Suppresses duplication and clock overlap (`s25u_ui_clock_fallback_enabled`, `s25u_ui_overlay_visibility`,
     `s25u_ui_fallback_clock_rect`): hides the fallback pill whenever Dynamic Island is disabled (`!enable_island`) or
     Apple's native `SBSystemAperture` Dynamic Island pill is active (`!native_aperture`); disables the fallback left-ear

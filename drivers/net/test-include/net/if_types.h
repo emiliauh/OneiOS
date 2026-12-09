@@ -1,0 +1,4 @@
+#ifndef ONEIOS_PDP_TEST_NET_IF_TYPES_H
+#define ONEIOS_PDP_TEST_NET_IF_TYPES_H
+#define IFT_CELLULAR 0xff
+#endif

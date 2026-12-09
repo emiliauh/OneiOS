@@ -259,7 +259,6 @@ pub fn copy_bgrx_opaque(to: &mut [u8], from: &[u8]) {
         for (d, s) in to[tail..].chunks_exact_mut(4).zip(from[tail..].chunks_exact(4)) {
             d.copy_from_slice(&[s[0], s[1], s[2], 0xff]);
         }
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {

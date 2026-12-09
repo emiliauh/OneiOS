@@ -26,10 +26,21 @@ extern "C" {
         sizes: *const u64,
         n: c_uint,
     ) -> c_int;
-    pub fn oneios_d2k_get_blob(id: u32, res: u32, blob_id: u64, size: u64, flags: u32) -> c_int;
+    pub fn oneios_d2k_get_blob_begin(
+        id: u32,
+        res: u32,
+        blob_id: u64,
+        size: u64,
+        flags: u32,
+        out_work: *mut *mut c_void,
+    ) -> c_int;
+    pub fn oneios_d2k_get_blob_import(work: *mut c_void);
+    pub fn oneios_d2k_get_blob_finish(work: *mut c_void) -> c_int;
     pub fn oneios_d2k_resource_map(res: u32, ptr: *mut *mut c_void, size: *mut u64, map_info: *mut u32) -> c_int;
     pub fn oneios_d2k_attach(id: u32, res: u32, on: bool, fds: *const c_int, sizes: *const u64, n: c_uint) -> c_int;
-    pub fn oneios_d2k_unref(res: u32);
+    pub fn oneios_d2k_unref_begin(res: u32) -> *mut c_void;
+    pub fn oneios_d2k_unref_free_unlocked(list: *mut c_void);
+    pub fn oneios_d2k_unref_finish(list: *mut c_void);
     pub fn oneios_d2k_policy_priority(cls: c_uint) -> c_uint;
     pub fn oneios_d2k_policy_class_name(cls: c_uint) -> *const c_char;
 

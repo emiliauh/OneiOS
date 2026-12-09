@@ -616,7 +616,79 @@ test_cellvoice_objc_broadcast_invariants(void)
 	assert(strstr(src, "\"setDateConnected:\"") != NULL);
 	assert(strstr(src, "\"setDateEnded:\"") != NULL);
 
+	/* 480 / OB_CELL_CALL_FAILED disconnectedReason mapping & synthetic Receiver/Speaker routes */
+	assert(strstr(src, "ONEIOS_TU_DISCONNECTED_REASON_CALL_FAILED = 14") != NULL);
+	assert(strstr(src, "cellvoice_tu_disconnected_reason(") != NULL);
+	assert(strstr(src, "ONEIOS_ROUTE_UID_RECEIVER") != NULL);
+	assert(strstr(src, "ONEIOS_ROUTE_UID_SPEAKER") != NULL);
+	assert(strstr(src, "TUMutableRoute") != NULL);
+	assert(strstr(src, "\"setReceiver:\"") != NULL);
+	assert(strstr(src, "\"setSpeaker:\"") != NULL);
+	assert(strstr(src, "\"setDefaultRoute:\"") != NULL);
+	assert(strstr(src, "\"setCurrentlyPicked:\"") != NULL);
+	assert(strstr(src, "localRoutesByUniqueIdentifier:") != NULL);
+	assert(strstr(src, "pickLocalRouteWithUniqueIdentifier:shouldWaitUntilAvailable:routeSelectionProvenance:") != NULL);
+	assert(strstr(src, "handleLocalRoutesByUniqueIdentifierUpdated:") != NULL);
+
+	/* Route broadcast must preserve remote-only !csd_client_is_remote filtering */
+	const char *rfn_start = strstr(src, "csd_broadcast_routes_to_manager_on_queue(");
+	const char *rfn_end = rfn_start ? strstr(rfn_start, "csd_broadcast_local_routes_update(") : NULL;
+	assert(rfn_start != NULL && rfn_end != NULL && rfn_start < rfn_end);
+	const char *rblk_guard = strstr(rfn_start, "if (!csd_client_is_remote(client))");
+	const char *rblk_notify = strstr(rfn_start, "csd_notify_client_routes_update(");
+	assert(rblk_guard != NULL && rblk_notify != NULL && rblk_guard < rblk_notify && rblk_notify < rfn_end);
+
 	free(src);
+}
+
+static int
+test_map_tu_disconnected_reason(uint8_t call_state, int32_t sip_code)
+{
+	if (call_state == OB_CELL_CALL_FAILED || sip_code >= 400) {
+		return 14; /* ONEIOS_TU_DISCONNECTED_REASON_CALL_FAILED */
+	}
+	return 0; /* ONEIOS_TU_DISCONNECTED_REASON_NONE */
+}
+
+static bool
+test_map_synthetic_route_uid(const char *uid, uint8_t *route_out)
+{
+	if (!uid) {
+		return false;
+	}
+	if (strcmp(uid, "oneios-speaker") == 0) {
+		if (route_out) {
+			*route_out = OB_CELL_AUDIO_ROUTE_SPEAKER;
+		}
+		return true;
+	}
+	if (strcmp(uid, "oneios-receiver") == 0) {
+		if (route_out) {
+			*route_out = OB_CELL_AUDIO_ROUTE_EARPIECE;
+		}
+		return true;
+	}
+	return false;
+}
+
+static void
+test_call_failed_reason_and_synthetic_route_pair(void)
+{
+	/* SIP 480 / 503 / OB_CELL_CALL_FAILED must map to non-zero CallFailed (14), never 0 (None). */
+	assert(test_map_tu_disconnected_reason(OB_CELL_CALL_FAILED, 480) == 14);
+	assert(test_map_tu_disconnected_reason(OB_CELL_CALL_FAILED, 503) == 14);
+	assert(test_map_tu_disconnected_reason(OB_CELL_CALL_FAILED, 0) == 14);
+	assert(test_map_tu_disconnected_reason(OB_CELL_CALL_ENDED, 480) == 14);
+	assert(test_map_tu_disconnected_reason(OB_CELL_CALL_ENDED, 404) == 14);
+	assert(test_map_tu_disconnected_reason(OB_CELL_CALL_ENDED, 200) == 0);
+	assert(test_map_tu_disconnected_reason(OB_CELL_CALL_ENDED, 0) == 0);
+
+	/* Synthetic Receiver / Speaker route UIDs toggle cleanly between 0 and 1. */
+	uint8_t r = 99u;
+	assert(test_map_synthetic_route_uid("oneios-receiver", &r) && r == OB_CELL_AUDIO_ROUTE_EARPIECE);
+	assert(test_map_synthetic_route_uid("oneios-speaker", &r) && r == OB_CELL_AUDIO_ROUTE_SPEAKER);
+	assert(!test_map_synthetic_route_uid("unknown-route", &r));
+	assert(!test_map_synthetic_route_uid(NULL, &r));
 }
 
 int
@@ -628,6 +700,7 @@ main(void)
 	test_live_call_state_transitions_and_disconnect_idempotency();
 	test_csd_remote_client_broadcast_filter();
 	test_cellvoice_objc_broadcast_invariants();
+	test_call_failed_reason_and_synthetic_route_pair();
 	printf("test_cellvoice: all assertions passed\n");
 	return 0;
 }

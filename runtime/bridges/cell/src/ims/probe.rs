@@ -75,6 +75,10 @@ impl ImsProbeResult {
     }
 
     pub fn status_flags(&self, ipsec_ready: bool) -> u32 {
+        self.status_flags_for(ipsec_ready, ipsec_ready, false)
+    }
+
+    pub fn status_flags_for(&self, ipsec_ready: bool, sip_registered: bool, sms_over_ims_active: bool) -> u32 {
         let mut f = 0u32;
         if self.ims_pdn_up {
             f |= IMS_STATUS_FLAG_PDN_UP;
@@ -82,8 +86,11 @@ impl ImsProbeResult {
         if ipsec_ready {
             f |= IMS_STATUS_FLAG_IPSEC_READY;
         }
-        if self.is_volte_capable() {
-            f |= IMS_STATUS_FLAG_VOLTE_CAPABLE | IMS_STATUS_FLAG_SMS_OVER_IMS_CAPABLE;
+        if self.is_volte_capable() && sip_registered {
+            f |= IMS_STATUS_FLAG_VOLTE_CAPABLE;
+            if sms_over_ims_active {
+                f |= IMS_STATUS_FLAG_SMS_OVER_IMS_CAPABLE;
+            }
         }
         f
     }
@@ -590,7 +597,13 @@ mod tests {
             vec!["2001:1890:1001:2::1".parse::<IpAddr>().unwrap(), "2001:1890:1001:2::2".parse::<IpAddr>().unwrap(),]
         );
         assert!(res.is_volte_capable());
-        assert_eq!(res.status_flags(true), 0x0f);
+        assert_eq!(res.status_flags(false), IMS_STATUS_FLAG_PDN_UP);
+        assert_eq!(
+            res.status_flags(true),
+            IMS_STATUS_FLAG_PDN_UP | IMS_STATUS_FLAG_IPSEC_READY | IMS_STATUS_FLAG_VOLTE_CAPABLE
+        );
+        assert_eq!(res.status_flags_for(true, false, false), IMS_STATUS_FLAG_PDN_UP | IMS_STATUS_FLAG_IPSEC_READY);
+        assert_eq!(res.status_flags_for(true, true, true), 0x0f);
     }
 
     #[test]

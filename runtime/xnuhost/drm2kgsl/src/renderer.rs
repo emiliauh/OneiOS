@@ -162,9 +162,20 @@ pub fn set_guest_blob_chunks(id: u32, blob_id: u64, chunks: Vec<(OwnedFd, u64)>)
 
 /// get_blob and the resource made from it (its fd, mapping, cache mode).
 pub fn get_blob(id: u32, res: u32, blob_id: u64, size: u64, flags: u32) -> Result<(), Errno> {
+    let mut work: *mut c_void = std::ptr::null_mut();
+    let r = {
+        let _g = lock();
+        // SAFETY: plain values and an out-pointer for Phase 1 under `LOCK`.
+        unsafe { ffi::oneios_d2k_get_blob_begin(id, res, blob_id, size, flags, &mut work) }
+    };
+    if r <= 0 {
+        return Errno::check(r);
+    }
+    // SAFETY: `work` holds a context ref and a detached object owned by this call until `finish`.
+    unsafe { ffi::oneios_d2k_get_blob_import(work) };
     let _g = lock();
-    // SAFETY: plain values.
-    Errno::check(unsafe { ffi::oneios_d2k_get_blob(id, res, blob_id, size, flags) })
+    // SAFETY: `work` is consumed and freed by `finish` under `LOCK`.
+    Errno::check(unsafe { ffi::oneios_d2k_get_blob_finish(work) })
 }
 
 /// A resource's host mapping: where it is (None: no mapping), its size and its cache mode (map_info).
@@ -188,9 +199,19 @@ pub fn attach(id: u32, res: u32, on: bool, chunks: &[(BorrowedFd<'_>, u64)]) -> 
 
 /// The resource is detached from every context and goes.
 pub fn unref(res: u32) {
+    let list = {
+        let _g = lock();
+        // SAFETY: by id; collects deferred KGSL unbind/free work under `LOCK`.
+        unsafe { ffi::oneios_d2k_unref_begin(res) }
+    };
+    if list.is_null() {
+        return;
+    }
+    // SAFETY: `list` holds context refs and detached objects owned by this call until `finish`.
+    unsafe { ffi::oneios_d2k_unref_free_unlocked(list) };
     let _g = lock();
-    // SAFETY: by id.
-    unsafe { ffi::oneios_d2k_unref(res) }
+    // SAFETY: releases context refs and frees `list` under `LOCK`.
+    unsafe { ffi::oneios_d2k_unref_finish(list) };
 }
 
 /// patch 0005: how often the render server's clock hold started, and its keep-alive submissions, since the start.

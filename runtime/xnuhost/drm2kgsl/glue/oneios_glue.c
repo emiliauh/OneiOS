@@ -154,26 +154,56 @@ int oneios_d2k_set_guest_blob_chunks(uint32_t id, uint64_t blob_id, const int *f
   return drm2kgsl_renderer_set_guest_blob_chunks(ctx, blob_id, fds, sizes, n);
 }
 
-int oneios_d2k_get_blob(uint32_t id, uint32_t res, uint64_t blob_id, uint64_t size, uint32_t flags)
+static int finish_resource(uint32_t res, uint64_t size, struct virgl_context_blob *blob)
 {
-  struct virgl_context *ctx = virgl_context_lookup(id);
-  struct virgl_context_blob blob;
-  memset(&blob, 0, sizeof blob);
-  if (!ctx) return -EINVAL;
-  int r = ctx->get_blob(ctx, res, blob_id, size, flags, &blob);
-  if (r) return r < 0 ? r : -r;
-  if (blob.type != VIRGL_RESOURCE_FD_DMABUF && blob.type != VIRGL_RESOURCE_FD_SHM) {
+  if (blob->type != VIRGL_RESOURCE_FD_DMABUF && blob->type != VIRGL_RESOURCE_FD_SHM) {
     // (src/gpu3d_kgsl.c left the fd of such a blob open; none comes from drm2kgsl, but it is closed here.)
-    if (blob.type == VIRGL_RESOURCE_FD_OPAQUE && blob.u.fd >= 0) close(blob.u.fd);
+    if (blob->type == VIRGL_RESOURCE_FD_OPAQUE && blob->u.fd >= 0) close(blob->u.fd);
     return -EINVAL;
   }
-  struct virgl_resource *made = virgl_resource_create_from_fd(res, blob.type, blob.u.fd, NULL, 0, &blob.opaque_fd_metadata);
-  if (!made) { close(blob.u.fd); return -ENOMEM; }
-  made->map_info = blob.map_info;
+  struct virgl_resource *made = virgl_resource_create_from_fd(res, blob->type, blob->u.fd, NULL, 0,
+                                                              &blob->opaque_fd_metadata);
+  if (!made) { close(blob->u.fd); return -ENOMEM; }
+  made->map_info = blob->map_info;
   made->map_size = size;
-  made->map_ptr = blob.map_ptr;
-  made->fd_offset = blob.fd_offset;
+  made->map_ptr = blob->map_ptr;
+  made->fd_offset = blob->fd_offset;
   return 0;
+}
+
+int oneios_d2k_get_blob_begin(uint32_t id, uint32_t res, uint64_t blob_id, uint64_t size, uint32_t flags,
+                              void **out_work)
+{
+  *out_work = NULL;
+  struct virgl_context *ctx = virgl_context_lookup(id);
+  if (!ctx) return -EINVAL;
+  bool bad_res = (res == 0 || virgl_resource_lookup(res) != NULL);
+  if (blob_id == 0 && bad_res) return -EINVAL;
+  uint32_t pass_res = (blob_id != 0 && bad_res) ? 0 : res;
+  struct virgl_context_blob blob;
+  memset(&blob, 0, sizeof blob);
+  int r = drm2kgsl_renderer_get_blob_begin(ctx, pass_res, blob_id, size, flags, &blob, out_work);
+  if (r < 0) return r;
+  if (r == 0) return finish_resource(res, size, &blob);
+  return 1;
+}
+
+void oneios_d2k_get_blob_import(void *work)
+{
+  drm2kgsl_renderer_get_blob_import(work);
+}
+
+int oneios_d2k_get_blob_finish(void *work)
+{
+  uint32_t res = drm2kgsl_renderer_get_blob_work_res_id(work);
+  bool reject = (res == 0 || virgl_resource_lookup(res) != NULL);
+  struct virgl_context_blob blob;
+  memset(&blob, 0, sizeof blob);
+  uint32_t out_res = 0;
+  uint64_t out_size = 0;
+  int r = drm2kgsl_renderer_get_blob_finish(work, reject, &blob, &out_res, &out_size);
+  if (r) return r < 0 ? r : -r;
+  return finish_resource(out_res, out_size, &blob);
 }
 
 int oneios_d2k_resource_map(uint32_t res, void **ptr, uint64_t *size, uint32_t *map_info)
@@ -206,13 +236,27 @@ static bool detach_one(struct virgl_context *ctx, void *data)
   return true;
 }
 
-void oneios_d2k_unref(uint32_t res)
+void *oneios_d2k_unref_begin(uint32_t res)
 {
   struct virgl_resource *r = virgl_resource_lookup(res);
-  if (!r) return;
+  if (!r) return NULL;
+  void *list = NULL;
+  drm2kgsl_renderer_defer_free_begin(&list);
   struct virgl_context_foreach_args args = { .callback = detach_one, .data = r };
   virgl_context_foreach(&args);
+  drm2kgsl_renderer_defer_free_end();
   virgl_resource_remove(res);
+  return list;
+}
+
+void oneios_d2k_unref_free_unlocked(void *list)
+{
+  drm2kgsl_renderer_defer_free_unlocked(list);
+}
+
+void oneios_d2k_unref_finish(void *list)
+{
+  drm2kgsl_renderer_defer_free_finish(list);
 }
 
 // The two parts of oneios_gpu_policy.h the patched renderer uses itself, for the Rust test that checks Rust's policy

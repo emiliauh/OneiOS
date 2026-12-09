@@ -1078,6 +1078,86 @@ test_plmn_and_ctplan_dynamic_helpers(void)
 	       CELLUI_CTPLAN_DYN_SKIP);
 }
 
+static void
+test_ims_registration_and_voice_vs_sms_caps(void)
+{
+	struct ob_cell_rf_state rf;
+	struct ob_cell_manager_state mgr;
+	bool voice = true;
+	bool sms = true;
+
+	/* NULL inputs report unregistered Voice=false, SMS=false. */
+	assert(!cellui_ims_is_registered(NULL, NULL));
+	cellui_ims_registration_caps(NULL, NULL, &voice, &sms);
+	assert(!voice && !sms);
+
+	/* Cellular RF registered alone without IMS registration must NOT report IMS registered. */
+	ob_cell_rf_state_init(&rf);
+	rf.valid = 1u;
+	rf.rat = OB_CELL_RAT_5G_NR;
+	rf.flags = OB_CELL_RF_FLAG_NR_SA;
+	ob_cell_manager_state_init(&mgr);
+	mgr.ims_reg_state = 0u;
+	assert(!cellui_ims_is_registered(&rf, &mgr));
+	assert(!cellui_ims_is_registered(&rf, NULL));
+	cellui_ims_registration_caps(&rf, &mgr, &voice, &sms);
+	assert(!voice && !sms);
+	assert(strcmp(cellui_ims_status_display(&mgr), "Off") == 0);
+
+	/* Registering (2) and Unavailable/Failed (3) must return NO even if RF had a stale flag. */
+	rf.flags |= OB_CELL_RF_FLAG_IMS_REGISTERED;
+	mgr.ims_reg_state = 0u;
+	assert(!cellui_ims_is_registered(&rf, &mgr));
+	cellui_ims_registration_caps(&rf, &mgr, &voice, &sms);
+	assert(!voice && !sms);
+
+	mgr.ims_reg_state = 2u;
+	assert(!cellui_ims_is_registered(&rf, &mgr));
+	assert(strcmp(cellui_ims_status_display(&mgr), "Registering") == 0);
+	cellui_ims_registration_caps(&rf, &mgr, &voice, &sms);
+	assert(!voice && !sms);
+
+	mgr.ims_reg_state = 3u;
+	assert(!cellui_ims_is_registered(&rf, &mgr));
+	assert(strcmp(cellui_ims_status_display(&mgr), "Unavailable") == 0);
+	cellui_ims_registration_caps(&rf, &mgr, &voice, &sms);
+	assert(!voice && !sms);
+
+	/* Registered (1) without SMS-over-IMS capability sets Voice=true and SMS=false ("Voice", not "Voice & SMS"). */
+	mgr.ims_reg_state = 1u;
+	mgr.flags = OB_CELL_MGR_FLAG_VOLTE_ENABLED;
+	assert(cellui_ims_is_registered(&rf, &mgr));
+	assert(cellui_ims_is_registered(NULL, &mgr));
+	assert(strcmp(cellui_ims_status_display(&mgr), "VoLTE / IMS Registered") == 0);
+	cellui_ims_registration_caps(&rf, &mgr, &voice, &sms);
+	assert(voice && !sms);
+
+	/* RF fallback when mgr is NULL (kernel manager sysctl absent) sets Voice=true, SMS=false. */
+	assert(cellui_ims_is_registered(&rf, NULL));
+	cellui_ims_registration_caps(&rf, NULL, &voice, &sms);
+	assert(voice && !sms);
+
+	/* SMS-over-IMS only turns YES when OB_CELL_MGR_FLAG_SMS_OVER_IMS is active AND Voice IMS is registered. */
+	mgr.flags |= OB_CELL_MGR_FLAG_SMS_OVER_IMS;
+	cellui_ims_registration_caps(&rf, &mgr, &voice, &sms);
+	assert(voice && sms);
+
+	mgr.ims_reg_state = 3u;
+	cellui_ims_registration_caps(&rf, &mgr, &voice, &sms);
+	assert(!voice && !sms);
+
+	/* FTM dashboard row 5 ("VoLTE / IMS") respects mgr.ims_reg_state != 1 even if RF has stale flag. */
+	struct ob_cell_state st;
+	struct ob_cell_pdp_config pdp;
+	struct cellui_ftm_dashboard dash;
+	ob_cell_state_init(&st);
+	memset(&pdp, 0, sizeof(pdp));
+	mgr.ims_reg_state = 3u;
+	cellui_ftm_format_sections(&rf, &st, &mgr, &pdp, &dash);
+	assert(strcmp(dash.rows[5].title, "VoLTE / IMS") == 0);
+	assert(strcmp(dash.rows[5].value, "Unavailable") == 0);
+}
+
 int
 main(void)
 {
@@ -1096,6 +1176,7 @@ main(void)
 	test_ftminternal_xpc_and_abm_guards();
 	test_native_ct_band_sim_and_radio_helpers();
 	test_plmn_and_ctplan_dynamic_helpers();
+	test_ims_registration_and_voice_vs_sms_caps();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

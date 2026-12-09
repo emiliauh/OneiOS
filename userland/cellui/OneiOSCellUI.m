@@ -97,15 +97,24 @@ read_cell_pdp_config(struct ob_cell_pdp_config *out)
 }
 
 static bool
-read_cell_manager_state(struct ob_cell_manager_state *out)
+read_cell_manager_state_kernel(struct ob_cell_manager_state *out)
 {
 	if (!out) {
 		return false;
 	}
 	uint8_t raw[sizeof(struct ob_cell_manager_state)];
 	size_t len = sizeof(raw);
-	if (sysctlbyname("kern.oneios_cell_manager", raw, &len, NULL, 0) == 0 &&
-	    cellui_decode_manager_state(raw, len, out)) {
+	return sysctlbyname("kern.oneios_cell_manager", raw, &len, NULL, 0) == 0 &&
+	       cellui_decode_manager_state(raw, len, out);
+}
+
+static bool
+read_cell_manager_state(struct ob_cell_manager_state *out)
+{
+	if (!out) {
+		return false;
+	}
+	if (read_cell_manager_state_kernel(out)) {
 		if (out->slot_count == 0u) {
 			struct ob_cell_state st;
 			if (read_cell_state(&st)) {
@@ -5055,11 +5064,28 @@ hook_regCache_imsStatus_ctx(id self, SEL _cmd, id ctx)
 }
 
 static BOOL
+hook_regCache_isIMSRegistered_noArg(id self, SEL _cmd)
+{
+	struct ob_cell_rf_state rf;
+	struct ob_cell_manager_state mgr;
+	BOOL hasRf = read_cell_rf_state(&rf) ? YES : NO;
+	BOOL hasMgr = read_cell_manager_state_kernel(&mgr) ? YES : NO;
+	if (hasRf || hasMgr) {
+		return cellui_ims_is_registered(hasRf ? &rf : NULL, hasMgr ? &mgr : NULL) ? YES : NO;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((BOOL (*)(id, SEL))orig)(self, _cmd) : NO;
+}
+
+static BOOL
 hook_regCache_isIMSRegistered_ctx(id self, SEL _cmd, id ctx)
 {
-	struct ob_cell_state st;
-	if (read_cell_state(&st)) {
-		return cellui_is_registered(&st) ? YES : NO;
+	struct ob_cell_rf_state rf;
+	struct ob_cell_manager_state mgr;
+	BOOL hasRf = read_cell_rf_state(&rf) ? YES : NO;
+	BOOL hasMgr = read_cell_manager_state_kernel(&mgr) ? YES : NO;
+	if (hasRf || hasMgr) {
+		return cellui_ims_is_registered(hasRf ? &rf : NULL, hasMgr ? &mgr : NULL) ? YES : NO;
 	}
 	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
 	return orig ? ((BOOL (*)(id, SEL, id))orig)(self, _cmd, ctx) : NO;
@@ -5287,6 +5313,8 @@ install_preferences_cellular_native_hooks(void)
 		if (cellui_install_variant_hook(regCacheCls, "imsRegistrationStatus:", CELLUI_VAR_SIG, 3u, '@', "@", "@", (IMP)hook_regCache_imsStatus_ctx)) { cnt++; mask |= 1u << 15; }
 		if (cellui_install_variant_hook(regCacheCls, "IMSRegistrationStatus:", CELLUI_VAR_SIG, 3u, '@', "@", "@", (IMP)hook_regCache_imsStatus_ctx)) { cnt++; mask |= 1u << 16; }
 		if (cellui_install_variant_hook(regCacheCls, "isIMSRegistered:", CELLUI_VAR_BOOL, 3u, '\0', "@", "@", (IMP)hook_regCache_isIMSRegistered_ctx)) { cnt++; mask |= 1u << 17; }
+		if (cellui_install_variant_hook(regCacheCls, "isIMSRegisteredForContext:", CELLUI_VAR_BOOL, 3u, '\0', "@", "@", (IMP)hook_regCache_isIMSRegistered_ctx)) { cnt++; mask |= 1u << 22; }
+		if (cellui_install_variant_hook(regCacheCls, "isIMSRegistered", CELLUI_VAR_BOOL, 2u, '\0', NULL, NULL, (IMP)hook_regCache_isIMSRegistered_noArg)) { cnt++; mask |= 1u << 23; }
 		if (cellui_install_variant_hook(regCacheCls, "isRegistered:", CELLUI_VAR_BOOL, 3u, '\0', "@", "@", (IMP)hook_regCache_isRegistered_ctx)) { cnt++; mask |= 1u << 18; }
 		if (cellui_install_variant_hook(regCacheCls, "isRegisteredForContext:", CELLUI_VAR_BOOL, 3u, '\0', "@", "@", (IMP)hook_regCache_isRegistered_ctx)) { cnt++; mask |= 1u << 19; }
 		if (cellui_install_variant_hook(regCacheCls, "isRegistered", CELLUI_VAR_BOOL, 2u, '\0', NULL, NULL, (IMP)hook_regCache_isRegistered_noArg)) { cnt++; mask |= 1u << 20; }
@@ -6294,15 +6322,20 @@ build_ftm_ims_status(void)
 	}
 	struct ob_cell_rf_state rf;
 	struct ob_cell_manager_state mgr;
-	ftm_read_snapshot(&rf, NULL, &mgr);
-	BOOL imsReg = ((rf.flags & OB_CELL_RF_FLAG_IMS_REGISTERED) != 0u) || (mgr.ims_reg_state == 1u);
+	ob_cell_rf_state_init(&rf);
+	ob_cell_manager_state_init(&mgr);
+	BOOL hasRf = read_cell_rf_state(&rf) ? YES : NO;
+	BOOL hasMgr = read_cell_manager_state_kernel(&mgr) ? YES : NO;
+	bool voiceReg = false;
+	bool smsReg = false;
+	cellui_ims_registration_caps(hasRf ? &rf : NULL, hasMgr ? &mgr : NULL, &voiceReg, &smsReg);
 
 	id ims = [[cls alloc] init];
 	if (!ims) {
 		return nil;
 	}
-	ftm_set_bool(ims, "setIsRegisteredForVoice:", imsReg);
-	ftm_set_bool(ims, "setIsRegisteredForSMS:", imsReg);
+	ftm_set_bool(ims, "setIsRegisteredForVoice:", voiceReg ? YES : NO);
+	ftm_set_bool(ims, "setIsRegisteredForSMS:", smsReg ? YES : NO);
 	return ims;
 }
 

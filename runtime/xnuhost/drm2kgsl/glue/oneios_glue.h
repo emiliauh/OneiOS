@@ -22,10 +22,14 @@ bool oneios_d2k_resource_exists(uint32_t res);
 int  oneios_d2k_resource_dmabuf(uint32_t res, int fd, uint64_t size);
 void oneios_d2k_resource_remove(uint32_t res);
 int  oneios_d2k_set_guest_blob_chunks(uint32_t id, uint64_t blob_id, const int *fds, const uint64_t *sizes, unsigned n);
-int  oneios_d2k_get_blob(uint32_t id, uint32_t res, uint64_t blob_id, uint64_t size, uint32_t flags);
+int  oneios_d2k_get_blob_begin(uint32_t id, uint32_t res, uint64_t blob_id, uint64_t size, uint32_t flags, void **out_work);
+void oneios_d2k_get_blob_import(void *work);
+int  oneios_d2k_get_blob_finish(void *work);
 int  oneios_d2k_resource_map(uint32_t res, void **ptr, uint64_t *size, uint32_t *map_info);
 int  oneios_d2k_attach(uint32_t id, uint32_t res, bool on, const int *fds, const uint64_t *sizes, unsigned n);
-void oneios_d2k_unref(uint32_t res);
+void *oneios_d2k_unref_begin(uint32_t res);
+void oneios_d2k_unref_free_unlocked(void *list);
+void oneios_d2k_unref_finish(void *list);
 unsigned oneios_d2k_policy_priority(unsigned cls);
 const char *oneios_d2k_policy_class_name(unsigned cls);
 #endif

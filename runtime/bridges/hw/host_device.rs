@@ -171,18 +171,20 @@ static TABLE: [HostDevice; 10] = [
     //   20,000-28,000/30 s E/P spill preemptions and 13,000-20,000/30 s pull-back IPIs across homogeneous Oryon cores.
     // - oneios-malloc-reclaim=backboardd,SpringBoard [F] (hosted 0117) and disable-jobs-add=... [F] (hosted 0125):
     //   deferred libmalloc reclamation for UI servers plus disabling non-applicable background jobs (mediaanalysisd,
-    //   intelligenceflowd, intelligenceplatformd, PerfPowerServices, plus biomed/sirittsd/modelcatalogd/gpsd compacted
-    //   via 0125's leading '.' -> com.apple. shorthand). Camera stays enabled (metal2vulkan-rt, not legacy 624bab3),
-    //   native 120 Hz panel-fallback, S Pen, and hardware encoder stay enabled.
+    //   intelligenceflowd, intelligenceplatformd, PerfPowerServices, plus biomed/sirittsd/modelcatalogd/gpsd and
+    //   Boot 21 crash-loopers lskdd/servicesintelligenced/webkit.adattributiond/powerlogHelperd compacted via 0125's
+    //   leading '.' -> com.apple. shorthand). Camera stays enabled (metal2vulkan-rt, not legacy 624bab3), native 120 Hz
+    //   panel-fallback, S Pen, and hardware encoder stay enabled.
     // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log): maps up to 8 adjacent
     //   resident pages on a fill, cutting page-fault churn on SM8750 (dropping it in 2e9613dc doubled table-fill faults
     //   2.20x).
-    // GPU, clock, and thermal tuning (Boot 10..17, 2026-12-08..09):
+    // GPU, clock, and thermal tuning (Boot 10..21+, 2026-12-08..09):
     // - gpu-level=hold + gpu-anim-hold-ms=1200: keeps Adreno 830 at PWR_MAX across frames (1.5-3.3 ms retirements vs
     //   `deadline`'s Mid/Governor clock-drop spiral up to 141.5 ms fence retirements in Boot 11A).
-    // - clocks-top=hardware (default, not `oneui`): avoids freezing One UI's warm/idle `scaling_max_freq` ceilings for
-    //   the session; `ONEIOS_THERMAL_SKIN=41,44,46,48,51` + `thermal-cap-uclamp-max=640` + `thermal-cap-dwell-ms=120000`
-    //   keep normal 39-47 C use unthrottled while capping at 62.5% capacity only at 51 C+ case temp.
+    // - clocks-top=oneui: mirrors One UI's SSRM `scaling_max_freq` / `cpufreq_max_limit` ceilings (floored >=60%),
+    //   eliminating the 4.473 GHz / 105 C single-spot SoC spikes seen with `clocks-top=hardware` under active
+    //   Safari/Web load in Boot 21; `ONEIOS_THERMAL_SKIN=39,42,44,46,48` + `thermal-cap-uclamp-max=448` +
+    //   `thermal-cap-dwell-ms=120000` + `cpu-ui-hold-ms=200` step thermal throttling in earlier and cap at 43.75% uclamp.
     // - ONEIOS_DISPLAY_MIN_HZ=120: lock Samsung LTPO refresh range to 120..120 Hz so the panel stays at 120 Hz
     //   between bursty UI frames (propagated to `oneios-display` / `OneiOSDisplay` by `oneios_switch.sh`).
     // - ONEIOS_CPU_UI_HOLD_THREAD=1: carries the active `cpu-ui-hold-ms` floor onto running non-background iOS threads
@@ -204,7 +206,7 @@ static TABLE: [HostDevice; 10] = [
             "artwork-subtype=2868",
             "corner-radius=17",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
-            "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd",
+            "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd,.lskdd,.servicesintelligenced,.webkit.adattributiond,.powerlogHelperd",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
@@ -212,7 +214,7 @@ static TABLE: [HostDevice; 10] = [
             "display-zero-copy=0",
             "gpu-level=hold",
             "gpu-anim-hold-ms=1200",
-            "cpu-ui-hold-ms=500",
+            "cpu-ui-hold-ms=200",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
             "ram-view=auto",
@@ -239,13 +241,14 @@ static TABLE: [HostDevice; 10] = [
             "s25u-ui=1",
             "cell-ui=1",
             "container-fix=1",
-            "thermal-cap-uclamp-max=640",
+            "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
+            "clocks-top=oneui",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
-            "ONEIOS_THERMAL_SKIN=41,44,46,48,51",
+            "ONEIOS_THERMAL_SKIN=39,42,44,46,48",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",

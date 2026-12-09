@@ -94,7 +94,13 @@ struct Knobs {
     last_in_preset: i32,
     last_out_usage: i32,
     last_out_content_type: i32,
+    out_usages: Vec<i32>,
     voice_routes: Vec<u32>,
+    phone_modes: Vec<i32>,
+    voice_comm_earpiece_index: i32,
+    voice_comm_speaker_index: i32,
+    voice_comm_sets: u32,
+    stall_comm_read: bool,
     mic_fail_presets: Vec<i32>,
     mic_fail_mono: bool,
     mic_short_chunk: i32,
@@ -129,7 +135,13 @@ impl Knobs {
             last_in_preset: 0,
             last_out_usage: 0,
             last_out_content_type: 0,
+            out_usages: Vec::new(),
             voice_routes: Vec::new(),
+            phone_modes: Vec::new(),
+            voice_comm_earpiece_index: 3,
+            voice_comm_speaker_index: 4,
+            voice_comm_sets: 0,
+            stall_comm_read: false,
             mic_fail_presets: Vec::new(),
             mic_fail_mono: false,
             mic_short_chunk: 0,
@@ -255,7 +267,10 @@ impl FakeStream {
             let now = time::monotonic_s();
             self.fake.late(now - due);
             let pull = i64::from(self.pull);
-            let took = if self.mmap && self.fake.k().dead_mmap {
+            let stall_comm = self.fake.k().stall_comm_read && self.perf == PERF_NONE && self.sharing == SHARING_SHARED;
+            let took = if stall_comm {
+                false
+            } else if self.mmap && self.fake.k().dead_mmap {
                 false // the DSP never started (or stopped): the stream takes nothing
             } else if self.mmap {
                 // A short buffer is an xrun (the DSP plays what is there, then stale data or silence). Counted in the
@@ -509,8 +524,12 @@ impl AAudio for FakeAAudio {
             k.out_opens += 1;
             k.last_out_usage = r.usage;
             k.last_out_content_type = r.content_type;
+            k.out_usages.push(r.usage);
             let server = Arc::clone(&s);
-            *s.server.lock().unwrap() = Some(std::thread::spawn(move || server.server()));
+            let stall_comm = k.stall_comm_read && r.usage == USAGE_VOICE_COMMUNICATION;
+            if !stall_comm {
+                *s.server.lock().unwrap() = Some(std::thread::spawn(move || server.server()));
+            }
         } else {
             k.last_in = Some(Arc::clone(&s));
             k.in_opens += 1;
@@ -550,6 +569,47 @@ impl AAudio for FakeAAudio {
         k.media_index = index;
         k.media_sets += 1;
         0
+    }
+    fn volume_index_for(&self, usage: i32, _content_type: i32, device: u32) -> (i32, i32) {
+        let k = self.0.k();
+        match (usage, device) {
+            (USAGE_VOICE_COMMUNICATION, DEVICE_OUT_EARPIECE) => (0, k.voice_comm_earpiece_index),
+            (USAGE_VOICE_COMMUNICATION, DEVICE_OUT_SPEAKER) => (0, k.voice_comm_speaker_index),
+            (USAGE_MEDIA, DEVICE_OUT_SPEAKER) => (0, k.media_index),
+            _ => (-1, -1),
+        }
+    }
+    fn volume_max_for(&self, usage: i32, _content_type: i32) -> (i32, i32) {
+        match usage {
+            USAGE_VOICE_COMMUNICATION => (0, 7),
+            USAGE_MEDIA => (0, 15),
+            _ => (-1, -1),
+        }
+    }
+    fn set_volume_index_for(&self, usage: i32, _content_type: i32, index: i32, device: u32) -> i32 {
+        let mut k = self.0.k();
+        match (usage, device) {
+            (USAGE_VOICE_COMMUNICATION, DEVICE_OUT_EARPIECE) => {
+                k.voice_comm_earpiece_index = index;
+                k.voice_comm_sets += 1;
+                0
+            }
+            (USAGE_VOICE_COMMUNICATION, DEVICE_OUT_SPEAKER) => {
+                k.voice_comm_speaker_index = index;
+                k.voice_comm_sets += 1;
+                0
+            }
+            (USAGE_MEDIA, DEVICE_OUT_SPEAKER) => {
+                k.media_index = index;
+                k.media_sets += 1;
+                0
+            }
+            _ => -1,
+        }
+    }
+    fn set_phone_state(&self, mode: i32) -> bool {
+        self.0.k().phone_modes.push(mode);
+        true
     }
 }
 
@@ -1594,6 +1654,10 @@ fn voice_helper_two_way_amr_wb_and_route() {
         au_bytes_message, AU_VOICE_CODEC_AMR_WB, AU_VOICE_ROUTE, AU_VOICE_ROUTE_EARPIECE, AU_VOICE_ROUTE_SPEAKER,
         AU_VOICE_RX_CODEC, AU_VOICE_START, AU_VOICE_STOP, AU_VOICE_TX_CODEC,
     };
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    std::env::remove_var("ONEIOS_AUDIO_HOST_VOLUME");
+
     let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
     let (guest, theirs) = pair();
     let helper = VoiceHelper::new(theirs, Arc::new(FakeAAudio(Arc::clone(&fake))), Arc::new(FakeVoiceCodecFactory));
@@ -1606,16 +1670,29 @@ fn voice_helper_two_way_amr_wb_and_route() {
     );
     send(guest.as_raw_fd(), &start);
 
-    // Push an encoded RX AMR-WB frame to be decoded into speaker output.
+    // Push an encoded RX AMR-WB frame to be decoded into earpiece (VOICE_COMMUNICATION) speaker output.
     let rx_pkt = au_bytes_message(
         AuHeader { kind: AU_VOICE_RX_CODEC, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 4 },
         &[0x44, 0x01, 0x02, 0x03],
     );
     send(guest.as_raw_fd(), &rx_pkt);
 
+    let t_ear = time::monotonic_s();
+    while time::monotonic_s() - t_ear < 1.0 && (fake.k().out_opens == 0 || fake.last_out().frames_written() == 0) {
+        nap_s(0.01);
+    }
+    assert!(fake.last_out().frames_written() > 0, "expected decoded RX PCM on initial earpiece stream");
+
+    // Switch live to AU_VOICE_ROUTE_SPEAKER -> reopens speaker stream with USAGE_MEDIA + CONTENT_TYPE_SPEECH.
     let route_pkt =
         AuHeader { kind: AU_VOICE_ROUTE, output: 1, channels: 1, value: AU_VOICE_ROUTE_SPEAKER, ..Default::default() };
     send(guest.as_raw_fd(), &route_pkt.to_bytes());
+    let t_sw = time::monotonic_s();
+    while time::monotonic_s() - t_sw < 1.0 && fake.k().out_opens < 2 {
+        nap_s(0.01);
+    }
+    assert_eq!(fake.k().out_opens, 2, "switching to speaker route must reopen output stream");
+    send(guest.as_raw_fd(), &rx_pkt);
 
     // Wait for at least one TX codec frame emitted from mic_loop.
     let mut tx_frames = 0u32;
@@ -1641,17 +1718,165 @@ fn voice_helper_two_way_amr_wb_and_route() {
     while time::monotonic_s() - t1 < 1.0 && fake.last_out().frames_written() == 0 {
         nap_s(0.01);
     }
-    assert!(fake.last_out().frames_written() > 0, "expected decoded RX PCM written to speaker");
+    assert!(fake.last_out().frames_written() > 0, "expected decoded RX PCM written to reopened speaker");
     {
         let k = fake.k();
-        assert_eq!(k.last_out_usage, USAGE_VOICE_COMMUNICATION);
+        assert_eq!(k.mmap_policy_set, POLICY_NEVER);
+        assert_eq!(k.out_usages, vec![USAGE_VOICE_COMMUNICATION, USAGE_MEDIA]);
+        assert_eq!(k.last_out_usage, USAGE_MEDIA);
         assert_eq!(k.last_out_content_type, CONTENT_TYPE_SPEECH);
         assert_eq!(k.last_in_preset, INPUT_PRESET_VOICE_COMMUNICATION);
         assert_eq!(k.voice_routes, vec![AU_VOICE_ROUTE_EARPIECE, AU_VOICE_ROUTE_SPEAKER]);
+        assert_eq!(k.phone_modes, vec![AUDIO_MODE_IN_COMMUNICATION]);
+        assert_eq!(k.voice_comm_earpiece_index, 7);
+        assert_eq!(k.voice_comm_speaker_index, 7);
+        assert_eq!(k.media_index, 15);
     }
 
     let stop = AuHeader { kind: AU_VOICE_STOP, output: 1, ..Default::default() };
     send(guest.as_raw_fd(), &stop.to_bytes());
     drop(guest);
     assert_eq!(thread.join().unwrap(), 0);
+    {
+        let k = fake.k();
+        assert_eq!(k.phone_modes, vec![AUDIO_MODE_IN_COMMUNICATION, AUDIO_MODE_NORMAL]);
+        assert_eq!(k.voice_comm_earpiece_index, 3);
+        assert_eq!(k.voice_comm_speaker_index, 4);
+        assert_eq!(k.media_index, 7);
+    }
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+}
+
+#[test]
+fn voice_slow_mic_open_does_not_block_rx_and_stop_during_open_closes() {
+    use super::proto::{
+        au_bytes_message, AU_VOICE_CODEC_AMR_WB, AU_VOICE_ROUTE_EARPIECE, AU_VOICE_RX_CODEC, AU_VOICE_START,
+        AU_VOICE_STOP,
+    };
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    fake.k().mic_open_delay_s = 0.6;
+    let (guest, theirs) = pair();
+    let helper = VoiceHelper::new(theirs, Arc::new(FakeAAudio(Arc::clone(&fake))), Arc::new(FakeVoiceCodecFactory));
+    let h = Arc::clone(&helper);
+    let thread = std::thread::spawn(move || h.run());
+
+    let start = au_bytes_message(
+        AuHeader { kind: AU_VOICE_START, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 16_000 },
+        &AU_VOICE_ROUTE_EARPIECE.to_le_bytes(),
+    );
+    send(guest.as_raw_fd(), &start);
+    let rx_pkt = au_bytes_message(
+        AuHeader { kind: AU_VOICE_RX_CODEC, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 4 },
+        &[0x44, 0x01, 0x02, 0x03],
+    );
+    send(guest.as_raw_fd(), &rx_pkt);
+
+    // Speaker must play RX immediately (< 0.3 s) even though mic open stalls for 0.6 s.
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 0.3 && (fake.k().out_opens == 0 || fake.last_out().frames_written() == 0) {
+        nap_s(0.01);
+    }
+    assert!(fake.k().out_opens == 1 && fake.last_out().frames_written() > 0);
+    assert_eq!(fake.k().in_opens, 0, "mic open should still be in progress on mic_loop");
+
+    // Stop while mic open is still blocked -> stop returns immediately and late mic stream is closed.
+    let stop = AuHeader { kind: AU_VOICE_STOP, output: 1, ..Default::default() };
+    send(guest.as_raw_fd(), &stop.to_bytes());
+    let t1 = time::monotonic_s();
+    while time::monotonic_s() - t1 < 1.5 && fake.k().in_opens == 0 {
+        nap_s(0.01);
+    }
+    let in_stream = fake.k().last_in.clone().expect("mic open should finish");
+    let t2 = time::monotonic_s();
+    while time::monotonic_s() - t2 < 1.0 && !in_stream.closed.load(Ordering::Relaxed) {
+        nap_s(0.01);
+    }
+    assert!(in_stream.closed.load(Ordering::Relaxed), "mic opened after stop must be closed");
+
+    drop(guest);
+    assert_eq!(thread.join().unwrap(), 0);
+}
+
+#[test]
+fn voice_split_decoder_encoder_and_earpiece_stall_fallback() {
+    use super::proto::{
+        au_bytes_message, AU_VOICE_CODEC_AMR_WB, AU_VOICE_ROUTE_EARPIECE, AU_VOICE_RX_CODEC, AU_VOICE_START,
+        AU_VOICE_STOP, AU_VOICE_TX_CODEC,
+    };
+
+    struct TxOnlyCodecFactory;
+    impl VoiceCodecFactory for TxOnlyCodecFactory {
+        fn create_amr_wb_decoder(&self) -> Option<Box<dyn VoiceCodec>> {
+            None
+        }
+        fn create_amr_wb_encoder(&self) -> Option<Box<dyn VoiceCodec>> {
+            Some(Box::new(FakeVoiceCodec))
+        }
+    }
+
+    // 1. Decoder fails while encoder succeeds -> TX still encodes, RX dec_fail increments instead of lying.
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    let (guest, theirs) = pair();
+    let helper = VoiceHelper::new(theirs, Arc::new(FakeAAudio(Arc::clone(&fake))), Arc::new(TxOnlyCodecFactory));
+    let h = Arc::clone(&helper);
+    let thread = std::thread::spawn(move || h.run());
+
+    let start = au_bytes_message(
+        AuHeader { kind: AU_VOICE_START, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 16_000 },
+        &AU_VOICE_ROUTE_EARPIECE.to_le_bytes(),
+    );
+    send(guest.as_raw_fd(), &start);
+    let rx_pkt = au_bytes_message(
+        AuHeader { kind: AU_VOICE_RX_CODEC, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 4 },
+        &[0x44, 0x01, 0x02, 0x03],
+    );
+    send(guest.as_raw_fd(), &rx_pkt);
+
+    let mut tx_frames = 0u32;
+    let mut buf = [0u8; AU_HEADER + AU_MAX_FRAMES as usize * 2];
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 1.5 && tx_frames == 0 {
+        let mut p = libc::pollfd { fd: guest.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, 50) } > 0 {
+            // SAFETY: valid slice.
+            let n = unsafe { libc::recv(guest.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+            if n >= AU_HEADER as isize && AuHeader::read_from(&buf).kind == AU_VOICE_TX_CODEC {
+                tx_frames += 1;
+            }
+        }
+    }
+    assert!(tx_frames >= 1);
+    assert_eq!(fake.last_out().frames_written(), 0);
+    drop(guest);
+    assert_eq!(thread.join().unwrap(), 0);
+
+    // 2. Earpiece VOICE_COMMUNICATION with frames_read() stalled at 0 for >= 400 ms falls back to USAGE_MEDIA.
+    let fake2 = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    fake2.k().stall_comm_read = true;
+    let (guest2, theirs2) = pair();
+    let helper2 = VoiceHelper::new(theirs2, Arc::new(FakeAAudio(Arc::clone(&fake2))), Arc::new(FakeVoiceCodecFactory));
+    let h2 = Arc::clone(&helper2);
+    let thread2 = std::thread::spawn(move || h2.run());
+
+    send(guest2.as_raw_fd(), &start);
+    for _ in 0..25 {
+        send(guest2.as_raw_fd(), &rx_pkt);
+        nap_s(0.025);
+        if fake2.k().out_opens >= 2 {
+            break;
+        }
+    }
+    assert!(fake2.k().out_opens >= 2, "stalled earpiece VOICE_COMMUNICATION must fall back to USAGE_MEDIA");
+    assert_eq!(fake2.k().out_usages, vec![USAGE_VOICE_COMMUNICATION, USAGE_MEDIA]);
+    send(guest2.as_raw_fd(), &rx_pkt);
+    let t1 = time::monotonic_s();
+    while time::monotonic_s() - t1 < 1.0 && fake2.last_out().frames_written() == 0 {
+        nap_s(0.01);
+    }
+    assert!(fake2.last_out().frames_written() > 0);
+    let stop = AuHeader { kind: AU_VOICE_STOP, output: 1, ..Default::default() };
+    send(guest2.as_raw_fd(), &stop.to_bytes());
+    drop(guest2);
+    assert_eq!(thread2.join().unwrap(), 0);
 }

@@ -114,6 +114,8 @@ pub struct Ramfix {
     /// MemAvailable when the valve opened / when the prefault stopped short
     pub unlock_available: AtomicU64,
     pub short_available: AtomicU64,
+    /// Last monotonic ms when `relock_self_mappings` ran from `valve_tick` (0 until first check/start).
+    relock_last_ms: AtomicU64,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -233,22 +235,45 @@ impl Ramfix {
     }
 
     /// The valve as the main loop runs it (nice 0, once a second): reads MemAvailable from the meminfo file only
-    /// while the prefault is done and something is locked. Some(what it read, whether it opened now).
+    /// while the prefault is done and something is locked. Some(what it read, whether it opened now). Also checks
+    /// periodic self-mlock re-locking every 30 s when `ONEIOS_MLOCK_SELF=1` and the valve has not opened.
     ///
     /// From the main loop rather than the prefault's nice-19 thread: under load (eight busy vCPUs at nice 0) a
     /// nice-19 thread gets a few percent of a core and could wait seconds to run, which is when the valve is wanted.
     /// One read of /proc/meminfo a second while something is locked, nothing otherwise; never during the prefault (it
     /// checks itself).
     pub fn valve_tick(&self, base: *mut u8) -> Option<(u64, bool)> {
-        if !self.done.load(Acquire)
-            || self.unlocked.load(Relaxed)
-            || self.opts.unlock_below == 0
-            || self.locked.load(Relaxed) == 0
-        {
+        if !self.done.load(Acquire) || self.unlocked.load(Relaxed) {
             return None;
         }
-        let (_, now) = meminfo(self.opts.meminfo.as_deref()?)?;
-        Some((now, self.valve(base, now)))
+        let out = if self.opts.unlock_below != 0 && self.locked.load(Relaxed) != 0 {
+            meminfo(self.opts.meminfo.as_deref()?).map(|(_, now)| (now, self.valve(base, now)))
+        } else {
+            None
+        };
+        if !self.unlocked.load(Relaxed) {
+            self.maybe_relock_self(base as usize);
+        }
+        out
+    }
+
+    fn should_relock_at(&self, now_ms: u64) -> bool {
+        let last = self.relock_last_ms.load(Relaxed);
+        if last == 0 {
+            let _ = self.relock_last_ms.compare_exchange(0, now_ms, Relaxed, Relaxed);
+            return false;
+        }
+        now_ms.saturating_sub(last) >= SELF_RELOCK_INTERVAL_MS
+            && self.relock_last_ms.compare_exchange(last, now_ms, AcqRel, Relaxed).is_ok()
+    }
+
+    fn maybe_relock_self(&self, guest_base: usize) {
+        if !mlock_self_enabled() {
+            return;
+        }
+        if self.should_relock_at(ms_now()) {
+            relock_self_mappings(guest_base, self.size.load(Relaxed) as usize);
+        }
     }
 
     /// Where the part of the guest's RAM that the host may have swapped out begins: [0, locked) is resident while
@@ -387,31 +412,201 @@ pub fn parse_self_lock_ranges(
     out
 }
 
+const SELF_LOCK_MAX_EACH: usize = 64 << 20;
+const SELF_LOCK_MAX_TOTAL: usize = 128 << 20;
+const SELF_RELOCK_INTERVAL_MS: u64 = 30_000;
+
+/// Sorted, disjoint `[start, end)` intervals currently locked for `xnuhost` itself so periodic re-locking only calls
+/// `mlock` on newly added or grown mappings.
+#[derive(Debug, Default)]
+pub struct SelfLockState {
+    locked: Vec<(usize, usize)>,
+}
+
+impl SelfLockState {
+    fn normalize(&mut self) {
+        if self.locked.len() <= 1 {
+            return;
+        }
+        self.locked.sort_unstable();
+        let mut w = 0usize;
+        for i in 1..self.locked.len() {
+            let (s, e) = self.locked[i];
+            if s <= self.locked[w].1 {
+                self.locked[w].1 = self.locked[w].1.max(e);
+            } else {
+                w += 1;
+                self.locked[w] = (s, e);
+            }
+        }
+        self.locked.truncate(w + 1);
+    }
+
+    fn retain_intersecting(&mut self, candidates: &[(usize, usize)]) {
+        if self.locked.is_empty() {
+            return;
+        }
+        let mut kept = Vec::new();
+        for &(ls, le) in &self.locked {
+            for &(cs, cl) in candidates {
+                let ce = cs.saturating_add(cl);
+                let s = ls.max(cs);
+                let e = le.min(ce);
+                if s < e {
+                    kept.push((s, e));
+                }
+            }
+        }
+        self.locked = kept;
+        self.normalize();
+    }
+
+    fn uncovered_ranges(&self, candidates: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &(cs, cl) in candidates {
+            let mut cur = cs;
+            let ce = cs.saturating_add(cl);
+            for &(ls, le) in &self.locked {
+                if le <= cur {
+                    continue;
+                }
+                if ls >= ce {
+                    break;
+                }
+                if ls > cur {
+                    out.push((cur, ls - cur));
+                }
+                cur = cur.max(le);
+                if cur >= ce {
+                    break;
+                }
+            }
+            if cur < ce {
+                out.push((cur, ce - cur));
+            }
+        }
+        out
+    }
+
+    fn insert(&mut self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.locked.push((start, start.saturating_add(len)));
+        self.normalize();
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.locked.iter().map(|&(s, e)| e - s).sum()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelfLockOutcome {
+    pub newly_locked: u64,
+    pub ok: usize,
+    pub failed: usize,
+    pub total_locked: usize,
+    pub vmlck_delta: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static SELF_LOCK_STATE: Mutex<SelfLockState> = Mutex::new(SelfLockState { locked: Vec::new() });
+
+fn mlock_self_enabled() -> bool {
+    std::env::var_os("ONEIOS_MLOCK_SELF").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Locks only newly added or grown eligible self mappings in `maps` not already present in `state`, bounded to
+/// `64 MiB` per mapping and `128 MiB` total. Avoids calling `locker.lock` or reading `VmLck` when nothing new grew.
+pub fn relock_self_ranges_with(
+    state: &mut SelfLockState,
+    maps: &str,
+    guest_base: usize,
+    guest_len: usize,
+    locker: &dyn MemLock,
+    read_vmlck: impl Fn() -> u64,
+) -> SelfLockOutcome {
+    let candidates = parse_self_lock_ranges(maps, guest_base, guest_len, SELF_LOCK_MAX_EACH, SELF_LOCK_MAX_TOTAL);
+    state.retain_intersecting(&candidates);
+    let uncovered = state.uncovered_ranges(&candidates);
+    if uncovered.is_empty() {
+        return SelfLockOutcome { total_locked: state.total_bytes(), ..SelfLockOutcome::default() };
+    }
+    let before = read_vmlck();
+    let mut newly_locked = 0u64;
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for (start, len) in uncovered {
+        if locker.lock(start as *const u8, len).is_ok() {
+            newly_locked += len as u64;
+            ok += 1;
+            state.insert(start, len);
+        } else {
+            failed += 1;
+        }
+    }
+    let after = if newly_locked > 0 { read_vmlck() } else { before };
+    SelfLockOutcome {
+        newly_locked,
+        ok,
+        failed,
+        total_locked: state.total_bytes(),
+        vmlck_delta: after.saturating_sub(before),
+    }
+}
+
 /// Locks `xnuhost`'s own executable/heap/stack mappings when `ONEIOS_MLOCK_SELF=1` (after guest RAM lock finishes).
 pub fn lock_self_mappings(guest_base: usize, guest_len: usize) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        if std::env::var_os("ONEIOS_MLOCK_SELF").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if !mlock_self_enabled() {
             return;
         }
         let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
             return;
         };
-        let ranges = parse_self_lock_ranges(&maps, guest_base, guest_len, 64 << 20, 128 << 20);
-        let mut locked_bytes = 0u64;
-        let mut ok = 0usize;
-        let mut failed = 0usize;
-        for (start, len) in ranges {
-            // SAFETY: `start..start+len` came from `/proc/self/maps` private executable/writable mappings of our own
-            // process; `mlock` validates the range and returns an error if unmapped or past limits.
-            if unsafe { libc::mlock(start as *const libc::c_void, len) } == 0 {
-                locked_bytes += len as u64;
-                ok += 1;
-            } else {
-                failed += 1;
-            }
+        let mut state = SELF_LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        *state = SelfLockState::default();
+        let res = relock_self_ranges_with(&mut state, &maps, guest_base, guest_len, &SystemLock, || 0);
+        logi!(
+            "memory: xnuhost self-locked {} MiB ({} mappings, {} failed)",
+            res.newly_locked >> 20,
+            res.ok,
+            res.failed
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (guest_base, guest_len);
+    }
+}
+
+/// Re-locks newly added or grown `xnuhost` mappings (shared libraries, heaps, thread stacks) when `ONEIOS_MLOCK_SELF=1`,
+/// logging only when new bytes are locked.
+pub fn relock_self_mappings(guest_base: usize, guest_len: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if !mlock_self_enabled() {
+            return;
         }
-        logi!("memory: xnuhost self-locked {} MiB ({} mappings, {} failed)", locked_bytes >> 20, ok, failed);
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            return;
+        };
+        let mut state = SELF_LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let res = relock_self_ranges_with(&mut state, &maps, guest_base, guest_len, &SystemLock, || {
+            proc_values("/proc/self/status", &["VmLck"])[0].unwrap_or(0)
+        });
+        if res.newly_locked > 0 {
+            logi!(
+                "memory: xnuhost self-relocked +{} KiB (VmLck +{} KiB, {} mappings, {} failed; total {} MiB)",
+                res.newly_locked >> 10,
+                res.vmlck_delta >> 10,
+                res.ok,
+                res.failed,
+                res.total_locked >> 20
+            );
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -431,6 +626,7 @@ pub fn start(r: &'static Ramfix, base: *mut u8, size: u64) -> Result<(), crate::
         if !r.stop.load(Relaxed) {
             r.say_done();
             lock_self_mappings(base, size as usize);
+            r.relock_last_ms.store(ms_now(), Relaxed);
         }
     });
     match spawned {
@@ -1160,5 +1356,96 @@ mod tests {
         );
         let sum: usize = got.iter().map(|&(_, len)| len).sum();
         assert!(sum <= max_total);
+    }
+
+    #[test]
+    fn relock_self_ranges_locks_only_new_growth_and_throttles_interval() {
+        struct RecordingLock {
+            calls: Mutex<Vec<(usize, usize)>>,
+            vmlck: AtomicU64,
+        }
+        impl MemLock for RecordingLock {
+            fn lock(&self, at: *const u8, len: usize) -> Result<(), i32> {
+                self.calls.lock().unwrap().push((at as usize, len));
+                self.vmlck.fetch_add(len as u64, Relaxed);
+                Ok(())
+            }
+            fn unlock(&self, _at: *const u8, _len: usize) {}
+        }
+
+        let guest_base = 0x1_0000_0000usize;
+        let guest_len = 0x1_0000_0000usize;
+        let locker = RecordingLock { calls: Mutex::new(Vec::new()), vmlck: AtomicU64::new(4 << 20) };
+        let read_vmlck = || locker.vmlck.load(Relaxed);
+        let mut state = SelfLockState::default();
+
+        // 1. Initial lock covers text + heap + stack:1 (96 MiB total <= 128 MiB).
+        let maps0 = "\
+5500000000-5501000000 r-xp 00000000 fc:01 100 /data/local/tmp/oneios/bin/xnuhost
+5502000000-5503000000 rw-p 01000000 00:00 0   [heap]
+100000000-200000000 rw-s 00000000 00:01 200   /memfd:guest-ram (deleted)
+7000010000-7000020000 rw-p 00000000 00:0e 301 anon_inode:dmabuf
+7100000000-7104000000 rw-p 00000000 00:00 0   [stack:1]
+";
+        let out0 = relock_self_ranges_with(&mut state, maps0, guest_base, guest_len, &locker, read_vmlck);
+        assert_eq!(out0.newly_locked, 96 * M);
+        assert_eq!(out0.vmlck_delta, 96 * M);
+        assert_eq!(out0.ok, 3);
+        assert_eq!(out0.total_locked, (96 * M) as usize);
+        assert_eq!(
+            std::mem::take(&mut *locker.calls.lock().unwrap()),
+            vec![(0x5500000000, 16 << 20), (0x5502000000, 16 << 20), (0x7100000000, 64 << 20)]
+        );
+
+        // 2. Identical maps (even if split into adjacent VMAs): zero mlock calls, zero VmLck delta.
+        let maps_split = "\
+5500000000-5501000000 r-xp 00000000 fc:01 100 /data/local/tmp/oneios/bin/xnuhost
+5502000000-5502800000 rw-p 01000000 00:00 0   [heap]
+5502800000-5503000000 rw-p 01800000 00:00 0   [anon:scudo]
+7100000000-7104000000 rw-p 00000000 00:00 0   [stack:1]
+";
+        let out_same = relock_self_ranges_with(&mut state, maps_split, guest_base, guest_len, &locker, read_vmlck);
+        assert_eq!(out_same.newly_locked, 0);
+        assert_eq!(out_same.vmlck_delta, 0);
+        assert!(locker.calls.lock().unwrap().is_empty());
+
+        // 3. Heap grows +16 MiB and new anon mapping +16 MiB (dmabuf & guest overlap ignored): locks ONLY the new 32 MiB.
+        let maps_grown = "\
+5500000000-5501000000 r-xp 00000000 fc:01 100 /data/local/tmp/oneios/bin/xnuhost
+5502000000-5504000000 rw-p 01000000 00:00 0   [heap]
+180000000-181000000 rw-p 00000000 00:00 0     [anon:overlap-guest]
+7000010000-7000020000 rw-p 00000000 00:0e 301 anon_inode:dmabuf
+7100000000-7104000000 rw-p 00000000 00:00 0   [stack:1]
+7400000000-7401000000 rw-p 00000000 00:00 0   [anon:jit]
+";
+        let out_grown = relock_self_ranges_with(&mut state, maps_grown, guest_base, guest_len, &locker, read_vmlck);
+        assert_eq!(out_grown.newly_locked, 32 * M);
+        assert_eq!(out_grown.vmlck_delta, 32 * M);
+        assert_eq!(out_grown.ok, 2);
+        assert_eq!(out_grown.total_locked, (128 * M) as usize);
+        assert_eq!(
+            std::mem::take(&mut *locker.calls.lock().unwrap()),
+            vec![(0x5503000000, 16 << 20), (0x7400000000, 16 << 20)]
+        );
+
+        // 4. Budget saturated at 128 MiB: another 16 MiB mapping is capped out; unmapping [stack:1] frees budget.
+        let maps_capped = format!("{maps_grown}7500000000-7501000000 rw-p 00000000 00:00 0   [anon:extra]\n");
+        let out_cap = relock_self_ranges_with(&mut state, &maps_capped, guest_base, guest_len, &locker, read_vmlck);
+        assert_eq!(out_cap.newly_locked, 0);
+        assert!(locker.calls.lock().unwrap().is_empty());
+
+        let maps_freed = maps_capped.replace("7100000000-7104000000 rw-p 00000000 00:00 0   [stack:1]\n", "");
+        let out_freed = relock_self_ranges_with(&mut state, &maps_freed, guest_base, guest_len, &locker, read_vmlck);
+        assert_eq!(out_freed.newly_locked, 16 * M);
+        assert_eq!(out_freed.total_locked, (80 * M) as usize);
+        assert_eq!(std::mem::take(&mut *locker.calls.lock().unwrap()), vec![(0x7500000000, 16 << 20)]);
+
+        // 5. Interval gating: first tick primes timestamp, then triggers only every SELF_RELOCK_INTERVAL_MS (30 s).
+        let rf = Ramfix::default();
+        assert!(!rf.should_relock_at(1_000));
+        assert!(!rf.should_relock_at(1_000 + SELF_RELOCK_INTERVAL_MS - 1));
+        assert!(rf.should_relock_at(1_000 + SELF_RELOCK_INTERVAL_MS));
+        assert!(!rf.should_relock_at(1_000 + SELF_RELOCK_INTERVAL_MS + 1));
+        assert!(rf.should_relock_at(1_000 + 2 * SELF_RELOCK_INTERVAL_MS));
     }
 }

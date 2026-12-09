@@ -886,6 +886,14 @@ impl VoiceBridge {
     /// Drives one 20 ms RTP media tick (RX poll + jitter playout + TX frame) across active sessions.
     pub fn step_rtp_20ms(&mut self) -> (u64, u64) {
         let mut audio_state_changed = false;
+        let orphan_cids: Vec<u32> =
+            self.ims.rtp_sessions.keys().copied().filter(|cid| !self.calls.contains_key(cid)).collect();
+        for cid in orphan_cids {
+            if let Some(sess) = self.ims.rtp_sessions.remove(&cid) {
+                sess.send_rtcp_bye();
+                audio_state_changed = true;
+            }
+        }
         for sess in self.ims.rtp_sessions.values_mut() {
             let had_remote = sess.remote_addr.is_some();
             let prev_codec = sess.codec;
@@ -1573,5 +1581,103 @@ mod tests {
         });
         bridge.tick_timers(t_ka + Duration::from_secs(60));
         assert!(sent.lock().unwrap().iter().any(|b| b == b"\r\n\r\n"));
+    }
+
+    #[test]
+    fn sip_480_tears_down_call_rtp_and_stops_voice_hook() {
+        use crate::ims::rtp::{RtpAudioHook, RtpMediaSession, PT_AMR_WB, PT_DTMF};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct HookTracker {
+            starts: AtomicUsize,
+            stops: AtomicUsize,
+        }
+        impl RtpAudioHook for HookTracker {
+            fn on_rx_pcm(&self, _pcm_mono: &[i16], _sample_rate_hz: u32) {}
+            fn read_tx_pcm(&self, _out_mono: &mut [i16], _sample_rate_hz: u32) -> usize {
+                0
+            }
+            fn start_voice(&self, _codec: ImsCodec, _route: u8) {
+                self.starts.fetch_add(1, Ordering::Relaxed);
+            }
+            fn stop_voice(&self) {
+                self.stops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let rx: Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
+        let mut r401 = SipMessage::response(401, "Unauthorized");
+        r401.push_header("CSeq", "1 REGISTER");
+        r401.push_header(
+            "WWW-Authenticate",
+            format!("Digest realm=\"ims\", nonce=\"{}\", algorithm=AKAv1-MD5", base64_encode(&[5u8; 32])),
+        );
+        r401.push_header(
+            "Security-Server",
+            "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=101;spi-s=102;port-c=6100;port-s=6001",
+        );
+        let mut r200 = SipMessage::response(200, "OK");
+        r200.push_header("CSeq", "2 REGISTER");
+        {
+            let mut q = rx.lock().unwrap();
+            q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
+            q.push_back((r200.encode(), SocketAddr::new(pcscf, 6001)));
+        }
+
+        let mut bridge = VoiceBridge::new(RadioSlot::Slot1);
+        let hook = Arc::new(HookTracker { starts: AtomicUsize::new(0), stops: AtomicUsize::new(0) });
+        bridge.ims.audio_hook = Some(Arc::clone(&hook) as Arc<dyn RtpAudioHook>);
+        let probe = ImsProbeResult {
+            ims_pdn_up: true,
+            local_ipv6: vec!["2600:387:1:2::5".parse().unwrap()],
+            pcscf_addrs: vec![pcscf],
+            ..Default::default()
+        };
+        let id = MockSim.resolve_ims_identity(Duration::from_secs(1)).unwrap();
+        bridge.ims.configure(probe, id, Some(Box::new(SharedVoiceSip { sent, rx }))).unwrap();
+        assert_eq!(bridge.ims.register(&MockSim, &|| Box::new(MockXfrm), Duration::from_secs(1)).unwrap(), 200);
+
+        let _ = bridge
+            .handle_command(&ObCellVoiceCmd {
+                seq: 1,
+                call_id: 2,
+                op: OB_CELL_VOICE_OP_DIAL,
+                slot: 1,
+                flags: 0,
+                dtmf: 0,
+                addr: copy_cstr_64("611"),
+            })
+            .unwrap();
+        let sip_cid = bridge.ims.ua.as_ref().unwrap().dialog(2).unwrap().sip_call_id.clone();
+
+        let mut r183 = SipMessage::response(183, "Session Progress");
+        r183.push_header("CSeq", "1 INVITE");
+        r183.push_header("Call-ID", sip_cid.clone());
+        r183.push_header("To", "<sip:611@ims>;tag=srv");
+        r183.push_header("P-Early-Media", "sendonly");
+        r183.push_header("Content-Type", "application/sdp");
+        r183.body = b"v=0\r\no=- 1 1 IN IP6 2001:1890:1001:2::9\r\ns=-\r\nc=IN IP6 2001:1890:1001:2::9\r\nt=0 0\r\nm=audio 50010 RTP/AVP 104 101\r\na=rtpmap:104 AMR-WB/16000\r\na=rtpmap:101 telephone-event/8000\r\na=sendrecv\r\n".to_vec();
+        bridge.on_sip_rx(&r183.encode()).unwrap();
+        assert!(hook.starts.load(Ordering::Relaxed) >= 1);
+        assert!(bridge.ims.rtp_sessions[&2].early_media_sendonly);
+
+        let mut r480 = SipMessage::response(480, "Temporarily Unavailable");
+        r480.push_header("CSeq", "1 INVITE");
+        r480.push_header("Call-ID", sip_cid);
+        r480.push_header("To", "<sip:611@ims>;tag=srv");
+        let eff = bridge.on_sip_rx(&r480.encode()).unwrap();
+        assert!(matches!(eff, VoiceBridgeRxEffect::None));
+        assert!(bridge.calls.is_empty());
+        assert!(!bridge.has_active_rtp());
+        assert!(hook.stops.load(Ordering::Relaxed) >= 1);
+
+        // Orphan RTP session without a matching entry in bridge.calls is pruned by step_rtp_20ms().
+        bridge.ims.rtp_sessions.insert(99, RtpMediaSession::new(ImsCodec::AmrWb, PT_AMR_WB, PT_DTMF, 123, false));
+        assert!(bridge.has_active_rtp());
+        let _ = bridge.step_rtp_20ms();
+        assert!(!bridge.has_active_rtp());
+        assert!(hook.stops.load(Ordering::Relaxed) >= 2);
     }
 }

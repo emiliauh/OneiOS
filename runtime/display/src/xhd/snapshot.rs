@@ -25,6 +25,13 @@ pub struct Snapshot {
     pub tile: u32,
     tiles_x: u32,
     pub full: bool,
+    /// Last `Slot::seq` completed cleanly by `update`: partial row narrowing (`k.s.changed()`) is only used when
+    /// `self.full` is already `true` and `k.s.seq == last_seq + 1` (no intermediate frames coalesced in
+    /// `Direct::offer`).
+    last_seq: Option<u64>,
+    /// Tiles overwritten by `put()` whose hashes were cleared to 0; forces a full scan on the next `update()` so
+    /// `put` regions outside the next frame's `changed()` are still restored from guest RAM.
+    put_dirty: Rect,
 }
 
 /// A zeroed vector of n items, or ENOMEM (the snapshot is 18 MB at 1440x3120: no memory is a case the helper handles).
@@ -54,6 +61,8 @@ impl Snapshot {
             tile,
             tiles_x,
             full: false,
+            last_seq: None,
+            put_dirty: Rect::EMPTY,
         })
     }
 
@@ -65,6 +74,13 @@ impl Snapshot {
     /// row scratch. Returns the bounding rectangle of changed tiles (empty: the snapshot already holds the frame) and
     /// an error of Direct::copy_direct's kind. Rows completed before a fault are in the snapshot; the incomplete row
     /// is ignored.
+    ///
+    /// When `self.full` is already `true` and `k.s.seq` advances cleanly by 1 from the previous completed frame with
+    /// no unhashed `put()` tiles pending, `k.s.changed()` (populated from `virtio_gpu::flush_blob_plan`'s clipped
+    /// `CMD_RESOURCE_FLUSH` rectangle, already relied upon by DRM and zero-copy scanouts as exact guest damage) narrows
+    /// the scanned row range to `dirty.y..dirty.y.saturating_add(dirty.h).min(height)` instead of scanning all rows.
+    /// Full-width rows in that band are still hashed so partial-column test slots (`test_direct`) and full-row SIMD
+    /// hashing remain consistent.
     pub fn update(&mut self, d: &Direct) -> (Rect, Result<()>) {
         let mut k = match d.walk() {
             Ok(k) => k,
@@ -72,11 +88,22 @@ impl Snapshot {
         };
         let width = k.s.width.min(self.width);
         let height = k.s.height.min(self.height);
+        let dirty = k.s.changed();
+        let can_narrow = self.full
+            && width == self.width
+            && height == self.height
+            && self.put_dirty.is_empty()
+            && self.last_seq.is_some_and(|prev| k.s.seq == prev.wrapping_add(1))
+            && !dirty.is_empty()
+            && dirty.x < width
+            && dirty.y < height;
+        let (scan_y0, scan_y1) =
+            if can_narrow { (dirty.y, dirty.y.saturating_add(dirty.h).min(height)) } else { (0, height) };
         let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
         let mut result = Ok(());
         #[cfg(target_arch = "aarch64")]
         let use_aes = std::arch::is_aarch64_feature_detected!("aes");
-        'rows: for row in 0..height {
+        'rows: for row in scan_y0..scan_y1 {
             // Fast path: view the row directly in guest RAM without copying 18 MiB/frame into `self.row`, falling back
             // to `row_into` only when a row crosses a non-contiguous segment boundary. Do not publish a partial row if
             // a segment is invalid or the pending slot was reused mid-read.
@@ -143,8 +170,18 @@ impl Snapshot {
         }
         let changed = if y0 != u32::MAX { Rect::new(x0, y0, x1 - x0, y1 - y0) } else { Rect::EMPTY };
         // Whole only when the guest's frame covers the snapshot: a smaller frame leaves the rest unknown.
-        if result.is_ok() && !self.full {
-            self.full = width == self.width && height == self.height;
+        if result.is_ok() {
+            if !self.full {
+                self.full = width == self.width && height == self.height;
+            }
+            if width == self.width && height == self.height {
+                self.last_seq = Some(k.s.seq);
+                if !can_narrow {
+                    self.put_dirty = Rect::EMPTY;
+                }
+            } else {
+                self.last_seq = None;
+            }
         }
         (changed, result)
     }
@@ -168,6 +205,7 @@ impl Snapshot {
                 self.hash[row as usize * self.tiles_x as usize + t as usize] = 0;
             }
         }
+        self.put_dirty.union(&r);
         if r == Rect::whole(self.width, self.height) {
             self.full = true;
         }
@@ -647,5 +685,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn partial_dirty_rect_narrows_scan_and_recovers_safely() {
+        const W: u32 = 16;
+        const H: u32 = 16;
+        const STRIDE: usize = W as usize * 4;
+        const RAM: usize = 8192;
+        const SLOT_BYTES: usize = 4096;
+
+        let ram_fd = memfd("test-dirty-ram", RAM).unwrap();
+        let tab_fd = memfd("test-dirty-tab", SLOT_BYTES).unwrap();
+        let mut ram_map = Map::new(ram_fd.as_fd(), RAM, true).unwrap();
+        let mut tab_map = Map::new(tab_fd.as_fd(), SLOT_BYTES, true).unwrap();
+
+        for (i, b) in ram_map.bytes_mut()[..H as usize * STRIDE].iter_mut().enumerate() {
+            *b = ((i * 13 + 7) & 0xff) as u8;
+        }
+        let seg = Seg { offset: 0, length: (H as usize * STRIDE) as u64 };
+        tab_map.bytes_mut()[Slot::BYTES..Slot::BYTES + Seg::BYTES].copy_from_slice(&seg.encode());
+
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        Message::new(Kind::Memory, RAM as u32, 0, 1, SLOT_BYTES as u32)
+            .send(x.as_fd(), &[ram_fd.as_fd(), tab_fd.as_fd()], 0)
+            .unwrap();
+
+        let mut direct = Direct::new();
+        let mut damage = Rect::EMPTY;
+        let send_slot = |tab: &mut Map, seq: u64, rect: Rect| {
+            let slot = Slot {
+                seq,
+                offset: 0,
+                stride: STRIDE as u32,
+                width: W,
+                height: H,
+                nsegs: 1,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                format: 1,
+            };
+            tab.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
+            Message::new(Kind::Frame, 0, seq as u32, (seq >> 32) as u32, 0).send(x.as_fd(), &[], 0).unwrap();
+        };
+
+        // 1. Prime full frame (seq 1).
+        send_slot(&mut tab_map, 1, Rect::whole(W, H));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let mut snap = Snapshot::new(W, H).unwrap();
+        let (r1, e1) = snap.update(&direct);
+        assert!(e1.is_ok() && snap.full && r1 == Rect::whole(W, H));
+
+        // 2. Partial dirty rect (seq 2 = 1 + 1, rows 4..7): only rows 4..7 are scanned, leaving row 10 at seq 1's bytes.
+        let row10_orig = ram_map.bytes()[10 * STRIDE];
+        ram_map.bytes_mut()[5 * STRIDE] ^= 0xff;
+        ram_map.bytes_mut()[10 * STRIDE] ^= 0xff;
+        send_slot(&mut tab_map, 2, Rect::new(0, 4, W, 3));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r2, e2) = snap.update(&direct);
+        assert!(e2.is_ok() && r2 == Rect::new(0, 5, 4, 1), "got {r2:?}");
+        assert_eq!(snap.pixels()[5 * STRIDE], ram_map.bytes()[5 * STRIDE]);
+        assert_eq!(snap.pixels()[10 * STRIDE], row10_orig);
+
+        // 3. Skipped/coalesced seq (seq 4 after seq 2): falls back to full scan and picks up row 10.
+        send_slot(&mut tab_map, 4, Rect::new(0, 0, W, 2));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r4, e4) = snap.update(&direct);
+        assert!(e4.is_ok() && r4 == Rect::new(0, 10, 4, 1), "got {r4:?}");
+        assert_eq!(snap.pixels()[10 * STRIDE], ram_map.bytes()[10 * STRIDE]);
+
+        // 4. Snapshot::put() outside the next partial dirty rect forces full rescan so put tiles are restored.
+        let own_mem = vec![0x33u8; H as usize * STRIDE];
+        let own = FrameRef { width: W, height: H, stride: STRIDE as u32, format: FORMAT_BGRX, pixels: &own_mem };
+        snap.put(&own, Rect::new(0, 12, 4, 2)).unwrap();
+        assert_eq!(snap.pixels()[12 * STRIDE], 0x33);
+        ram_map.bytes_mut()[5 * STRIDE] ^= 0x55;
+        send_slot(&mut tab_map, 5, Rect::new(0, 4, W, 2));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r5, e5) = snap.update(&direct);
+        assert!(e5.is_ok() && r5.y == 5 && r5.y + r5.h == 14, "got {r5:?}");
+        assert_eq!(snap.pixels()[12 * STRIDE], ram_map.bytes()[12 * STRIDE]);
+
+        // 5. Empty or out-of-bounds dirty rect falls back to full scan safely.
+        ram_map.bytes_mut()[STRIDE] ^= 0xff;
+        send_slot(&mut tab_map, 6, Rect::EMPTY);
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r6, e6) = snap.update(&direct);
+        assert!(e6.is_ok() && r6 == Rect::new(0, 1, 4, 1), "got {r6:?}");
+
+        ram_map.bytes_mut()[2 * STRIDE] ^= 0xff;
+        send_slot(&mut tab_map, 7, Rect::new(0, H, W, 2));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r7, e7) = snap.update(&direct);
+        assert!(e7.is_ok() && r7 == Rect::new(0, 2, 4, 1), "got {r7:?}");
     }
 }

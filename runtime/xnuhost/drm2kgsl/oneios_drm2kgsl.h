@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 struct virgl_context;
+struct virgl_context_blob;
 
 // set_guest_blob_fd() for a blob whose pages come as `n` dma-bufs in the blob's order, `sizes[i]` bytes each (whole
 // pages): parked for the get_blob() that follows, which imports each into KGSL and binds them one after another at
@@ -30,4 +31,17 @@ void drm2kgsl_renderer_set_class(struct virgl_context *ctx, unsigned cls, bool l
 // those: asked IO-coherent and kept it, asked and lost it (KGSL dropped it), asked without it, flags not readable.
 void drm2kgsl_renderer_import_stats(uint64_t *imports, uint64_t *checked, uint64_t *kept, uint64_t *dropped, uint64_t *plain,
                                     uint64_t *unreadable);
+// patch 0016: 3-phase get_blob (begin under renderer lock, unlocked KGSL import/bind, finish under renderer lock).
+// begin returns 1 and sets *out_work when unlocked work is needed, 0 when finished synchronously, or < 0 on error.
+int drm2kgsl_renderer_get_blob_begin(struct virgl_context *ctx, uint32_t res_id, uint64_t blob_id, uint64_t blob_size,
+                                     uint32_t blob_flags, struct virgl_context_blob *blob, void **out_work);
+void drm2kgsl_renderer_get_blob_import(void *work);
+uint32_t drm2kgsl_renderer_get_blob_work_res_id(const void *work);
+int drm2kgsl_renderer_get_blob_finish(void *work, bool reject_res, struct virgl_context_blob *blob, uint32_t *out_res,
+                                      uint64_t *out_size);
+// patch 0016: deferred object unbind/free for unref (collect under renderer lock, unbind/free unlocked, drop refs under lock).
+void drm2kgsl_renderer_defer_free_begin(void **head);
+void drm2kgsl_renderer_defer_free_end(void);
+void drm2kgsl_renderer_defer_free_unlocked(void *head);
+void drm2kgsl_renderer_defer_free_finish(void *head);
 #endif

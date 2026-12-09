@@ -157,8 +157,43 @@ enum {
 };
 
 enum {
-	ONEIOS_TU_DISCONNECTED_REASON_NONE = 0,
+	ONEIOS_TU_DISCONNECTED_REASON_NONE        = 0,
+	ONEIOS_TU_DISCONNECTED_REASON_DIAL_FAILED = 6,
+	ONEIOS_TU_DISCONNECTED_REASON_CALL_FAILED = 14,
 };
+
+#define ONEIOS_ROUTE_UID_RECEIVER @"oneios-receiver"
+#define ONEIOS_ROUTE_UID_SPEAKER  @"oneios-speaker"
+
+static inline int
+cellvoice_tu_disconnected_reason(uint8_t call_state, int32_t sip_code)
+{
+	if (call_state == OB_CELL_CALL_FAILED || sip_code >= 400) {
+		return ONEIOS_TU_DISCONNECTED_REASON_CALL_FAILED;
+	}
+	return ONEIOS_TU_DISCONNECTED_REASON_NONE;
+}
+
+static inline bool
+cellvoice_route_from_uid(const char *uid, uint8_t *route_out)
+{
+	if (!uid) {
+		return false;
+	}
+	if (strcmp(uid, "oneios-speaker") == 0) {
+		if (route_out) {
+			*route_out = OB_CELL_AUDIO_ROUTE_SPEAKER;
+		}
+		return true;
+	}
+	if (strcmp(uid, "oneios-receiver") == 0) {
+		if (route_out) {
+			*route_out = OB_CELL_AUDIO_ROUTE_EARPIECE;
+		}
+		return true;
+	}
+	return false;
+}
 
 @protocol OneiOSTUProxyCallInit <NSObject>
 - (instancetype)initWithUniqueProxyIdentifier:(NSString *)uniqueProxyIdentifier;
@@ -228,6 +263,8 @@ enum {
 - (BOOL)requestMute:(BOOL)muted;
 - (BOOL)requestDtmfDigit:(char)digit;
 - (void)requestAudioRoute:(uint8_t)route;
+- (uint8_t)currentAudioRoute;
+- (void)selectAudioRoute:(uint8_t)route;
 @end
 
 static void *voice_reader_entry(void *ctx);
@@ -238,7 +275,20 @@ static id csd_build_tu_proxy_call(OneiOSCallRecord *rec,
                                   int disconnectedReason,
                                   NSDate *dateEnded);
 static void csd_broadcast_calls_update(id ctrl, NSArray *currentCalls, id disconnectedCall);
-static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL alreadyDismissed);
+static void csd_broadcast_local_routes_update(id ctrl, uint8_t activeRoute);
+static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap,
+                                                   BOOL alreadyDismissed,
+                                                   int disconnectedReason);
+static const char *csd_enc_skip_qualifiers(const char *enc);
+static void csd_set_bool_prop(id obj, const char *selName, BOOL val);
+static NSDictionary *csd_build_synthetic_routes_dict(uint8_t activeRoute);
+static NSArray *csd_build_synthetic_routes_array(uint8_t activeRoute);
+static NSDictionary *csd_merge_routes_dict(id origDict, uint8_t activeRoute);
+static id csd_synthetic_picked_route(uint8_t activeRoute);
+static id csd_synthetic_receiver_route(uint8_t activeRoute);
+static id csd_synthetic_speaker_route(uint8_t activeRoute);
+
+static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 
 @implementation OneiOSCallVoiceBridge {
 	pthread_mutex_t _fdLock;
@@ -687,7 +737,10 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 		    _callsById.count == 0) {
 			BOOL alreadyDismissed = NO;
 			OneiOSCallRecord *snap = [self snapshotLastCallForRemoteEnd:&alreadyDismissed];
-			[self dismissNativeCallsOnRemoteEndWithSnapshot:snap alreadyDismissed:alreadyDismissed];
+			int discReason = cellvoice_tu_disconnected_reason(ev->state, ev->sip_code);
+			[self dismissNativeCallsOnRemoteEndWithSnapshot:snap
+			                               alreadyDismissed:alreadyDismissed
+			                             disconnectedReason:discReason];
 		}
 		return;
 	}
@@ -696,10 +749,12 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 	if (ev->state == OB_CELL_CALL_ALERTING || ev->state == OB_CELL_CALL_ACTIVE) {
 		if (cellvoice_should_send_audio_route(g_silent_test_flag) && !rec.audioRouted) {
 			rec.audioRouted = YES;
+			atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
 			struct ob_cell_voice_cmd routeCmd;
 			cellvoice_cmd_init_op(
 			    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, _activeSlot, 0u, OB_CELL_AUDIO_ROUTE_EARPIECE);
 			(void)[self sendWireCommand:&routeCmd];
+			csd_broadcast_local_routes_update(nil, OB_CELL_AUDIO_ROUTE_EARPIECE);
 		}
 		if (ev->state == OB_CELL_CALL_ALERTING && !rec.reportedConnecting) {
 			NSDate *now = [NSDate date];
@@ -714,6 +769,7 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 			BOOL alreadyDismissed = NO;
 			OneiOSCallRecord *snap = [self syncLastCallSnapshotFromRecord:rec alreadyDismissed:&alreadyDismissed];
 			if (!alreadyDismissed) {
+				csd_broadcast_local_routes_update(nil, [self currentAudioRoute]);
 				id sendingCall = csd_build_tu_proxy_call(
 				    snap, nil, ONEIOS_TU_CALL_STATUS_SENDING, ONEIOS_TU_DISCONNECTED_REASON_NONE, nil);
 				if (sendingCall) {
@@ -740,6 +796,7 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 			BOOL alreadyDismissed = NO;
 			OneiOSCallRecord *snap = [self syncLastCallSnapshotFromRecord:rec alreadyDismissed:&alreadyDismissed];
 			if (!alreadyDismissed) {
+				csd_broadcast_local_routes_update(nil, [self currentAudioRoute]);
 				id activeCall = csd_build_tu_proxy_call(
 				    snap, nil, ONEIOS_TU_CALL_STATUS_ACTIVE, ONEIOS_TU_DISCONNECTED_REASON_NONE, nil);
 				if (activeCall) {
@@ -757,14 +814,19 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 		[_callsById removeObjectForKey:key];
 		[_callsByUUID removeObjectForKey:rec.uuid];
 		if (_callsById.count == 0) {
-			[self dismissNativeCallsOnRemoteEndWithSnapshot:snap alreadyDismissed:alreadyDismissed];
+			int discReason = cellvoice_tu_disconnected_reason(ev->state, ev->sip_code);
+			[self dismissNativeCallsOnRemoteEndWithSnapshot:snap
+			                               alreadyDismissed:alreadyDismissed
+			                             disconnectedReason:discReason];
 		}
 	}
 }
 
-- (void)dismissNativeCallsOnRemoteEndWithSnapshot:(OneiOSCallRecord *)snap alreadyDismissed:(BOOL)alreadyDismissed
+- (void)dismissNativeCallsOnRemoteEndWithSnapshot:(OneiOSCallRecord *)snap
+                                 alreadyDismissed:(BOOL)alreadyDismissed
+                               disconnectedReason:(int)disconnectedReason
 {
-	csd_dismiss_native_calls_on_remote_end(snap, alreadyDismissed);
+	csd_dismiss_native_calls_on_remote_end(snap, alreadyDismissed, disconnectedReason);
 }
 
 - (BOOL)sendDialForRecordLocked:(OneiOSCallRecord *)rec number:(NSString *)cleanStr
@@ -789,10 +851,12 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 	       rec.hasProviderCall ? 1 : 0);
 	if (cellvoice_should_send_audio_route(g_silent_test_flag) && !rec.audioRouted) {
 		rec.audioRouted = YES;
+		atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
 		struct ob_cell_voice_cmd routeCmd;
 		cellvoice_cmd_init_op(
 		    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, self.activeSlot, 0u, OB_CELL_AUDIO_ROUTE_EARPIECE);
 		(void)[self sendWireCommand:&routeCmd];
+		csd_broadcast_local_routes_update(nil, OB_CELL_AUDIO_ROUTE_EARPIECE);
 	}
 	return YES;
 }
@@ -874,7 +938,7 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 				id discCall = csd_build_tu_proxy_call(failSnap,
 				                                      nil,
 				                                      ONEIOS_TU_CALL_STATUS_DISCONNECTED,
-				                                      ONEIOS_TU_DISCONNECTED_REASON_NONE,
+				                                      ONEIOS_TU_DISCONNECTED_REASON_CALL_FAILED,
 				                                      [NSDate date]);
 				if (discCall) {
 					csd_broadcast_calls_update(nil, @[], discCall);
@@ -936,8 +1000,23 @@ static void csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL 
 	return YES;
 }
 
+- (uint8_t)currentAudioRoute
+{
+	return atomic_load(&g_audio_route);
+}
+
+- (void)selectAudioRoute:(uint8_t)route
+{
+	atomic_store(&g_audio_route, route);
+	if (cellvoice_is_daemon()) {
+		csd_broadcast_local_routes_update(nil, route);
+	}
+	[self requestAudioRoute:route];
+}
+
 - (void)requestAudioRoute:(uint8_t)route
 {
+	atomic_store(&g_audio_route, route);
 	if (!cellvoice_is_daemon() || !cellvoice_should_send_audio_route(g_silent_test_flag)) {
 		return;
 	}
@@ -1239,6 +1318,8 @@ static VoidNoArgIMP orig_csd_disconnect_all = NULL;
 static VoidObjIMP orig_csd_hold = NULL;
 static VoidObjIMP orig_csd_unhold = NULL;
 
+typedef BOOL (*BoolNoArgIMP)(id, SEL);
+typedef id (*ObjNoArgIMP)(id, SEL);
 typedef BOOL (*BoolObjOutErrIMP)(id, SEL, id, id *);
 typedef void (*PickRouteWaitProvIMP)(id, SEL, id, BOOL, NSInteger);
 
@@ -1246,11 +1327,40 @@ static VoidObjIMP orig_tu_pick_route = NULL;
 static VoidObjReasonIMP orig_tu_pick_route_prov = NULL;
 static VoidObjIMP orig_tu_pick_route_uid = NULL;
 static VoidObjReasonIMP orig_tu_pick_route_uid_prov = NULL;
+static ObjNoArgIMP orig_tu_routes_dict = NULL;
+static ObjNoArgIMP orig_tu_routes_arr = NULL;
+static ObjNoArgIMP orig_tu_picked_route = NULL;
+static ObjNoArgIMP orig_tu_receiver_route = NULL;
+static ObjNoArgIMP orig_tu_speaker_route = NULL;
+static ObjNoArgIMP orig_tu_fetch_routes_sync = NULL;
+static VoidObjIMP orig_csd_local_routes = NULL;
+static PickRouteWaitProvIMP orig_csd_pick_local_route_uid_wait = NULL;
 static VoidObjIMP orig_csd_pick_route = NULL;
 static BoolObjOutErrIMP orig_csd_pick_route_err = NULL;
 static PickRouteWaitProvIMP orig_csd_pick_route_uid_wait = NULL;
+static ObjNoArgIMP orig_csd_routes_dict = NULL;
+static ObjNoArgIMP orig_csd_routes_arr = NULL;
+static ObjNoArgIMP orig_csd_picked_route = NULL;
 static VoidObjIMP orig_csdmgr_pick_route = NULL;
 static BoolObjOutErrIMP orig_csdmgr_pick_route_err = NULL;
+static ObjNoArgIMP orig_csdmgr_routes_dict = NULL;
+static ObjNoArgIMP orig_csdmgr_routes_arr = NULL;
+static ObjNoArgIMP orig_csdmgr_audio_routes = NULL;
+static BoolNoArgIMP orig_csdmgr_recv_avail = NULL;
+static BoolNoArgIMP orig_csdmgr_spk_avail = NULL;
+
+static BOOL
+route_obj_is_synthetic(id route)
+{
+	if (!route) {
+		return NO;
+	}
+	id uid = csd_read_obj_prop(route, "uniqueIdentifier");
+	if ([uid isKindOfClass:[NSString class]]) {
+		return cellvoice_route_from_uid([(NSString *)uid UTF8String], NULL) ? YES : NO;
+	}
+	return NO;
+}
 
 static void
 notify_audio_route_from_route_obj(id route)
@@ -1264,31 +1374,49 @@ notify_audio_route_from_route_obj(id route)
 		BOOL isSpeaker = [route respondsToSelector:spkSel] && ((BOOL(*)(id, SEL))objc_msgSend)(route, spkSel);
 		BOOL isBt = [route respondsToSelector:btSel] && ((BOOL(*)(id, SEL))objc_msgSend)(route, btSel);
 		uint8_t mapped = cellvoice_map_tu_route_flags(isSpeaker != NO, isBt != NO);
-		[[OneiOSCallVoiceBridge sharedBridge] requestAudioRoute:mapped];
+		[[OneiOSCallVoiceBridge sharedBridge] selectAudioRoute:mapped];
 	} @catch (NSException *ex) {
 		(void)ex;
 	}
 }
 
-static void
+static BOOL
 notify_audio_route_from_uid(id ctrl, id uid)
 {
-	if (!ctrl || !uid) {
-		return;
+	if (!uid) {
+		return NO;
 	}
 	@try {
+		if ([uid isKindOfClass:[NSString class]]) {
+			uint8_t mapped = OB_CELL_AUDIO_ROUTE_EARPIECE;
+			if (cellvoice_route_from_uid([(NSString *)uid UTF8String], &mapped)) {
+				[[OneiOSCallVoiceBridge sharedBridge] selectAudioRoute:mapped];
+				return YES;
+			}
+		}
+		if (!ctrl) {
+			return NO;
+		}
+		id searchCtrl = ctrl;
+		if (![searchCtrl respondsToSelector:NSSelectorFromString(@"routesByUniqueIdentifier")] &&
+		    ![searchCtrl respondsToSelector:NSSelectorFromString(@"routes")]) {
+			id localCtrl = csd_read_obj_prop(ctrl, "localRouteController");
+			if (localCtrl) {
+				searchCtrl = localCtrl;
+			}
+		}
 		id found = nil;
 		SEL mapSel = NSSelectorFromString(@"routesByUniqueIdentifier");
-		if ([ctrl respondsToSelector:mapSel]) {
-			id map = ((id(*)(id, SEL))objc_msgSend)(ctrl, mapSel);
+		if ([searchCtrl respondsToSelector:mapSel]) {
+			id map = ((id(*)(id, SEL))objc_msgSend)(searchCtrl, mapSel);
 			if ([map isKindOfClass:[NSDictionary class]]) {
 				found = ((NSDictionary *)map)[uid];
 			}
 		}
 		if (!found) {
 			SEL routesSel = NSSelectorFromString(@"routes");
-			if ([ctrl respondsToSelector:routesSel]) {
-				id arr = ((id(*)(id, SEL))objc_msgSend)(ctrl, routesSel);
+			if ([searchCtrl respondsToSelector:routesSel]) {
+				id arr = ((id(*)(id, SEL))objc_msgSend)(searchCtrl, routesSel);
 				SEL uidSel = NSSelectorFromString(@"uniqueIdentifier");
 				if ([arr isKindOfClass:[NSArray class]]) {
 					for (id r in (NSArray *)arr) {
@@ -1309,6 +1437,7 @@ notify_audio_route_from_uid(id ctrl, id uid)
 	} @catch (NSException *ex) {
 		(void)ex;
 	}
+	return NO;
 }
 
 static void
@@ -1332,7 +1461,7 @@ hook_tu_pick_route_prov(id self_obj, SEL _cmd, id route, NSInteger prov)
 static void
 hook_tu_pick_route_uid(id self_obj, SEL _cmd, id uid)
 {
-	notify_audio_route_from_uid(self_obj, uid);
+	(void)notify_audio_route_from_uid(self_obj, uid);
 	if (orig_tu_pick_route_uid) {
 		orig_tu_pick_route_uid(self_obj, _cmd, uid);
 	}
@@ -1341,9 +1470,93 @@ hook_tu_pick_route_uid(id self_obj, SEL _cmd, id uid)
 static void
 hook_tu_pick_route_uid_prov(id self_obj, SEL _cmd, id uid, NSInteger prov)
 {
-	notify_audio_route_from_uid(self_obj, uid);
+	(void)notify_audio_route_from_uid(self_obj, uid);
 	if (orig_tu_pick_route_uid_prov) {
 		orig_tu_pick_route_uid_prov(self_obj, _cmd, uid, prov);
+	}
+}
+
+static id
+hook_tu_routes_dict(id self_obj, SEL _cmd)
+{
+	id orig = orig_tu_routes_dict ? orig_tu_routes_dict(self_obj, _cmd) : nil;
+	return csd_merge_routes_dict(orig, [[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]);
+}
+
+static id
+hook_tu_routes_arr(id self_obj, SEL _cmd)
+{
+	id orig = orig_tu_routes_arr ? orig_tu_routes_arr(self_obj, _cmd) : nil;
+	if ([orig isKindOfClass:[NSArray class]] && [(NSArray *)orig count] > 0) {
+		return orig;
+	}
+	return csd_build_synthetic_routes_array([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]) ?: orig;
+}
+
+static id
+hook_tu_picked_route(id self_obj, SEL _cmd)
+{
+	id orig = orig_tu_picked_route ? orig_tu_picked_route(self_obj, _cmd) : nil;
+	if (orig) {
+		return orig;
+	}
+	return csd_synthetic_picked_route([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]);
+}
+
+static id
+hook_tu_receiver_route(id self_obj, SEL _cmd)
+{
+	id orig = orig_tu_receiver_route ? orig_tu_receiver_route(self_obj, _cmd) : nil;
+	return orig ?: csd_synthetic_receiver_route([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]);
+}
+
+static id
+hook_tu_speaker_route(id self_obj, SEL _cmd)
+{
+	id orig = orig_tu_speaker_route ? orig_tu_speaker_route(self_obj, _cmd) : nil;
+	return orig ?: csd_synthetic_speaker_route([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]);
+}
+
+static id
+hook_tu_fetch_routes_sync(id self_obj, SEL _cmd)
+{
+	id orig = orig_tu_fetch_routes_sync ? orig_tu_fetch_routes_sync(self_obj, _cmd) : nil;
+	if ([orig isKindOfClass:[NSArray class]] && [(NSArray *)orig count] > 0) {
+		return orig;
+	}
+	return csd_build_synthetic_routes_array([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]) ?: orig;
+}
+
+static void
+hook_csd_local_routes(id self_obj, SEL _cmd, id reply)
+{
+	g_csd_controller = self_obj;
+	uint8_t activeRoute = [[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute];
+	if (orig_csd_local_routes) {
+		void (^wrapped)(id) = ^(id origDict) {
+			NSDictionary *merged = csd_merge_routes_dict(origDict, activeRoute);
+			if (reply) {
+				((void (^)(id))reply)(merged ?: @{});
+			}
+		};
+		orig_csd_local_routes(self_obj, _cmd, wrapped);
+		return;
+	}
+	if (reply) {
+		NSDictionary *dict = csd_build_synthetic_routes_dict(activeRoute);
+		((void (^)(id))reply)(dict ?: @{});
+	}
+}
+
+static void
+hook_csd_pick_local_route_uid_wait(id self_obj, SEL _cmd, id uid, BOOL waitAvail, NSInteger prov)
+{
+	g_csd_controller = self_obj;
+	if (notify_audio_route_from_uid(self_obj, uid)) {
+		return;
+	}
+	if (orig_csd_pick_local_route_uid_wait) {
+		orig_csd_pick_local_route_uid_wait(self_obj, _cmd, uid, waitAvail, prov);
 	}
 }
 
@@ -1351,6 +1564,9 @@ static void
 hook_csd_pick_route(id self_obj, SEL _cmd, id route)
 {
 	notify_audio_route_from_route_obj(route);
+	if (route_obj_is_synthetic(route)) {
+		return;
+	}
 	if (orig_csd_pick_route) {
 		orig_csd_pick_route(self_obj, _cmd, route);
 	}
@@ -1360,6 +1576,12 @@ static BOOL
 hook_csd_pick_route_err(id self_obj, SEL _cmd, id route, id *errOut)
 {
 	notify_audio_route_from_route_obj(route);
+	if (route_obj_is_synthetic(route)) {
+		if (errOut) {
+			*errOut = nil;
+		}
+		return YES;
+	}
 	if (orig_csd_pick_route_err) {
 		return orig_csd_pick_route_err(self_obj, _cmd, route, errOut);
 	}
@@ -1369,16 +1591,45 @@ hook_csd_pick_route_err(id self_obj, SEL _cmd, id route, id *errOut)
 static void
 hook_csd_pick_route_uid_wait(id self_obj, SEL _cmd, id uid, BOOL waitAvail, NSInteger prov)
 {
-	notify_audio_route_from_uid(self_obj, uid);
+	if (notify_audio_route_from_uid(self_obj, uid)) {
+		return;
+	}
 	if (orig_csd_pick_route_uid_wait) {
 		orig_csd_pick_route_uid_wait(self_obj, _cmd, uid, waitAvail, prov);
 	}
+}
+
+static id
+hook_csd_routes_dict(id self_obj, SEL _cmd)
+{
+	id orig = orig_csd_routes_dict ? orig_csd_routes_dict(self_obj, _cmd) : nil;
+	return csd_merge_routes_dict(orig, [[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]);
+}
+
+static id
+hook_csd_routes_arr(id self_obj, SEL _cmd)
+{
+	id orig = orig_csd_routes_arr ? orig_csd_routes_arr(self_obj, _cmd) : nil;
+	if ([orig isKindOfClass:[NSArray class]] && [(NSArray *)orig count] > 0) {
+		return orig;
+	}
+	return csd_build_synthetic_routes_array([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]) ?: orig;
+}
+
+static id
+hook_csd_picked_route(id self_obj, SEL _cmd)
+{
+	id orig = orig_csd_picked_route ? orig_csd_picked_route(self_obj, _cmd) : nil;
+	return orig ?: csd_synthetic_picked_route([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]);
 }
 
 static void
 hook_csdmgr_pick_route(id self_obj, SEL _cmd, id route)
 {
 	notify_audio_route_from_route_obj(route);
+	if (route_obj_is_synthetic(route)) {
+		return;
+	}
 	if (orig_csdmgr_pick_route) {
 		orig_csdmgr_pick_route(self_obj, _cmd, route);
 	}
@@ -1388,10 +1639,51 @@ static BOOL
 hook_csdmgr_pick_route_err(id self_obj, SEL _cmd, id route, id *errOut)
 {
 	notify_audio_route_from_route_obj(route);
+	if (route_obj_is_synthetic(route)) {
+		if (errOut) {
+			*errOut = nil;
+		}
+		return YES;
+	}
 	if (orig_csdmgr_pick_route_err) {
 		return orig_csdmgr_pick_route_err(self_obj, _cmd, route, errOut);
 	}
 	return NO;
+}
+
+static id
+hook_csdmgr_routes_dict(id self_obj, SEL _cmd)
+{
+	id orig = orig_csdmgr_routes_dict ? orig_csdmgr_routes_dict(self_obj, _cmd) : nil;
+	return csd_merge_routes_dict(orig, [[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]);
+}
+
+static id
+hook_csdmgr_routes_arr(id self_obj, SEL _cmd)
+{
+	id orig = orig_csdmgr_routes_arr ? orig_csdmgr_routes_arr(self_obj, _cmd) : nil;
+	if ([orig isKindOfClass:[NSArray class]] && [(NSArray *)orig count] > 0) {
+		return orig;
+	}
+	return csd_build_synthetic_routes_array([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]) ?: orig;
+}
+
+static id
+hook_csdmgr_audio_routes(id self_obj, SEL _cmd)
+{
+	id orig = orig_csdmgr_audio_routes ? orig_csdmgr_audio_routes(self_obj, _cmd) : nil;
+	if ([orig isKindOfClass:[NSArray class]] && [(NSArray *)orig count] > 0) {
+		return orig;
+	}
+	return csd_build_synthetic_routes_array([[OneiOSCallVoiceBridge sharedBridge] currentAudioRoute]) ?: orig;
+}
+
+static BOOL
+hook_csdmgr_route_avail(id self_obj, SEL _cmd)
+{
+	(void)self_obj;
+	(void)_cmd;
+	return YES;
 }
 
 static id
@@ -1942,15 +2234,283 @@ csd_broadcast_calls_update(id ctrl, NSArray *currentCalls, id disconnectedCall)
 	}
 }
 
+static id
+csd_build_synthetic_tu_route(NSString *uid,
+                             NSString *name,
+                             BOOL isReceiver,
+                             BOOL isSpeaker,
+                             BOOL isDefault,
+                             BOOL isPicked)
+{
+	if (!uid || !name) {
+		return nil;
+	}
+	@try {
+		Class mutCls = NSClassFromString(@"TUMutableRoute");
+		Class routeCls = NSClassFromString(@"TURoute");
+		Class allocCls = mutCls ?: routeCls;
+		SEL initSel = NSSelectorFromString(@"initWithUniqueIdentifier:name:");
+		if (!allocCls || ![allocCls instancesRespondToSelector:initSel]) {
+			return nil;
+		}
+		NSMethodSignature *sig = [allocCls instanceMethodSignatureForSelector:initSel];
+		const char *ret = csd_enc_skip_qualifiers(sig ? [sig methodReturnType] : NULL);
+		const char *a2 =
+		    (sig && sig.numberOfArguments == 4) ? csd_enc_skip_qualifiers([sig getArgumentTypeAtIndex:2]) : NULL;
+		const char *a3 =
+		    (sig && sig.numberOfArguments == 4) ? csd_enc_skip_qualifiers([sig getArgumentTypeAtIndex:3]) : NULL;
+		if (!ret || ret[0] != '@' || !a2 || a2[0] != '@' || !a3 || a3[0] != '@') {
+			return nil;
+		}
+		id r = ((id (*)(id, SEL, id, id))objc_msgSend)([allocCls alloc], initSel, uid, name);
+		if (!r) {
+			return nil;
+		}
+		csd_set_bool_prop(r, "setReceiver:", isReceiver);
+		csd_set_bool_prop(r, "setSpeaker:", isSpeaker);
+		csd_set_bool_prop(r, "setDefaultRoute:", isDefault);
+		csd_set_bool_prop(r, "setCurrentlyPicked:", isPicked);
+		csd_set_bool_prop(r, "setDisabled:", NO);
+		csd_set_bool_prop(r, "setSupportsHighQualityVoiceWithMedia:", YES);
+		if (routeCls && [r respondsToSelector:@selector(copyWithZone:)]) {
+			id imm = [r copy];
+			if (imm && [imm isKindOfClass:routeCls]) {
+				return imm;
+			}
+		}
+		return r;
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return nil;
+}
+
+static id
+csd_synthetic_receiver_route(uint8_t activeRoute)
+{
+	return csd_build_synthetic_tu_route(
+	    ONEIOS_ROUTE_UID_RECEIVER, @"iPhone", YES, NO, YES, activeRoute != OB_CELL_AUDIO_ROUTE_SPEAKER);
+}
+
+static id
+csd_synthetic_speaker_route(uint8_t activeRoute)
+{
+	return csd_build_synthetic_tu_route(
+	    ONEIOS_ROUTE_UID_SPEAKER, @"Speaker", NO, YES, NO, activeRoute == OB_CELL_AUDIO_ROUTE_SPEAKER);
+}
+
+static NSDictionary *
+csd_build_synthetic_routes_dict(uint8_t activeRoute)
+{
+	id recv = csd_synthetic_receiver_route(activeRoute);
+	id spk = csd_synthetic_speaker_route(activeRoute);
+	if (recv && spk) {
+		return @{ ONEIOS_ROUTE_UID_RECEIVER : recv, ONEIOS_ROUTE_UID_SPEAKER : spk };
+	}
+	if (recv) {
+		return @{ ONEIOS_ROUTE_UID_RECEIVER : recv };
+	}
+	if (spk) {
+		return @{ ONEIOS_ROUTE_UID_SPEAKER : spk };
+	}
+	return nil;
+}
+
+static NSArray *
+csd_build_synthetic_routes_array(uint8_t activeRoute)
+{
+	id recv = csd_synthetic_receiver_route(activeRoute);
+	id spk = csd_synthetic_speaker_route(activeRoute);
+	NSMutableArray *arr = [NSMutableArray arrayWithCapacity:2];
+	if (recv) {
+		[arr addObject:recv];
+	}
+	if (spk) {
+		[arr addObject:spk];
+	}
+	return arr.count > 0 ? arr : nil;
+}
+
+static id
+csd_synthetic_picked_route(uint8_t activeRoute)
+{
+	return (activeRoute == OB_CELL_AUDIO_ROUTE_SPEAKER)
+	    ? csd_synthetic_speaker_route(activeRoute)
+	    : csd_synthetic_receiver_route(activeRoute);
+}
+
+static NSDictionary *
+csd_merge_routes_dict(id origDict, uint8_t activeRoute)
+{
+	NSMutableDictionary *merged =
+	    [origDict isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)origDict mutableCopy] : [NSMutableDictionary dictionary];
+	BOOL hasRecv = NO;
+	BOOL hasSpk = NO;
+	SEL recvSel = NSSelectorFromString(@"isReceiver");
+	SEL spkSel = NSSelectorFromString(@"isSpeaker");
+	@try {
+		for (NSString *k in [merged allKeys]) {
+			if ([k isEqualToString:ONEIOS_ROUTE_UID_RECEIVER] || [k isEqualToString:ONEIOS_ROUTE_UID_SPEAKER]) {
+				continue;
+			}
+			id r = merged[k];
+			if (r && [r respondsToSelector:recvSel] && ((BOOL (*)(id, SEL))objc_msgSend)(r, recvSel)) {
+				hasRecv = YES;
+			}
+			if (r && [r respondsToSelector:spkSel] && ((BOOL (*)(id, SEL))objc_msgSend)(r, spkSel)) {
+				hasSpk = YES;
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	if (!hasRecv) {
+		id recv = csd_synthetic_receiver_route(activeRoute);
+		if (recv) {
+			merged[ONEIOS_ROUTE_UID_RECEIVER] = recv;
+		}
+	}
+	if (!hasSpk) {
+		id spk = csd_synthetic_speaker_route(activeRoute);
+		if (spk) {
+			merged[ONEIOS_ROUTE_UID_SPEAKER] = spk;
+		}
+	}
+	return merged;
+}
+
+static BOOL
+csd_notify_client_routes_update(id target, NSDictionary *routesDict)
+{
+	if (!target || !routesDict) {
+		return NO;
+	}
+	@try {
+		SEL routesSel = NSSelectorFromString(@"handleLocalRoutesByUniqueIdentifierUpdated:");
+		if (![target respondsToSelector:routesSel]) {
+			return NO;
+		}
+		NSMethodSignature *sig = [target methodSignatureForSelector:routesSel];
+		if (!sig || sig.numberOfArguments != 3) {
+			return NO;
+		}
+		const char *arg2 = csd_enc_skip_qualifiers([sig getArgumentTypeAtIndex:2]);
+		if (!arg2 || arg2[0] != '@') {
+			return NO;
+		}
+		((void (*)(id, SEL, id))objc_msgSend)(target, routesSel, routesDict);
+		return YES;
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return NO;
+}
+
 static void
-csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL alreadyDismissed)
+csd_broadcast_routes_to_manager_on_queue(id mgr, NSDictionary *routesDict)
+{
+	if (!mgr || !routesDict) {
+		return;
+	}
+	static const char *const kClientsSels[] = { "clients" };
+	static const char *const kClientsIvars[] = { "_clients", "clients" };
+	__block unsigned int remoteCount = 0;
+
+	@try {
+		SEL perfSel = NSSelectorFromString(@"performBlockOnClients:");
+		BOOL usedPerformBlock = NO;
+		if ([mgr respondsToSelector:perfSel]) {
+			NSMethodSignature *sig = [mgr methodSignatureForSelector:perfSel];
+			const char *arg2 =
+			    (sig && sig.numberOfArguments == 3) ? csd_enc_skip_qualifiers([sig getArgumentTypeAtIndex:2]) : NULL;
+			if (arg2 && arg2[0] == '@') {
+				void (^blk)(id, id) = ^(id client, id object) {
+					if (!csd_client_is_remote(client)) {
+						return;
+					}
+					id target = object ?: csd_client_object_for_block(client);
+					if (csd_notify_client_routes_update(target, routesDict)) {
+						remoteCount++;
+					}
+				};
+				((void (*)(id, SEL, id))objc_msgSend)(mgr, perfSel, blk);
+				usedPerformBlock = YES;
+			}
+		}
+		if (!usedPerformBlock) {
+			id clientsObj = csd_read_prop_or_ivar_obj(mgr, kClientsSels, 1, kClientsIvars, 2);
+			if (clientsObj) {
+				NSArray *snapshot = nil;
+				if ([clientsObj respondsToSelector:@selector(allObjects)]) {
+					snapshot = ((id (*)(id, SEL))objc_msgSend)(clientsObj, @selector(allObjects));
+				} else if ([clientsObj isKindOfClass:[NSArray class]]) {
+					snapshot = [(NSArray *)clientsObj copy];
+				} else if ([clientsObj respondsToSelector:@selector(objectEnumerator)]) {
+					NSMutableArray *tmp = [NSMutableArray array];
+					NSEnumerator *en = ((id (*)(id, SEL))objc_msgSend)(clientsObj, @selector(objectEnumerator));
+					for (id c in en) {
+						[tmp addObject:c];
+					}
+					snapshot = tmp;
+				}
+				for (id client in snapshot) {
+					if (!csd_client_is_remote(client)) {
+						continue;
+					}
+					id target = csd_client_object_for_block(client);
+					if (csd_notify_client_routes_update(target, routesDict)) {
+						remoteCount++;
+					}
+				}
+			}
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	(void)remoteCount;
+}
+
+static void
+csd_broadcast_local_routes_update(id ctrl, uint8_t activeRoute)
+{
+	ctrl = csd_resolve_controller(ctrl);
+	if (!ctrl) {
+		return;
+	}
+	NSDictionary *routesDict = csd_build_synthetic_routes_dict(activeRoute);
+	if (!routesDict) {
+		return;
+	}
+	dispatch_queue_t ctrlQueue = csd_controller_serial_queue(ctrl);
+	void (^dispatchManagers)(void) = ^{
+		NSArray *mgrs = csd_collect_client_managers(ctrl);
+		for (id mgr in mgrs) {
+			dispatch_queue_t mgrQueue = csd_extract_queue_from_object(mgr);
+			if (mgrQueue && mgrQueue != ctrlQueue) {
+				dispatch_async(mgrQueue, ^{
+					csd_broadcast_routes_to_manager_on_queue(mgr, routesDict);
+				});
+			} else {
+				csd_broadcast_routes_to_manager_on_queue(mgr, routesDict);
+			}
+		}
+	};
+	if (ctrlQueue) {
+		dispatch_async(ctrlQueue, dispatchManagers);
+	} else {
+		dispatchManagers();
+	}
+}
+
+static void
+csd_dismiss_native_calls_on_remote_end(OneiOSCallRecord *snap, BOOL alreadyDismissed, int disconnectedReason)
 {
 	if (!alreadyDismissed) {
 		id ctrl = csd_resolve_controller(nil);
 		id discCall = csd_build_tu_proxy_call(snap,
 		                                      nil,
 		                                      ONEIOS_TU_CALL_STATUS_DISCONNECTED,
-		                                      ONEIOS_TU_DISCONNECTED_REASON_NONE,
+		                                      disconnectedReason,
 		                                      [NSDate date]);
 		dispatch_queue_t csdQueue = csd_controller_serial_queue(ctrl);
 		if (ctrl && csdQueue) {
@@ -2502,6 +3062,73 @@ swizzle_if_present(Class cls, SEL sel, IMP newImp, IMP *origOut)
 	return YES;
 }
 
+static BOOL
+swizzle_arg_matches(const char *enc, const char *allowed)
+{
+	if (!allowed) {
+		return YES;
+	}
+	const char *c = csd_enc_skip_qualifiers(enc);
+	if (!c || c[0] == '\0') {
+		return NO;
+	}
+	if (strcmp(allowed, "@?") == 0) {
+		return c[0] == '@' && c[1] == '?';
+	}
+	for (const char *p = allowed; *p != '\0'; p++) {
+		if (c[0] == *p) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static BOOL
+swizzle_if_sig(Class cls,
+               SEL sel,
+               unsigned int expectedArgs,
+               const char *expectedRet,
+               const char *arg2Allowed,
+               const char *arg3Allowed,
+               const char *arg4Allowed,
+               IMP newImp,
+               IMP *origOut)
+{
+	if (!cls || !sel || !newImp || !origOut || *origOut != NULL) {
+		return NO;
+	}
+	Method m = class_getInstanceMethod(cls, sel);
+	if (!m || method_getNumberOfArguments(m) != expectedArgs) {
+		return NO;
+	}
+	char retBuf[32] = { 0 };
+	method_getReturnType(m, retBuf, sizeof(retBuf));
+	if (!swizzle_arg_matches(retBuf, expectedRet)) {
+		return NO;
+	}
+	char argBuf[32] = { 0 };
+	if (expectedArgs >= 3u && arg2Allowed) {
+		method_getArgumentType(m, 2u, argBuf, sizeof(argBuf));
+		if (!swizzle_arg_matches(argBuf, arg2Allowed)) {
+			return NO;
+		}
+	}
+	if (expectedArgs >= 4u && arg3Allowed) {
+		method_getArgumentType(m, 3u, argBuf, sizeof(argBuf));
+		if (!swizzle_arg_matches(argBuf, arg3Allowed)) {
+			return NO;
+		}
+	}
+	if (expectedArgs >= 5u && arg4Allowed) {
+		method_getArgumentType(m, 4u, argBuf, sizeof(argBuf));
+		if (!swizzle_arg_matches(argBuf, arg4Allowed)) {
+			return NO;
+		}
+	}
+	*origOut = method_setImplementation(m, newImp);
+	return YES;
+}
+
 static void
 install_telephony_hooks(void)
 {
@@ -2558,46 +3185,123 @@ install_telephony_hooks(void)
 			    csdCtrl, NSSelectorFromString(@"holdCallWithUniqueProxyIdentifier:"), (IMP)hook_csd_hold, (IMP *)&orig_csd_hold);
 			(void)swizzle_if_present(
 			    csdCtrl, NSSelectorFromString(@"unholdCallWithUniqueProxyIdentifier:"), (IMP)hook_csd_unhold, (IMP *)&orig_csd_unhold);
+			(void)swizzle_if_sig(csdCtrl,
+			                     NSSelectorFromString(@"localRoutesByUniqueIdentifier:"),
+			                     3u,
+			                     "v",
+			                     "@?",
+			                     NULL,
+			                     NULL,
+			                     (IMP)hook_csd_local_routes,
+			                     (IMP *)&orig_csd_local_routes);
+			(void)swizzle_if_sig(
+			    csdCtrl,
+			    NSSelectorFromString(@"pickLocalRouteWithUniqueIdentifier:shouldWaitUntilAvailable:routeSelectionProvenance:"),
+			    5u,
+			    "v",
+			    "@",
+			    "Bc",
+			    "qQlLiI",
+			    (IMP)hook_csd_pick_local_route_uid_wait,
+			    (IMP *)&orig_csd_pick_local_route_uid_wait);
 		}
 		Class tuRouteCtrl = NSClassFromString(@"TURouteController");
 		if (tuRouteCtrl) {
-			(void)swizzle_if_present(
-			    tuRouteCtrl, NSSelectorFromString(@"pickRoute:"), (IMP)hook_tu_pick_route, (IMP *)&orig_tu_pick_route);
-			(void)swizzle_if_present(tuRouteCtrl,
-			                         NSSelectorFromString(@"pickRoute:routeSelectionProvenance:"),
-			                         (IMP)hook_tu_pick_route_prov,
-			                         (IMP *)&orig_tu_pick_route_prov);
-			(void)swizzle_if_present(tuRouteCtrl,
-			                         NSSelectorFromString(@"pickRouteWithUniqueIdentifier:"),
-			                         (IMP)hook_tu_pick_route_uid,
-			                         (IMP *)&orig_tu_pick_route_uid);
-			(void)swizzle_if_present(tuRouteCtrl,
-			                         NSSelectorFromString(@"pickRouteWithUniqueIdentifier:routeSelectionProvenance:"),
-			                         (IMP)hook_tu_pick_route_uid_prov,
-			                         (IMP *)&orig_tu_pick_route_uid_prov);
+			(void)swizzle_if_sig(
+			    tuRouteCtrl, NSSelectorFromString(@"routesByUniqueIdentifier"), 2u, "@", NULL, NULL, NULL, (IMP)hook_tu_routes_dict, (IMP *)&orig_tu_routes_dict);
+			(void)swizzle_if_sig(
+			    tuRouteCtrl, NSSelectorFromString(@"routes"), 2u, "@", NULL, NULL, NULL, (IMP)hook_tu_routes_arr, (IMP *)&orig_tu_routes_arr);
+			(void)swizzle_if_sig(
+			    tuRouteCtrl, NSSelectorFromString(@"pickedRoute"), 2u, "@", NULL, NULL, NULL, (IMP)hook_tu_picked_route, (IMP *)&orig_tu_picked_route);
+			(void)swizzle_if_sig(
+			    tuRouteCtrl, NSSelectorFromString(@"receiverRoute"), 2u, "@", NULL, NULL, NULL, (IMP)hook_tu_receiver_route, (IMP *)&orig_tu_receiver_route);
+			(void)swizzle_if_sig(
+			    tuRouteCtrl, NSSelectorFromString(@"speakerRoute"), 2u, "@", NULL, NULL, NULL, (IMP)hook_tu_speaker_route, (IMP *)&orig_tu_speaker_route);
+			(void)swizzle_if_sig(
+			    tuRouteCtrl, NSSelectorFromString(@"fetchRoutesSynchronously"), 2u, "@", NULL, NULL, NULL, (IMP)hook_tu_fetch_routes_sync, (IMP *)&orig_tu_fetch_routes_sync);
+			(void)swizzle_if_sig(
+			    tuRouteCtrl, NSSelectorFromString(@"pickRoute:"), 3u, "v", "@", NULL, NULL, (IMP)hook_tu_pick_route, (IMP *)&orig_tu_pick_route);
+			(void)swizzle_if_sig(tuRouteCtrl,
+			                     NSSelectorFromString(@"pickRoute:routeSelectionProvenance:"),
+			                     4u,
+			                     "v",
+			                     "@",
+			                     "qQlLiI",
+			                     NULL,
+			                     (IMP)hook_tu_pick_route_prov,
+			                     (IMP *)&orig_tu_pick_route_prov);
+			(void)swizzle_if_sig(tuRouteCtrl,
+			                     NSSelectorFromString(@"pickRouteWithUniqueIdentifier:"),
+			                     3u,
+			                     "v",
+			                     "@",
+			                     NULL,
+			                     NULL,
+			                     (IMP)hook_tu_pick_route_uid,
+			                     (IMP *)&orig_tu_pick_route_uid);
+			(void)swizzle_if_sig(tuRouteCtrl,
+			                     NSSelectorFromString(@"pickRouteWithUniqueIdentifier:routeSelectionProvenance:"),
+			                     4u,
+			                     "v",
+			                     "@",
+			                     "qQlLiI",
+			                     NULL,
+			                     (IMP)hook_tu_pick_route_uid_prov,
+			                     (IMP *)&orig_tu_pick_route_uid_prov);
 		}
 		Class csdRouteCtrl = NSClassFromString(@"CSDRouteController");
 		if (csdRouteCtrl) {
-			(void)swizzle_if_present(
-			    csdRouteCtrl, NSSelectorFromString(@"pickRoute:"), (IMP)hook_csd_pick_route, (IMP *)&orig_csd_pick_route);
-			(void)swizzle_if_present(csdRouteCtrl,
-			                         NSSelectorFromString(@"pickRoute:error:"),
-			                         (IMP)hook_csd_pick_route_err,
-			                         (IMP *)&orig_csd_pick_route_err);
-			(void)swizzle_if_present(
+			(void)swizzle_if_sig(
+			    csdRouteCtrl, NSSelectorFromString(@"routesByUniqueIdentifier"), 2u, "@", NULL, NULL, NULL, (IMP)hook_csd_routes_dict, (IMP *)&orig_csd_routes_dict);
+			(void)swizzle_if_sig(
+			    csdRouteCtrl, NSSelectorFromString(@"routes"), 2u, "@", NULL, NULL, NULL, (IMP)hook_csd_routes_arr, (IMP *)&orig_csd_routes_arr);
+			(void)swizzle_if_sig(
+			    csdRouteCtrl, NSSelectorFromString(@"pickedRoute"), 2u, "@", NULL, NULL, NULL, (IMP)hook_csd_picked_route, (IMP *)&orig_csd_picked_route);
+			(void)swizzle_if_sig(
+			    csdRouteCtrl, NSSelectorFromString(@"pickRoute:"), 3u, "v", "@", NULL, NULL, (IMP)hook_csd_pick_route, (IMP *)&orig_csd_pick_route);
+			(void)swizzle_if_sig(csdRouteCtrl,
+			                     NSSelectorFromString(@"pickRoute:error:"),
+			                     4u,
+			                     "Bc",
+			                     "@",
+			                     "^",
+			                     NULL,
+			                     (IMP)hook_csd_pick_route_err,
+			                     (IMP *)&orig_csd_pick_route_err);
+			(void)swizzle_if_sig(
 			    csdRouteCtrl,
 			    NSSelectorFromString(@"pickRouteWithUniqueIdentifier:shouldWaitUntilAvailable:routeSelectionProvenance:"),
+			    5u,
+			    "v",
+			    "@",
+			    "Bc",
+			    "qQlLiI",
 			    (IMP)hook_csd_pick_route_uid_wait,
 			    (IMP *)&orig_csd_pick_route_uid_wait);
 		}
 		Class csdRouteMgr = NSClassFromString(@"CSDRouteManager");
 		if (csdRouteMgr) {
-			(void)swizzle_if_present(
-			    csdRouteMgr, NSSelectorFromString(@"pickRoute:"), (IMP)hook_csdmgr_pick_route, (IMP *)&orig_csdmgr_pick_route);
-			(void)swizzle_if_present(csdRouteMgr,
-			                         NSSelectorFromString(@"pickRoute:error:"),
-			                         (IMP)hook_csdmgr_pick_route_err,
-			                         (IMP *)&orig_csdmgr_pick_route_err);
+			(void)swizzle_if_sig(
+			    csdRouteMgr, NSSelectorFromString(@"routesByUniqueIdentifier"), 2u, "@", NULL, NULL, NULL, (IMP)hook_csdmgr_routes_dict, (IMP *)&orig_csdmgr_routes_dict);
+			(void)swizzle_if_sig(
+			    csdRouteMgr, NSSelectorFromString(@"routes"), 2u, "@", NULL, NULL, NULL, (IMP)hook_csdmgr_routes_arr, (IMP *)&orig_csdmgr_routes_arr);
+			(void)swizzle_if_sig(
+			    csdRouteMgr, NSSelectorFromString(@"audioRoutes"), 2u, "@", NULL, NULL, NULL, (IMP)hook_csdmgr_audio_routes, (IMP *)&orig_csdmgr_audio_routes);
+			(void)swizzle_if_sig(
+			    csdRouteMgr, NSSelectorFromString(@"isReceiverRouteAvailable"), 2u, "Bc", NULL, NULL, NULL, (IMP)hook_csdmgr_route_avail, (IMP *)&orig_csdmgr_recv_avail);
+			(void)swizzle_if_sig(
+			    csdRouteMgr, NSSelectorFromString(@"isSpeakerRouteAvailable"), 2u, "Bc", NULL, NULL, NULL, (IMP)hook_csdmgr_route_avail, (IMP *)&orig_csdmgr_spk_avail);
+			(void)swizzle_if_sig(
+			    csdRouteMgr, NSSelectorFromString(@"pickRoute:"), 3u, "v", "@", NULL, NULL, (IMP)hook_csdmgr_pick_route, (IMP *)&orig_csdmgr_pick_route);
+			(void)swizzle_if_sig(csdRouteMgr,
+			                     NSSelectorFromString(@"pickRoute:error:"),
+			                     4u,
+			                     "Bc",
+			                     "@",
+			                     "^",
+			                     NULL,
+			                     (IMP)hook_csdmgr_pick_route_err,
+			                     (IMP *)&orig_csdmgr_pick_route_err);
 		}
 	}
 	if (g_proc_kind == CELLVOICE_PROCESS_MOBILEPHONE) {

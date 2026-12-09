@@ -1009,6 +1009,8 @@ struct Core {
     busy_blobs: HashSet<u32>,
     /// Context ids currently mid-creation outside `core`.
     creating_ctx: HashSet<u32>,
+    /// Context ids currently mid-destroy outside `core`, preventing rapid ctx_id reuse races.
+    destroying_ctx: HashSet<u32>,
     /// Bumped on every `teardown` so off-lock `CtxCreate`/`CreateBlob` unwinds stale renderer state instead of committing.
     reset_gen: u64,
     /// Context and blob ids drained in a non-blocking shutdown while `gpu_op` was busy, cleared by `worker`'s exit teardown.
@@ -1575,7 +1577,12 @@ impl Gpu {
                     return Some((OffLock::Done(RESP_ERR_INVALID_PARAMETER), HDR));
                 }
                 let name_len = (left - 8).min(64).min(a(0) as usize);
-                if b.is_none() || h.ctx == 0 || c.ctx_find(h.ctx).is_some() || c.creating_ctx.contains(&h.ctx) {
+                if b.is_none()
+                    || h.ctx == 0
+                    || c.ctx_find(h.ctx).is_some()
+                    || c.creating_ctx.contains(&h.ctx)
+                    || c.destroying_ctx.contains(&h.ctx)
+                {
                     return Some((OffLock::Done(RESP_ERR_INVALID_CONTEXT_ID), HDR));
                 }
                 if c.ctx.len() + c.creating_ctx.len() >= MAX_CTX {
@@ -1603,6 +1610,7 @@ impl Gpu {
                     return Some((OffLock::Done(RESP_ERR_INVALID_CONTEXT_ID), HDR));
                 };
                 c.ctx.remove(i);
+                c.destroying_ctx.insert(h.ctx);
                 (OffLock::CtxDestroy { ctx: h.ctx }, HDR)
             }
             CMD_SUBMIT_3D => {
@@ -2320,10 +2328,10 @@ impl Gpu {
             }
             OffLock::CtxDestroy { ctx } => {
                 if let Some(b) = self.b.as_deref() {
-                    let _op = lock(&self.gpu_op);
                     b.ctx_destroy(ctx);
                 }
                 self.retire(ctx, None, 0); // its rings are gone: nothing would retire these
+                lock(&self.core).destroying_ctx.remove(&ctx);
                 RESP_OK_NODATA
             }
             OffLock::CreateBlob {
@@ -2388,7 +2396,6 @@ impl Gpu {
             }
             OffLock::Unref3d { res } => {
                 if let Some(b) = self.b.as_deref() {
-                    let _op = lock(&self.gpu_op);
                     b.unref(res);
                 }
                 lock(&self.core).busy_blobs.remove(&res);
@@ -2421,10 +2428,12 @@ impl Gpu {
             let req_bytes = &words_as_bytes(&mut scratch.req)[..req_size];
             self.plan_command(&mut c, req_bytes, &mut scratch.resp, resp_max, &mut scratch.row)
         };
-        // A command of the fast lane that names a resource the slow lane has not made yet (an app's IOSurface the render
-        // server attaches, the unref of an app's blob) waits for the slow lane's commands that came before it, and runs
-        // again.
-        if may_wait && matches!(op, OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID)) && self.slow_pending() {
+        // A command of the fast lane that names a resource or context the slow lane is still making or tearing down
+        // waits for the slow lane's commands that came before it, and runs again.
+        if may_wait
+            && matches!(op, OffLock::Done(RESP_ERR_INVALID_RESOURCE_ID | RESP_ERR_INVALID_CONTEXT_ID))
+            && self.slow_pending()
+        {
             return None;
         }
         if let OffLock::FlushDirect { entries, scan, rect, seq, need_first_frame } = op {
@@ -2544,23 +2553,24 @@ impl Gpu {
     }
 
     /// Whether a command is the slow lane's: a non-render-server context's command, or a ctx-0 `CMD_RESOURCE_UNREF`
-    /// while slow-lane work is pending for a resource that a slow context created, attached, or may still be creating.
-    /// Routing those unrefs onto the slow lane preserves FIFO order after queued slow `SUBMIT_3D` / `DETACH` without
-    /// stalling the fast lane's own blobs (`backboardd`). Context creation stays in the fast lane (it decides the lane
-    /// of what follows).
+    /// for a resource that a slow context created or attached (even if the slow lane is currently idle), or for an
+    /// unknown resource while slow-lane work is pending. Routing those unrefs onto the slow lane preserves FIFO order
+    /// after queued slow `SUBMIT_3D` / `DETACH` and keeps slow KGSL unbinds/frees off the fast lane, without stalling the
+    /// fast lane's own blobs (`backboardd`). Context creation stays in the fast lane (it decides the lane of what
+    /// follows).
     fn slow_lane(&self, h: &Hdr, chain: &[Viov]) -> bool {
         if h.kind == CMD_CTX_CREATE {
             return false;
         }
         if h.ctx == 0 {
-            if h.kind != CMD_RESOURCE_UNREF || !self.slow_pending() {
+            if h.kind != CMD_RESOURCE_UNREF {
                 return false;
             }
             let Some(res_id) = peek_body_u32(chain) else { return false };
             let c = lock(&self.core);
             return match c.blob(res_id) {
                 Some(bl) => bl.slow_used,
-                None => c.find(res_id).is_none(), // not a 2D resource: may be a slow CREATE_BLOB still queued
+                None => self.slow_pending() && c.find(res_id).is_none(), // not a 2D resource: may be a slow CREATE_BLOB still queued
             };
         }
         let mut c = lock(&self.core);
@@ -2873,6 +2883,7 @@ pub fn create_in(
         ctx: Vec::new(),
         busy_blobs: HashSet::new(),
         creating_ctx: HashSet::new(),
+        destroying_ctx: HashSet::new(),
         reset_gen: 0,
         teardown_ctxs: Vec::new(),
         teardown_blobs: Vec::new(),
@@ -3035,11 +3046,16 @@ mod blob_import_tests {
     struct BlockingBlobState {
         hold: Mutex<bool>,
         in_blob: Mutex<u32>,
+        hold_unref: Mutex<bool>,
+        in_unref: Mutex<u32>,
+        hold_destroy: Mutex<bool>,
+        in_destroy: Mutex<u32>,
         cv: Condvar,
         retire: Mutex<Option<gpu3d::Retire>>,
         submits: AtomicU32,
         fences: AtomicU32,
         unrefs: Mutex<Vec<u32>>,
+        events: Mutex<Vec<(&'static str, u32)>>,
     }
 
     #[derive(Clone, Default)]
@@ -3063,6 +3079,54 @@ mod blob_import_tests {
                 cur = next;
             }
         }
+
+        fn set_hold_unref(&self, hold: bool) {
+            *self.0.hold_unref.lock().unwrap() = hold;
+            if !hold {
+                self.0.cv.notify_all();
+            }
+        }
+
+        fn wait_in_unref(&self, target_res: u32) {
+            let mut cur = self.0.in_unref.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *cur != target_res {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for unref(res={target_res})");
+                let (next, _) = self.0.cv.wait_timeout(cur, rem).unwrap();
+                cur = next;
+            }
+        }
+
+        fn set_hold_destroy(&self, hold: bool) {
+            *self.0.hold_destroy.lock().unwrap() = hold;
+            if !hold {
+                self.0.cv.notify_all();
+            }
+        }
+
+        fn wait_in_destroy(&self, target_ctx: u32) {
+            let mut cur = self.0.in_destroy.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *cur != target_ctx {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for ctx_destroy(ctx={target_ctx})");
+                let (next, _) = self.0.cv.wait_timeout(cur, rem).unwrap();
+                cur = next;
+            }
+        }
+    }
+
+    fn wait_fast_wait_active(dev: &GpuDev) {
+        let g = dev.device();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut l = lock(&g.lanes);
+        while !l.fast_wait_active {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for worker to block on slow lane");
+            let (next, _) = g.slow_cv.wait_timeout(l, rem).unwrap();
+            l = next;
+        }
     }
 
     impl gpu3d::Gpu3d for BlockingBlob3d {
@@ -3075,10 +3139,23 @@ mod blob_import_tests {
         fn capset(&self, _id: u32, _version: u32, _out: &mut [u8]) -> usize {
             0
         }
-        fn ctx_create(&self, _ctx: u32, _capset: u32, _name: &[u8]) -> Result<(), gpu3d::Errno> {
+        fn ctx_create(&self, ctx: u32, _capset: u32, _name: &[u8]) -> Result<(), gpu3d::Errno> {
+            self.0.events.lock().unwrap().push(("ctx_create", ctx));
             Ok(())
         }
-        fn ctx_destroy(&self, _ctx: u32) {}
+        fn ctx_destroy(&self, ctx: u32) {
+            {
+                let mut cur = self.0.in_destroy.lock().unwrap();
+                *cur = ctx;
+                self.0.cv.notify_all();
+            }
+            let mut hold = self.0.hold_destroy.lock().unwrap();
+            while *hold {
+                hold = self.0.cv.wait(hold).unwrap();
+            }
+            *self.0.in_destroy.lock().unwrap() = 0;
+            self.0.events.lock().unwrap().push(("ctx_destroy", ctx));
+        }
         fn submit(&self, _ctx: u32, _commands: &[u8]) -> Result<(), gpu3d::Errno> {
             self.0.submits.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -3113,6 +3190,7 @@ mod blob_import_tests {
             _entries: &[Entry],
             _prepared: gpu3d::PreparedBlob,
         ) -> Result<(), gpu3d::Errno> {
+            self.0.events.lock().unwrap().push(("create_blob", res));
             {
                 let mut cur = self.0.in_blob.lock().unwrap();
                 *cur = res;
@@ -3131,7 +3209,18 @@ mod blob_import_tests {
             Ok(())
         }
         fn unref(&self, res: u32) {
+            {
+                let mut cur = self.0.in_unref.lock().unwrap();
+                *cur = res;
+                self.0.cv.notify_all();
+            }
+            let mut hold = self.0.hold_unref.lock().unwrap();
+            while *hold {
+                hold = self.0.cv.wait(hold).unwrap();
+            }
+            *self.0.in_unref.lock().unwrap() = 0;
             self.0.unrefs.lock().unwrap().push(res);
+            self.0.events.lock().unwrap().push(("unref", res));
         }
         fn set_retire(&self, retire: gpu3d::Retire) {
             *self.0.retire.lock().unwrap() = Some(retire);
@@ -3261,6 +3350,200 @@ mod blob_import_tests {
         let core = lock(&dev.device().core);
         assert!(core.blob(61).is_none());
         assert!(!core.busy_blobs.contains(&61));
+        drop(core);
+        shutdown(&dev);
+    }
+
+    #[test]
+    fn fast_submit_and_fence_proceed_while_slow_unref_holds() {
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let reg = virtio::Registry::new();
+        let renderer = BlockingBlob3d::default();
+        let dev = create_in(&reg, 0, 52, 8, 4, Some(Box::new(renderer.clone())), Arc::new(DummyBoard)).unwrap();
+        let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+
+        for (head, ctx, name) in [(0u16, 1u32, b"app".as_slice()), (2u16, 2u32, b"xnu:backboardd".as_slice())] {
+            let req = 0x20000 + usize::from(head) * 0x100;
+            let resp = 0x21000 + usize::from(head) * 0x20;
+            ram.fill(resp, 0xee, 32);
+            write_ctx_create(&ram, req, ctx, name);
+            d.send_at(0, head, &[(ram.pa(req), 96, false), (ram.pa(resp), 24, true)], false);
+            d.kick(0);
+            idle(&dev);
+            assert_eq!(ram.u32(resp), RESP_OK_NODATA);
+            while d.reap(0).is_some() {}
+        }
+
+        // Create a slow_used blob (ctx=1, res=51) and let the slow lane return to idle (`slow_pending() == false`).
+        let blob_req = 0x28000;
+        let blob_resp = 0x29000;
+        ram.fill(blob_req, 0, 64);
+        ram.fill(blob_resp, 0xee, 32);
+        for (i, v) in
+            [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 51), (7, gpu3d::BLOB_HOST3D), (8, 1), (10, 0x5301), (12, 4096)]
+        {
+            ram.set_u32(blob_req + i * 4, v);
+        }
+        d.send_at(0, 0, &[(ram.pa(blob_req), 14 * 4, false), (ram.pa(blob_resp), 24, true)], false);
+        d.kick(0);
+        idle(&dev);
+        assert_eq!(ram.u32(blob_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+        assert!(!dev.device().slow_pending());
+
+        // UNREF of a slow_used blob must route to `slow_worker` even when `slow_pending()` was false, and holding
+        // inside `b.unref(51)` must not block fast-lane `CMD_SUBMIT_3D` + `submit_fence` on `gpu_op`.
+        renderer.set_hold_unref(true);
+        let unref_req = 0x30000;
+        let unref_resp = 0x31000;
+        ram.fill(unref_req, 0, 32);
+        ram.fill(unref_resp, 0xee, 32);
+        ram.set_u32(unref_req, CMD_RESOURCE_UNREF);
+        ram.set_u32(unref_req + 6 * 4, 51);
+        d.send_at(0, 0, &[(ram.pa(unref_req), 8 * 4, false), (ram.pa(unref_resp), 24, true)], false);
+        d.kick(0);
+        renderer.wait_in_unref(51);
+
+        let sub_req = 0x30400;
+        let sub_resp = 0x31100;
+        ram.fill(sub_req, 0, 64);
+        ram.fill(sub_resp, 0xee, 32);
+        for (i, v) in [(0, CMD_SUBMIT_3D), (1, FLAG_FENCE | FLAG_RING_IDX), (2, 0x78), (4, 2), (6, 4), (8, 0x1234_5678)]
+        {
+            ram.set_u32(sub_req + i * 4, v);
+        }
+        d.send_at(0, 2, &[(ram.pa(sub_req), 9 * 4, false), (ram.pa(sub_resp), 24, true)], false);
+        d.kick(0);
+
+        let mut reaped = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !reaped.contains(&2) && Instant::now() < deadline {
+            if let Some((h, _)) = d.reap(0) {
+                reaped.push(h);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(reaped.contains(&2), "fast submit/submit_fence stalled behind slow unref: {reaped:?}");
+        assert!(!reaped.contains(&0));
+        assert_eq!(ram.u32(sub_resp), RESP_OK_NODATA);
+        assert_eq!(renderer.0.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(renderer.0.fences.load(Ordering::Relaxed), 1);
+
+        renderer.set_hold_unref(false);
+        idle(&dev);
+        assert_eq!(ram.u32(unref_resp), RESP_OK_NODATA);
+        shutdown(&dev);
+    }
+
+    #[test]
+    fn rapid_res_and_ctx_reuse_serialize_behind_slow_teardown() {
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let reg = virtio::Registry::new();
+        let renderer = BlockingBlob3d::default();
+        let dev = create_in(&reg, 0, 53, 8, 4, Some(Box::new(renderer.clone())), Arc::new(DummyBoard)).unwrap();
+        let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+
+        for (head, ctx, name) in [(0u16, 1u32, b"app".as_slice()), (2u16, 2u32, b"xnu:backboardd".as_slice())] {
+            let req = 0x20000 + usize::from(head) * 0x100;
+            let resp = 0x21000 + usize::from(head) * 0x20;
+            ram.fill(resp, 0xee, 32);
+            write_ctx_create(&ram, req, ctx, name);
+            d.send_at(0, head, &[(ram.pa(req), 96, false), (ram.pa(resp), 24, true)], false);
+            d.kick(0);
+            idle(&dev);
+            assert_eq!(ram.u32(resp), RESP_OK_NODATA);
+            while d.reap(0).is_some() {}
+        }
+
+        // Create slow_used blob 61 on ctx=1.
+        let blob_req = 0x28000;
+        let blob_resp = 0x29000;
+        ram.fill(blob_req, 0, 64);
+        ram.fill(blob_resp, 0xee, 32);
+        for (i, v) in
+            [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 61), (7, gpu3d::BLOB_HOST3D), (8, 1), (10, 0x6201), (12, 4096)]
+        {
+            ram.set_u32(blob_req + i * 4, v);
+        }
+        d.send_at(0, 0, &[(ram.pa(blob_req), 14 * 4, false), (ram.pa(blob_resp), 24, true)], false);
+        d.kick(0);
+        idle(&dev);
+        assert_eq!(ram.u32(blob_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+
+        // 1. Rapid CMD_RESOURCE_UNREF(61) -> fast-lane CMD_RESOURCE_CREATE_BLOB(61) must wait until b.unref(61) finishes.
+        renderer.0.events.lock().unwrap().clear();
+        renderer.set_hold_unref(true);
+        let unref_req = 0x30000;
+        let unref_resp = 0x31000;
+        ram.fill(unref_req, 0, 32);
+        ram.fill(unref_resp, 0xee, 32);
+        ram.set_u32(unref_req, CMD_RESOURCE_UNREF);
+        ram.set_u32(unref_req + 6 * 4, 61);
+        d.send_at(0, 0, &[(ram.pa(unref_req), 8 * 4, false), (ram.pa(unref_resp), 24, true)], false);
+        d.kick(0);
+        renderer.wait_in_unref(61);
+
+        let reuse_req = 0x30400;
+        let reuse_resp = 0x31100;
+        ram.fill(reuse_req, 0, 64);
+        ram.fill(reuse_resp, 0xee, 32);
+        for (i, v) in
+            [(0, CMD_RESOURCE_CREATE_BLOB), (4, 2), (6, 61), (7, gpu3d::BLOB_HOST3D), (8, 1), (10, 0x6202), (12, 4096)]
+        {
+            ram.set_u32(reuse_req + i * 4, v);
+        }
+        d.send_at(0, 2, &[(ram.pa(reuse_req), 14 * 4, false), (ram.pa(reuse_resp), 24, true)], false);
+        d.kick(0);
+        wait_fast_wait_active(&dev);
+        renderer.set_hold_unref(false);
+        idle(&dev);
+        assert_eq!(ram.u32(unref_resp), RESP_OK_NODATA);
+        assert_eq!(ram.u32(reuse_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+        {
+            let ev = renderer.0.events.lock().unwrap();
+            let u = ev.iter().position(|&e| e == ("unref", 61)).expect("unref 61");
+            let c = ev.iter().position(|&e| e == ("create_blob", 61)).expect("create_blob 61");
+            assert!(u < c, "res_id reuse raced ahead of slow unref: {ev:?}");
+        }
+
+        // 2. Slow CMD_CTX_DESTROY(1) -> CMD_CTX_CREATE(1) must serialize via `destroying_ctx`.
+        renderer.0.events.lock().unwrap().clear();
+        renderer.set_hold_destroy(true);
+        let d_req = 0x30800;
+        let d_resp = 0x31200;
+        ram.fill(d_req, 0, 32);
+        ram.fill(d_resp, 0xee, 32);
+        ram.set_u32(d_req, CMD_CTX_DESTROY);
+        ram.set_u32(d_req + 4 * 4, 1);
+        d.send_at(0, 4, &[(ram.pa(d_req), 24, false), (ram.pa(d_resp), 24, true)], false);
+        d.kick(0);
+        renderer.wait_in_destroy(1);
+
+        let c_req = 0x30c00;
+        let c_resp = 0x31300;
+        ram.fill(c_resp, 0xee, 32);
+        write_ctx_create(&ram, c_req, 1, b"app2");
+        d.send_at(0, 6, &[(ram.pa(c_req), 96, false), (ram.pa(c_resp), 24, true)], false);
+        d.kick(0);
+        wait_fast_wait_active(&dev);
+        renderer.set_hold_destroy(false);
+        idle(&dev);
+        assert_eq!(ram.u32(d_resp), RESP_OK_NODATA);
+        assert_eq!(ram.u32(c_resp), RESP_OK_NODATA);
+        {
+            let ev = renderer.0.events.lock().unwrap();
+            let d_idx = ev.iter().position(|&e| e == ("ctx_destroy", 1)).expect("ctx_destroy 1");
+            let c_idx = ev.iter().position(|&e| e == ("ctx_create", 1)).expect("ctx_create 1");
+            assert!(d_idx < c_idx, "ctx_id reuse raced ahead of slow ctx_destroy: {ev:?}");
+        }
+        let core = lock(&dev.device().core);
+        assert!(core.destroying_ctx.is_empty());
+        assert!(core.ctx_find(1).is_some());
         drop(core);
         shutdown(&dev);
     }

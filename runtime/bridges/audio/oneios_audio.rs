@@ -116,6 +116,9 @@ mod ndk {
     type SetIndex = unsafe extern "C" fn(*const Attributes, i32, u32) -> i32;
     type SetIndexMuted = unsafe extern "C" fn(*const Attributes, i32, bool, u32) -> i32;
     type SetForceUse = unsafe extern "C" fn(i32, i32) -> i32;
+    type SetPhoneStateUid = unsafe extern "C" fn(i32, u32) -> i32;
+    type SetPhoneState = unsafe extern "C" fn(i32) -> i32;
+    type SetPhoneStateIi = unsafe extern "C" fn(i32, i32) -> i32;
 
     #[derive(Clone, Copy)]
     struct Volume {
@@ -124,6 +127,10 @@ mod ndk {
         set: usize,
         set_muted: usize,
         set_force_use: usize,
+        set_phone_state_uid: usize,
+        set_phone_state: usize,
+        set_phone_state_ii: usize,
+        set_mode: usize,
     }
 
     fn volume() -> Volume {
@@ -152,6 +159,10 @@ mod ndk {
                 set_force_use: f(
                     c"_ZN7android11AudioSystem11setForceUseE24audio_policy_force_use_t25audio_policy_forced_cfg_t",
                 ),
+                set_phone_state_uid: f(c"_ZN7android11AudioSystem13setPhoneStateE12audio_mode_tj"),
+                set_phone_state: f(c"_ZN7android11AudioSystem13setPhoneStateE12audio_mode_t"),
+                set_phone_state_ii: f(c"_ZN7android11AudioSystem13setPhoneStateEii"),
+                set_mode: f(c"_ZN7android11AudioSystem7setModeE12audio_mode_t"),
             }
         })
     }
@@ -320,6 +331,78 @@ mod ndk {
             };
             // SAFETY: resolved `AudioSystem::setForceUse` with `audio_policy_force_use_t` / `audio_policy_forced_cfg_t`.
             unsafe { std::mem::transmute::<usize, SetForceUse>(p)(FOR_COMMUNICATION, cfg) == 0 }
+        }
+        fn volume_index_for(&self, usage: i32, content_type: i32, device: u32) -> (i32, i32) {
+            let v = volume();
+            if v.get == 0 {
+                return (-1, -1);
+            }
+            let attrs = Attributes {
+                content_type: content_type as u32,
+                usage: usage as u32,
+                source: 0,
+                flags: 0,
+                tags: [0; 256],
+            };
+            let mut index = -1;
+            // SAFETY: `v.get` resolved from `AudioSystem::getVolumeIndexForAttributes`; valid `attrs` and `index`.
+            let rc = unsafe { std::mem::transmute::<usize, GetIndex>(v.get)(&attrs, &mut index, device) };
+            (rc, index)
+        }
+        fn volume_max_for(&self, usage: i32, content_type: i32) -> (i32, i32) {
+            let v = volume();
+            if v.max == 0 {
+                return (-1, -1);
+            }
+            let attrs = Attributes {
+                content_type: content_type as u32,
+                usage: usage as u32,
+                source: 0,
+                flags: 0,
+                tags: [0; 256],
+            };
+            let mut max = -1;
+            // SAFETY: `v.max` resolved from `AudioSystem::getMaxVolumeIndexForAttributes`; valid `attrs` and `max`.
+            let rc = unsafe { std::mem::transmute::<usize, GetMax>(v.max)(&attrs, &mut max) };
+            (rc, max)
+        }
+        fn set_volume_index_for(&self, usage: i32, content_type: i32, index: i32, device: u32) -> i32 {
+            let v = volume();
+            let attrs = Attributes {
+                content_type: content_type as u32,
+                usage: usage as u32,
+                source: 0,
+                flags: 0,
+                tags: [0; 256],
+            };
+            // SAFETY: resolved `AudioSystem::setVolumeIndexForAttributes` (muted on Android 16+, non-muted fallback).
+            unsafe {
+                if v.set_muted != 0 {
+                    std::mem::transmute::<usize, SetIndexMuted>(v.set_muted)(&attrs, index, false, device)
+                } else if v.set != 0 {
+                    std::mem::transmute::<usize, SetIndex>(v.set)(&attrs, index, device)
+                } else {
+                    -1
+                }
+            }
+        }
+        fn set_phone_state(&self, mode: i32) -> bool {
+            let v = volume();
+            // SAFETY: resolved `AudioSystem::setPhoneState` / `setMode` symbol with matching C++ ABI signature.
+            unsafe {
+                if v.set_phone_state_uid != 0 {
+                    std::mem::transmute::<usize, SetPhoneStateUid>(v.set_phone_state_uid)(mode, libc::getuid()) == 0
+                } else if v.set_phone_state != 0 {
+                    std::mem::transmute::<usize, SetPhoneState>(v.set_phone_state)(mode) == 0
+                } else if v.set_phone_state_ii != 0 {
+                    std::mem::transmute::<usize, SetPhoneStateIi>(v.set_phone_state_ii)(mode, libc::getuid() as i32)
+                        == 0
+                } else if v.set_mode != 0 {
+                    std::mem::transmute::<usize, SetPhoneState>(v.set_mode)(mode) == 0
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -538,22 +621,36 @@ mod ndk {
     pub struct NdkVoiceCodecFactory;
 
     impl VoiceCodecFactory for NdkVoiceCodecFactory {
+        fn create_amr_wb_decoder(&self) -> Option<Box<dyn VoiceCodec>> {
+            let dec = CodecSide::open(c"audio/amr-wb", 16_000, None)?;
+            Some(Box::new(NdkVoiceCodec { enc: None, dec: Some(dec), scratch: Vec::with_capacity(640) }))
+        }
+
+        fn create_amr_wb_encoder(&self) -> Option<Box<dyn VoiceCodec>> {
+            let enc = CodecSide::open(c"audio/amr-wb", 16_000, Some(23_850))?;
+            Some(Box::new(NdkVoiceCodec { enc: Some(enc), dec: None, scratch: Vec::with_capacity(640) }))
+        }
+
+        fn create_amr_nb_decoder(&self) -> Option<Box<dyn VoiceCodec>> {
+            let dec = CodecSide::open(c"audio/3gpp", 8_000, None)?;
+            Some(Box::new(NdkVoiceCodec { enc: None, dec: Some(dec), scratch: Vec::with_capacity(320) }))
+        }
+
+        fn create_amr_nb_encoder(&self) -> Option<Box<dyn VoiceCodec>> {
+            let enc = CodecSide::open(c"audio/3gpp", 8_000, Some(12_200))?;
+            Some(Box::new(NdkVoiceCodec { enc: Some(enc), dec: None, scratch: Vec::with_capacity(320) }))
+        }
+
         fn create_amr_wb(&self) -> Option<Box<dyn VoiceCodec>> {
-            let enc = CodecSide::open(c"audio/amr-wb", 16_000, Some(23_850));
-            let dec = CodecSide::open(c"audio/amr-wb", 16_000, None);
-            if enc.is_none() && dec.is_none() {
-                return None;
-            }
-            Some(Box::new(NdkVoiceCodec { enc, dec, scratch: Vec::with_capacity(640) }))
+            let enc = CodecSide::open(c"audio/amr-wb", 16_000, Some(23_850))?;
+            let dec = CodecSide::open(c"audio/amr-wb", 16_000, None)?;
+            Some(Box::new(NdkVoiceCodec { enc: Some(enc), dec: Some(dec), scratch: Vec::with_capacity(640) }))
         }
 
         fn create_amr_nb(&self) -> Option<Box<dyn VoiceCodec>> {
-            let enc = CodecSide::open(c"audio/3gpp", 8_000, Some(12_200));
-            let dec = CodecSide::open(c"audio/3gpp", 8_000, None);
-            if enc.is_none() && dec.is_none() {
-                return None;
-            }
-            Some(Box::new(NdkVoiceCodec { enc, dec, scratch: Vec::with_capacity(320) }))
+            let enc = CodecSide::open(c"audio/3gpp", 8_000, Some(12_200))?;
+            let dec = CodecSide::open(c"audio/3gpp", 8_000, None)?;
+            Some(Box::new(NdkVoiceCodec { enc: Some(enc), dec: Some(dec), scratch: Vec::with_capacity(320) }))
         }
     }
 }

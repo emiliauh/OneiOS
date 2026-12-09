@@ -335,6 +335,7 @@ pub struct RtpMediaSession {
     pub silent_test: bool,
     pub muted: bool,
     pub hold: bool,
+    pub early_media_sendonly: bool,
     pub remote_addr: Option<SocketAddr>,
     pub remote_from_sdp: bool,
     pub jitter_enabled: bool,
@@ -357,6 +358,7 @@ impl std::fmt::Debug for RtpMediaSession {
             .field("silent_test", &self.silent_test)
             .field("muted", &self.muted)
             .field("hold", &self.hold)
+            .field("early_media_sendonly", &self.early_media_sendonly)
             .field("tx_packets", &self.tx_packets)
             .field("rx_packets", &self.rx_packets)
             .field("rx_suppressed_audio_packets", &self.rx_suppressed_audio_packets)
@@ -377,6 +379,7 @@ impl RtpMediaSession {
             silent_test,
             muted: false,
             hold: false,
+            early_media_sendonly: false,
             remote_addr: None,
             remote_from_sdp: false,
             jitter_enabled: false,
@@ -426,10 +429,11 @@ impl RtpMediaSession {
         self.bind_udp_on_ifname(local_ip, local_port, Some(remote_addr), None)
     }
 
-    /// Generates and (if socket bound) sends one 20 ms RTP packet (silence/comfort-noise when `silent_test`, `muted`, or `hold`).
+    /// Generates and (if socket bound) sends one 20 ms RTP packet (silence/comfort-noise when `silent_test`, `muted`,
+    /// `hold`, or `early_media_sendonly`).
     pub fn step_tx_frame(&mut self) -> Vec<u8> {
         let samples_per_frame = codec_samples_per_20ms(self.codec) as usize;
-        let payload = if self.silent_test || self.muted || self.hold {
+        let payload = if self.silent_test || self.muted || self.hold || self.early_media_sendonly {
             silence_payload_for(self.codec, self.amr_octet_aligned)
         } else if let Some(hook) = &self.audio_hook {
             match self.codec {
@@ -628,7 +632,10 @@ impl RtpMediaSession {
     pub fn poll_rx(&mut self) -> Vec<RtpRxEvent> {
         let mut out = Vec::new();
         let mut buf = [0u8; 2048];
-        while let Some(sock) = &self.socket {
+        for _ in 0..64 {
+            let Some(sock) = &self.socket else {
+                break;
+            };
             match sock.recv_from(&mut buf) {
                 Ok((n, src)) => {
                     if let Some(pkt) = RtpPacket::decode(&buf[..n]) {
@@ -910,5 +917,26 @@ mod tests {
         oa_sess.amr_octet_aligned = true;
         let oa_pkt = RtpPacket::decode(&oa_sess.step_tx_frame()).unwrap();
         assert_eq!(oa_pkt.payload, vec![0xF0, 0x78]);
+    }
+
+    #[test]
+    fn early_media_sendonly_suppresses_tx_mic_until_cleared() {
+        let hook = Arc::new(SpyHook::new());
+        let mut storage = vec![0x04u8];
+        storage.extend((0..17).map(|i| (i * 5) as u8));
+        storage[17] &= 0xf0;
+        *hook.tx_codec_frame.lock().unwrap() = Some(storage.clone());
+
+        let mut sess = RtpMediaSession::new(ImsCodec::AmrWb, PT_AMR_WB, PT_DTMF, 0x8888, false);
+        sess.amr_octet_aligned = false;
+        sess.early_media_sendonly = true;
+        sess.set_audio_hook(Some(hook));
+
+        let suppressed = RtpPacket::decode(&sess.step_tx_frame()).unwrap();
+        assert_eq!(suppressed.payload, AMR_SILENCE_NO_DATA_BE.to_vec());
+
+        sess.early_media_sendonly = false;
+        let active = RtpPacket::decode(&sess.step_tx_frame()).unwrap();
+        assert_ne!(active.payload, AMR_SILENCE_NO_DATA_BE.to_vec());
     }
 }

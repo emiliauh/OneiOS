@@ -25,6 +25,10 @@
 #ifndef OB_CELL_IOC_SET_DATA
 #define OB_CELL_IOC_SET_DATA 0x80044301u
 #endif
+/* Optional manager flag indicating active SMS-over-IMS registration (off by default). */
+#ifndef OB_CELL_MGR_FLAG_SMS_OVER_IMS
+#define OB_CELL_MGR_FLAG_SMS_OVER_IMS (1u << 4)
+#endif
 
 /* Fallback PDP config ABI until drivers/cell/oneios_cell_proto.h defines OB_CELL_PDP_CFG_VERSION. */
 #ifndef OB_CELL_PDP_CFG_VERSION
@@ -838,6 +842,33 @@ cellui_ims_status_display(const struct ob_cell_manager_state *mgr)
 	}
 }
 
+/* Returns true only when IMS itself is registered (mgr->ims_reg_state == 1, or RF flag if mgr is absent). */
+static inline bool
+cellui_ims_is_registered(const struct ob_cell_rf_state *rf, const struct ob_cell_manager_state *mgr)
+{
+	if (mgr) {
+		return mgr->ims_reg_state == 1u;
+	}
+	return rf && rf->valid && (rf->flags & OB_CELL_RF_FLAG_IMS_REGISTERED) != 0u;
+}
+
+/* Computes CTIMSRegistrationStatus Voice/SMS booleans; SMS-over-IMS stays NO unless explicitly active. */
+static inline void
+cellui_ims_registration_caps(const struct ob_cell_rf_state *rf,
+                             const struct ob_cell_manager_state *mgr,
+                             bool *voice_out,
+                             bool *sms_out)
+{
+	bool voice = cellui_ims_is_registered(rf, mgr);
+	bool sms = voice && mgr && (mgr->flags & OB_CELL_MGR_FLAG_SMS_OVER_IMS) != 0u;
+	if (voice_out) {
+		*voice_out = voice;
+	}
+	if (sms_out) {
+		*sms_out = sms;
+	}
+}
+
 static inline size_t
 cellui_validate_apn_input(const char *raw, char *out, size_t cap)
 {
@@ -1384,7 +1415,7 @@ cellui_ftm_format_sections(const struct ob_cell_rf_state *rf,
 	cellui_ftm_add_row(out, "Data Link", data_val);
 
 	/* 6. VoLTE / IMS */
-	const char *ims_val = (has_rf && (rf->flags & OB_CELL_RF_FLAG_IMS_REGISTERED) != 0u)
+	const char *ims_val = cellui_ims_is_registered(has_rf ? rf : NULL, mgr)
 	    ? "VoLTE / IMS Registered"
 	    : cellui_ims_status_display(mgr);
 	cellui_ftm_add_row(out, "VoLTE / IMS", ims_val);

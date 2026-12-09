@@ -45,7 +45,15 @@ pub unsafe fn oneios_d2k_set_guest_blob_chunks(_: u32, _: u64, fds: *const c_int
     }
     NO
 }
-pub unsafe fn oneios_d2k_get_blob(_: u32, _: u32, _: u64, _: u64, _: u32) -> c_int {
+pub unsafe fn oneios_d2k_get_blob_begin(_: u32, _: u32, _: u64, _: u64, _: u32, out_work: *mut *mut c_void) -> c_int {
+    if !out_work.is_null() {
+        // SAFETY: caller passes a valid out pointer.
+        unsafe { *out_work = std::ptr::null_mut() };
+    }
+    NO
+}
+pub unsafe fn oneios_d2k_get_blob_import(_: *mut c_void) {}
+pub unsafe fn oneios_d2k_get_blob_finish(_: *mut c_void) -> c_int {
     NO
 }
 pub unsafe fn oneios_d2k_resource_map(_: u32, _: *mut *mut c_void, _: *mut u64, _: *mut u32) -> c_int {
@@ -54,7 +62,11 @@ pub unsafe fn oneios_d2k_resource_map(_: u32, _: *mut *mut c_void, _: *mut u64, 
 pub unsafe fn oneios_d2k_attach(_: u32, _: u32, _: bool, _: *const c_int, _: *const u64, _: c_uint) -> c_int {
     NO
 }
-pub unsafe fn oneios_d2k_unref(_: u32) {}
+pub unsafe fn oneios_d2k_unref_begin(_: u32) -> *mut c_void {
+    std::ptr::null_mut()
+}
+pub unsafe fn oneios_d2k_unref_free_unlocked(_: *mut c_void) {}
+pub unsafe fn oneios_d2k_unref_finish(_: *mut c_void) {}
 pub unsafe fn oneios_d2k_policy_priority(_: c_uint) -> c_uint {
     0
 }

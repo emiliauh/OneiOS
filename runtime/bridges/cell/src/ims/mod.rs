@@ -545,6 +545,10 @@ impl TcpSipTransport {
                 Ok(n) => {
                     self.rx_buf.extend_from_slice(&tmp[..n]);
                     if self.rx_buf.len() >= TCP_SIP_BUF_CAP * 2 {
+                        if find_sip_header_end(&self.rx_buf).is_none() {
+                            self.rx_buf.clear();
+                            return Err("SIP header exceeds 64 KiB".into());
+                        }
                         break;
                     }
                 }
@@ -1156,16 +1160,26 @@ fn summarize_sdp_qos(sdp: &str) -> String {
 }
 
 fn format_sip_response_diag(msg: &SipMessage, code: i32) -> String {
-    if !(code == 180 || code == 183 || code == 200 || (400..=699).contains(&code)) {
+    if !(code == 180 || code == 183 || code == 200 || (300..=699).contains(&code)) {
         return String::new();
     }
     let mut parts = Vec::new();
+    if code >= 300 {
+        if let SipStartLine::Response { reason, .. } = &msg.start {
+            let clean = sanitize_sip_diag_header(reason, 64);
+            if !clean.is_empty() {
+                parts.push(format!("phrase=\"{clean}\""));
+            }
+        }
+    }
     for (label, hdr) in [
         ("require", "Require"),
         ("supported", "Supported"),
         ("p_early_media", "P-Early-Media"),
         ("reason", "Reason"),
         ("warning", "Warning"),
+        ("error_info", "Error-Info"),
+        ("retry_after", "Retry-After"),
     ] {
         let vals = msg.headers_all(hdr);
         if !vals.is_empty() {
@@ -1190,6 +1204,61 @@ fn format_sip_response_diag(msg: &SipMessage, code: i32) -> String {
         }
     }
     parts.join(" ")
+}
+
+fn classify_pau_shape(uri: &str) -> &'static str {
+    let lower = uri.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("tel:") {
+        if rest.starts_with('+') {
+            "tel:+e164"
+        } else {
+            "tel:other"
+        }
+    } else if let Some(rest) = lower.strip_prefix("sip:").or_else(|| lower.strip_prefix("sips:")) {
+        let sips = lower.starts_with("sips:");
+        let user = rest.split('@').next().unwrap_or("");
+        if let Some(digits) = user.strip_prefix('+') {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return if sips { "sips:+e164" } else { "sip:+e164" };
+            }
+        }
+        if (14..=16).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_digit()) {
+            return if sips { "sips:imsi" } else { "sip:imsi" };
+        }
+        if user.is_empty() {
+            if sips {
+                "sips:domain"
+            } else {
+                "sip:domain"
+            }
+        } else if sips {
+            "sips:other"
+        } else {
+            "sip:other"
+        }
+    } else {
+        "other"
+    }
+}
+
+fn early_media_sendonly_from_headers(vals: &[String]) -> Option<bool> {
+    let mut saw_sendonly = false;
+    for hdr in vals {
+        for tok in hdr.split([',', ';', ' ', '\t']) {
+            let t = tok.trim().to_ascii_lowercase();
+            if matches!(t.as_str(), "sendrecv" | "recvonly") {
+                return Some(false);
+            }
+            if matches!(t.as_str(), "sendonly" | "inactive") {
+                saw_sendonly = true;
+            }
+        }
+    }
+    if saw_sendonly {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 fn log_sip_summary(dir: &str, msg: &SipMessage, local_call_id: Option<u32>, via: &str, bytes: usize) {
@@ -1258,6 +1327,7 @@ pub struct ImsEngine {
     tcp_needs_idle_recovery: bool,
     uses_live_transport: bool,
     configured_once: bool,
+    pub sms_over_ims_active: bool,
     active_sec: Option<SecurityAgreement>,
     xfrm_stat_baseline: BTreeMap<String, u64>,
     sim_aka: Option<Arc<dyn SimAkaBackend>>,
@@ -1317,6 +1387,7 @@ impl ImsEngine {
             tcp_needs_idle_recovery: false,
             uses_live_transport: false,
             configured_once: false,
+            sms_over_ims_active: false,
             active_sec: None,
             xfrm_stat_baseline: read_xfrm_stats(),
             sim_aka: None,
@@ -1363,7 +1434,13 @@ impl ImsEngine {
     }
 
     pub fn status_flags(&self) -> u32 {
-        self.probe.as_ref().map_or(0, |p| p.status_flags(self.ipsec_guard.is_some()))
+        self.probe.as_ref().map_or(0, |p| {
+            p.status_flags_for(
+                self.ipsec_guard.is_some(),
+                self.reg_state() == ImsRegState::Registered,
+                self.sms_over_ims_active,
+            )
+        })
     }
 
     pub fn active_codec(&self) -> ImsCodec {
@@ -1416,6 +1493,7 @@ impl ImsEngine {
         self.failed_retry_backoff = FAILED_REG_BACKOFF_INITIAL;
         self.tcp_needs_idle_recovery = false;
         self.uses_live_transport = false;
+        self.sms_over_ims_active = false;
         if self.transport.is_some() {
             self.auto_subscribe_reg = false;
         }
@@ -1459,10 +1537,11 @@ impl ImsEngine {
                 .as_ref()
                 .map_or(("none", "none", ua.cfg.pcscf_port), |s| (s.alg.sip_name(), s.ealg.sip_name(), s.port_s));
             let hdr_names = resp.headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(",");
+            let pau_shapes = ua.associated_uris.iter().map(|u| classify_pau_shape(u)).collect::<Vec<_>>().join(",");
             onebridges::log::log(
                 onebridges::log::Level::Info,
                 &format!(
-                    "cell: ims: REGISTER 200 OK expires={} service_route_count={} pau_count={} alg={alg} ealg={ealg} port_s={} pcscf_port_s={pcscf_port_s} headers={hdr_names}",
+                    "cell: ims: REGISTER 200 OK expires={} service_route_count={} pau_count={} pau_shapes=[{pau_shapes}] alg={alg} ealg={ealg} port_s={} pcscf_port_s={pcscf_port_s} headers={hdr_names}",
                     ua.reg_expires_secs,
                     ua.service_routes.len(),
                     ua.associated_uris.len(),
@@ -1988,7 +2067,9 @@ impl ImsEngine {
                     }
                 }
             }
-            self.rtp_sessions.remove(&call_id);
+            if let Some(sess) = self.rtp_sessions.remove(&call_id) {
+                sess.send_rtcp_bye();
+            }
             if let Some(ua) = &mut self.ua {
                 if let Some(act) = ua.mark_call_failed(call_id, 408) {
                     onebridges::log::log(
@@ -2180,6 +2261,7 @@ impl ImsEngine {
                 let via_tag = format_via_tag("DLG", rx_tag);
                 log_sip_summary("rx", &msg, Some(call_id), &via_tag, bytes.len());
                 let mut dead_sa_retry_tx: Option<PendingInviteTx> = None;
+                let mut retry_invite_meta: Option<(String, u16, bool)> = None;
                 if msg.cseq().is_some_and(|(_, m)| m == "INVITE") {
                     if (100..200).contains(code) {
                         if let Some(tx) = self.pending_invites.get_mut(&call_id) {
@@ -2187,6 +2269,9 @@ impl ImsEngine {
                         }
                     } else if *code >= 200 {
                         let removed = self.pending_invites.remove(&call_id);
+                        if let Some(tx) = &removed {
+                            retry_invite_meta = Some((tx.callee.clone(), tx.rtp_port, tx.silent_test));
+                        }
                         if *code == 408 && self.sim_aka.is_some() {
                             if let Some(tx) = removed {
                                 if !tx.got_provisional && !tx.sa_retried {
@@ -2196,6 +2281,11 @@ impl ImsEngine {
                         }
                     }
                 }
+                let pem_sendonly = if (180..=183).contains(code) {
+                    early_media_sendonly_from_headers(&msg.headers_all("P-Early-Media"))
+                } else {
+                    None
+                };
                 let dlg_via_tcp = ua.dialog(call_id).is_some_and(|d| d.via_tcp);
                 let force_tcp = ua.cfg.transport == SipTransportKind::Tcp || dlg_via_tcp;
                 let actions = ua.handle_call_response(call_id, &msg).map_err(ImsEngineError::Sip)?;
@@ -2204,13 +2294,45 @@ impl ImsEngine {
                         SipCallAction::SendMessage(out_msg) => {
                             if let Some(tp) = self.transport.as_mut() {
                                 let mut cloned = out_msg.clone();
-                                Self::send_sip_msg(&mut **tp, &mut cloned, remote, Some(call_id), force_tcp, true)?;
+                                match Self::send_sip_msg(&mut **tp, &mut cloned, remote, Some(call_id), force_tcp, true)
+                                {
+                                    Ok(via_tcp) => {
+                                        if matches!(&cloned.start, SipStartLine::Request { method, .. } if method == "INVITE")
+                                        {
+                                            if let Some((callee, rtp_port, silent_test)) = retry_invite_meta.take() {
+                                                let now = Instant::now();
+                                                self.pending_invites.insert(
+                                                    call_id,
+                                                    PendingInviteTx {
+                                                        msg: cloned,
+                                                        remote,
+                                                        via_tcp,
+                                                        started_at: now,
+                                                        next_retransmit_at: now + Duration::from_millis(500),
+                                                        interval: Duration::from_millis(500),
+                                                        got_provisional: false,
+                                                        sa_retried: false,
+                                                        callee,
+                                                        rtp_port,
+                                                        silent_test,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        onebridges::log::log(
+                                            onebridges::log::Level::Info,
+                                            &format!("cell: ims: dialog reply send failed call={call_id}: {e}"),
+                                        );
+                                    }
+                                }
                             }
                         }
                         SipCallAction::StateChanged { call_id, phase, media, .. } => {
                             if matches!(phase, SipCallPhase::Alerting | SipCallPhase::Active | SipCallPhase::Holding) {
-                                if let Some(m) = media {
-                                    if let Some(sess) = self.rtp_sessions.get_mut(call_id) {
+                                if let Some(sess) = self.rtp_sessions.get_mut(call_id) {
+                                    if let Some(m) = media {
                                         sess.codec = m.codec;
                                         sess.payload_type = m.codec_pt;
                                         sess.amr_octet_aligned = m.amr_octet_aligned;
@@ -2219,13 +2341,20 @@ impl ImsEngine {
                                         }
                                         sess.remote_addr = Some(SocketAddr::new(m.remote_ip, m.rtp_port));
                                         sess.remote_from_sdp = true;
-                                        sess.hold = *phase == SipCallPhase::Holding;
+                                    }
+                                    sess.hold = *phase == SipCallPhase::Holding;
+                                    if *phase == SipCallPhase::Active {
+                                        sess.early_media_sendonly = false;
+                                    } else if let Some(sendonly) = pem_sendonly {
+                                        sess.early_media_sendonly = sendonly;
                                     }
                                 }
                             } else if matches!(phase, SipCallPhase::Ended | SipCallPhase::Failed) {
                                 self.pending_invites.remove(call_id);
                                 if dead_sa_retry_tx.is_none() {
-                                    self.rtp_sessions.remove(call_id);
+                                    if let Some(sess) = self.rtp_sessions.remove(call_id) {
+                                        sess.send_rtcp_bye();
+                                    }
                                 }
                             }
                         }
@@ -2275,9 +2404,17 @@ impl ImsEngine {
                         log_sip_summary("tx", r, None, "SRV", raw.len());
                     }
                 }
-                if let Some(SipIncomingEvent::RemoteEnded { call_id }) = &ev {
-                    self.pending_invites.remove(call_id);
-                    self.rtp_sessions.remove(call_id);
+                match &ev {
+                    Some(SipIncomingEvent::RemoteEnded { call_id }) => {
+                        self.pending_invites.remove(call_id);
+                        if let Some(sess) = self.rtp_sessions.remove(call_id) {
+                            sess.send_rtcp_bye();
+                        }
+                    }
+                    Some(SipIncomingEvent::SmsReceived { .. }) => {
+                        self.sms_over_ims_active = true;
+                    }
+                    _ => {}
                 }
                 Ok((Vec::new(), ev))
             }
@@ -2317,6 +2454,9 @@ impl ImsEngine {
             };
             if let SipStartLine::Response { code, .. } = resp.start {
                 if resp.header("Call-ID").unwrap_or("") == expected_cid && (200..700).contains(&code) {
+                    if (200..300).contains(&code) {
+                        self.sms_over_ims_active = true;
+                    }
                     return Ok(ImsSmsSendResult { sip_code: code, rp_mr });
                 }
             }
@@ -2466,11 +2606,12 @@ mod tests {
                 .unwrap();
             assert_eq!(code, 200);
             assert_eq!(eng.reg_state(), ImsRegState::Registered);
-            assert_eq!(eng.status_flags(), 0x0f);
+            assert_eq!(eng.status_flags(), 0x07);
 
             let sms_res = eng.send_ims_sms_pdu("+15550001111", 5, "smsc", &[1, 2, 3], Duration::from_secs(1)).unwrap();
             assert_eq!(sms_res.sip_code, 202);
             assert_eq!(sms_res.rp_mr, 5);
+            assert_eq!(eng.status_flags(), 0x0f);
         }
 
         // Verify XFRM guard removed all 4 policies and 4 SAs on Drop
@@ -3253,6 +3394,92 @@ mod tests {
         assert!(!diag.contains("2001:1890"), "{diag}");
         assert!(!diag.contains("5551234567"), "{diag}");
         assert!(!diag.contains("50010"), "{diag}");
+
+        // >= 300 responses log reason phrase, Error-Info, and Retry-After privacy-safely.
+        let mut r480 = SipMessage::response(480, "Temporarily Unavailable");
+        r480.push_header("Reason", "Q.850;cause=31;text=\"Normal, unspecified\"");
+        r480.push_header("Error-Info", "<sip:err@2001:1890:1001:2::1>;param=1");
+        r480.push_header("Retry-After", "30");
+        let diag480 = format_sip_response_diag(&r480, 480);
+        assert!(diag480.contains("phrase=\"Temporarily Unavailable\""), "{diag480}");
+        assert!(diag480.contains("reason=\"Q.850;cause=31;text='Normal, unspecified'\""), "{diag480}");
+        assert!(diag480.contains("retry_after=\"30\""), "{diag480}");
+        assert!(diag480.contains("error_info="), "{diag480}");
+        assert!(!diag480.contains("2001:1890"), "{diag480}");
+
+        // PAU shape classifier never exposes phone numbers or IMSIs.
+        assert_eq!(classify_pau_shape("sip:310410123456789@ims.mnc410.mcc310.3gppnetwork.org"), "sip:imsi");
+        assert_eq!(classify_pau_shape("sip:+15125551234@ims.mnc410.mcc310.3gppnetwork.org"), "sip:+e164");
+        assert_eq!(classify_pau_shape("tel:+15125551234"), "tel:+e164");
+
+        assert_eq!(early_media_sendonly_from_headers(&["sendonly".to_owned()]), Some(true));
+        assert_eq!(early_media_sendonly_from_headers(&["sendrecv".to_owned()]), Some(false));
+        assert_eq!(early_media_sendonly_from_headers(&[]), None);
+    }
+
+    #[test]
+    fn handle_sip_480_cleans_rtp_and_call_even_if_ack_send_fails() {
+        #[derive(Clone)]
+        struct FailAfterDialTransport {
+            fail_send: Arc<AtomicBool>,
+        }
+        impl SipTransport for FailAfterDialTransport {
+            fn send_to(&mut self, _bytes: &[u8], _dst: SocketAddr) -> Result<(), String> {
+                if self.fail_send.load(Ordering::Relaxed) {
+                    Err("broken tcp".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn recv_from(
+                &mut self,
+                _buf: &mut [u8],
+                _timeout: Duration,
+            ) -> Result<Option<(usize, SocketAddr)>, String> {
+                Ok(None)
+            }
+        }
+
+        let (probe, id, pcscf) = make_test_probe_and_id();
+        let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let rx: RxQueue = Arc::new(Mutex::new(VecDeque::from(vec![
+            (r401.encode(), SocketAddr::new(pcscf, 5060)),
+            (r200.encode(), SocketAddr::new(pcscf, 6101)),
+        ])));
+        let mut eng = ImsEngine::new();
+        eng.configure(probe, id, Some(Box::new(MockTransport { sent, rx }))).unwrap();
+        eng.register(&TestSim, &|| Box::new(MockXfrmBackend(Arc::default())), Duration::from_secs(1)).unwrap();
+
+        eng.dial(2, "611", 40000, false).unwrap();
+        assert!(eng.rtp_sessions.contains_key(&2));
+        let inv_hdrs = eng.ua.as_ref().unwrap().dialog(2).unwrap().sip_call_id.clone();
+
+        // 183 with P-Early-Media: sendonly enables early_media_sendonly, 200/480 cleans up cleanly.
+        let mut r183 = SipMessage::response(183, "Session Progress");
+        r183.push_header("Call-ID", inv_hdrs.clone());
+        r183.push_header("CSeq", "1 INVITE");
+        r183.push_header("To", "<sip:611@ims>;tag=srv1");
+        r183.push_header("P-Early-Media", "sendonly");
+        r183.push_header("Content-Type", "application/sdp");
+        r183.body = b"v=0\r\no=- 1 1 IN IP6 2001:1890:1001:2::9\r\ns=-\r\nc=IN IP6 2001:1890:1001:2::9\r\nt=0 0\r\nm=audio 50010 RTP/AVP 104\r\na=rtpmap:104 AMR-WB/16000\r\na=sendrecv\r\n".to_vec();
+        let _ = eng.handle_sip_bytes(&r183.encode()).unwrap();
+        assert!(eng.rtp_sessions[&2].early_media_sendonly);
+
+        // Now force transport send failures during 480 ACK so we verify cleanup still runs!
+        let fail_flag = Arc::new(AtomicBool::new(true));
+        eng.transport = Some(Box::new(FailAfterDialTransport { fail_send: Arc::clone(&fail_flag) }));
+
+        let mut r480 = SipMessage::response(480, "Temporarily Unavailable");
+        r480.push_header("Call-ID", inv_hdrs);
+        r480.push_header("CSeq", "1 INVITE");
+        r480.push_header("To", "<sip:611@ims>;tag=srv1");
+        let (acts, _) = eng.handle_sip_bytes(&r480.encode()).unwrap();
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, SipCallAction::StateChanged { call_id: 2, phase: SipCallPhase::Failed, .. })));
+        assert!(!eng.rtp_sessions.contains_key(&2), "RTP session must be removed on 480 even if ACK send fails");
+        assert!(!eng.ua.as_ref().unwrap().has_active_dialogs(), "dialog must be closed on 480");
     }
 
     #[test]

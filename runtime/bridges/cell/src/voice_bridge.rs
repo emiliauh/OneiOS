@@ -1139,6 +1139,27 @@ mod tests {
         }
     }
 
+    type SharedRxQueue = Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>>;
+
+    struct SharedVoiceSip {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        rx: SharedRxQueue,
+    }
+    impl SipTransport for SharedVoiceSip {
+        fn send_to(&mut self, bytes: &[u8], _remote: SocketAddr) -> Result<(), String> {
+            self.sent.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+        fn recv_from(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<Option<(usize, SocketAddr)>, String> {
+            let Some((m, a)) = self.rx.lock().unwrap().pop_front() else {
+                return Ok(None);
+            };
+            let n = m.len().min(buf.len());
+            buf[..n].copy_from_slice(&m[..n]);
+            Ok(Some((n, a)))
+        }
+    }
+
     struct MockXfrm;
     impl XfrmBackend for MockXfrm {
         fn add_sa(&self, _: &IpsecSaSpec) -> Result<(), i32> {
@@ -1455,27 +1476,6 @@ mod tests {
     fn volte_tick_timers_15s_active_keepalive_failed_recovery_and_be_amr_wb_silence() {
         use crate::ims::rtp::{RtpPacket, AMR_SILENCE_NO_DATA_BE};
 
-        type SharedRxQueue = Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>>;
-
-        struct SharedVoiceSip {
-            sent: Arc<Mutex<Vec<Vec<u8>>>>,
-            rx: SharedRxQueue,
-        }
-        impl SipTransport for SharedVoiceSip {
-            fn send_to(&mut self, bytes: &[u8], _remote: SocketAddr) -> Result<(), String> {
-                self.sent.lock().unwrap().push(bytes.to_vec());
-                Ok(())
-            }
-            fn recv_from(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<Option<(usize, SocketAddr)>, String> {
-                let Some((m, a)) = self.rx.lock().unwrap().pop_front() else {
-                    return Ok(None);
-                };
-                let n = m.len().min(buf.len());
-                buf[..n].copy_from_slice(&m[..n]);
-                Ok(Some((n, a)))
-            }
-        }
-
         let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let rx = Arc::new(Mutex::new(VecDeque::new()));
@@ -1606,7 +1606,7 @@ mod tests {
         }
 
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let rx: Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let rx: SharedRxQueue = Arc::new(Mutex::new(VecDeque::new()));
         let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
         let mut r401 = SipMessage::response(401, "Unauthorized");
         r401.push_header("CSeq", "1 REGISTER");

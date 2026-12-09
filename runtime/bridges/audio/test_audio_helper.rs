@@ -268,10 +268,8 @@ impl FakeStream {
             self.fake.late(now - due);
             let pull = i64::from(self.pull);
             let stall_comm = self.fake.k().stall_comm_read && self.perf == PERF_NONE && self.sharing == SHARING_SHARED;
-            let took = if stall_comm {
-                false
-            } else if self.mmap && self.fake.k().dead_mmap {
-                false // the DSP never started (or stopped): the stream takes nothing
+            let took = if stall_comm || (self.mmap && self.fake.k().dead_mmap) {
+                false // stalled comm stream or the DSP never started / stopped: the stream takes nothing
             } else if self.mmap {
                 // A short buffer is an xrun (the DSP plays what is there, then stale data or silence). Counted in the
                 // client's frames, as AAudio's catch-up keeps them: the read never passes the write.

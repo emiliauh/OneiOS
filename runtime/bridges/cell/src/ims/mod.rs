@@ -1241,7 +1241,7 @@ fn classify_pau_shape(uri: &str) -> &'static str {
     }
 }
 
-fn early_media_sendonly_from_headers(vals: &[String]) -> Option<bool> {
+fn early_media_sendonly_from_headers(vals: &[&str]) -> Option<bool> {
     let mut saw_sendonly = false;
     for hdr in vals {
         for tok in hdr.split([',', ';', ' ', '\t']) {
@@ -2490,6 +2490,7 @@ mod tests {
     use crate::iradio_voice::{base64_encode, SimAuthKeys, SimAuthResult};
     use std::collections::VecDeque;
     use std::net::IpAddr;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
     type SentLog = Arc<Mutex<Vec<(Vec<u8>, SocketAddr)>>>;
@@ -3412,8 +3413,8 @@ mod tests {
         assert_eq!(classify_pau_shape("sip:+15125551234@ims.mnc410.mcc310.3gppnetwork.org"), "sip:+e164");
         assert_eq!(classify_pau_shape("tel:+15125551234"), "tel:+e164");
 
-        assert_eq!(early_media_sendonly_from_headers(&["sendonly".to_owned()]), Some(true));
-        assert_eq!(early_media_sendonly_from_headers(&["sendrecv".to_owned()]), Some(false));
+        assert_eq!(early_media_sendonly_from_headers(&["sendonly"]), Some(true));
+        assert_eq!(early_media_sendonly_from_headers(&["sendrecv"]), Some(false));
         assert_eq!(early_media_sendonly_from_headers(&[]), None);
     }
 
@@ -3443,10 +3444,10 @@ mod tests {
         let (probe, id, pcscf) = make_test_probe_and_id();
         let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let rx: RxQueue = Arc::new(Mutex::new(VecDeque::from(vec![
+        let rx = VecDeque::from(vec![
             (r401.encode(), SocketAddr::new(pcscf, 5060)),
             (r200.encode(), SocketAddr::new(pcscf, 6101)),
-        ])));
+        ]);
         let mut eng = ImsEngine::new();
         eng.configure(probe, id, Some(Box::new(MockTransport { sent, rx }))).unwrap();
         eng.register(&TestSim, &|| Box::new(MockXfrmBackend(Arc::default())), Duration::from_secs(1)).unwrap();

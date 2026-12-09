@@ -2314,7 +2314,7 @@ mod tests {
         );
         assert_eq!(
             normalize_callee_uri("01761234567", "ims.mnc001.mcc262.3gppnetwork.org"),
-            "sip:01761234567@ims.mnc001.mcc262.3gppnetwork.org;user=phone"
+            "sip:01761234567;phone-context=ims.mnc001.mcc262.3gppnetwork.org@ims.mnc001.mcc262.3gppnetwork.org;user=phone"
         );
         assert_eq!(
             normalize_callee_uri("+15551234567", dom),

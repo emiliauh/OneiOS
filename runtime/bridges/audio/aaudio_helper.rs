@@ -4366,6 +4366,7 @@ mod voice_lifecycle_tests {
         // Release stalled open_voice_mic() -> late mic stream closes itself on mic_loop with zero race or leak.
         *locked(&mic_gate.0) = true;
         mic_gate.1.notify_all();
+        assert_eq!(aaudio.wait_opened_at_least(2, Duration::from_secs(2)), 2);
         let (opened, closed) = aaudio.wait_all_closed(Duration::from_secs(2));
         assert_eq!(opened, 2);
         assert_eq!(closed, 2);

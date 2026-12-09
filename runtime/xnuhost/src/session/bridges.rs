@@ -657,9 +657,7 @@ fn reap_child_bounded(pid: libc::pid_t, grace_ms: u64, label: &str) {
         let mut status = 0;
         // SAFETY: `pid` is our spawned child process; `WNOHANG` returns immediately without blocking.
         let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if rc == pid {
-            Some(true)
-        } else if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        if rc == pid || (rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)) {
             Some(true)
         } else if rc == 0 || (rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)) {
             Some(false)

@@ -840,7 +840,8 @@ impl ImsEngine {
         force_tcp: bool,
     ) -> Result<bool, ImsEngineError> {
         let udp_bytes = msg.encode();
-        if (force_tcp || udp_bytes.len() > 1200) && tp.supports_tcp() {
+        let is_register = matches!(&msg.start, SipStartLine::Request { method, .. } if method == "REGISTER");
+        if (force_tcp || (!is_register && udp_bytes.len() > 1200)) && tp.supports_tcp() {
             msg.set_top_via_transport(SipTransportKind::Tcp);
             let tcp_bytes = msg.encode();
             match tp.send_tcp(&tcp_bytes, remote) {

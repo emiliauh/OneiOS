@@ -471,7 +471,7 @@ impl SipTransport for TcpSipTransport {
                     };
                     let mut pfd = libc::pollfd { fd: self.stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
                     // SAFETY: valid `pollfd` for open socket `self.stream`.
-                    let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(2000).max(1) as i32) };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().clamp(1, 2000) as i32) };
                     if rc <= 0 {
                         return Err("tcp write poll timeout".into());
                     }

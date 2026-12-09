@@ -333,24 +333,37 @@ mod ndk {
         flags: u32,
     }
 
+    type FmtNew = unsafe extern "C" fn() -> *mut c_void;
+    type FmtDelete = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FmtSetString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
+    type FmtSetInt32 = unsafe extern "C" fn(*mut c_void, *const c_char, i32);
+    type CodecByType = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type CodecConfigure = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void, u32) -> i32;
+    type CodecOp = unsafe extern "C" fn(*mut c_void) -> i32;
+    type CodecDeqIn = unsafe extern "C" fn(*mut c_void, i64) -> isize;
+    type CodecBuf = unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8;
+    type CodecQueueIn = unsafe extern "C" fn(*mut c_void, usize, isize, usize, u64, u32) -> i32;
+    type CodecDeqOut = unsafe extern "C" fn(*mut c_void, *mut AMediaCodecBufferInfo, i64) -> isize;
+    type CodecRelOut = unsafe extern "C" fn(*mut c_void, usize, bool) -> i32;
+
     #[derive(Clone, Copy)]
     struct MediaNdkApi {
-        fmt_new: unsafe extern "C" fn() -> *mut c_void,
-        fmt_delete: unsafe extern "C" fn(*mut c_void) -> i32,
-        fmt_set_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
-        fmt_set_int32: unsafe extern "C" fn(*mut c_void, *const c_char, i32),
-        enc_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-        dec_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-        configure: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void, u32) -> i32,
-        start: unsafe extern "C" fn(*mut c_void) -> i32,
-        stop: unsafe extern "C" fn(*mut c_void) -> i32,
-        delete: unsafe extern "C" fn(*mut c_void) -> i32,
-        deq_in: unsafe extern "C" fn(*mut c_void, i64) -> isize,
-        in_buf: unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8,
-        q_in: unsafe extern "C" fn(*mut c_void, usize, isize, usize, u64, u32) -> i32,
-        deq_out: unsafe extern "C" fn(*mut c_void, *mut AMediaCodecBufferInfo, i64) -> isize,
-        out_buf: unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8,
-        rel_out: unsafe extern "C" fn(*mut c_void, usize, bool) -> i32,
+        fmt_new: FmtNew,
+        fmt_delete: FmtDelete,
+        fmt_set_string: FmtSetString,
+        fmt_set_int32: FmtSetInt32,
+        enc_by_type: CodecByType,
+        dec_by_type: CodecByType,
+        configure: CodecConfigure,
+        start: CodecOp,
+        stop: CodecOp,
+        delete: CodecOp,
+        deq_in: CodecDeqIn,
+        in_buf: CodecBuf,
+        q_in: CodecQueueIn,
+        deq_out: CodecDeqOut,
+        out_buf: CodecBuf,
+        rel_out: CodecRelOut,
     }
 
     fn load_mediandk() -> Option<&'static MediaNdkApi> {
@@ -367,22 +380,22 @@ mod ndk {
                     (p != 0).then_some(p)
                 };
                 Some(MediaNdkApi {
-                    fmt_new: std::mem::transmute(sym(c"AMediaFormat_new")?),
-                    fmt_delete: std::mem::transmute(sym(c"AMediaFormat_delete")?),
-                    fmt_set_string: std::mem::transmute(sym(c"AMediaFormat_setString")?),
-                    fmt_set_int32: std::mem::transmute(sym(c"AMediaFormat_setInt32")?),
-                    enc_by_type: std::mem::transmute(sym(c"AMediaCodec_createEncoderByType")?),
-                    dec_by_type: std::mem::transmute(sym(c"AMediaCodec_createDecoderByType")?),
-                    configure: std::mem::transmute(sym(c"AMediaCodec_configure")?),
-                    start: std::mem::transmute(sym(c"AMediaCodec_start")?),
-                    stop: std::mem::transmute(sym(c"AMediaCodec_stop")?),
-                    delete: std::mem::transmute(sym(c"AMediaCodec_delete")?),
-                    deq_in: std::mem::transmute(sym(c"AMediaCodec_dequeueInputBuffer")?),
-                    in_buf: std::mem::transmute(sym(c"AMediaCodec_getInputBuffer")?),
-                    q_in: std::mem::transmute(sym(c"AMediaCodec_queueInputBuffer")?),
-                    deq_out: std::mem::transmute(sym(c"AMediaCodec_dequeueOutputBuffer")?),
-                    out_buf: std::mem::transmute(sym(c"AMediaCodec_getOutputBuffer")?),
-                    rel_out: std::mem::transmute(sym(c"AMediaCodec_releaseOutputBuffer")?),
+                    fmt_new: std::mem::transmute::<usize, FmtNew>(sym(c"AMediaFormat_new")?),
+                    fmt_delete: std::mem::transmute::<usize, FmtDelete>(sym(c"AMediaFormat_delete")?),
+                    fmt_set_string: std::mem::transmute::<usize, FmtSetString>(sym(c"AMediaFormat_setString")?),
+                    fmt_set_int32: std::mem::transmute::<usize, FmtSetInt32>(sym(c"AMediaFormat_setInt32")?),
+                    enc_by_type: std::mem::transmute::<usize, CodecByType>(sym(c"AMediaCodec_createEncoderByType")?),
+                    dec_by_type: std::mem::transmute::<usize, CodecByType>(sym(c"AMediaCodec_createDecoderByType")?),
+                    configure: std::mem::transmute::<usize, CodecConfigure>(sym(c"AMediaCodec_configure")?),
+                    start: std::mem::transmute::<usize, CodecOp>(sym(c"AMediaCodec_start")?),
+                    stop: std::mem::transmute::<usize, CodecOp>(sym(c"AMediaCodec_stop")?),
+                    delete: std::mem::transmute::<usize, CodecOp>(sym(c"AMediaCodec_delete")?),
+                    deq_in: std::mem::transmute::<usize, CodecDeqIn>(sym(c"AMediaCodec_dequeueInputBuffer")?),
+                    in_buf: std::mem::transmute::<usize, CodecBuf>(sym(c"AMediaCodec_getInputBuffer")?),
+                    q_in: std::mem::transmute::<usize, CodecQueueIn>(sym(c"AMediaCodec_queueInputBuffer")?),
+                    deq_out: std::mem::transmute::<usize, CodecDeqOut>(sym(c"AMediaCodec_dequeueOutputBuffer")?),
+                    out_buf: std::mem::transmute::<usize, CodecBuf>(sym(c"AMediaCodec_getOutputBuffer")?),
+                    rel_out: std::mem::transmute::<usize, CodecRelOut>(sym(c"AMediaCodec_releaseOutputBuffer")?),
                 })
             }
         })

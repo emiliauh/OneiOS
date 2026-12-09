@@ -1616,9 +1616,7 @@ pub fn normalize_callee_uri(addr: &str, domain: &str) -> String {
         t.to_owned()
     } else if t.contains('@') {
         format!("sip:{t}")
-    } else if t.starts_with('+') {
-        format!("sip:{t}@{domain};user=phone")
-    } else if t.contains(";phone-context=") {
+    } else if t.starts_with('+') || t.contains(";phone-context=") {
         format!("sip:{t}@{domain};user=phone")
     } else {
         format!("sip:{t};phone-context={domain}@{domain};user=phone")

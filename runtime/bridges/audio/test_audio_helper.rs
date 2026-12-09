@@ -1590,7 +1590,7 @@ fn voice_resample_pcm_mono_decimation_and_upsample() {
 
 #[test]
 fn voice_helper_two_way_amr_wb_and_route() {
-    use super::super::proto::{
+    use super::proto::{
         au_bytes_message, AU_VOICE_CODEC_AMR_WB, AU_VOICE_ROUTE, AU_VOICE_ROUTE_EARPIECE, AU_VOICE_ROUTE_SPEAKER,
         AU_VOICE_RX_CODEC, AU_VOICE_START, AU_VOICE_STOP, AU_VOICE_TX_CODEC,
     };

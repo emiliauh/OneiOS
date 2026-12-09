@@ -107,9 +107,13 @@ impl XfrmSelectorSpec {
 
 fn write_infinite_lifetime(out: &mut [u8]) {
     debug_assert_eq!(out.len(), 64);
-    for chunk in out.chunks_exact_mut(8) {
+    // `struct xfrm_lifetime_cfg`: first 4 u64s are byte/packet limits (`XFRM_INF` = unlimited),
+    // last 4 u64s are add/use expiry seconds where `0` means no timer (setting `u64::MAX` / `-1`
+    // signed `time64_t` causes Linux `xfrm_timer_handler()` to immediately expire and delete).
+    for chunk in out[0..32].chunks_exact_mut(8) {
         chunk.copy_from_slice(&XFRM_INF.to_ne_bytes());
     }
+    out[32..64].fill(0);
 }
 
 /// Complete specification of one IPsec ESP transport SA. Redacts keys in `Debug` & zeroizes on `Drop`.
@@ -722,6 +726,8 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(newsa[0..4].try_into().unwrap()), 408);
         assert_eq!(u16::from_ne_bytes(newsa[4..6].try_into().unwrap()), XFRM_MSG_NEWSA);
         assert_wildcard_sa_sel(&newsa, libc::AF_INET6 as u16);
+        assert_eq!(&newsa[16 + 96..16 + 128], &[0xff; 32]);
+        assert_eq!(&newsa[16 + 128..16 + 160], &[0u8; 32]);
         // SPI in xfrm_id at payload offset 72 (msg offset 16 + 72 = 88) in big-endian
         assert_eq!(u32::from_be_bytes(newsa[88..92].try_into().unwrap()), 0xddee_ff00);
         assert_eq!(newsa[92], IPPROTO_ESP);
@@ -740,6 +746,8 @@ mod tests {
         // nlmsghdr (16) + xfrm_userpolicy_info (168) + nla_tmpl (4 + 64 = 68) = 252
         assert_eq!(newpol.len(), 252);
         assert_eq!(u16::from_ne_bytes(newpol[4..6].try_into().unwrap()), XFRM_MSG_NEWPOLICY);
+        assert_eq!(&newpol[16 + 56..16 + 88], &[0xff; 32]);
+        assert_eq!(&newpol[16 + 88..16 + 120], &[0u8; 32]);
         assert!(bundle.policies.iter().all(|p| p.priority == 0));
         assert_eq!(u32::from_ne_bytes(newpol[16 + 152..16 + 156].try_into().unwrap()), 0);
         assert_eq!(newpol[16 + 162], XFRM_POLICY_LOCALOK);

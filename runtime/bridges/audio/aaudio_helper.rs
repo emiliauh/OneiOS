@@ -102,7 +102,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use xh_core::sys::{errno, strerror};
 use xh_core::time;
 
@@ -2605,6 +2605,22 @@ fn stream_to_pcm_mono(interleaved: &[i16], frames: usize, channels: u32, out: &m
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VoiceRxItem {
+    Pcm(Vec<i16>),
+    Codec { codec: u8, payload: Vec<u8> },
+}
+
+struct MicDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for MicDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        *locked(lock) = true;
+        cv.notify_all();
+    }
+}
+
 struct VoiceState {
     active: bool,
     generation: u64,
@@ -2613,8 +2629,7 @@ struct VoiceState {
     route: u32,
     route_dirty: bool,
     spk_usage: i32,
-    rx_queue: VecDeque<Vec<i16>>,
-    rx_codec_dec: Option<(u8, Box<dyn VoiceCodec>)>,
+    rx_queue: VecDeque<VoiceRxItem>,
     spk: Option<Arc<dyn AStream>>,
     mic: Option<Arc<dyn AStream>>,
 }
@@ -2630,7 +2645,6 @@ impl Default for VoiceState {
             route_dirty: false,
             spk_usage: USAGE_VOICE_COMMUNICATION,
             rx_queue: VecDeque::with_capacity(16),
-            rx_codec_dec: None,
             spk: None,
             mic: None,
         }
@@ -2643,6 +2657,7 @@ struct VoiceStats {
     dec_fail: AtomicU64,
     pcm_peak: AtomicU32,
     mic_enc: AtomicU64,
+    mic_tx_drop: AtomicU64,
     prev_spk_written: AtomicU64,
     prev_spk_read: AtomicU64,
 }
@@ -2653,6 +2668,7 @@ impl VoiceStats {
         self.dec_fail.store(0, Ordering::Relaxed);
         self.pcm_peak.store(0, Ordering::Relaxed);
         self.mic_enc.store(0, Ordering::Relaxed);
+        self.mic_tx_drop.store(0, Ordering::Relaxed);
         self.prev_spk_written.store(0, Ordering::Relaxed);
         self.prev_spk_read.store(0, Ordering::Relaxed);
     }
@@ -2685,6 +2701,7 @@ pub struct VoiceHelper {
     rx_cv: Condvar,
     spk_thread: Mutex<Option<JoinHandle<()>>>,
     mic_thread: Mutex<Option<JoinHandle<()>>>,
+    mic_done: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
     stats: VoiceStats,
     host_volume: Mutex<VoiceHostVolume>,
     phone_state_set: AtomicBool,
@@ -2703,11 +2720,27 @@ impl VoiceHelper {
             rx_cv: Condvar::new(),
             spk_thread: Mutex::new(None),
             mic_thread: Mutex::new(None),
+            mic_done: Mutex::new(None),
             stats: VoiceStats::default(),
             host_volume: Mutex::new(VoiceHostVolume::default()),
             phone_state_set: AtomicBool::new(false),
             mmap_policy_tried: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mic_tx_drops(&self) -> u64 {
+        self.stats.mic_tx_drop.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rx_queue_len(&self) -> usize {
+        locked(&self.state).rx_queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_for_test(&self, active: bool) {
+        locked(&self.state).active = active;
     }
 
     fn ensure_mmap_off(&self) {
@@ -2734,6 +2767,7 @@ impl VoiceHelper {
             (USAGE_VOICE_COMMUNICATION, CONTENT_TYPE_SPEECH, DEVICE_OUT_EARPIECE),
             (USAGE_VOICE_COMMUNICATION, CONTENT_TYPE_SPEECH, DEVICE_OUT_SPEAKER),
             (USAGE_MEDIA, CONTENT_TYPE_MUSIC, DEVICE_OUT_SPEAKER),
+            (USAGE_MEDIA, CONTENT_TYPE_SPEECH, DEVICE_OUT_SPEAKER),
         ];
         let mut any_rc = -1i32;
         for (usage, content_type, device) in targets {
@@ -2774,14 +2808,27 @@ impl VoiceHelper {
         *hv = VoiceHostVolume::default();
     }
 
-    fn send_pkt(&self, bytes: &[u8]) -> Result<(), i32> {
+    pub(crate) fn send_pkt(&self, bytes: &[u8]) -> Result<bool, i32> {
         let _g = locked(&self.sock_send);
         // SAFETY: `self.sock` is an open SEQPACKET socket and `bytes` is a valid slice.
-        let n = unsafe { libc::send(self.sock.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+        let n = unsafe {
+            libc::send(
+                self.sock.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
         if n < 0 {
-            Err(errno())
+            let err = errno();
+            if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                self.stats.mic_tx_drop.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            } else {
+                Err(err)
+            }
         } else {
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -2879,13 +2926,15 @@ impl VoiceHelper {
         let spk_read = self.stats.prev_spk_read.load(Ordering::Relaxed).saturating_add(cur_read);
         let peak = self.stats.pcm_peak.swap(0, Ordering::Relaxed);
         eprintln!(
-            "oneios-audio: voice stats dec_ok={} dec_fail={} pcm_peak={} spk_written={} spk_read={} mic_enc={}",
+            "oneios-audio: voice stats dec_ok={} dec_fail={} pcm_peak={} spk_written={} spk_read={} mic_enc={} \
+             mic_tx_drop={}",
             self.stats.dec_ok.load(Ordering::Relaxed),
             self.stats.dec_fail.load(Ordering::Relaxed),
             peak,
             spk_written,
             spk_read,
-            self.stats.mic_enc.load(Ordering::Relaxed)
+            self.stats.mic_enc.load(Ordering::Relaxed),
+            self.stats.mic_tx_drop.load(Ordering::Relaxed),
         );
     }
 
@@ -2904,12 +2953,10 @@ impl VoiceHelper {
         }
         let route_ok = self.aaudio.set_voice_route(route);
         let (spk, spk_usage) = self.open_voice_speaker(target_rate, route);
-        let rx_dec = self.create_rx_decoder(codec).map(|c| (codec, c));
         let spk_ok = spk.is_some();
         let spk_dev = spk.as_ref().map_or(-1, |s| s.device_id());
         let spk_rate = spk.as_ref().map_or(0, |s| s.sample_rate());
         let mmap = spk.as_ref().map_or(-1, |s| s.mmap_used());
-        let amr_dec = rx_dec.is_some();
 
         self.stats.reset();
         let my_gen = {
@@ -2922,15 +2969,14 @@ impl VoiceHelper {
             st.route_dirty = false;
             st.spk_usage = spk_usage;
             st.rx_queue.clear();
-            st.rx_codec_dec = rx_dec;
             st.spk = spk.clone();
             st.mic = None;
             st.generation
         };
         eprintln!(
-            "oneios-audio: voice start rate={} codec={} route={} spk={} mic=async amr_dec={} spk_dev={} spk_rate={} \
-             mmap={} usage={} route_ok={} mode_ok={} vol_rc={}",
-            target_rate, codec, route, spk_ok, amr_dec, spk_dev, spk_rate, mmap, spk_usage, route_ok, mode_ok, vol_rc
+            "oneios-audio: voice start rate={} codec={} route={} spk={} mic=async amr_dec=async spk_dev={} \
+             spk_rate={} mmap={} usage={} route_ok={} mode_ok={} vol_rc={}",
+            target_rate, codec, route, spk_ok, spk_dev, spk_rate, mmap, spk_usage, route_ok, mode_ok, vol_rc
         );
 
         if let Some(spk_stream) = spk {
@@ -2941,24 +2987,27 @@ impl VoiceHelper {
                 *locked(&self.spk_thread) = Some(t);
             }
         }
+        let mic_done = Arc::new((Mutex::new(false), Condvar::new()));
+        *locked(&self.mic_done) = Some(Arc::clone(&mic_done));
         let me = Arc::clone(self);
-        if let Ok(t) = xh_core::thread::spawn("voice-mic", move || me.mic_loop(my_gen, target_rate, codec)) {
-            *locked(&self.mic_thread) = Some(t);
+        match xh_core::thread::spawn("voice-mic", move || me.mic_loop(my_gen, target_rate, codec, mic_done)) {
+            Ok(t) => *locked(&self.mic_thread) = Some(t),
+            Err(_) => *locked(&self.mic_done) = None,
         }
         demote_realtime();
     }
 
-    fn stop_call(&self) {
-        let (was_active, spk, mic) = {
+    pub(crate) fn stop_call(&self) {
+        let (was_active, spk, mic, drained_rx) = {
             let mut st = locked(&self.state);
             let was = st.active || st.spk.is_some() || st.mic.is_some();
             st.active = false;
             st.generation = st.generation.wrapping_add(1);
             st.route_dirty = false;
-            st.rx_queue.clear();
-            st.rx_codec_dec = None;
-            (was, st.spk.take(), st.mic.take())
+            let drained = std::mem::take(&mut st.rx_queue);
+            (was, st.spk.take(), st.mic.take(), drained)
         };
+        drop(drained_rx);
         if was_active {
             self.log_voice_stats(spk.as_ref());
         }
@@ -2972,36 +3021,57 @@ impl VoiceHelper {
         if let Some(t) = locked(&self.spk_thread).take() {
             let _ = t.join();
         }
+        let mic_done = locked(&self.mic_done).take();
         if let Some(t) = locked(&self.mic_thread).take() {
-            if mic.is_some() || t.is_finished() {
+            let finished = if let Some(done_pair) = mic_done {
+                let (lock, cv) = &*done_pair;
+                let mut g = locked(lock);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !*g {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let (ng, res) = cv.wait_timeout(g, left).unwrap_or_else(PoisonError::into_inner);
+                    g = ng;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                *g || t.is_finished()
+            } else {
+                t.is_finished()
+            };
+            if finished {
                 let _ = t.join();
             } else {
-                eprintln!("oneios-audio: voice mic stopped while opening: closed when AAudio's open returns");
+                eprintln!("oneios-audio: voice mic did not exit within 500 ms: detached safely");
             }
         }
         if let Some(s) = spk {
             s.close();
         }
-        if let Some(m) = mic {
-            m.close();
-        }
+        drop(mic);
         if self.phone_state_set.swap(false, Ordering::AcqRel) {
             let _ = self.aaudio.set_phone_state(AUDIO_MODE_NORMAL);
         }
     }
 
-    fn push_rx_pcm(&self, pcm_mono: Vec<i16>) {
+    fn record_pcm_peak(&self, pcm_mono: &[i16]) {
         if pcm_mono.is_empty() {
             return;
         }
         let mut peak = self.stats.pcm_peak.load(Ordering::Relaxed);
-        let new_peak = pcm_peak(&pcm_mono, peak);
+        let new_peak = pcm_peak(pcm_mono, peak);
         while new_peak > peak {
             match self.stats.pcm_peak.compare_exchange_weak(peak, new_peak, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => break,
                 Err(cur) => peak = cur,
             }
         }
+    }
+
+    pub(crate) fn push_rx_item(&self, item: VoiceRxItem) {
         let mut st = locked(&self.state);
         if !st.active {
             return;
@@ -3009,37 +3079,8 @@ impl VoiceHelper {
         while st.rx_queue.len() >= 12 {
             st.rx_queue.pop_front();
         }
-        st.rx_queue.push_back(pcm_mono);
+        st.rx_queue.push_back(item);
         self.rx_cv.notify_one();
-    }
-
-    fn decode_rx_codec_and_push(&self, codec: u8, frame: &[u8]) {
-        if frame.is_empty() {
-            return;
-        }
-        let mut pcm = Vec::new();
-        {
-            let mut st = locked(&self.state);
-            if !st.active {
-                return;
-            }
-            if st.rx_codec_dec.as_ref().is_none_or(|(c, _)| *c != codec) {
-                st.rx_codec_dec = self.create_rx_decoder(codec).map(|c| (codec, c));
-            }
-            if let Some((_, dec)) = st.rx_codec_dec.as_mut() {
-                if !dec.decode(frame, &mut pcm) {
-                    self.stats.dec_fail.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-            } else {
-                self.stats.dec_fail.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        }
-        if !pcm.is_empty() {
-            self.stats.dec_ok.fetch_add(1, Ordering::Relaxed);
-            self.push_rx_pcm(pcm);
-        }
     }
 
     fn reopen_voice_speaker(
@@ -3098,6 +3139,8 @@ impl VoiceHelper {
         let mut writes_on_stream: u64 = 0;
         let mut read_seen = spk.frames_read() > 0;
         let mut last_stats_at = time::monotonic_s();
+        let mut rx_codec_dec: Option<(u8, Box<dyn VoiceCodec>)> = None;
+        let mut decoded_pcm = Vec::new();
         let mut resampled = Vec::new();
         let mut interleaved = Vec::new();
         loop {
@@ -3106,7 +3149,7 @@ impl VoiceHelper {
                 last_stats_at = now;
                 self.log_voice_stats(Some(&spk));
             }
-            let (route_switch, pcm) = {
+            let (route_switch, item) = {
                 let mut st = locked(&self.state);
                 while st.active && st.generation == my_gen && st.rx_queue.is_empty() && !st.route_dirty {
                     let (guard, _) =
@@ -3144,11 +3187,47 @@ impl VoiceHelper {
                         first_write_at = None;
                         writes_on_stream = 0;
                         read_seen = spk.frames_read() > 0;
+                        eprintln!(
+                            "oneios-audio: voice route -> {}",
+                            if new_route == AU_VOICE_ROUTE_SPEAKER { "speaker" } else { "earpiece" }
+                        );
                     }
                 }
             }
-            let Some(mono) = pcm else { continue };
-            resample_pcm_mono(&mono, src_rate, spk_rate, &mut resampled);
+            let Some(item) = item else { continue };
+            let mono: &[i16] = match item {
+                VoiceRxItem::Pcm(ref pcm) => {
+                    if pcm.is_empty() {
+                        continue;
+                    }
+                    pcm
+                }
+                VoiceRxItem::Codec { codec, ref payload } => {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if rx_codec_dec.as_ref().is_none_or(|(c, _)| *c != codec) {
+                        rx_codec_dec = self.create_rx_decoder(codec).map(|c| (codec, c));
+                    }
+                    decoded_pcm.clear();
+                    let ok = if let Some((_, dec)) = rx_codec_dec.as_mut() {
+                        dec.decode(payload, &mut decoded_pcm)
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        self.stats.dec_fail.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if decoded_pcm.is_empty() {
+                        continue;
+                    }
+                    self.stats.dec_ok.fetch_add(1, Ordering::Relaxed);
+                    self.record_pcm_peak(&decoded_pcm);
+                    &decoded_pcm
+                }
+            };
+            resample_pcm_mono(mono, src_rate, spk_rate, &mut resampled);
             pcm_to_stream_channels(&resampled, spk_ch, &mut interleaved);
             let frames = resampled.len() as i32;
             if frames > 0 {
@@ -3212,7 +3291,8 @@ impl VoiceHelper {
         }
     }
 
-    fn mic_loop(self: Arc<Self>, my_gen: u64, target_rate: u32, codec: u8) {
+    fn mic_loop(self: Arc<Self>, my_gen: u64, target_rate: u32, codec: u8, mic_done: Arc<(Mutex<bool>, Condvar)>) {
+        let _mic_done_guard = MicDoneGuard(mic_done);
         let t0 = time::monotonic_s();
         let Some(mic) = self.open_voice_mic(target_rate) else {
             eprintln!("oneios-audio: voice mic open failed after {:.0} ms", (time::monotonic_s() - t0) * 1000.0);
@@ -3288,7 +3368,7 @@ impl VoiceHelper {
                             },
                             &encoded,
                         );
-                        if self.send_pkt(&pkt).is_ok() {
+                        if self.send_pkt(&pkt) == Ok(true) {
                             self.stats.mic_enc.fetch_add(1, Ordering::Relaxed);
                         }
                         sent_codec = true;
@@ -3306,23 +3386,19 @@ impl VoiceHelper {
                     },
                     &resampled,
                 );
-                if self.send_pkt(&pkt).is_ok() && codec == AU_VOICE_CODEC_PCM {
+                if self.send_pkt(&pkt) == Ok(true) && codec == AU_VOICE_CODEC_PCM {
                     self.stats.mic_enc.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
-        let taken = {
+        {
             let mut st = locked(&self.state);
             if st.generation == my_gen {
-                st.mic.take()
-            } else {
-                None
+                st.mic = None;
             }
-        };
-        if let Some(m) = taken {
-            let _ = m.request_stop();
-            m.close();
         }
+        let _ = mic.request_stop();
+        mic.close();
     }
 
     /// Runs the `--voice` event loop until the parent closes the socket.
@@ -3377,10 +3453,8 @@ impl VoiceHelper {
                     let ok = self.aaudio.set_voice_route(h.value);
                     {
                         let mut st = locked(&self.state);
-                        if st.route != h.value {
-                            st.route = h.value;
-                            st.route_dirty = true;
-                        }
+                        st.route = h.value;
+                        st.route_dirty = true;
                     }
                     self.rx_cv.notify_all();
                     if !ok && h.value == AU_VOICE_ROUTE_SPEAKER {
@@ -3389,14 +3463,17 @@ impl VoiceHelper {
                 }
                 AU_VOICE_RX_CODEC => {
                     let take = body.len().min(h.value as usize);
-                    self.decode_rx_codec_and_push(h.reserved, &body[..take]);
+                    if take > 0 {
+                        self.push_rx_item(VoiceRxItem::Codec { codec: h.reserved, payload: body[..take].to_vec() });
+                    }
                 }
                 AU_PCM => {
                     let count = (body.len() / 2).min(h.value as usize);
                     if count > 0 {
                         let mono: Vec<i16> = samples(&body[..count * 2]).collect();
                         self.stats.dec_ok.fetch_add(1, Ordering::Relaxed);
-                        self.push_rx_pcm(mono);
+                        self.record_pcm_peak(&mono);
+                        self.push_rx_item(VoiceRxItem::Pcm(mono));
                     }
                 }
                 _ => {}

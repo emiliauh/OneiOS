@@ -303,6 +303,43 @@ test_http_head_and_chunked(void)
 	       ONEIOS_HTTP_ERR);
 }
 
+static void
+test_gsa_helpers(void)
+{
+	assert(strcmp(oneios_anisette_effective_client_info(NULL), ONEIOS_ANISETTE_AUTO_CLIENT_INFO) == 0);
+	assert(strcmp(oneios_anisette_effective_client_info(""), ONEIOS_ANISETTE_AUTO_CLIENT_INFO) == 0);
+	assert(strcmp(oneios_anisette_effective_client_info("<Mac15,3>"), "<Mac15,3>") == 0);
+
+	assert(strcmp(oneios_anisette_effective_user_agent(NULL), ONEIOS_ANISETTE_AUTO_USER_AGENT) == 0);
+	assert(strcmp(oneios_anisette_effective_user_agent(""), ONEIOS_ANISETTE_AUTO_USER_AGENT) == 0);
+	assert(strcmp(oneios_anisette_effective_user_agent("CustomUA/1.0"), "CustomUA/1.0") == 0);
+
+	assert(oneios_anisette_is_https_url("https://gsa.apple.com/grandslam/MidService/startMachineProvisioning"));
+	assert(!oneios_anisette_is_https_url(NULL));
+	assert(!oneios_anisette_is_https_url(""));
+	assert(!oneios_anisette_is_https_url("https://"));
+	assert(!oneios_anisette_is_https_url("http://gsa.apple.com/x"));
+
+	char ts[32];
+	assert(oneios_anisette_format_utc_iso8601(0, ts, sizeof(ts)));
+	assert(strcmp(ts, "1970-01-01T00:00:00Z") == 0);
+	assert(oneios_anisette_format_utc_iso8601(1700000000LL, ts, sizeof(ts)));
+	assert(strcmp(ts, "2023-11-14T22:13:20Z") == 0);
+	assert(oneios_anisette_format_utc_iso8601(1709164800LL, ts, sizeof(ts)));
+	assert(strcmp(ts, "2024-02-29T00:00:00Z") == 0);
+	assert(oneios_anisette_format_utc_iso8601(1765286264LL, ts, sizeof(ts)));
+	assert(strcmp(ts, "2025-12-09T13:17:44Z") == 0);
+	assert(oneios_anisette_format_utc_iso8601(253402300799LL, ts, sizeof(ts)));
+	assert(strcmp(ts, "9999-12-31T23:59:59Z") == 0);
+
+	char small[20];
+	assert(!oneios_anisette_format_utc_iso8601(0, small, sizeof(small)));
+	assert(small[0] == '\0');
+	assert(!oneios_anisette_format_utc_iso8601(-1, ts, sizeof(ts)));
+	assert(!oneios_anisette_format_utc_iso8601(253402300800LL, ts, sizeof(ts)));
+	assert(!oneios_anisette_format_utc_iso8601(0, NULL, sizeof(ts)));
+}
+
 int
 main(void)
 {
@@ -312,6 +349,7 @@ main(void)
 	test_json_and_anisette_messages();
 	test_ws_frames();
 	test_http_head_and_chunked();
+	test_gsa_helpers();
 	printf("test_anisette: all assertions passed\n");
 	return 0;
 }

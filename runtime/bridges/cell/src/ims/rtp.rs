@@ -46,6 +46,7 @@ pub trait RtpAudioHook: Send + Sync {
     fn start_voice(&self, _codec: ImsCodec, _route: u8) {}
     fn stop_voice(&self) {}
     fn set_route(&self, _route: u8) {}
+    fn drain_tx(&self) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,6 +435,9 @@ impl RtpMediaSession {
     pub fn step_tx_frame(&mut self) -> Vec<u8> {
         let samples_per_frame = codec_samples_per_20ms(self.codec) as usize;
         let payload = if self.silent_test || self.muted || self.hold || self.early_media_sendonly {
+            if let Some(hook) = &self.audio_hook {
+                hook.drain_tx();
+            }
             silence_payload_for(self.codec, self.amr_octet_aligned)
         } else if let Some(hook) = &self.audio_hook {
             match self.codec {
@@ -688,6 +692,7 @@ mod tests {
 
     struct SpyHook {
         rx_calls: AtomicUsize,
+        drain_calls: AtomicUsize,
         rx_codec_frames: Mutex<Vec<Vec<u8>>>,
         tx_codec_frame: Mutex<Option<Vec<u8>>>,
     }
@@ -696,6 +701,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 rx_calls: AtomicUsize::new(0),
+                drain_calls: AtomicUsize::new(0),
                 rx_codec_frames: Mutex::new(Vec::new()),
                 tx_codec_frame: Mutex::new(None),
             }
@@ -725,6 +731,9 @@ mod tests {
             } else {
                 false
             }
+        }
+        fn drain_tx(&self) {
+            self.drain_calls.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -930,13 +939,19 @@ mod tests {
         let mut sess = RtpMediaSession::new(ImsCodec::AmrWb, PT_AMR_WB, PT_DTMF, 0x8888, false);
         sess.amr_octet_aligned = false;
         sess.early_media_sendonly = true;
-        sess.set_audio_hook(Some(hook));
+        sess.set_audio_hook(Some(hook.clone()));
 
         let suppressed = RtpPacket::decode(&sess.step_tx_frame()).unwrap();
         assert_eq!(suppressed.payload, AMR_SILENCE_NO_DATA_BE.to_vec());
+        assert_eq!(hook.drain_calls.load(Ordering::Relaxed), 1);
+
+        let suppressed2 = RtpPacket::decode(&sess.step_tx_frame()).unwrap();
+        assert_eq!(suppressed2.payload, AMR_SILENCE_NO_DATA_BE.to_vec());
+        assert_eq!(hook.drain_calls.load(Ordering::Relaxed), 2);
 
         sess.early_media_sendonly = false;
         let active = RtpPacket::decode(&sess.step_tx_frame()).unwrap();
         assert_ne!(active.payload, AMR_SILENCE_NO_DATA_BE.to_vec());
+        assert_eq!(hook.drain_calls.load(Ordering::Relaxed), 2);
     }
 }

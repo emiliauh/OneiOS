@@ -249,6 +249,7 @@ impl Direct {
 }
 
 /// A cursor over a slot's segments, for rows that only go forward.
+#[derive(Clone)]
 pub(crate) struct Walk<'a> {
     ram: &'a [u8],
     segs: &'a [u8],

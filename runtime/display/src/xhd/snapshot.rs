@@ -5,20 +5,220 @@
 //! describes the bytes copied into the snapshot. Wide frames use up to 24 horizontal tiles (60 pixels at the S24
 //! Ultra's 1440-pixel width); small frames keep the original four-tile layout. A tile's hash covers B,G,R, not X.
 //! `full`: every pixel is the newest picture's (the first update or put of the whole frame makes it so).
-use super::direct::Direct;
+use super::direct::{Direct, Walk};
 use super::protocol::FrameRef;
 use super::{Rect, FORMAT_BGRX};
 use crate::sys::{Errno, Result};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use xh_core::bytes::le;
 
 pub const TILES: u32 = 4;
 const WIDE_TILES: u32 = 24;
 const WIDE_WIDTH: u32 = 256;
+const PARALLEL_MIN_SIDE: u32 = 256;
+const STRIP_WORKERS: usize = 3;
+
+#[derive(Clone, Copy)]
+struct StripGeom {
+    width: u32,
+    stride: usize,
+    tile: u32,
+    tiles_x: u32,
+    #[cfg(target_arch = "aarch64")]
+    use_aes: bool,
+}
+
+struct StripTask<'a> {
+    walk: Walk<'a>,
+    pixels: &'a mut [u8],
+    hash: &'a mut [u64],
+    y_start: u32,
+    y_end: u32,
+    geom: StripGeom,
+    out: (Option<(u32, u32, u32, u32)>, Result<()>),
+}
+
+impl StripTask<'_> {
+    fn run(&mut self, scratch: &mut [u8]) {
+        self.out = process_strip(&mut self.walk, scratch, self.pixels, self.hash, self.y_start, self.y_end, self.geom);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TaskPtr(*mut StripTask<'static>);
+
+// SAFETY: `TaskPtr` points into `StripPool::dispatch`'s caller-borrowed `[StripTask<'a>; STRIP_WORKERS]` slice, where
+// `StripTask<'a>: Send`. `CompletionGuard` guarantees all workers finish and pointers are cleared before `dispatch`
+// returns, and each worker exclusively accesses its own index.
+unsafe impl Send for TaskPtr {}
+
+struct PoolState {
+    gen: u64,
+    shutdown: bool,
+    broken: bool,
+    pending: usize,
+    tasks: [TaskPtr; STRIP_WORKERS],
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct CompletionGuard<'a> {
+    shared: &'a PoolShared,
+    active: bool,
+}
+
+impl CompletionGuard<'_> {
+    fn finish(&mut self) -> bool {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.pending > 0 {
+            st = self.shared.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.tasks = [TaskPtr(core::ptr::null_mut()); STRIP_WORKERS];
+        st.broken
+    }
+
+    fn wait(mut self) -> bool {
+        let broken = self.finish();
+        self.active = false;
+        broken
+    }
+}
+
+impl Drop for CompletionGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.finish();
+            self.active = false;
+        }
+    }
+}
+
+struct WorkerFinish<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for WorkerFinish<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if thread::panicking() {
+            st.broken = true;
+        }
+        if st.pending > 0 {
+            st.pending -= 1;
+            if st.pending == 0 {
+                self.shared.done_cv.notify_all();
+            }
+        }
+    }
+}
+
+struct StripPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl StripPool {
+    fn new(stride: usize) -> Option<Self> {
+        let mut scratches = Vec::with_capacity(STRIP_WORKERS);
+        for _ in 0..STRIP_WORKERS {
+            scratches.push(zeroed(stride).ok()?);
+        }
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                gen: 0,
+                shutdown: false,
+                broken: false,
+                pending: 0,
+                tasks: [TaskPtr(core::ptr::null_mut()); STRIP_WORKERS],
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let mut pool = Self { shared, workers: Vec::with_capacity(STRIP_WORKERS) };
+        for (idx, mut scratch) in scratches.into_iter().enumerate() {
+            let shared = Arc::clone(&pool.shared);
+            let handle = thread::Builder::new()
+                .name(format!("xhd-strip-{}", idx + 1))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let task_ptr = {
+                            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while !st.shutdown && st.gen == seen_gen {
+                                st = shared.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            seen_gen = st.gen;
+                            st.tasks[idx].0
+                        };
+                        let _finish = WorkerFinish { shared: &shared };
+                        if !task_ptr.is_null() {
+                            // SAFETY: `task_ptr` comes from `&mut tasks[idx]` on `dispatch`'s caller stack;
+                            // `CompletionGuard` blocks `dispatch` from returning until `pending == 0` (which happens
+                            // after `_finish` drops), and only worker `idx` ever touches `tasks[idx]`.
+                            let task = unsafe { &mut *task_ptr };
+                            task.run(&mut scratch);
+                        }
+                    }
+                })
+                .ok()?;
+            pool.workers.push(handle);
+        }
+        Some(pool)
+    }
+
+    fn dispatch<'a>(
+        &self,
+        tasks: &mut [StripTask<'a>; STRIP_WORKERS],
+        run_strip0: impl FnOnce(),
+    ) -> core::result::Result<(), ()> {
+        let mut guard = CompletionGuard { shared: &self.shared, active: false };
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.broken || st.shutdown {
+                return Err(());
+            }
+            for (i, t) in tasks.iter_mut().enumerate() {
+                st.tasks[i] = TaskPtr((t as *mut StripTask<'a>).cast::<StripTask<'static>>());
+            }
+            st.pending = STRIP_WORKERS;
+            st.gen = st.gen.wrapping_add(1);
+            guard.active = true;
+            self.shared.work_cv.notify_all();
+        }
+        run_strip0();
+        if guard.wait() {
+            panic!("xhd strip worker panicked");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StripPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            self.shared.work_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
 
 pub struct Snapshot {
     pixels: Vec<u8>,
     row: Vec<u8>,
     hash: Vec<u64>,
+    pool: Option<StripPool>,
     pub stride: usize,
     pub width: u32,
     pub height: u32,
@@ -51,10 +251,13 @@ impl Snapshot {
         let stride = width as usize * 4;
         let tile = if width >= WIDE_WIDTH { width.div_ceil(WIDE_TILES) } else { width.div_ceil(TILES) };
         let tiles_x = width.div_ceil(tile);
+        let pool =
+            if width >= PARALLEL_MIN_SIDE && height >= PARALLEL_MIN_SIDE { StripPool::new(stride) } else { None };
         Ok(Snapshot {
             pixels: zeroed(height as usize * stride)?,
             row: zeroed(stride)?,
             hash: zeroed(height as usize * tiles_x as usize)?,
+            pool,
             stride,
             width,
             height,
@@ -99,74 +302,115 @@ impl Snapshot {
             && dirty.y < height;
         let (scan_y0, scan_y1) =
             if can_narrow { (dirty.y, dirty.y.saturating_add(dirty.h).min(height)) } else { (0, height) };
+        let geom = StripGeom {
+            width,
+            stride: self.stride,
+            tile: self.tile,
+            tiles_x: self.tiles_x,
+            #[cfg(target_arch = "aarch64")]
+            use_aes: std::arch::is_aarch64_feature_detected!("aes"),
+        };
+        let scan_rows = scan_y1.saturating_sub(scan_y0);
+        let pix_start = scan_y0 as usize * self.stride;
+        let pix_end = scan_y1 as usize * self.stride;
+        let hash_start = scan_y0 as usize * self.tiles_x as usize;
+        let hash_end = scan_y1 as usize * self.tiles_x as usize;
         let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
         let mut result = Ok(());
-        #[cfg(target_arch = "aarch64")]
-        let use_aes = std::arch::is_aarch64_feature_detected!("aes");
-        'rows: for row in scan_y0..scan_y1 {
-            // Fast path: view the row directly in guest RAM without copying 18 MiB/frame into `self.row`, falling back
-            // to `row_into` only when a row crosses a non-contiguous segment boundary. Do not publish a partial row if
-            // a segment is invalid or the pending slot was reused mid-read.
-            let row_bytes = width as usize * 4;
-            let (read, zero_copy): (&[u8], bool) = match k.row_view(row, 0, row_bytes) {
-                Ok(Some(view)) => (view, true),
-                Ok(None) => {
-                    let scratch = &mut self.row[..row_bytes];
-                    if let Err(e) = k.row_into(row, 0, scratch) {
-                        result = Err(e);
-                        break 'rows;
+
+        let (pool, pixels, hash, row_scratch) = (
+            self.pool.as_ref(),
+            &mut self.pixels[pix_start..pix_end],
+            &mut self.hash[hash_start..hash_end],
+            &mut self.row,
+        );
+        let mut ran_parallel = false;
+        if scan_rows >= PARALLEL_MIN_SIDE && width >= PARALLEL_MIN_SIDE {
+            if let Some(pool) = pool {
+                let bands = STRIP_WORKERS as u32 + 1;
+                let base = scan_rows / bands;
+                let rem = scan_rows % bands;
+                let mut cur_y = scan_y0;
+                let mut next_band = |i: u32| {
+                    let y_start = cur_y;
+                    let y_end = y_start + base + u32::from(i < rem);
+                    cur_y = y_end;
+                    (y_start, y_end)
+                };
+                let (y0_0, y1_0) = next_band(0);
+                let (y0_1, y1_1) = next_band(1);
+                let (y0_2, y1_2) = next_band(2);
+                let (y0_3, y1_3) = next_band(3);
+
+                let (pix0, pix_rest) = pixels.split_at_mut((y1_0 - y0_0) as usize * self.stride);
+                let (pix1, pix_rest) = pix_rest.split_at_mut((y1_1 - y0_1) as usize * self.stride);
+                let (pix2, pix3) = pix_rest.split_at_mut((y1_2 - y0_2) as usize * self.stride);
+
+                let tx = self.tiles_x as usize;
+                let (hash0, hash_rest) = hash.split_at_mut((y1_0 - y0_0) as usize * tx);
+                let (hash1, hash_rest) = hash_rest.split_at_mut((y1_1 - y0_1) as usize * tx);
+                let (hash2, hash3) = hash_rest.split_at_mut((y1_2 - y0_2) as usize * tx);
+
+                let mut tasks = [
+                    StripTask {
+                        walk: k.clone(),
+                        pixels: pix1,
+                        hash: hash1,
+                        y_start: y0_1,
+                        y_end: y1_1,
+                        geom,
+                        out: (None, Ok(())),
+                    },
+                    StripTask {
+                        walk: k.clone(),
+                        pixels: pix2,
+                        hash: hash2,
+                        y_start: y0_2,
+                        y_end: y1_2,
+                        geom,
+                        out: (None, Ok(())),
+                    },
+                    StripTask {
+                        walk: k.clone(),
+                        pixels: pix3,
+                        hash: hash3,
+                        y_start: y0_3,
+                        y_end: y1_3,
+                        geom,
+                        out: (None, Ok(())),
+                    },
+                ];
+                let mut out0 = (None, Ok(()));
+                let dispatched = {
+                    let mut k0 = k.clone();
+                    pool.dispatch(&mut tasks, || {
+                        out0 = process_strip(&mut k0, row_scratch, pix0, hash0, y0_0, y1_0, geom);
+                    })
+                };
+                if dispatched.is_ok() {
+                    ran_parallel = true;
+                    for (bounds, res) in [out0, tasks[0].out, tasks[1].out, tasks[2].out] {
+                        if let Some((bx0, bx1, by0, by1)) = bounds {
+                            x0 = x0.min(bx0);
+                            x1 = x1.max(bx1);
+                            y0 = y0.min(by0);
+                            y1 = y1.max(by1);
+                        }
+                        if result.is_ok() {
+                            if let Err(e) = res {
+                                result = Err(e);
+                            }
+                        }
                     }
-                    (&*scratch, false)
                 }
-                Err(e) => {
-                    result = Err(e);
-                    break 'rows;
-                }
-            };
-            let hash_base = row as usize * self.tiles_x as usize;
-            let pix_base = row as usize * self.stride;
-            #[cfg(target_arch = "aarch64")]
-            let updated = if use_aes {
-                // SAFETY: `read` covers `row_bytes`, `self.pixels[pix_base..]` covers `row_bytes`,
-                // `self.hash[hash_base..]` covers `tiles_x`, and `aes`/`neon` support was verified above.
-                unsafe {
-                    update_row_aes(
-                        read,
-                        &mut self.pixels[pix_base..pix_base + row_bytes],
-                        &mut self.hash[hash_base..hash_base + self.tiles_x as usize],
-                        width,
-                        self.tile,
-                        self.tiles_x,
-                        zero_copy,
-                    )
-                }
-            } else {
-                update_row_scalar(
-                    read,
-                    &mut self.pixels[pix_base..pix_base + row_bytes],
-                    &mut self.hash[hash_base..hash_base + self.tiles_x as usize],
-                    width,
-                    self.tile,
-                    self.tiles_x,
-                    zero_copy,
-                )
-            };
-            #[cfg(not(target_arch = "aarch64"))]
-            let updated = update_row_scalar(
-                read,
-                &mut self.pixels[pix_base..pix_base + row_bytes],
-                &mut self.hash[hash_base..hash_base + self.tiles_x as usize],
-                width,
-                self.tile,
-                self.tiles_x,
-                zero_copy,
-            );
-            if let Some((rx0, rx1)) = updated {
-                x0 = x0.min(rx0);
-                x1 = x1.max(rx1);
-                y0 = y0.min(row);
-                y1 = row + 1;
             }
+        }
+        if !ran_parallel {
+            let (bounds, res) = process_strip(&mut k, row_scratch, pixels, hash, scan_y0, scan_y1, geom);
+            if let Some((bx0, bx1, by0, by1)) = bounds {
+                (x0, x1, y0, y1) = (bx0, bx1, by0, by1);
+            }
+            result = res;
         }
         let changed = if y0 != u32::MAX { Rect::new(x0, y0, x1 - x0, y1 - y0) } else { Rect::EMPTY };
         // Whole only when the guest's frame covers the snapshot: a smaller frame leaves the rest unknown.
@@ -211,6 +455,62 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+fn process_strip(
+    k: &mut Walk<'_>,
+    row_scratch: &mut [u8],
+    pixels: &mut [u8],
+    hash: &mut [u64],
+    y_start: u32,
+    y_end: u32,
+    geom: StripGeom,
+) -> (Option<(u32, u32, u32, u32)>, Result<()>) {
+    let row_bytes = geom.width as usize * 4;
+    let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0u32, u32::MAX, 0u32);
+    for row in y_start..y_end {
+        // Fast path: view the row directly in guest RAM without copying 18 MiB/frame into `row_scratch`, falling back
+        // to `row_into` only when a row crosses a non-contiguous segment boundary. Do not publish a partial row if a
+        // segment is invalid or the pending slot was reused mid-read.
+        let (read, zero_copy): (&[u8], bool) = match k.row_view(row, 0, row_bytes) {
+            Ok(Some(view)) => (view, true),
+            Ok(None) => {
+                let scratch = &mut row_scratch[..row_bytes];
+                if let Err(e) = k.row_into(row, 0, scratch) {
+                    let bounds = (y0 != u32::MAX).then_some((x0, x1, y0, y1));
+                    return (bounds, Err(e));
+                }
+                (&*scratch, false)
+            }
+            Err(e) => {
+                let bounds = (y0 != u32::MAX).then_some((x0, x1, y0, y1));
+                return (bounds, Err(e));
+            }
+        };
+        let local_row = (row - y_start) as usize;
+        let pix_base = local_row * geom.stride;
+        let hash_base = local_row * geom.tiles_x as usize;
+        let pix_row = &mut pixels[pix_base..pix_base + row_bytes];
+        let hash_row = &mut hash[hash_base..hash_base + geom.tiles_x as usize];
+        #[cfg(target_arch = "aarch64")]
+        let updated = if geom.use_aes {
+            // SAFETY: `read` covers `row_bytes`, `pix_row` covers `row_bytes`, `hash_row` covers `tiles_x`, and
+            // `aes`/`neon` support was verified by the caller.
+            unsafe { update_row_aes(read, pix_row, hash_row, geom.width, geom.tile, geom.tiles_x, zero_copy) }
+        } else {
+            update_row_scalar(read, pix_row, hash_row, geom.width, geom.tile, geom.tiles_x, zero_copy)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let updated = update_row_scalar(read, pix_row, hash_row, geom.width, geom.tile, geom.tiles_x, zero_copy);
+        if let Some((rx0, rx1)) = updated {
+            x0 = x0.min(rx0);
+            x1 = x1.max(rx1);
+            y0 = y0.min(row);
+            y1 = row + 1;
+        }
+    }
+    let bounds = (y0 != u32::MAX).then_some((x0, x1, y0, y1));
+    (bounds, Ok(()))
 }
 
 /// Four lanes of two pixels each (one 64-bit word, the X bytes masked off), a rotate and a multiply a step: the four
@@ -780,5 +1080,116 @@ mod tests {
         assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
         let (r7, e7) = snap.update(&direct);
         assert!(e7.is_ok() && r7 == Rect::new(0, 2, 4, 1), "got {r7:?}");
+    }
+
+    #[test]
+    fn parallel_strip_update_matches_copy_direct() {
+        const W: u32 = 320;
+        const H: u32 = 320;
+        const STRIDE: usize = W as usize * 4;
+        const FRAME_BYTES: usize = STRIDE * H as usize;
+        const SEG_LEN: usize = 40_000;
+        const SEG_GAP: usize = 65_536;
+        const NSEGS: usize = FRAME_BYTES.div_ceil(SEG_LEN);
+        const RAM: usize = NSEGS * SEG_GAP;
+        const SLOT_BYTES: usize = 4096;
+
+        let ram_fd = memfd("test-par-ram", RAM).unwrap();
+        let tab_fd = memfd("test-par-tab", SLOT_BYTES).unwrap();
+        let mut ram_map = Map::new(ram_fd.as_fd(), RAM, true).unwrap();
+        let mut tab_map = Map::new(tab_fd.as_fd(), SLOT_BYTES, true).unwrap();
+
+        let mut segs = Vec::with_capacity(NSEGS);
+        let mut rem = FRAME_BYTES;
+        for i in 0..NSEGS {
+            let len = rem.min(SEG_LEN);
+            let off = i * SEG_GAP;
+            segs.push(Seg { offset: off as u64, length: len as u64 });
+            let at = Slot::BYTES + i * Seg::BYTES;
+            tab_map.bytes_mut()[at..at + Seg::BYTES].copy_from_slice(&segs[i].encode());
+            for j in 0..len {
+                let g = i * SEG_LEN + j;
+                ram_map.bytes_mut()[off + j] = ((g.wrapping_mul(17) ^ (g >> 5)) & 0xff) as u8;
+            }
+            rem -= len;
+        }
+
+        let (x, helper) = sys::seqpacket_pair().unwrap();
+        Message::new(Kind::Memory, RAM as u32, 0, 1, SLOT_BYTES as u32)
+            .send(x.as_fd(), &[ram_fd.as_fd(), tab_fd.as_fd()], 0)
+            .unwrap();
+
+        let send_slot = |tab: &mut Map, seq: u64, rect: Rect| {
+            let slot = Slot {
+                seq,
+                offset: 0,
+                stride: STRIDE as u32,
+                width: W,
+                height: H,
+                nsegs: NSEGS as u32,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                format: 1,
+            };
+            tab.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
+            Message::new(Kind::Frame, 0, seq as u32, (seq >> 32) as u32, 0).send(x.as_fd(), &[], 0).unwrap();
+        };
+
+        let xor_pixel = |ram: &mut [u8], row: u32, col: u32, val: u8| {
+            let mut left = row as usize * STRIDE + col as usize * 4;
+            for seg in &segs {
+                let len = seg.length as usize;
+                if left < len {
+                    ram[seg.offset as usize + left] ^= val;
+                    break;
+                }
+                left -= len;
+            }
+        };
+
+        let mut direct = Direct::new();
+        let mut damage = Rect::EMPTY;
+        let mut snap = Snapshot::new(W, H).unwrap();
+        assert!(snap.pool.is_some());
+
+        // 1. Full parallel 4-strip update across non-contiguous segments matches Direct::copy_direct byte-for-byte.
+        send_slot(&mut tab_map, 1, Rect::whole(W, H));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r1, res1) = snap.update(&direct);
+        assert!(res1.is_ok() && snap.full && r1 == Rect::whole(W, H), "got {r1:?}");
+        let mut expected = vec![0u8; FRAME_BYTES];
+        direct.copy_direct(&mut expected, STRIDE, W, H, false, None).unwrap();
+        assert_eq!(snap.pixels(), &expected);
+
+        // 2. Unchanged second pass must return an empty dirty rectangle.
+        let (r2, res2) = snap.update(&direct);
+        assert!(res2.is_ok() && r2.is_empty(), "got {r2:?}");
+
+        // 3. Partial dirty rect (< 256 rows -> narrowed single-thread scan) updates only the dirty band.
+        xor_pixel(ram_map.bytes_mut(), 100, 40, 0x5a);
+        xor_pixel(ram_map.bytes_mut(), 250, 200, 0xa5);
+        let row250_orig = snap.pixels()[250 * STRIDE + 200 * 4];
+        send_slot(&mut tab_map, 2, Rect::new(0, 96, W, 16));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r3, res3) = snap.update(&direct);
+        assert!(res3.is_ok() && r3.y == 100 && r3.h == 1, "got {r3:?}");
+        assert_eq!(snap.pixels()[250 * STRIDE + 200 * 4], row250_orig);
+
+        // 4. Parallel 4-strip update on a >= 256-row dirty rect + coalesced full rescan picks up all strips cleanly.
+        xor_pixel(ram_map.bytes_mut(), 20, 10, 0x33);
+        xor_pixel(ram_map.bytes_mut(), 190, 150, 0x77);
+        xor_pixel(ram_map.bytes_mut(), 290, 300, 0x99);
+        send_slot(&mut tab_map, 4, Rect::new(0, 10, W, 285));
+        assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut direct)));
+        let (r4, res4) = snap.update(&direct);
+        assert!(res4.is_ok() && r4.y == 20 && r4.y + r4.h == 291, "got {r4:?}");
+        direct.copy_direct(&mut expected, STRIDE, W, H, false, Some(Rect::whole(W, H))).unwrap();
+        assert_eq!(snap.pixels(), &expected);
+
+        // 5. Unchanged pass after parallel update returns empty rect.
+        let (r5, res5) = snap.update(&direct);
+        assert!(res5.is_ok() && r5.is_empty(), "got {r5:?}");
     }
 }

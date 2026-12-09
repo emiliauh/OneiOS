@@ -638,7 +638,128 @@ test_cellvoice_objc_broadcast_invariants(void)
 	const char *rblk_notify = strstr(rfn_start, "csd_notify_client_routes_update(");
 	assert(rblk_guard != NULL && rblk_notify != NULL && rblk_guard < rblk_notify && rblk_notify < rfn_end);
 
+	/* Audio route selection must mark active/dialing/alerting calls audioRouted = YES and preserve user route */
+	assert(strstr(src, "g_audio_route_user_selected") != NULL);
+	const char *impl_start = strstr(src, "@implementation OneiOSCallVoiceBridge");
+	assert(impl_start != NULL);
+	const char *mark_fn = strstr(impl_start, "- (uint32_t)markActiveCallsAudioRoutedLocked");
+	const char *sel_start = strstr(impl_start, "- (void)selectAudioRoute:(uint8_t)route");
+	const char *req_start = strstr(impl_start, "- (void)requestAudioRoute:(uint8_t)route");
+	const char *req_end = req_start ? strstr(req_start, "- (BOOL)requestHangupAll") : NULL;
+	assert(mark_fn != NULL && sel_start != NULL && req_start != NULL && req_end != NULL);
+	assert(mark_fn < sel_start && sel_start < req_start && req_start < req_end);
+	const char *mark_set = strstr(mark_fn, "rec.audioRouted = YES;");
+	assert(mark_set != NULL && mark_set < sel_start);
+	const char *sel_mark = strstr(sel_start, "markActiveCallsAudioRoutedLocked");
+	assert(sel_mark != NULL && sel_mark < req_start);
+	const char *req_mark = strstr(req_start, "markActiveCallsAudioRoutedLocked");
+	assert(req_mark != NULL && req_mark < req_end);
+
+	const char *ev_route_start = strstr(src, "if (ev->state == OB_CELL_CALL_ALERTING || ev->state == OB_CELL_CALL_ACTIVE)");
+	const char *ev_route_end = ev_route_start ? strstr(ev_route_start, "if (ev->state == OB_CELL_CALL_ALERTING &&") : NULL;
+	assert(ev_route_start != NULL && ev_route_end != NULL && ev_route_start < ev_route_end);
+	assert(strstr(ev_route_start, "g_audio_route_user_selected") != NULL);
+	assert(strstr(ev_route_start, "g_audio_route_user_selected") < ev_route_end);
+	assert(strstr(ev_route_start, "atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE)") == NULL ||
+	       strstr(ev_route_start, "atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE)") > ev_route_end);
+
 	free(src);
+}
+
+struct test_route_call_rec {
+	uint32_t call_id;
+	uint8_t state;
+	bool audio_routed;
+};
+
+struct test_route_state {
+	uint8_t current_route;
+	bool user_selected;
+	struct test_route_call_rec calls[2];
+	size_t call_count;
+};
+
+static bool
+test_state_is_live(uint8_t state)
+{
+	return state == OB_CELL_CALL_DIALING || state == OB_CELL_CALL_ALERTING || state == OB_CELL_CALL_ACTIVE ||
+	    state == OB_CELL_CALL_INCOMING || state == OB_CELL_CALL_HOLDING;
+}
+
+static void
+test_route_select(struct test_route_state *st, uint8_t route)
+{
+	st->current_route = route;
+	st->user_selected = true;
+	for (size_t i = 0; i < st->call_count; i++) {
+		if (test_state_is_live(st->calls[i].state)) {
+			st->calls[i].audio_routed = true;
+		}
+	}
+}
+
+static void
+test_route_on_event(struct test_route_state *st, uint32_t call_id, uint8_t state)
+{
+	for (size_t i = 0; i < st->call_count; i++) {
+		if (st->calls[i].call_id == call_id) {
+			st->calls[i].state = state;
+			if ((state == OB_CELL_CALL_ALERTING || state == OB_CELL_CALL_ACTIVE) &&
+			    !st->calls[i].audio_routed) {
+				st->calls[i].audio_routed = true;
+				st->current_route =
+				    st->user_selected ? st->current_route : OB_CELL_AUDIO_ROUTE_EARPIECE;
+			} else if (state == OB_CELL_CALL_ENDED || state == OB_CELL_CALL_FAILED) {
+				st->calls[i] = st->calls[st->call_count - 1u];
+				st->call_count--;
+				if (st->call_count == 0u) {
+					st->user_selected = false;
+					st->current_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
+				}
+			}
+			return;
+		}
+	}
+}
+
+static void
+test_speaker_route_persists_across_alerting_and_active_events(void)
+{
+	struct test_route_state st;
+	memset(&st, 0, sizeof(st));
+	st.current_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
+	st.calls[0] = (struct test_route_call_rec){ .call_id = 1u, .state = OB_CELL_CALL_DIALING, .audio_routed = false };
+	st.calls[1] = (struct test_route_call_rec){ .call_id = 2u, .state = OB_CELL_CALL_ALERTING, .audio_routed = false };
+	st.call_count = 2u;
+
+	/* User taps Speaker during DIALING/ALERTING -> all live calls get audioRouted=true */
+	test_route_select(&st, OB_CELL_AUDIO_ROUTE_SPEAKER);
+	assert(st.current_route == OB_CELL_AUDIO_ROUTE_SPEAKER);
+	assert(st.calls[0].audio_routed && st.calls[1].audio_routed);
+
+	/* Subsequent ALERTING and ACTIVE events must NOT revert Speaker back to Earpiece */
+	test_route_on_event(&st, 1u, OB_CELL_CALL_ALERTING);
+	assert(st.current_route == OB_CELL_AUDIO_ROUTE_SPEAKER);
+	test_route_on_event(&st, 1u, OB_CELL_CALL_ACTIVE);
+	assert(st.current_route == OB_CELL_AUDIO_ROUTE_SPEAKER);
+	test_route_on_event(&st, 2u, OB_CELL_CALL_ACTIVE);
+	assert(st.current_route == OB_CELL_AUDIO_ROUTE_SPEAKER);
+
+	/* Ending all calls resets route for the next call */
+	test_route_on_event(&st, 1u, OB_CELL_CALL_ENDED);
+	assert(st.current_route == OB_CELL_AUDIO_ROUTE_SPEAKER);
+	test_route_on_event(&st, 2u, OB_CELL_CALL_ENDED);
+	assert(st.call_count == 0u);
+	assert(!st.user_selected);
+	assert(st.current_route == OB_CELL_AUDIO_ROUTE_EARPIECE);
+
+	/* User taps Speaker before rec enters active call list -> preserved on late ALERTING */
+	test_route_select(&st, OB_CELL_AUDIO_ROUTE_SPEAKER);
+	st.calls[0] = (struct test_route_call_rec){ .call_id = 3u, .state = OB_CELL_CALL_DIALING, .audio_routed = false };
+	st.call_count = 1u;
+	test_route_on_event(&st, 3u, OB_CELL_CALL_ALERTING);
+	assert(st.calls[0].audio_routed);
+	assert(st.current_route == OB_CELL_AUDIO_ROUTE_SPEAKER);
 }
 
 static int
@@ -701,6 +822,7 @@ main(void)
 	test_csd_remote_client_broadcast_filter();
 	test_cellvoice_objc_broadcast_invariants();
 	test_call_failed_reason_and_synthetic_route_pair();
+	test_speaker_route_persists_across_alerting_and_active_events();
 	printf("test_cellvoice: all assertions passed\n");
 	return 0;
 }

@@ -44,4 +44,9 @@ void drm2kgsl_renderer_defer_free_begin(void **head);
 void drm2kgsl_renderer_defer_free_end(void);
 void drm2kgsl_renderer_defer_free_unlocked(void *head);
 void drm2kgsl_renderer_defer_free_finish(void *head);
+// patch 0016: 3-phase chunked attach (begin under renderer lock, unlocked KGSL import, finish/abort under lock).
+int drm2kgsl_renderer_attach_chunks_begin(struct virgl_context *ctx, uint32_t res_id, const int *fds,
+                                          const uint64_t *sizes, unsigned n, void **out_work);
+void drm2kgsl_renderer_attach_chunks_import(void *work);
+int drm2kgsl_renderer_attach_chunks_finish(void *work, bool allow, void **defer_out);
 #endif

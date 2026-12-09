@@ -1734,6 +1734,64 @@ oneios_http_decode_chunked(const uint8_t *in,
 	}
 }
 
+/* ---- GSA Client Headers, UTC Timestamp & URL Helpers ---- */
+
+static inline const char *
+oneios_anisette_effective_client_info(const char *ci)
+{
+	return (ci && ci[0] != '\0') ? ci : ONEIOS_ANISETTE_AUTO_CLIENT_INFO;
+}
+
+static inline const char *
+oneios_anisette_effective_user_agent(const char *ua)
+{
+	return (ua && ua[0] != '\0') ? ua : ONEIOS_ANISETTE_AUTO_USER_AGENT;
+}
+
+static inline bool
+oneios_anisette_is_https_url(const char *url)
+{
+	if (!url) {
+		return false;
+	}
+	return strncmp(url, "https://", 8u) == 0 && url[8] != '\0';
+}
+
+static inline bool
+oneios_anisette_format_utc_iso8601(int64_t epoch_sec, char *out, size_t cap)
+{
+	if (out && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (!out || cap < 21u || epoch_sec < 0 || epoch_sec > 253402300799LL) {
+		return false;
+	}
+
+	int64_t days = epoch_sec / 86400;
+	int64_t rem = epoch_sec % 86400;
+	int hour = (int)(rem / 3600);
+	int min = (int)((rem % 3600) / 60);
+	int sec = (int)(rem % 60);
+
+	/* Howard Hinnant's civil-from-days algorithm (UTC, proleptic Gregorian). */
+	int64_t z = days + 719468;
+	int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+	uint64_t doe = (uint64_t)(z - era * 146097);
+	uint64_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+	int64_t y = (int64_t)yoe + era * 400;
+	uint64_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+	uint64_t mp = (5u * doy + 2u) / 153u;
+	uint64_t d = doy - (153u * mp + 2u) / 5u + 1u;
+	uint64_t m = mp < 10u ? mp + 3u : mp - 9u;
+	if (m <= 2u) {
+		y += 1;
+	}
+
+	int n = snprintf(out, cap, "%04d-%02u-%02uT%02d:%02d:%02dZ",
+	                 (int)y, (unsigned)m, (unsigned)d, hour, min, sec);
+	return n == 20;
+}
+
 #ifdef __cplusplus
 }
 #endif

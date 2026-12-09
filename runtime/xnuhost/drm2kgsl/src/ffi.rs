@@ -12,7 +12,9 @@ extern "C" {
     pub fn oneios_d2k_probe(fd: c_int, capset: *mut c_void, max: size_t, caps: *mut Caps) -> c_int;
     pub fn oneios_d2k_context_exists(id: u32) -> bool;
     pub fn oneios_d2k_context_create(id: u32, fd: c_int, name: *const c_char, name_length: size_t) -> c_int;
-    pub fn oneios_d2k_context_destroy(id: u32);
+    pub fn oneios_d2k_context_destroy_begin(id: u32) -> *mut c_void;
+    pub fn oneios_d2k_defer_free_unlocked(list: *mut c_void);
+    pub fn oneios_d2k_defer_free_finish(list: *mut c_void);
     pub fn oneios_d2k_submit(id: u32, commands: *const c_void, size: size_t) -> c_int;
     pub fn oneios_d2k_submit_fence(id: u32, ring: u32, fence: u64) -> c_int;
     pub fn oneios_d2k_set_class(id: u32, cls: c_uint, lowest: bool);
@@ -37,7 +39,17 @@ extern "C" {
     pub fn oneios_d2k_get_blob_import(work: *mut c_void);
     pub fn oneios_d2k_get_blob_finish(work: *mut c_void) -> c_int;
     pub fn oneios_d2k_resource_map(res: u32, ptr: *mut *mut c_void, size: *mut u64, map_info: *mut u32) -> c_int;
-    pub fn oneios_d2k_attach(id: u32, res: u32, on: bool, fds: *const c_int, sizes: *const u64, n: c_uint) -> c_int;
+    pub fn oneios_d2k_attach_begin(
+        id: u32,
+        res: u32,
+        on: bool,
+        fds: *const c_int,
+        sizes: *const u64,
+        n: c_uint,
+        out_work: *mut *mut c_void,
+    ) -> c_int;
+    pub fn oneios_d2k_attach_import(work: *mut c_void);
+    pub fn oneios_d2k_attach_finish(work: *mut c_void, defer_out: *mut *mut c_void) -> c_int;
     pub fn oneios_d2k_unref_begin(res: u32) -> *mut c_void;
     pub fn oneios_d2k_unref_free_unlocked(list: *mut c_void);
     pub fn oneios_d2k_unref_finish(list: *mut c_void);

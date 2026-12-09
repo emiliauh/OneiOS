@@ -14,7 +14,9 @@ int  oneios_d2k_init(oneios_d2k_line_fn on_line, oneios_d2k_retire_fn on_retire)
 int  oneios_d2k_probe(int fd, void *capset, size_t max, struct oneios_d2k_caps *caps);
 bool oneios_d2k_context_exists(uint32_t id);
 int  oneios_d2k_context_create(uint32_t id, int fd, const char *name, size_t name_length);
-void oneios_d2k_context_destroy(uint32_t id);
+void *oneios_d2k_context_destroy_begin(uint32_t id);
+void oneios_d2k_defer_free_unlocked(void *list);
+void oneios_d2k_defer_free_finish(void *list);
 int  oneios_d2k_submit(uint32_t id, const void *commands, size_t size);
 int  oneios_d2k_submit_fence(uint32_t id, uint32_t ring, uint64_t fence);
 void oneios_d2k_set_class(uint32_t id, unsigned cls, bool lowest);
@@ -26,7 +28,10 @@ int  oneios_d2k_get_blob_begin(uint32_t id, uint32_t res, uint64_t blob_id, uint
 void oneios_d2k_get_blob_import(void *work);
 int  oneios_d2k_get_blob_finish(void *work);
 int  oneios_d2k_resource_map(uint32_t res, void **ptr, uint64_t *size, uint32_t *map_info);
-int  oneios_d2k_attach(uint32_t id, uint32_t res, bool on, const int *fds, const uint64_t *sizes, unsigned n);
+int  oneios_d2k_attach_begin(uint32_t id, uint32_t res, bool on, const int *fds, const uint64_t *sizes, unsigned n,
+                             void **out_work);
+void oneios_d2k_attach_import(void *work);
+int  oneios_d2k_attach_finish(void *work, void **defer_out);
 void *oneios_d2k_unref_begin(uint32_t res);
 void oneios_d2k_unref_free_unlocked(void *list);
 void oneios_d2k_unref_finish(void *list);

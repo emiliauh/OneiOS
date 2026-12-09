@@ -574,6 +574,19 @@ clocks_top_pick() { # <xnuhost to ask>
 clock_top() { # <list of numbers>: the largest
     awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/ && $i + 0 > m) m = $i + 0 } END { if (m) print m }'
 }
+clock_opp_le() { # <scaling_available_frequencies path> <target>: largest OPP <= target (or target if missing/empty)
+    _f=$1 _t=$2
+    if [ ! -r "$_f" ]; then
+        echo "$_t"
+        return
+    fi
+    _best=$(awk -v t="$_t" '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/ && $i + 0 <= t + 0 && $i + 0 > b) b = $i + 0 } END { if (b) print b }' "$_f" 2>/dev/null)
+    if [ -n "$_best" ]; then
+        echo "$_best"
+    else
+        echo "$_t"
+    fi
+}
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
@@ -581,14 +594,25 @@ clocks_save() {
     # cluster, held as a freq QoS request of its own above scaling_max_freq and scaling_min_freq (so a write there
     # does not lift it: the phone, 2026-11-12, 2035200 kept); -1 releases it. First in the file: released first,
     # put back last.
+    cmax=""
     for n in cpufreq_max_limit cpufreq_min_limit; do
         v=$(cat "$T/sys/devices/system/cpu/cpufreq_limit/$n" 2>/dev/null)
         # oneui keeps Samsung's one ceiling for every cluster too (released, -1, as the policies' are lifted, when it
         # is under 60 % of the fastest cluster's top: see the policies below).
         nv=-1
-        if [ "$CLOCKS_TOP:$n" = oneui:cpufreq_max_limit ] && [ "${v#-}" = "$v" ]; then
-            ftop=$(cat "$T"/sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq 2>/dev/null | clock_top)
-            [ -z "$ftop" ] || [ "$v" -lt $((ftop / 100 * 60)) ] || nv=$v
+        if [ "$CLOCKS_TOP:$n" = oneui:cpufreq_max_limit ]; then
+            case "$v" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$v" -gt 0 ]; then
+                        ftop=$(cat "$T"/sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq 2>/dev/null | clock_top)
+                        if [ -n "$ftop" ] && [ "$v" -ge $((ftop / 100 * 60)) ]; then
+                            nv=$v
+                            cmax=$nv
+                        fi
+                    fi
+                    ;;
+            esac
         fi
         case "${v#-}" in ''|*[!0-9]*) ;; *) echo "/sys/devices/system/cpu/cpufreq_limit/$n $v $nv" >> "$out" ;; esac
     done
@@ -600,9 +624,29 @@ clocks_save() {
         echo "${pol#"$T"}/scaling_min_freq $mn $lo" >> "$out"
         top=$hi
         # oneui: One UI's ceiling, never above the hardware's or under 60 % of it (a warm One UI's 1.7-2.0 GHz caps,
-        # docs/hardware.md 7d, would otherwise hold the whole session there).
-        [ "$CLOCKS_TOP" != oneui ] || [ "$mx" -ge "$hi" ] || top=$mx
-        [ "$top" -ge $((hi / 100 * 60)) ] || top=$((hi / 100 * 60))
+        # docs/hardware.md 7d, would otherwise hold the whole session there). When a policy was momentarily idled below
+        # 60 % at switch time, prefer Samsung's kept SSRM ceiling (cmax) or 78 % of hardware max, snapped to a valid OPP.
+        if [ "$CLOCKS_TOP" = oneui ]; then
+            floor=$((hi / 100 * 60))
+            if [ "$mx" -lt "$floor" ]; then
+                if [ -n "$cmax" ] && [ "$cmax" -ge "$floor" ]; then
+                    top=$cmax
+                    [ "$top" -le "$hi" ] || top=$hi
+                else
+                    top=$((hi / 100 * 78))
+                fi
+            elif [ "$mx" -lt "$hi" ]; then
+                top=$mx
+            else
+                if [ -n "$cmax" ] && [ "$cmax" -ge "$floor" ] && [ "$cmax" -lt "$hi" ]; then
+                    top=$cmax
+                else
+                    top=$hi
+                fi
+            fi
+            top=$(clock_opp_le "$pol/scaling_available_frequencies" "$top")
+            [ "$top" -ge "$floor" ] || top=$floor
+        fi
         echo "${pol#"$T"}/scaling_max_freq $mx $top" >> "$out"
     done
     # 2>/dev/null before the <: the shell opens the redirections in order, and a node the phone does not have

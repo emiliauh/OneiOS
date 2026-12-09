@@ -982,6 +982,8 @@ enum OffLock {
         entries: Arc<[Entry]>,
         scan: Scan,
         rect: Rect,
+        full: bool,
+        start_ns: u64,
         seq: u64,
         need_first_frame: bool,
     },
@@ -1347,17 +1349,19 @@ impl Gpu {
         c.last_flushed_ns = start_ns;
         crate::frame_path::flush(start_ns / 1000);
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
+        let full = rect.x == 0 && rect.y == 0 && w == d.width && hgt == d.height;
         if self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct() {
             c.display_seq += 1;
             return OffLock::FlushDirect {
                 entries,
                 scan: c.scan,
                 rect: clipped,
+                full,
+                start_ns,
                 seq: c.display_seq,
                 need_first_frame: !c.first_frame,
             };
         }
-        let full = rect.x == 0 && rect.y == 0 && w == d.width && hgt == d.height;
         OffLock::FlushCopy {
             entries,
             scan: c.scan,
@@ -1863,6 +1867,7 @@ impl Gpu {
                 return RESP_ERR_UNSPEC;
             }
             let b = self.b.as_deref().expect("a 3D device");
+            let t0 = time::monotonic_ns();
             // Build udmabufs unlocked so slow-lane allocations never block fast submissions, flushes, or drm2kgsl.
             let prepared = if !entries.is_empty() {
                 match b.prepare_blob(&entries) {
@@ -1877,9 +1882,13 @@ impl Gpu {
                 Some(gpu3d::PreparedBlob::default())
             };
             if let Some(prep) = prepared {
+                let udmabuf_us = prep.prep_us;
+                let chunks_len = prep.chunks.len();
                 // Serialize slow blob registration on `blob_import` rather than `gpu_op` so fast-lane
                 // `CMD_SUBMIT_3D` / `submit_fence` calls never stall behind KGSL `MAP_USER_MEM` + IOMMU bind.
+                let wait0 = time::monotonic_ns();
                 let _import = lock(&self.blob_import);
+                let import_wait_us = time::monotonic_ns().saturating_sub(wait0) / 1000;
                 let stale_pre = {
                     let c = lock(&self.core);
                     c.reset_gen != reset_gen || self.stopping.load(Ordering::Acquire)
@@ -1888,8 +1897,27 @@ impl Gpu {
                     lock(&self.core).busy_blobs.remove(&res);
                     return RESP_ERR_UNSPEC;
                 }
+                let d2k0 = time::monotonic_ns();
                 let made =
                     b.create_blob_prepared(if host { ctx } else { 0 }, res, mem, flags, blob_id, size, &entries, prep);
+                let end_ns = time::monotonic_ns();
+                let d2k_create_us = end_ns.saturating_sub(d2k0) / 1000;
+                let total_us = end_ns.saturating_sub(t0) / 1000;
+                if total_us > 100_000 {
+                    logi!(
+                        "gpu: slow blob res={} ctx={} size={} entries={} chunks={}: total={} us \
+                         (udmabuf={} us import_wait={} us d2k_create={} us)",
+                        res,
+                        ctx,
+                        size,
+                        n,
+                        chunks_len,
+                        total_us,
+                        udmabuf_us,
+                        import_wait_us,
+                        d2k_create_us
+                    );
+                }
                 match made {
                     Ok(()) => made_renderer = true,
                     Err(e) if host => {
@@ -2378,10 +2406,26 @@ impl Gpu {
             }
             OffLock::Attach { ctx, res, on, slow_ctx } => {
                 let b = self.b.as_deref().expect("a 3D device");
-                let r = {
-                    let _op = lock(&self.gpu_op);
-                    b.attach(ctx, res, on)
+                let wait0 = time::monotonic_ns();
+                let (r, import_wait_us, attach_us) = {
+                    let _import = lock(&self.blob_import);
+                    let t1 = time::monotonic_ns();
+                    let r = b.attach(ctx, res, on);
+                    let t2 = time::monotonic_ns();
+                    (r, t1.saturating_sub(wait0) / 1000, t2.saturating_sub(t1) / 1000)
                 };
+                let total_us = import_wait_us + attach_us;
+                if total_us > 100_000 {
+                    logi!(
+                        "gpu: slow attach res={} ctx={} on={}: total={} us (import_wait={} us d2k_attach={} us)",
+                        res,
+                        ctx,
+                        on,
+                        total_us,
+                        import_wait_us,
+                        attach_us
+                    );
+                }
                 match r {
                     Ok(()) => {
                         if slow_ctx {
@@ -2436,7 +2480,7 @@ impl Gpu {
         {
             return None;
         }
-        if let OffLock::FlushDirect { entries, scan, rect, seq, need_first_frame } = op {
+        if let OffLock::FlushDirect { entries, scan, rect, full, start_ns, seq, need_first_frame } = op {
             // A frame for the helper: its flush is answered when the helper has it in the layer. Held before it is
             // posted (and `write_chain` + session/ready before hold/post), since the answer may come first.
             let written = HDR.min(resp_max);
@@ -2458,13 +2502,19 @@ impl Gpu {
                 seq,
                 done,
             );
-            if !posted {
-                {
+            let ok = if !posted {
+                let status = {
                     let _fio = lock(&self.frame_io);
-                    self.flush_copy_unlocked(&entries, &scan, &rect, &mut scratch.row);
-                }
+                    self.flush_copy_unlocked(&entries, &scan, &rect, &mut scratch.row)
+                };
                 self.retire(0, Some(0), seq);
-            }
+                status == RESP_OK_NODATA
+            } else {
+                true
+            };
+            let end_ns = time::monotonic_ns();
+            let bytes = rect.w as u64 * rect.h as u64 * format_bpp(scan.format) as u64;
+            lock(&self.core).flush_note_damage(start_ns, end_ns, bytes, ok && rect.w != 0 && rect.h != 0, full);
             return Some(RESP_OK_NODATA);
         }
         if let OffLock::Submit3d { ctx, hint, off, len } = op {
@@ -3050,6 +3100,8 @@ mod blob_import_tests {
         in_unref: Mutex<u32>,
         hold_destroy: Mutex<bool>,
         in_destroy: Mutex<u32>,
+        hold_attach: Mutex<bool>,
+        in_attach: Mutex<u32>,
         cv: Condvar,
         retire: Mutex<Option<gpu3d::Retire>>,
         submits: AtomicU32,
@@ -3111,6 +3163,24 @@ mod blob_import_tests {
             while *cur != target_ctx {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 assert!(!rem.is_zero(), "timed out waiting for ctx_destroy(ctx={target_ctx})");
+                let (next, _) = self.0.cv.wait_timeout(cur, rem).unwrap();
+                cur = next;
+            }
+        }
+
+        fn set_hold_attach(&self, hold: bool) {
+            *self.0.hold_attach.lock().unwrap() = hold;
+            if !hold {
+                self.0.cv.notify_all();
+            }
+        }
+
+        fn wait_in_attach(&self, target_res: u32) {
+            let mut cur = self.0.in_attach.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *cur != target_res {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for attach(res={target_res})");
                 let (next, _) = self.0.cv.wait_timeout(cur, rem).unwrap();
                 cur = next;
             }
@@ -3205,7 +3275,17 @@ mod blob_import_tests {
         fn map_blob(&self, _res: u32) -> Result<(u64, u32), gpu3d::Errno> {
             Ok((0, 0))
         }
-        fn attach(&self, _ctx: u32, _res: u32, _attach: bool) -> Result<(), gpu3d::Errno> {
+        fn attach(&self, _ctx: u32, res: u32, _attach: bool) -> Result<(), gpu3d::Errno> {
+            {
+                let mut cur = self.0.in_attach.lock().unwrap();
+                *cur = res;
+                self.0.cv.notify_all();
+            }
+            let mut hold = self.0.hold_attach.lock().unwrap();
+            while *hold {
+                hold = self.0.cv.wait(hold).unwrap();
+            }
+            *self.0.in_attach.lock().unwrap() = 0;
             Ok(())
         }
         fn unref(&self, res: u32) {
@@ -3544,6 +3624,203 @@ mod blob_import_tests {
         let core = lock(&dev.device().core);
         assert!(core.destroying_ctx.is_empty());
         assert!(core.ctx_find(1).is_some());
+        drop(core);
+        shutdown(&dev);
+    }
+
+    #[test]
+    fn fast_submit_and_fence_proceed_while_slow_attach_holds() {
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let reg = virtio::Registry::new();
+        let renderer = BlockingBlob3d::default();
+        let dev = create_in(&reg, 0, 54, 8, 4, Some(Box::new(renderer.clone())), Arc::new(DummyBoard)).unwrap();
+        let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+
+        for (head, ctx, name) in [(0u16, 1u32, b"app".as_slice()), (2u16, 2u32, b"xnu:backboardd".as_slice())] {
+            let req = 0x20000 + usize::from(head) * 0x100;
+            let resp = 0x21000 + usize::from(head) * 0x20;
+            ram.fill(resp, 0xee, 32);
+            write_ctx_create(&ram, req, ctx, name);
+            d.send_at(0, head, &[(ram.pa(req), 96, false), (ram.pa(resp), 24, true)], false);
+            d.kick(0);
+            idle(&dev);
+            assert_eq!(ram.u32(resp), RESP_OK_NODATA);
+            while d.reap(0).is_some() {}
+        }
+
+        let blob_req = 0x28000;
+        let blob_resp = 0x29000;
+        ram.fill(blob_req, 0, 64);
+        ram.fill(blob_resp, 0xee, 32);
+        for (i, v) in
+            [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 71), (7, gpu3d::BLOB_HOST3D), (8, 1), (10, 0x7101), (12, 4096)]
+        {
+            ram.set_u32(blob_req + i * 4, v);
+        }
+        d.send_at(0, 0, &[(ram.pa(blob_req), 14 * 4, false), (ram.pa(blob_resp), 24, true)], false);
+        d.kick(0);
+        idle(&dev);
+        assert_eq!(ram.u32(blob_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+
+        renderer.set_hold_attach(true);
+        let att_req = 0x30000;
+        let att_resp = 0x31000;
+        ram.fill(att_req, 0, 32);
+        ram.fill(att_resp, 0xee, 32);
+        ram.set_u32(att_req, CMD_CTX_ATTACH_RESOURCE);
+        ram.set_u32(att_req + 4 * 4, 1);
+        ram.set_u32(att_req + 6 * 4, 71);
+        d.send_at(0, 0, &[(ram.pa(att_req), 28, false), (ram.pa(att_resp), 24, true)], false);
+        d.kick(0);
+        renderer.wait_in_attach(71);
+
+        let sub_req = 0x30400;
+        let sub_resp = 0x31100;
+        ram.fill(sub_req, 0, 64);
+        ram.fill(sub_resp, 0xee, 32);
+        for (i, v) in [(0, CMD_SUBMIT_3D), (1, FLAG_FENCE | FLAG_RING_IDX), (2, 0x79), (4, 2), (6, 4), (8, 0x1234_5678)]
+        {
+            ram.set_u32(sub_req + i * 4, v);
+        }
+        d.send_at(0, 2, &[(ram.pa(sub_req), 9 * 4, false), (ram.pa(sub_resp), 24, true)], false);
+        d.kick(0);
+
+        let mut reaped = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !reaped.contains(&2) && Instant::now() < deadline {
+            if let Some((h, _)) = d.reap(0) {
+                reaped.push(h);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(reaped.contains(&2), "fast submit/submit_fence stalled behind slow attach: {reaped:?}");
+        assert!(!reaped.contains(&0));
+        assert_eq!(ram.u32(sub_resp), RESP_OK_NODATA);
+        assert_eq!(renderer.0.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(renderer.0.fences.load(Ordering::Relaxed), 1);
+
+        renderer.set_hold_attach(false);
+        idle(&dev);
+        assert_eq!(ram.u32(att_resp), RESP_OK_NODATA);
+        shutdown(&dev);
+    }
+
+    struct DirectDamageBoard {
+        buf: Mutex<Vec<u8>>,
+    }
+
+    impl DirectDamageBoard {
+        fn new(w: u32, h: u32) -> Self {
+            Self { buf: Mutex::new(vec![0u8; (w * h * 4) as usize]) }
+        }
+    }
+
+    impl Board for DirectDamageBoard {
+        fn frame(&self) -> Option<Frame> {
+            let mut b = self.buf.lock().unwrap();
+            let ptr = std::ptr::NonNull::new(b.as_mut_ptr())?;
+            // SAFETY: `buf` lives for the test's duration and is never reallocated after `new`.
+            Some(unsafe { Frame::new(ptr, b.len(), 8, 4, 32, BGRX8) })
+        }
+        fn flush(&self, _x: u32, _y: u32, _w: u32, _h: u32) {}
+        fn direct(&self) -> bool {
+            true
+        }
+        fn post(
+            &self,
+            _entries: &[Entry],
+            _offset: u64,
+            _stride: u32,
+            _width: u32,
+            _height: u32,
+            _rect: [u32; 4],
+            seq: u64,
+            done: &Done,
+        ) -> bool {
+            done(seq);
+            true
+        }
+        fn guest_frame(&self, _lit: bool) -> bool {
+            true
+        }
+        fn boot_framebuffer(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn flush_direct_records_damage_counts() {
+        testing::install();
+        let ram = GuestRam::new(1 << 20);
+        let reg = virtio::Registry::new();
+        let renderer = BlockingBlob3d::default();
+        let board = Arc::new(DirectDamageBoard::new(8, 4));
+        let dev = create_in(&reg, 0, 55, 8, 4, Some(Box::new(renderer)), board).unwrap();
+        let mut d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+
+        let ctx_req = 0x20000;
+        let ctx_resp = 0x21000;
+        ram.fill(ctx_resp, 0xee, 32);
+        write_ctx_create(&ram, ctx_req, 1, b"xnu:backboardd");
+        d.send_at(0, 0, &[(ram.pa(ctx_req), 96, false), (ram.pa(ctx_resp), 24, true)], false);
+        d.kick(0);
+        idle(&dev);
+        assert_eq!(ram.u32(ctx_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+
+        let blob_req = 0x28000;
+        let blob_resp = 0x29000;
+        ram.fill(blob_req, 0, 80);
+        ram.fill(blob_resp, 0xee, 32);
+        for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 81), (7, gpu3d::BLOB_GUEST), (9, 1), (12, 4096)] {
+            ram.set_u32(blob_req + i * 4, v);
+        }
+        ram.set_u64(blob_req + 14 * 4, ram.pa(0x40000));
+        ram.set_u32(blob_req + 16 * 4, 4096);
+        d.send_at(0, 0, &[(ram.pa(blob_req), 18 * 4, false), (ram.pa(blob_resp), 24, true)], false);
+        d.kick(0);
+        idle(&dev);
+        assert_eq!(ram.u32(blob_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+
+        let scan_req = 0x2c000;
+        let scan_resp = 0x2d000;
+        ram.fill(scan_req, 0, 96);
+        ram.fill(scan_resp, 0xee, 32);
+        for (i, v) in [(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 81), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)]
+        {
+            ram.set_u32(scan_req + i * 4, v);
+        }
+        d.send_at(0, 0, &[(ram.pa(scan_req), 24 * 4, false), (ram.pa(scan_resp), 24, true)], false);
+        d.kick(0);
+        idle(&dev);
+        assert_eq!(ram.u32(scan_resp), RESP_OK_NODATA);
+        while d.reap(0).is_some() {}
+
+        // Full-frame FlushDirect then partial FlushDirect.
+        for (head, w, h) in [(0u16, 8u32, 4u32), (2u16, 4u32, 2u32)] {
+            let f_req = 0x30000 + usize::from(head) * 0x100;
+            let f_resp = 0x31000 + usize::from(head) * 0x20;
+            ram.fill(f_req, 0, 44);
+            ram.fill(f_resp, 0xee, 32);
+            for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, w), (9, h), (10, 81)] {
+                ram.set_u32(f_req + i * 4, v);
+            }
+            d.send_at(0, head, &[(ram.pa(f_req), 44, false), (ram.pa(f_resp), 24, true)], false);
+            d.kick(0);
+            idle(&dev);
+            assert_eq!(ram.u32(f_resp), RESP_OK_NODATA);
+            while d.reap(0).is_some() {}
+        }
+
+        let core = lock(&dev.device().core);
+        assert_eq!(core.flush_note.n, 2);
+        assert_eq!(core.flush_note.full, 1);
+        assert_eq!(core.flush_note.partial, 1);
+        assert_eq!(core.flush_note.invalid, 0);
         drop(core);
         shutdown(&dev);
     }

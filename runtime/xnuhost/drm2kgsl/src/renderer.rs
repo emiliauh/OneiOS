@@ -91,9 +91,19 @@ pub fn context_create(id: u32, fd: OwnedFd, name: &[u8]) -> Result<(), Errno> {
 
 /// The context goes (virgl_context_remove).
 pub fn context_destroy(id: u32) {
+    let list = {
+        let _g = lock();
+        // SAFETY: removes the context under `LOCK` and collects deferred KGSL teardown work.
+        unsafe { ffi::oneios_d2k_context_destroy_begin(id) }
+    };
+    if list.is_null() {
+        return;
+    }
+    // SAFETY: `list` holds context refs and detached objects owned by this call until `finish`.
+    unsafe { ffi::oneios_d2k_defer_free_unlocked(list) };
     let _g = lock();
-    // SAFETY: a removal by id.
-    unsafe { ffi::oneios_d2k_context_destroy(id) }
+    // SAFETY: releases context refs and finishes context destruction under `LOCK`.
+    unsafe { ffi::oneios_d2k_defer_free_finish(list) };
 }
 
 /// The context's commands (whole 32-bit words: the renderer reads them in place).
@@ -192,9 +202,31 @@ pub fn resource_map(res: u32) -> Option<(Option<NonNull<u8>>, u64, u32)> {
 pub fn attach(id: u32, res: u32, on: bool, chunks: &[(BorrowedFd<'_>, u64)]) -> Result<(), Errno> {
     let raw: Vec<(RawFd, u64)> = chunks.iter().map(|(f, s)| (f.as_raw_fd(), *s)).collect();
     let (fds, sizes) = split(&raw);
-    let _g = lock();
-    // SAFETY: n fds (borrowed) and n sizes.
-    Errno::check(unsafe { ffi::oneios_d2k_attach(id, res, on, fds.as_ptr(), sizes.as_ptr(), fds.len() as u32) })
+    let mut work: *mut c_void = std::ptr::null_mut();
+    let r = {
+        let _g = lock();
+        // SAFETY: n fds (borrowed) and n sizes; Phase 1 validates and prepares unlocked work under `LOCK`.
+        unsafe { ffi::oneios_d2k_attach_begin(id, res, on, fds.as_ptr(), sizes.as_ptr(), fds.len() as u32, &mut work) }
+    };
+    if r <= 0 {
+        return Errno::check(r);
+    }
+    // SAFETY: `work` holds a context ref and dup'd fds (or defer_free list) owned by this call until `finish`.
+    unsafe { ffi::oneios_d2k_attach_import(work) };
+    let mut defer_list: *mut c_void = std::ptr::null_mut();
+    let res = {
+        let _g = lock();
+        // SAFETY: `work` is consumed and freed by `finish` under `LOCK`; any aborted import is stashed in `defer_list`.
+        unsafe { ffi::oneios_d2k_attach_finish(work, &mut defer_list) }
+    };
+    if !defer_list.is_null() {
+        // SAFETY: `defer_list` holds context refs and detached objects owned by this call until `defer_free_finish`.
+        unsafe { ffi::oneios_d2k_defer_free_unlocked(defer_list) };
+        let _g = lock();
+        // SAFETY: releases context refs and frees `defer_list` under `LOCK`.
+        unsafe { ffi::oneios_d2k_defer_free_finish(defer_list) };
+    }
+    Errno::check(res)
 }
 
 /// The resource is detached from every context and goes.

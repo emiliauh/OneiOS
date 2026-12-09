@@ -27,10 +27,11 @@
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
-#import <sys/socket.h>
-#import <sys/time.h>
-#import <sys/types.h>
-#import <unistd.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "oneios_anisette_proto.h"
 
@@ -48,7 +49,8 @@ extern void oneios_anisette_install_header_hooks(void) __attribute__((weak));
 /* ---- Constants ---- */
 
 static const char *const kOneiOSAnisetteConfPath = "/private/var/oneios/anisette.conf";
-static NSString *const kGsaLookupURL = @"https://gsa.apple.com/grandslam/GsService2/lookup";
+static NSString *const kGsaLookupURL = @"https://gsa.apple.com/grandslam/GsService2/lookup/v2";
+static NSString *const kGsaLookupFallbackURL = @"https://gsa.apple.com/grandslam/GsService2/lookup";
 static NSString *const kDefaultsIdentifierKey = @"com.oneios.anisette.identifier";
 static NSString *const kDefaultsAdiPbKey = @"com.oneios.anisette.adi_pb";
 static NSString *const kDefaultsLastUrlKey = @"com.oneios.anisette.last_url";
@@ -800,43 +802,137 @@ oa_extract_plist_b64(NSDictionary *dict, NSString *key)
 	return nil;
 }
 
+static void
+oa_gsa_apply_client_headers(NSMutableDictionary<NSString *, NSString *> *hdrs)
+{
+	if (!hdrs) {
+		return;
+	}
+	char md_lu[65];
+	char device_id[37];
+	char ci[ONEIOS_ANISETTE_CLIENT_INFO_MAX];
+	char ua[ONEIOS_ANISETTE_USER_AGENT_MAX];
+	md_lu[0] = '\0';
+	device_id[0] = '\0';
+	ci[0] = '\0';
+	ua[0] = '\0';
+
+	if (oneios_anisette_current_identity(md_lu, sizeof(md_lu),
+	                                     device_id, sizeof(device_id),
+	                                     ci, sizeof(ci),
+	                                     ua, sizeof(ua))) {
+		if (md_lu[0] != '\0') {
+			NSString *mdLuStr = [NSString stringWithUTF8String:md_lu];
+			if (mdLuStr) {
+				hdrs[@"X-Apple-I-MD-LU"] = mdLuStr;
+			}
+		}
+		if (device_id[0] != '\0') {
+			NSString *devIdStr = [NSString stringWithUTF8String:device_id];
+			if (devIdStr) {
+				hdrs[@"X-Mme-Device-Id"] = devIdStr;
+			}
+		}
+	}
+
+	const char *eff_ci = oneios_anisette_effective_client_info(ci);
+	const char *eff_ua = oneios_anisette_effective_user_agent(ua);
+	NSString *ciStr = [NSString stringWithUTF8String:eff_ci];
+	NSString *uaStr = [NSString stringWithUTF8String:eff_ua];
+	if (ciStr) {
+		hdrs[@"X-Mme-Client-Info"] = ciStr;
+	}
+	if (uaStr) {
+		hdrs[@"User-Agent"] = uaStr;
+	}
+
+	char time_buf[32];
+	if (oneios_anisette_format_utc_iso8601((int64_t)time(NULL), time_buf, sizeof(time_buf))) {
+		NSString *timeStr = [NSString stringWithUTF8String:time_buf];
+		if (timeStr) {
+			hdrs[@"X-Apple-I-Client-Time"] = timeStr;
+		}
+	}
+	hdrs[@"X-Apple-I-TimeZone"] = @"UTC";
+	hdrs[@"X-Apple-I-Locale"] = @"en_US";
+}
+
+static NSString *
+oa_extract_gsa_url(NSDictionary *urls, NSString *key)
+{
+	if (![urls isKindOfClass:[NSDictionary class]] || !key) {
+		return nil;
+	}
+	id entry = urls[key];
+	NSString *urlStr = nil;
+	if ([entry isKindOfClass:[NSString class]]) {
+		urlStr = (NSString *)entry;
+	} else if ([entry isKindOfClass:[NSDictionary class]]) {
+		id nested = ((NSDictionary *)entry)[@"url"];
+		if ([nested isKindOfClass:[NSString class]]) {
+			urlStr = (NSString *)nested;
+		}
+	}
+	if (!urlStr || ![urlStr hasPrefix:@"https://"] || !oneios_anisette_is_https_url(urlStr.UTF8String)) {
+		return nil;
+	}
+	return urlStr;
+}
+
 static bool
 oa_gsa_fetch_urls(NSString **start_url_out, NSString **finish_url_out)
 {
+	if (!start_url_out || !finish_url_out) {
+		return false;
+	}
 	*start_url_out = nil;
 	*finish_url_out = nil;
 
-	NSURL *url = [NSURL URLWithString:kGsaLookupURL];
-	NSInteger status = 0;
-	NSData *body = nil;
-	NSDictionary *hdrs = @{@"Accept": @"application/x-apple-plist, application/xml, */*"};
-	if (!oa_nsurl_http_request(url, @"GET", hdrs, nil, &status, &body) || status != 200 || !body) {
-		os_log_error(g_log, "oneios-anisette: GSA lookup failed status=%ld", (long)status);
-		return false;
-	}
+	NSMutableDictionary<NSString *, NSString *> *hdrs = [NSMutableDictionary dictionaryWithDictionary:@{
+	    @"Accept": @"application/x-apple-plist, application/xml, */*",
+	}];
+	oa_gsa_apply_client_headers(hdrs);
 
-	NSError *plistErr = nil;
-	id plist = [NSPropertyListSerialization propertyListWithData:body
-	                                                     options:NSPropertyListImmutable
-	                                                      format:NULL
-	                                                       error:&plistErr];
-	if (![plist isKindOfClass:[NSDictionary class]]) {
-		os_log_error(g_log, "oneios-anisette: GSA lookup invalid plist");
-		return false;
+	NSArray<NSString *> *candidates = @[kGsaLookupURL, kGsaLookupFallbackURL];
+	for (NSString *candidate in candidates) {
+		NSURL *url = [NSURL URLWithString:candidate];
+		if (!url) {
+			continue;
+		}
+		NSInteger status = 0;
+		NSData *body = nil;
+		if (!oa_nsurl_http_request(url, @"GET", hdrs, nil, &status, &body) || status != 200 || !body || body.length == 0) {
+			os_log_error(g_log, "oneios-anisette: GSA lookup failed url=%{public}@ status=%ld",
+			             candidate, (long)status);
+			continue;
+		}
+
+		NSError *plistErr = nil;
+		id plist = [NSPropertyListSerialization propertyListWithData:body
+		                                                     options:NSPropertyListImmutable
+		                                                      format:NULL
+		                                                       error:&plistErr];
+		if (![plist isKindOfClass:[NSDictionary class]]) {
+			os_log_error(g_log, "oneios-anisette: GSA lookup invalid plist url=%{public}@", candidate);
+			continue;
+		}
+		NSDictionary *urls = ((NSDictionary *)plist)[@"urls"];
+		if (![urls isKindOfClass:[NSDictionary class]]) {
+			os_log_error(g_log, "oneios-anisette: GSA lookup missing urls dict url=%{public}@", candidate);
+			continue;
+		}
+		NSString *s = oa_extract_gsa_url(urls, @"midStartProvisioning");
+		NSString *f = oa_extract_gsa_url(urls, @"midFinishProvisioning");
+		if (!s || !f) {
+			os_log_error(g_log, "oneios-anisette: GSA lookup missing provisioning urls url=%{public}@",
+			             candidate);
+			continue;
+		}
+		*start_url_out = s;
+		*finish_url_out = f;
+		return true;
 	}
-	NSDictionary *urls = ((NSDictionary *)plist)[@"urls"];
-	if (![urls isKindOfClass:[NSDictionary class]]) {
-		return false;
-	}
-	NSString *s = urls[@"midStartProvisioning"];
-	NSString *f = urls[@"midFinishProvisioning"];
-	if (![s isKindOfClass:[NSString class]] || ![f isKindOfClass:[NSString class]] ||
-	    ![s hasPrefix:@"https://"] || ![f hasPrefix:@"https://"]) {
-		return false;
-	}
-	*start_url_out = s;
-	*finish_url_out = f;
-	return true;
+	return false;
 }
 
 static NSDictionary *
@@ -859,20 +955,11 @@ oa_gsa_post_plist(NSString *urlStr, NSDictionary *reqDict)
 		return nil;
 	}
 
-	NSMutableDictionary *hdrs = [NSMutableDictionary dictionaryWithDictionary:@{
+	NSMutableDictionary<NSString *, NSString *> *hdrs = [NSMutableDictionary dictionaryWithDictionary:@{
 	    @"Content-Type": @"text/x-xml-plist",
 	    @"Accept": @"text/x-xml-plist, application/xml, */*",
 	}];
-	char ci[ONEIOS_ANISETTE_CLIENT_INFO_MAX];
-	char ua[ONEIOS_ANISETTE_USER_AGENT_MAX];
-	if (oneios_anisette_current_identity(NULL, 0, NULL, 0, ci, sizeof(ci), ua, sizeof(ua))) {
-		if (ci[0] != '\0') {
-			hdrs[@"X-Mme-Client-Info"] = [NSString stringWithUTF8String:ci];
-		}
-		if (ua[0] != '\0') {
-			hdrs[@"User-Agent"] = [NSString stringWithUTF8String:ua];
-		}
-	}
+	oa_gsa_apply_client_headers(hdrs);
 
 	NSInteger status = 0;
 	NSData *respBody = nil;

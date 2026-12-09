@@ -107,7 +107,24 @@ int oneios_d2k_context_create(uint32_t id, int fd, const char *name, size_t name
   return 0;
 }
 
-void oneios_d2k_context_destroy(uint32_t id) { virgl_context_remove(id); }
+void *oneios_d2k_context_destroy_begin(uint32_t id)
+{
+  void *list = NULL;
+  drm2kgsl_renderer_defer_free_begin(&list);
+  virgl_context_remove(id);
+  drm2kgsl_renderer_defer_free_end();
+  return list;
+}
+
+void oneios_d2k_defer_free_unlocked(void *list)
+{
+  drm2kgsl_renderer_defer_free_unlocked(list);
+}
+
+void oneios_d2k_defer_free_finish(void *list)
+{
+  drm2kgsl_renderer_defer_free_finish(list);
+}
 
 int oneios_d2k_submit(uint32_t id, const void *commands, size_t size)
 {
@@ -216,18 +233,89 @@ int oneios_d2k_resource_map(uint32_t res, void **ptr, uint64_t *size, uint32_t *
   return 0;
 }
 
-int oneios_d2k_attach(uint32_t id, uint32_t res, bool on, const int *fds, const uint64_t *sizes, unsigned n)
+struct oneios_attach_work {
+  bool is_detach;
+  uint32_t ctx_id;
+  uint32_t res_id;
+  void *d2k_work;
+  void *defer_list;
+};
+
+int oneios_d2k_attach_begin(uint32_t id, uint32_t res, bool on, const int *fds, const uint64_t *sizes, unsigned n,
+                            void **out_work)
 {
+  *out_work = NULL;
   struct virgl_context *ctx = virgl_context_lookup(id);
   struct virgl_resource *r = virgl_resource_lookup(res);
   if (!ctx || !r) return -EINVAL;
-  if (on && n) {
-    // A resource of several udmabufs: the context imports each (nothing, when it made the resource itself).
-    int error = drm2kgsl_renderer_attach_chunks(ctx, res, fds, sizes, n);
-    if (error) return error;
+  if (!on) {
+    void *defer_list = NULL;
+    drm2kgsl_renderer_defer_free_begin(&defer_list);
+    ctx->detach_resource(ctx, r);
+    drm2kgsl_renderer_defer_free_end();
+    if (!defer_list) return 0;
+    struct oneios_attach_work *w = calloc(1, sizeof *w);
+    if (!w) {
+      drm2kgsl_renderer_defer_free_unlocked(defer_list);
+      drm2kgsl_renderer_defer_free_finish(defer_list);
+      return 0;
+    }
+    w->is_detach = true;
+    w->defer_list = defer_list;
+    *out_work = w;
+    return 1;
   }
-  if (on) ctx->attach_resource(ctx, r); else ctx->detach_resource(ctx, r);
+  if (n) {
+    void *d2k_work = NULL;
+    int r_begin = drm2kgsl_renderer_attach_chunks_begin(ctx, res, fds, sizes, n, &d2k_work);
+    if (r_begin < 0) return r_begin;
+    if (r_begin == 0) {
+      ctx->attach_resource(ctx, r);
+      return 0;
+    }
+    struct oneios_attach_work *w = calloc(1, sizeof *w);
+    if (!w) {
+      drm2kgsl_renderer_attach_chunks_finish(d2k_work, false, NULL);
+      return -ENOMEM;
+    }
+    w->ctx_id = id;
+    w->res_id = res;
+    w->d2k_work = d2k_work;
+    *out_work = w;
+    return 1;
+  }
+  ctx->attach_resource(ctx, r);
   return 0;
+}
+
+void oneios_d2k_attach_import(void *work)
+{
+  struct oneios_attach_work *w = work;
+  if (!w) return;
+  if (w->is_detach) {
+    drm2kgsl_renderer_defer_free_unlocked(w->defer_list);
+  } else {
+    drm2kgsl_renderer_attach_chunks_import(w->d2k_work);
+  }
+}
+
+int oneios_d2k_attach_finish(void *work, void **defer_out)
+{
+  if (defer_out) *defer_out = NULL;
+  struct oneios_attach_work *w = work;
+  if (!w) return -EINVAL;
+  if (w->is_detach) {
+    drm2kgsl_renderer_defer_free_finish(w->defer_list);
+    free(w);
+    return 0;
+  }
+  struct virgl_context *ctx = virgl_context_lookup(w->ctx_id);
+  struct virgl_resource *r = virgl_resource_lookup(w->res_id);
+  bool allow = (ctx != NULL && r != NULL);
+  int ret = drm2kgsl_renderer_attach_chunks_finish(w->d2k_work, allow, defer_out);
+  if (ret == 0 && ctx && r) ctx->attach_resource(ctx, r);
+  free(w);
+  return ret;
 }
 
 static bool detach_one(struct virgl_context *ctx, void *data)

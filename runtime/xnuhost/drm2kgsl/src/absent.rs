@@ -23,7 +23,11 @@ pub unsafe fn oneios_d2k_context_create(_: u32, fd: c_int, _: *const c_char, _: 
     unsafe { libc::close(fd) };
     NO
 }
-pub unsafe fn oneios_d2k_context_destroy(_: u32) {}
+pub unsafe fn oneios_d2k_context_destroy_begin(_: u32) -> *mut c_void {
+    std::ptr::null_mut()
+}
+pub unsafe fn oneios_d2k_defer_free_unlocked(_: *mut c_void) {}
+pub unsafe fn oneios_d2k_defer_free_finish(_: *mut c_void) {}
 pub unsafe fn oneios_d2k_submit(_: u32, _: *const c_void, _: size_t) -> c_int {
     NO
 }
@@ -59,7 +63,27 @@ pub unsafe fn oneios_d2k_get_blob_finish(_: *mut c_void) -> c_int {
 pub unsafe fn oneios_d2k_resource_map(_: u32, _: *mut *mut c_void, _: *mut u64, _: *mut u32) -> c_int {
     NO
 }
-pub unsafe fn oneios_d2k_attach(_: u32, _: u32, _: bool, _: *const c_int, _: *const u64, _: c_uint) -> c_int {
+pub unsafe fn oneios_d2k_attach_begin(
+    _: u32,
+    _: u32,
+    _: bool,
+    _: *const c_int,
+    _: *const u64,
+    _: c_uint,
+    out_work: *mut *mut c_void,
+) -> c_int {
+    if !out_work.is_null() {
+        // SAFETY: caller passes a valid out pointer.
+        unsafe { *out_work = std::ptr::null_mut() };
+    }
+    NO
+}
+pub unsafe fn oneios_d2k_attach_import(_: *mut c_void) {}
+pub unsafe fn oneios_d2k_attach_finish(_: *mut c_void, defer_out: *mut *mut c_void) -> c_int {
+    if !defer_out.is_null() {
+        // SAFETY: caller passes a valid out pointer.
+        unsafe { *defer_out = std::ptr::null_mut() };
+    }
     NO
 }
 pub unsafe fn oneios_d2k_unref_begin(_: u32) -> *mut c_void {

@@ -1,18 +1,21 @@
 --- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
 +++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
-@@ -534,5 +534,7 @@
+@@ -534,5 +534,9 @@
      * seeing 0 there. */
     bool report_resets;
 +   uint32_t refs;
 +   bool dead;
++   bool teardown_active;
++   bool teardown_done;
  
     struct drm_timeline timelines[];
  };
-@@ -1400,33 +1402,112 @@
+@@ -1400,33 +1404,118 @@
     return dobj ? to_kgsl_object(dobj) : NULL;
  }
  
 +static void kgsl_renderer_destroy_now(struct kgsl_context *kctx);
++static void kgsl_ctx_teardown_unlocked(struct kgsl_context *kctx);
 +static void kgsl_renderer_free_object_body(struct kgsl_context *kctx, struct kgsl_object *obj,
 +                                           bool unbind_freed);
 +
@@ -20,6 +23,7 @@
 +   struct kgsl_context *kctx;
 +   struct kgsl_object *obj;
 +   bool unbind_freed;
++   bool ctx_teardown;
 +   struct drm2kgsl_defer_free *next;
 +};
 +
@@ -51,8 +55,12 @@
 +drm2kgsl_renderer_defer_free_unlocked(void *head)
 +{
 +   for (struct drm2kgsl_defer_free *n = head; n; n = n->next) {
++      if (n->ctx_teardown) {
++         kgsl_ctx_teardown_unlocked(n->kctx);
++         n->ctx_teardown = false;
++      }
 +      if (n->obj) {
-+         kgsl_renderer_free_object_body(n->kctx, n->obj, n->unbind_freed);
++         kgsl_renderer_free_object_body(n->kctx, n->obj, n->unbind_freed && n->kctx->unbind_freed);
 +         n->obj = NULL;
 +      }
 +   }
@@ -94,7 +102,7 @@
     if (obj == kctx->arena)
        kctx->arena = NULL;
  
-+   if (g_defer_free_tail) {
++   if (!kctx->teardown_active && g_defer_free_tail) {
 +      struct drm2kgsl_defer_free *node = calloc(1, sizeof(*node));
 +      if (node) {
 +         kctx->refs++;
@@ -122,7 +130,7 @@
           /* ONEIOS (0012): unbind all chunks in one BIND_RANGES ioctl instead of one per chunk. */
           struct kgsl_gpumem_bind_range *ranges = calloc(obj->nr_chunks, sizeof(*ranges));
           if (ranges) {
-@@ -1456,40 +1537,40 @@
+@@ -1456,40 +1545,40 @@
           }
        }
        for (uint32_t i = 0; i < obj->nr_chunks; i++) {
@@ -167,9 +175,196 @@
  
     free(obj);
  }
-@@ -3391,15 +3472,32 @@
-    drm_dbg("chunked cross-ctx import res_id=%u chunks=%u size=0x%" PRIx64, res_id, n, total);
-    return 0;
+@@ -3357,49 +3446,190 @@
+  * with GEM_SET_IOVA. The fds stay the caller's. Nothing to do when the context has the resource. */
+ int drm2kgsl_renderer_attach_chunks(struct virgl_context *vctx, uint32_t res_id, const int *fds,
+                                     const uint64_t *sizes, unsigned n);
++
++struct drm2kgsl_attach_work {
++   struct kgsl_context *kctx;
++   uint32_t res_id;
++   struct kgsl_chunk *chunks;
++   uint32_t nr_chunks;
++   uint64_t total;
++   uint32_t kgsl_flags;
++   struct kgsl_object *nobj;
++   int err;
++};
++
++int
++drm2kgsl_renderer_attach_chunks_begin(struct virgl_context *vctx, uint32_t res_id, const int *fds,
++                                      const uint64_t *sizes, unsigned n, void **out_work)
++{
++   *out_work = NULL;
++   struct drm_context *dctx = to_drm_context(vctx);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++
++   if (!n || kctx->dead)
++      return -EINVAL;
++   if (kgsl_object_from_res_id(kctx, res_id))
++      return 0;
++
++   uint64_t total;
++   struct kgsl_chunk *chunks = kgsl_chunks_new(fds, sizes, n, true, &total);
++   if (!chunks)
++      return -ENOMEM;
++
++   struct drm2kgsl_attach_work *w = calloc(1, sizeof(*w));
++   if (!w) {
++      kgsl_chunks_drop(dctx->fd, chunks, n);
++      return -ENOMEM;
++   }
++   w->kctx = kctx;
++   w->res_id = res_id;
++   w->chunks = chunks;
++   w->nr_chunks = n;
++   w->total = total;
++   w->kgsl_flags = kgsl_guest_memflags(true, total);
++   kctx->refs++;
++   *out_work = w;
++   return 1;
++}
++
++void
++drm2kgsl_renderer_attach_chunks_import(void *work)
++{
++   struct drm2kgsl_attach_work *w = work;
++   if (!w)
++      return;
++   struct kgsl_context *kctx = w->kctx;
++   uint64_t t0 = oneios_now_ns();
++   int rc = kgsl_chunks_import(kctx->base.fd, w->chunks, w->nr_chunks, w->kgsl_flags);
++   uint64_t t1 = oneios_now_ns();
++   if (t1 - t0 > 100000000ull) {
++      _drm_log(VIRGL_LOG_LEVEL_WARNING,
++               "slow attach_chunks res=%u chunks=%u size=0x%" PRIx64 ": import=%llu us err=%d\n",
++               w->res_id, w->nr_chunks, w->total, (unsigned long long)((t1 - t0) / 1000ull), rc);
++   }
++   if (rc) {
++      kgsl_chunks_drop(kctx->base.fd, w->chunks, w->nr_chunks);
++      w->chunks = NULL;
++      w->nr_chunks = 0;
++      w->err = -ENOMEM;
++      return;
++   }
++   struct kgsl_object *nobj = kgsl_object_create(w->chunks[0].mem_id, w->chunks[0].fd, 0, w->total, w->total);
++   if (!nobj) {
++      kgsl_chunks_drop(kctx->base.fd, w->chunks, w->nr_chunks);
++      w->chunks = NULL;
++      w->nr_chunks = 0;
++      w->err = -ENOMEM;
++      return;
++   }
++   nobj->chunks = w->chunks;
++   nobj->nr_chunks = w->nr_chunks;
++   w->chunks = NULL;
++   w->nr_chunks = 0;
++   w->nobj = nobj;
++}
++
++int
++drm2kgsl_renderer_attach_chunks_finish(void *work, bool allow, void **defer_out)
++{
++   struct drm2kgsl_attach_work *w = work;
++   if (defer_out)
++      *defer_out = NULL;
++   if (!w)
++      return -EINVAL;
++
++   struct kgsl_context *kctx = w->kctx;
++   struct drm_context *dctx = &kctx->base;
++   bool already = kgsl_object_from_res_id(kctx, w->res_id) != NULL;
++   int ret;
++
++   if (!w->err && allow && !kctx->dead && !already && w->nobj) {
++      if (kgsl_diag_enabled())
++         p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
++      drm_context_object_set_res_id(dctx, &w->nobj->base, w->res_id);
++      drm_dbg("chunked cross-ctx import res_id=%u chunks=%u size=0x%" PRIx64,
++              w->res_id, w->nobj->nr_chunks, w->total);
++      w->nobj = NULL;
++      ret = 0;
++   } else {
++      if (w->chunks) {
++         kgsl_chunks_drop(dctx->fd, w->chunks, w->nr_chunks);
++         w->chunks = NULL;
++         w->nr_chunks = 0;
++      }
++      ret = w->err ? w->err : (!kctx->dead && allow && already) ? 0 : -EINVAL;
++   }
++
++   bool last_ref = (--kctx->refs == 0);
++   if (w->nobj) {
++      if (defer_out) {
++         void *local_list = NULL;
++         drm2kgsl_renderer_defer_free_begin(&local_list);
++         kgsl_renderer_free_object(dctx, &w->nobj->base);
++         drm2kgsl_renderer_defer_free_end();
++         *defer_out = local_list;
++      } else {
++         kgsl_renderer_free_object(dctx, &w->nobj->base);
++      }
++      w->nobj = NULL;
++   }
++   if (last_ref && kctx->dead) {
++      if (defer_out) {
++         struct drm2kgsl_defer_free *node = calloc(1, sizeof(*node));
++         if (node) {
++            kctx->refs++;
++            node->kctx = kctx;
++            node->ctx_teardown = true;
++            node->next = *defer_out;
++            *defer_out = node;
++         } else if (!*defer_out) {
++            kgsl_renderer_destroy_now(kctx);
++         }
++      } else {
++         kgsl_renderer_destroy_now(kctx);
++      }
++   }
++   free(w);
++   return ret;
++}
++
+ int
+ drm2kgsl_renderer_attach_chunks(struct virgl_context *vctx, uint32_t res_id, const int *fds,
+                                 const uint64_t *sizes, unsigned n)
+ {
+-   struct drm_context *dctx = to_drm_context(vctx);
+-   struct kgsl_context *kctx = to_kgsl_context(dctx);
+-
+-   if (!n)
+-      return -EINVAL;
+-   if (kgsl_object_from_res_id(kctx, res_id))
+-      return 0;
+-
+-   uint64_t total;
+-   struct kgsl_chunk *chunks = kgsl_chunks_new(fds, sizes, n, true, &total);
+-   if (!chunks)
+-      return -ENOMEM;
+-   /* ONEIOS (0012): import cross-context/display chunks IO-coherently like single blobs. */
+-   if (kgsl_chunks_import(dctx->fd, chunks, n, kgsl_guest_memflags(true, total))) {
+-      kgsl_chunks_drop(dctx->fd, chunks, n);
+-      return -ENOMEM;
+-   }
+-   struct kgsl_object *nobj = kgsl_object_create(chunks[0].mem_id, chunks[0].fd, 0, total, total);
+-   if (!nobj) {
+-      kgsl_chunks_drop(dctx->fd, chunks, n);
+-      return -ENOMEM;
+-   }
+-   nobj->chunks = chunks;
+-   nobj->nr_chunks = n;
+-   if (kgsl_diag_enabled())
+-      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
+-   drm_context_object_set_res_id(dctx, &nobj->base, res_id);
+-   drm_dbg("chunked cross-ctx import res_id=%u chunks=%u size=0x%" PRIx64, res_id, n, total);
+-   return 0;
++   void *work = NULL;
++   int ret = drm2kgsl_renderer_attach_chunks_begin(vctx, res_id, fds, sizes, n, &work);
++   if (ret <= 0)
++      return ret;
++   drm2kgsl_renderer_attach_chunks_import(work);
++   return drm2kgsl_renderer_attach_chunks_finish(work, true, NULL);
  }
  
 -static int
@@ -204,7 +399,7 @@
     if ((blob_id >> 32) != 0) {
        drm_err("invalid blob_id: %" PRIu64, blob_id);
        kgsl_drop_pending_guest(kctx);
-@@ -3457,74 +3555,67 @@
+@@ -3457,74 +3687,67 @@
      * Failing here is worth being loud about: the guest has committed to this iova and cannot
      * retry with different pages, so a silent -ENOENT would surface much later as a GPU fault.
      */
@@ -337,7 +532,7 @@
     drm_context_object_set_res_id(dctx, &obj->base, res_id);
  
     /* Paged arena BOs have no backing fd of their own, but the guest still
-@@ -3596,4 +3687,139 @@
+@@ -3596,4 +3819,173 @@
        p_atomic_inc(&g_kgsl_diag.stats.dmabuf_blob_exports);
  
 +   return 0;
@@ -351,9 +546,20 @@
 +      return;
 +   struct kgsl_context *kctx = w->kctx;
 +   struct kgsl_object *obj = w->obj;
++   uint64_t t0 = oneios_now_ns();
++   uint64_t t1 = t0;
++   uint64_t t2 = t0;
 +
 +   if (w->is_chunks) {
-+      if (kgsl_chunks_import(kctx->base.fd, w->chunks, w->nr_chunks, w->kgsl_flags)) {
++      int rc = kgsl_chunks_import(kctx->base.fd, w->chunks, w->nr_chunks, w->kgsl_flags);
++      t1 = oneios_now_ns();
++      if (rc) {
++         if (t1 - t0 > 100000000ull) {
++            _drm_log(VIRGL_LOG_LEVEL_WARNING,
++                     "slow get_blob res=%u blob_id=%" PRIu64 " size=0x%" PRIx64 " chunks=%u: import=%llu us err=%d\n",
++                     w->res_id, w->blob_id, w->blob_size, w->nr_chunks,
++                     (unsigned long long)((t1 - t0) / 1000ull), rc);
++         }
 +         kgsl_chunks_drop(kctx->base.fd, w->chunks, w->nr_chunks);
 +         w->chunks = NULL;
 +         w->nr_chunks = 0;
@@ -368,6 +574,14 @@
 +      w->nr_chunks = 0;
 +
 +      int bret = kgsl_vbo_bind(kctx, obj, obj->iova);
++      t2 = oneios_now_ns();
++      if (t2 - t0 > 100000000ull) {
++         _drm_log(VIRGL_LOG_LEVEL_WARNING,
++                  "slow get_blob res=%u blob_id=%" PRIu64 " size=0x%" PRIx64 " chunks=%u: import=%llu us bind=%llu us err=%d\n",
++                  w->res_id, w->blob_id, w->blob_size, obj->nr_chunks,
++                  (unsigned long long)((t1 - t0) / 1000ull),
++                  (unsigned long long)((t2 - t1) / 1000ull), bret);
++      }
 +      if (bret) {
 +         drm_err("guest-alloc bind failed blob_id=%" PRIu64 " iova=0x%" PRIx64 " (%u chunks)",
 +                 w->blob_id, obj->iova, obj->nr_chunks);
@@ -378,7 +592,14 @@
 +              w->blob_id, obj->nr_chunks, obj->iova);
 +   } else {
 +      uint32_t mem_id = kgsl_import_dmabuf(kctx->base.fd, w->guest_fd, w->kgsl_flags);
++      t1 = oneios_now_ns();
 +      if (!mem_id) {
++         if (t1 - t0 > 100000000ull) {
++            _drm_log(VIRGL_LOG_LEVEL_WARNING,
++                     "slow get_blob res=%u blob_id=%" PRIu64 " size=0x%" PRIx64 " chunks=1: import=%llu us err=-ENOMEM\n",
++                     w->res_id, w->blob_id, w->blob_size,
++                     (unsigned long long)((t1 - t0) / 1000ull));
++         }
 +         close(w->guest_fd);
 +         w->guest_fd = -1;
 +         w->err = -ENOMEM;
@@ -389,6 +610,14 @@
 +      w->guest_fd = -1;
 +
 +      int bret = kgsl_vbo_bind(kctx, obj, obj->iova);
++      t2 = oneios_now_ns();
++      if (t2 - t0 > 100000000ull) {
++         _drm_log(VIRGL_LOG_LEVEL_WARNING,
++                  "slow get_blob res=%u blob_id=%" PRIu64 " size=0x%" PRIx64 " chunks=1: import=%llu us bind=%llu us err=%d\n",
++                  w->res_id, w->blob_id, w->blob_size,
++                  (unsigned long long)((t1 - t0) / 1000ull),
++                  (unsigned long long)((t2 - t1) / 1000ull), bret);
++      }
 +      if (bret) {
 +         drm_err("guest-alloc bind failed blob_id=%" PRIu64 " iova=0x%" PRIx64,
 +                 w->blob_id, obj->iova);
@@ -477,16 +706,59 @@
 +
     return 0;
  }
-@@ -3682,8 +3908,18 @@
+@@ -3682,8 +4074,61 @@
  kgsl_renderer_destroy(struct virgl_context *vctx)
  {
     struct drm_context *dctx = to_drm_context(vctx);
     struct kgsl_context *kctx = to_kgsl_context(dctx);
 +
 +   kctx->dead = true;
++   if (g_defer_free_tail && kctx->refs == 1) {
++      struct drm2kgsl_defer_free *node = calloc(1, sizeof(*node));
++      if (node) {
++         kctx->refs++;
++         node->kctx = kctx;
++         node->ctx_teardown = true;
++         *g_defer_free_tail = node;
++         g_defer_free_tail = &node->next;
++      }
++   }
 +   if (--kctx->refs == 0)
 +      kgsl_renderer_destroy_now(kctx);
 +}
++
++static void
++kgsl_ctx_teardown_unlocked(struct kgsl_context *kctx)
++{
++   struct drm_context *dctx = &kctx->base;
++
++   kctx->teardown_active = true;
++   if (kctx->sq_to_ring_idx_table) {
++      hash_table_foreach(kctx->sq_to_ring_idx_table, entry) {
++         uint32_t drawctxt_id = (uint32_t)(uintptr_t)entry->key;
++         if (drawctxt_id)
++            kgsl_drawctxt_destroy(kctx, drawctxt_id);
++      }
++   }
++   if (kctx->unbind_freed && kctx->va_slice_idx >= 0) {
++      if (!kgsl_vbo_op(kctx, 0, kctx->va_slice_base, kctx->va_slice_size, KGSL_GPUMEM_RANGE_OP_UNBIND))
++         kctx->unbind_freed = false;
++   }
++   kgsl_drop_pending_guest(kctx);
++   drm_context_deinit(dctx);
++   kctx->teardown_active = false;
++   kctx->teardown_done = true;
++}
++
++static inline void
++oneios_drm_context_deinit_once(struct drm_context *dctx)
++{
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   if (!kctx->teardown_done)
++      drm_context_deinit(dctx);
++}
++
++#define drm_context_deinit(dctx) oneios_drm_context_deinit_once(dctx)
 +
 +static void
 +kgsl_renderer_destroy_now(struct kgsl_context *kctx)
@@ -496,7 +768,56 @@
     kgsl_diag_report("context-destroy");
  
     for (unsigned i = 0; i < g_nr_timelines; i++)
-@@ -3830,6 +4066,8 @@
+@@ -3705,26 +4150,28 @@
+       kctx->shmem_arena_backed = false;
+    }
+ 
+-   /* ONEIOS (0012): destroy all KGSL draw contexts BEFORE unbinding the VBO slice
+-    * or freeing GPU objects, so KGSL detaches and drains any in-flight GPU work
+-    * instead of taking SMMU page faults on torn-down VBO ranges. */
+-   if (kctx->sq_to_ring_idx_table) {
+-      hash_table_foreach(kctx->sq_to_ring_idx_table, entry) {
+-         uint32_t drawctxt_id = (uint32_t)(uintptr_t)entry->key;
+-         if (drawctxt_id)
+-            kgsl_drawctxt_destroy(kctx, drawctxt_id);
+-      }
+-   }
+-
+-   /* A context that unbinds freed BOs leaves nothing bound in its slice either: an unbind of
+-    * child 0 clears the whole range, whatever it maps (ranges of BOs it moved or imported), so
+-    * the next context to claim the slice starts from the zero page. */
+-   if (kctx->unbind_freed && kctx->va_slice_idx >= 0) {
+-      if (!kgsl_vbo_op(kctx, 0, kctx->va_slice_base, kctx->va_slice_size, KGSL_GPUMEM_RANGE_OP_UNBIND))
+-         kctx->unbind_freed = false;   /* slice is empty; skip redundant per-object unbinds in deinit */
+-   }
+-
+-   kgsl_drop_pending_guest(kctx);
++   if (!kctx->teardown_done) {
++      /* ONEIOS (0012): destroy all KGSL draw contexts BEFORE unbinding the VBO slice
++       * or freeing GPU objects, so KGSL detaches and drains any in-flight GPU work
++       * instead of taking SMMU page faults on torn-down VBO ranges. */
++      if (kctx->sq_to_ring_idx_table) {
++         hash_table_foreach(kctx->sq_to_ring_idx_table, entry) {
++            uint32_t drawctxt_id = (uint32_t)(uintptr_t)entry->key;
++            if (drawctxt_id)
++               kgsl_drawctxt_destroy(kctx, drawctxt_id);
++         }
++      }
++
++      /* A context that unbinds freed BOs leaves nothing bound in its slice either: an unbind of
++       * child 0 clears the whole range, whatever it maps (ranges of BOs it moved or imported), so
++       * the next context to claim the slice starts from the zero page. */
++      if (kctx->unbind_freed && kctx->va_slice_idx >= 0) {
++         if (!kgsl_vbo_op(kctx, 0, kctx->va_slice_base, kctx->va_slice_size, KGSL_GPUMEM_RANGE_OP_UNBIND))
++            kctx->unbind_freed = false;   /* slice is empty; skip redundant per-object unbinds in deinit */
++      }
++
++      kgsl_drop_pending_guest(kctx);
++   }
+ 
+    drm_context_deinit(dctx); /* frees remaining objects via free_object */
+ 
+@@ -3830,6 +4277,8 @@
     if (!kctx)
        return NULL;
  

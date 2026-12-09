@@ -1878,3 +1878,145 @@ fn voice_split_decoder_encoder_and_earpiece_stall_fallback() {
     drop(guest2);
     assert_eq!(thread2.join().unwrap(), 0);
 }
+
+#[test]
+fn voice_send_pkt_nonblocking_on_full_socket_increments_mic_tx_drop() {
+    use super::proto::{au_bytes_message, AU_VOICE_CODEC_AMR_WB, AU_VOICE_TX_CODEC};
+    let (guest, theirs) = pair();
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    let helper = VoiceHelper::new(theirs, Arc::new(FakeAAudio(Arc::clone(&fake))), Arc::new(FakeVoiceCodecFactory));
+    let pkt = au_bytes_message(
+        AuHeader { kind: AU_VOICE_TX_CODEC, output: 0, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 32 },
+        &[0x44u8; 32],
+    );
+
+    let mut dropped = false;
+    for _ in 0..4096 {
+        if helper.send_pkt(&pkt) == Ok(false) {
+            dropped = true;
+            break;
+        }
+    }
+    assert!(dropped, "full SEQPACKET socket must return non-blocking Ok(false) without hanging");
+    let drops_after_first = helper.mic_tx_drops();
+    assert_eq!(drops_after_first, 1);
+
+    for i in 1..=5u64 {
+        assert_eq!(helper.send_pkt(&pkt), Ok(false));
+        assert_eq!(helper.mic_tx_drops(), drops_after_first + i);
+    }
+
+    // Draining the peer socket restores room so send_pkt succeeds again.
+    let mut scratch = [0u8; 256];
+    // SAFETY: valid buffer for non-blocking drain.
+    while unsafe { libc::recv(guest.as_raw_fd(), scratch.as_mut_ptr().cast(), scratch.len(), libc::MSG_DONTWAIT) } > 0 {
+    }
+    assert_eq!(helper.send_pkt(&pkt), Ok(true));
+}
+
+#[test]
+fn voice_rx_queue_bounded_and_codec_decoded_off_run_thread() {
+    use super::proto::{
+        au_bytes_message, AU_VOICE_CODEC_AMR_WB, AU_VOICE_ROUTE_EARPIECE, AU_VOICE_RX_CODEC, AU_VOICE_START,
+        AU_VOICE_STOP,
+    };
+
+    struct TrackingCodec {
+        decode_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        drops: Arc<AtomicU64>,
+    }
+    impl VoiceCodec for TrackingCodec {
+        fn encode(&mut self, pcm_mono: &[i16], out: &mut Vec<u8>) -> bool {
+            FakeVoiceCodec.encode(pcm_mono, out)
+        }
+        fn decode(&mut self, frame: &[u8], out_pcm: &mut Vec<i16>) -> bool {
+            *self.decode_thread.lock().unwrap() = Some(std::thread::current().id());
+            FakeVoiceCodec.decode(frame, out_pcm)
+        }
+    }
+    impl Drop for TrackingCodec {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    struct TrackingFactory {
+        decode_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        drops: Arc<AtomicU64>,
+    }
+    impl VoiceCodecFactory for TrackingFactory {
+        fn create_amr_wb(&self) -> Option<Box<dyn VoiceCodec>> {
+            Some(Box::new(FakeVoiceCodec))
+        }
+        fn create_amr_wb_decoder(&self) -> Option<Box<dyn VoiceCodec>> {
+            Some(Box::new(TrackingCodec {
+                decode_thread: Arc::clone(&self.decode_thread),
+                drops: Arc::clone(&self.drops),
+            }))
+        }
+    }
+
+    // 1. Bounded VoiceRxItem queue drops oldest on overflow and clears on stop_call() teardown.
+    let (_guest0, theirs0) = pair();
+    let fake0 = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    let helper0 = VoiceHelper::new(theirs0, Arc::new(FakeAAudio(Arc::clone(&fake0))), Arc::new(FakeVoiceCodecFactory));
+    helper0.set_active_for_test(true);
+    for i in 0..24u8 {
+        if i % 2 == 0 {
+            helper0.push_rx_item(VoiceRxItem::Codec { codec: AU_VOICE_CODEC_AMR_WB, payload: vec![0x44, i] });
+        } else {
+            helper0.push_rx_item(VoiceRxItem::Pcm(vec![i16::from(i); 160]));
+        }
+    }
+    assert_eq!(helper0.rx_queue_len(), 12);
+    helper0.stop_call();
+    assert_eq!(helper0.rx_queue_len(), 0);
+
+    // 2. Live run() enqueues VoiceRxItem::Codec without decoding; speaker_loop decodes & drops decoder cleanly.
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let decode_thread = Arc::new(Mutex::new(None));
+    let drops = Arc::new(AtomicU64::new(0));
+    let factory = Arc::new(TrackingFactory { decode_thread: Arc::clone(&decode_thread), drops: Arc::clone(&drops) });
+
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    let (guest, theirs) = pair();
+    let helper = VoiceHelper::new(theirs, Arc::new(FakeAAudio(Arc::clone(&fake))), factory);
+    let h = Arc::clone(&helper);
+    let run_thread_id = Arc::new(Mutex::new(None));
+    let run_tid_clone = Arc::clone(&run_thread_id);
+    let thread = std::thread::spawn(move || {
+        *run_tid_clone.lock().unwrap() = Some(std::thread::current().id());
+        h.run()
+    });
+
+    let start = au_bytes_message(
+        AuHeader { kind: AU_VOICE_START, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 16_000 },
+        &AU_VOICE_ROUTE_EARPIECE.to_le_bytes(),
+    );
+    send(guest.as_raw_fd(), &start);
+    let rx_pkt = au_bytes_message(
+        AuHeader { kind: AU_VOICE_RX_CODEC, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 4 },
+        &[0x44, 0x01, 0x02, 0x03],
+    );
+    send(guest.as_raw_fd(), &rx_pkt);
+
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 1.0 && (fake.k().out_opens == 0 || fake.last_out().frames_written() == 0) {
+        nap_s(0.01);
+    }
+    assert!(fake.last_out().frames_written() > 0);
+    let dec_tid = decode_thread.lock().unwrap().expect("expected decode to run on speaker_loop");
+    let run_tid = run_thread_id.lock().unwrap().expect("run thread id recorded");
+    assert_ne!(dec_tid, run_tid, "RX codec decode must happen on speaker_loop, not VoiceHelper::run()");
+
+    let stop = AuHeader { kind: AU_VOICE_STOP, output: 1, ..Default::default() };
+    send(guest.as_raw_fd(), &stop.to_bytes());
+    let t1 = time::monotonic_s();
+    while time::monotonic_s() - t1 < 1.0 && drops.load(Ordering::Acquire) == 0 {
+        nap_s(0.01);
+    }
+    assert_eq!(drops.load(Ordering::Acquire), 1, "speaker_loop must drop local rx_codec_dec on stop_call");
+    drop(guest);
+    assert_eq!(thread.join().unwrap(), 0);
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+}

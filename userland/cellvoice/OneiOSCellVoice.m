@@ -206,7 +206,7 @@ cellvoice_route_from_uid(const char *uid, uint8_t *route_out)
 @property(nonatomic, assign) BOOL outgoing;
 @property(nonatomic, assign) BOOL hasProviderCall;
 @property(nonatomic, assign) BOOL dialSent;
-@property(nonatomic, assign) BOOL audioRouted;
+@property(atomic, assign) BOOL audioRouted;
 @property(nonatomic, assign) BOOL reportedConnecting;
 @property(nonatomic, assign) BOOL reportedConnected;
 @property(nonatomic, copy) NSString *uniqueProxyIdentifier;
@@ -289,6 +289,14 @@ static id csd_synthetic_receiver_route(uint8_t activeRoute);
 static id csd_synthetic_speaker_route(uint8_t activeRoute);
 
 static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
+static _Atomic bool g_audio_route_user_selected = false;
+
+static BOOL
+cellvoice_call_state_is_live(uint8_t state)
+{
+	return state == OB_CELL_CALL_DIALING || state == OB_CELL_CALL_ALERTING || state == OB_CELL_CALL_ACTIVE ||
+	    state == OB_CELL_CALL_INCOMING || state == OB_CELL_CALL_HOLDING;
+}
 
 @implementation OneiOSCallVoiceBridge {
 	pthread_mutex_t _fdLock;
@@ -694,7 +702,9 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	       redacted);
 
 	NSNumber *key = @(ev->call_id);
+	pthread_mutex_lock(&_callsLock);
 	OneiOSCallRecord *rec = _callsById[key];
+	pthread_mutex_unlock(&_callsLock);
 
 	if (ev->state == OB_CELL_CALL_INCOMING && !rec) {
 		rec = [[OneiOSCallRecord alloc] init];
@@ -704,7 +714,9 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 		rec.outgoing = NO;
 		rec.hasProviderCall = (_provider != nil);
 		rec.uniqueProxyIdentifier = rec.uuid.UUIDString;
+		pthread_mutex_lock(&_callsLock);
 		_callsById[key] = rec;
+		pthread_mutex_unlock(&_callsLock);
 		_callsByUUID[rec.uuid] = rec;
 		[self recordPendingLastCall:rec];
 
@@ -733,14 +745,20 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	}
 
 	if (!rec) {
-		if ((ev->state == OB_CELL_CALL_ENDED || ev->state == OB_CELL_CALL_FAILED) &&
-		    _callsById.count == 0) {
-			BOOL alreadyDismissed = NO;
-			OneiOSCallRecord *snap = [self snapshotLastCallForRemoteEnd:&alreadyDismissed];
-			int discReason = cellvoice_tu_disconnected_reason(ev->state, ev->sip_code);
-			[self dismissNativeCallsOnRemoteEndWithSnapshot:snap
-			                               alreadyDismissed:alreadyDismissed
-			                             disconnectedReason:discReason];
+		if (ev->state == OB_CELL_CALL_ENDED || ev->state == OB_CELL_CALL_FAILED) {
+			pthread_mutex_lock(&_callsLock);
+			BOOL callsEmpty = (_callsById.count == 0);
+			pthread_mutex_unlock(&_callsLock);
+			if (callsEmpty) {
+				atomic_store(&g_audio_route_user_selected, false);
+				atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
+				BOOL alreadyDismissed = NO;
+				OneiOSCallRecord *snap = [self snapshotLastCallForRemoteEnd:&alreadyDismissed];
+				int discReason = cellvoice_tu_disconnected_reason(ev->state, ev->sip_code);
+				[self dismissNativeCallsOnRemoteEndWithSnapshot:snap
+				                               alreadyDismissed:alreadyDismissed
+				                             disconnectedReason:discReason];
+			}
 		}
 		return;
 	}
@@ -749,12 +767,15 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	if (ev->state == OB_CELL_CALL_ALERTING || ev->state == OB_CELL_CALL_ACTIVE) {
 		if (cellvoice_should_send_audio_route(g_silent_test_flag) && !rec.audioRouted) {
 			rec.audioRouted = YES;
-			atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
+			uint8_t route = atomic_load(&g_audio_route_user_selected)
+			    ? atomic_load(&g_audio_route)
+			    : OB_CELL_AUDIO_ROUTE_EARPIECE;
+			atomic_store(&g_audio_route, route);
 			struct ob_cell_voice_cmd routeCmd;
 			cellvoice_cmd_init_op(
-			    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, _activeSlot, 0u, OB_CELL_AUDIO_ROUTE_EARPIECE);
+			    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, _activeSlot, 0u, route);
 			(void)[self sendWireCommand:&routeCmd];
-			csd_broadcast_local_routes_update(nil, OB_CELL_AUDIO_ROUTE_EARPIECE);
+			csd_broadcast_local_routes_update(nil, route);
 		}
 		if (ev->state == OB_CELL_CALL_ALERTING && !rec.reportedConnecting) {
 			NSDate *now = [NSDate date];
@@ -811,9 +832,14 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 		}
 		BOOL alreadyDismissed = NO;
 		OneiOSCallRecord *snap = [self markRecordEndedInLastCall:rec alreadyDismissed:&alreadyDismissed];
+		pthread_mutex_lock(&_callsLock);
 		[_callsById removeObjectForKey:key];
+		BOOL callsEmpty = (_callsById.count == 0);
+		pthread_mutex_unlock(&_callsLock);
 		[_callsByUUID removeObjectForKey:rec.uuid];
-		if (_callsById.count == 0) {
+		if (callsEmpty) {
+			atomic_store(&g_audio_route_user_selected, false);
+			atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
 			int discReason = cellvoice_tu_disconnected_reason(ev->state, ev->sip_code);
 			[self dismissNativeCallsOnRemoteEndWithSnapshot:snap
 			                               alreadyDismissed:alreadyDismissed
@@ -851,12 +877,15 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	       rec.hasProviderCall ? 1 : 0);
 	if (cellvoice_should_send_audio_route(g_silent_test_flag) && !rec.audioRouted) {
 		rec.audioRouted = YES;
-		atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
+		uint8_t route = atomic_load(&g_audio_route_user_selected)
+		    ? atomic_load(&g_audio_route)
+		    : OB_CELL_AUDIO_ROUTE_EARPIECE;
+		atomic_store(&g_audio_route, route);
 		struct ob_cell_voice_cmd routeCmd;
 		cellvoice_cmd_init_op(
-		    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, self.activeSlot, 0u, OB_CELL_AUDIO_ROUTE_EARPIECE);
+		    &routeCmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, self.activeSlot, 0u, route);
 		(void)[self sendWireCommand:&routeCmd];
-		csd_broadcast_local_routes_update(nil, OB_CELL_AUDIO_ROUTE_EARPIECE);
+		csd_broadcast_local_routes_update(nil, route);
 	}
 	return YES;
 }
@@ -922,7 +951,9 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 		if (alreadyDismissed) {
 			return;
 		}
+		pthread_mutex_lock(&self->_callsLock);
 		self.callsById[@(callId)] = rec;
+		pthread_mutex_unlock(&self->_callsLock);
 		self.callsByUUID[rec.uuid] = rec;
 
 		if (![self sendDialForRecordLocked:rec number:cleanStr]) {
@@ -932,7 +963,14 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 			BOOL dialFailDismissed = NO;
 			OneiOSCallRecord *failSnap =
 			    [self markRecordEndedInLastCall:rec alreadyDismissed:&dialFailDismissed];
+			pthread_mutex_lock(&self->_callsLock);
 			[self.callsById removeObjectForKey:@(callId)];
+			BOOL callsEmpty = (self.callsById.count == 0);
+			pthread_mutex_unlock(&self->_callsLock);
+			if (callsEmpty) {
+				atomic_store(&g_audio_route_user_selected, false);
+				atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
+			}
 			[self.callsByUUID removeObjectForKey:rec.uuid];
 			if (!dialFailDismissed) {
 				id discCall = csd_build_tu_proxy_call(failSnap,
@@ -1005,9 +1043,27 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	return atomic_load(&g_audio_route);
 }
 
+- (uint32_t)markActiveCallsAudioRoutedLocked
+{
+	uint32_t callId = 0;
+	for (OneiOSCallRecord *rec in [self.callsById allValues]) {
+		if (cellvoice_call_state_is_live(rec.lastState)) {
+			rec.audioRouted = YES;
+			if (callId == 0) {
+				callId = rec.callId;
+			}
+		}
+	}
+	return callId;
+}
+
 - (void)selectAudioRoute:(uint8_t)route
 {
 	atomic_store(&g_audio_route, route);
+	atomic_store(&g_audio_route_user_selected, true);
+	pthread_mutex_lock(&_callsLock);
+	(void)[self markActiveCallsAudioRoutedLocked];
+	pthread_mutex_unlock(&_callsLock);
 	if (cellvoice_is_daemon()) {
 		csd_broadcast_local_routes_update(nil, route);
 	}
@@ -1017,16 +1073,17 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 - (void)requestAudioRoute:(uint8_t)route
 {
 	atomic_store(&g_audio_route, route);
+	atomic_store(&g_audio_route_user_selected, true);
+	pthread_mutex_lock(&_callsLock);
+	(void)[self markActiveCallsAudioRoutedLocked];
+	pthread_mutex_unlock(&_callsLock);
 	if (!cellvoice_is_daemon() || !cellvoice_should_send_audio_route(g_silent_test_flag)) {
 		return;
 	}
 	dispatch_async(_queue, ^{
-		uint32_t callId = 0;
-		for (OneiOSCallRecord *rec in [self.callsById allValues]) {
-			callId = rec.callId;
-			rec.audioRouted = YES;
-			break;
-		}
+		pthread_mutex_lock(&self->_callsLock);
+		uint32_t callId = [self markActiveCallsAudioRoutedLocked];
+		pthread_mutex_unlock(&self->_callsLock);
 		struct ob_cell_voice_cmd cmd;
 		cellvoice_cmd_init_op(
 		    &cmd, [self nextCmdSeq], callId, OB_CELL_VOICE_OP_AUDIO_ROUTE, self.activeSlot, 0u, route);
@@ -1041,7 +1098,13 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 		return NO;
 	}
 	dispatch_async(_queue, ^{
+		pthread_mutex_lock(&self->_callsLock);
 		NSArray<OneiOSCallRecord *> *recs = [self.callsById allValues];
+		[self.callsById removeAllObjects];
+		pthread_mutex_unlock(&self->_callsLock);
+		[self.callsByUUID removeAllObjects];
+		atomic_store(&g_audio_route_user_selected, false);
+		atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
 		if (recs.count == 0) {
 			pthread_mutex_lock(&self->_fdLock);
 			bool hasFd = (self->_devFd >= 0);
@@ -1065,8 +1128,6 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 				                           reason:CXCallEndedReasonRemoteEnded];
 			}
 		}
-		[self.callsById removeAllObjects];
-		[self.callsByUUID removeAllObjects];
 	});
 	return YES;
 }
@@ -1078,7 +1139,10 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	}
 	dispatch_async(_queue, ^{
 		uint8_t op = hold ? OB_CELL_VOICE_OP_HOLD : OB_CELL_VOICE_OP_RESUME;
-		for (OneiOSCallRecord *rec in [self.callsById allValues]) {
+		pthread_mutex_lock(&self->_callsLock);
+		NSArray<OneiOSCallRecord *> *recs = [self.callsById allValues];
+		pthread_mutex_unlock(&self->_callsLock);
+		for (OneiOSCallRecord *rec in recs) {
 			struct ob_cell_voice_cmd cmd;
 			cellvoice_cmd_init_op(
 			    &cmd, [self nextCmdSeq], rec.callId, op, self.activeSlot, [self defaultCmdFlags], 0);
@@ -1095,7 +1159,10 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	}
 	dispatch_async(_queue, ^{
 		uint8_t flags = [self defaultCmdFlags] | (muted ? OB_CELL_VOICE_FLAG_MUTED : 0u);
-		for (OneiOSCallRecord *rec in [self.callsById allValues]) {
+		pthread_mutex_lock(&self->_callsLock);
+		NSArray<OneiOSCallRecord *> *recs = [self.callsById allValues];
+		pthread_mutex_unlock(&self->_callsLock);
+		for (OneiOSCallRecord *rec in recs) {
 			struct ob_cell_voice_cmd cmd;
 			cellvoice_cmd_init_op(
 			    &cmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_MUTE, self.activeSlot, flags, muted ? 1u : 0u);
@@ -1111,7 +1178,10 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 		return NO;
 	}
 	dispatch_async(_queue, ^{
-		for (OneiOSCallRecord *rec in [self.callsById allValues]) {
+		pthread_mutex_lock(&self->_callsLock);
+		NSArray<OneiOSCallRecord *> *recs = [self.callsById allValues];
+		pthread_mutex_unlock(&self->_callsLock);
+		for (OneiOSCallRecord *rec in recs) {
 			struct ob_cell_voice_cmd cmd;
 			cellvoice_cmd_init_op(
 			    &cmd, [self nextCmdSeq], rec.callId, OB_CELL_VOICE_OP_DTMF, self.activeSlot, [self defaultCmdFlags], (uint8_t)digit);
@@ -1126,14 +1196,19 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 - (void)providerDidReset:(CXProvider *)provider
 {
 	(void)provider;
-	for (NSNumber *cid in [_callsById allKeys]) {
+	pthread_mutex_lock(&_callsLock);
+	NSArray<NSNumber *> *cids = [_callsById allKeys];
+	[_callsById removeAllObjects];
+	pthread_mutex_unlock(&_callsLock);
+	[_callsByUUID removeAllObjects];
+	atomic_store(&g_audio_route_user_selected, false);
+	atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
+	for (NSNumber *cid in cids) {
 		struct ob_cell_voice_cmd cmd;
 		cellvoice_cmd_init_op(
 		    &cmd, [self nextCmdSeq], cid.unsignedIntValue, OB_CELL_VOICE_OP_HANGUP, _activeSlot, [self defaultCmdFlags], 0);
 		(void)[self sendWireCommand:&cmd];
 	}
-	[_callsById removeAllObjects];
-	[_callsByUUID removeAllObjects];
 }
 
 - (void)providerDidBegin:(CXProvider *)provider
@@ -1154,7 +1229,9 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 		rec.outgoing = YES;
 		rec.hasProviderCall = YES;
 		rec.dialSent = NO;
+		pthread_mutex_lock(&_callsLock);
 		_callsById[@(callId)] = rec;
+		pthread_mutex_unlock(&_callsLock);
 		_callsByUUID[action.callUUID] = rec;
 	} else {
 		rec.hasProviderCall = YES;
@@ -1196,8 +1273,15 @@ static _Atomic uint8_t g_audio_route = OB_CELL_AUDIO_ROUTE_EARPIECE;
 	cellvoice_cmd_init_op(&cmd, [self nextCmdSeq], callId, OB_CELL_VOICE_OP_HANGUP, _activeSlot, [self defaultCmdFlags], 0);
 	(void)[self sendWireCommand:&cmd];
 	if (rec) {
+		pthread_mutex_lock(&_callsLock);
 		[_callsById removeObjectForKey:@(rec.callId)];
+		BOOL callsEmpty = (_callsById.count == 0);
+		pthread_mutex_unlock(&_callsLock);
 		[_callsByUUID removeObjectForKey:action.callUUID];
+		if (callsEmpty) {
+			atomic_store(&g_audio_route_user_selected, false);
+			atomic_store(&g_audio_route, OB_CELL_AUDIO_ROUTE_EARPIECE);
+		}
 	}
 	os_log(OS_LOG_DEFAULT, "oneios-cellvoice: performEndCallAction call=%u", callId);
 	[action fulfillWithDateEnded:[NSDate date]];

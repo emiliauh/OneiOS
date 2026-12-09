@@ -687,14 +687,43 @@ impl VoiceHelperAudioHook {
         }
     }
 
-    fn drain_helper_tx(inner: &mut VoiceAudioInner) {
+    fn is_helper_control_fatal(err: i32) -> bool {
+        err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EPIPE
+    }
+
+    fn terminate_helper(inner: &mut VoiceAudioInner, send_stop: bool) {
+        inner.active = None;
+        inner.tx_codec_q.clear();
+        inner.tx_pcm_q.clear();
+        if let Some(h) = inner.helper.take() {
+            if send_stop {
+                let _ = h.voice_stop();
+            }
+            let pid = h.pid();
+            drop(h);
+            if pid > 0 {
+                // SAFETY: `pid` is our spawned `oneios-audio --voice` child process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                    let mut status = 0;
+                    libc::waitpid(pid, &mut status, 0);
+                }
+            }
+        }
+    }
+
+    fn drain_helper_socket(inner: &mut VoiceAudioInner, discard: bool) {
         use onebridges::audio::proto::{samples, AU_HEADER, AU_PCM, AU_VOICE_TX_CODEC};
         let VoiceAudioInner { helper, tx_codec_q, tx_pcm_q, rx_buf, .. } = inner;
         let Some(h) = helper.as_ref() else { return };
         let mut closed = false;
-        for _ in 0..8 {
+        let limit = if discard { 1024 } else { 64 };
+        for _ in 0..limit {
             match h.recv_packet(rx_buf) {
                 Ok(Some((hdr, body_len))) => {
+                    if discard {
+                        continue;
+                    }
                     let body = &rx_buf[AU_HEADER..AU_HEADER + body_len];
                     if hdr.kind == AU_VOICE_TX_CODEC {
                         let take = body.len().min(hdr.value as usize);
@@ -721,8 +750,13 @@ impl VoiceHelperAudioHook {
                 }
             }
         }
+        if discard {
+            tx_codec_q.clear();
+            tx_pcm_q.clear();
+        }
         if closed {
-            if let Some(old) = helper.take() {
+            inner.active = None;
+            if let Some(old) = inner.helper.take() {
                 let pid = old.pid();
                 drop(old);
                 if pid > 0 {
@@ -734,24 +768,17 @@ impl VoiceHelperAudioHook {
         }
     }
 
+    fn drain_helper_tx(inner: &mut VoiceAudioInner) {
+        Self::drain_helper_socket(inner, false);
+    }
+
+    fn discard_helper_tx(inner: &mut VoiceAudioInner) {
+        Self::drain_helper_socket(inner, true);
+    }
+
     fn shutdown(&self) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        st.active = None;
-        st.tx_codec_q.clear();
-        st.tx_pcm_q.clear();
-        if let Some(h) = st.helper.take() {
-            let _ = h.voice_stop();
-            let pid = h.pid();
-            drop(h);
-            if pid > 0 {
-                // SAFETY: `pid` is our spawned `oneios-audio --voice` child process.
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                    let mut status = 0;
-                    libc::waitpid(pid, &mut status, 0);
-                }
-            }
-        }
+        Self::terminate_helper(&mut st, true);
     }
 }
 
@@ -795,6 +822,13 @@ impl onecell::ims::rtp::RtpAudioHook for VoiceHelperAudioHook {
         !out.is_empty()
     }
 
+    fn drain_tx(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::drain_helper_tx(&mut st);
+        st.tx_codec_q.clear();
+        st.tx_pcm_q.clear();
+    }
+
     fn start_voice(&self, codec: onecell::ims::sip::ImsCodec, route: u8) {
         let Some(path) = self.helper_path.as_deref() else { return };
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -804,12 +838,34 @@ impl onecell::ims::rtp::RtpAudioHook for VoiceHelperAudioHook {
         if st.helper.is_none() {
             st.helper = AudioHelper::spawn_voice(path);
         }
+        Self::discard_helper_tx(&mut st);
+        if st.helper.is_none() {
+            st.helper = AudioHelper::spawn_voice(path);
+        }
+        let (rate, codec_id) = Self::codec_wire(codec);
+        let mut retry = false;
         if let Some(h) = st.helper.as_ref() {
-            let (rate, codec_id) = Self::codec_wire(codec);
-            if h.voice_start(rate, codec_id, u32::from(route)).is_ok() {
-                st.active = Some((codec, route));
-                st.tx_codec_q.clear();
-                st.tx_pcm_q.clear();
+            match h.voice_start(rate, codec_id, u32::from(route)) {
+                Ok(()) => {
+                    st.active = Some((codec, route));
+                    st.tx_codec_q.clear();
+                    st.tx_pcm_q.clear();
+                }
+                Err(e) if Self::is_helper_control_fatal(e) => {
+                    Self::terminate_helper(&mut st, false);
+                    retry = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if retry {
+            st.helper = AudioHelper::spawn_voice(path);
+            if let Some(h) = st.helper.as_ref() {
+                if h.voice_start(rate, codec_id, u32::from(route)).is_ok() {
+                    st.active = Some((codec, route));
+                    st.tx_codec_q.clear();
+                    st.tx_pcm_q.clear();
+                }
             }
         }
         drop(st);
@@ -818,24 +874,49 @@ impl onecell::ims::rtp::RtpAudioHook for VoiceHelperAudioHook {
 
     fn stop_voice(&self) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.active.take().is_some() {
-            st.tx_codec_q.clear();
-            st.tx_pcm_q.clear();
+        let was_active = st.active.take().is_some();
+        Self::discard_helper_tx(&mut st);
+        if was_active {
             if let Some(h) = st.helper.as_ref() {
-                let _ = h.voice_stop();
+                match h.voice_stop() {
+                    Ok(()) => Self::discard_helper_tx(&mut st),
+                    Err(e) if Self::is_helper_control_fatal(e) => Self::terminate_helper(&mut st, false),
+                    Err(_) => {}
+                }
             }
         }
     }
 
     fn set_route(&self, route: u8) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let active_codec = st.active.map(|(c, _)| c);
         if let Some((codec, prev_route)) = st.active {
             if prev_route != route {
                 st.active = Some((codec, route));
             }
         }
+        let mut retry = false;
         if let Some(h) = st.helper.as_ref() {
-            let _ = h.voice_route(u32::from(route));
+            if let Err(e) = h.voice_route(u32::from(route)) {
+                if Self::is_helper_control_fatal(e) {
+                    Self::terminate_helper(&mut st, false);
+                    retry = true;
+                }
+            }
+        }
+        if retry {
+            if let Some(path) = self.helper_path.as_deref() {
+                st.helper = AudioHelper::spawn_voice(path);
+                if let Some(h) = st.helper.as_ref() {
+                    if let Some(codec) = active_codec {
+                        let (rate, codec_id) = Self::codec_wire(codec);
+                        if h.voice_start(rate, codec_id, u32::from(route)).is_ok() {
+                            st.active = Some((codec, route));
+                        }
+                    }
+                    let _ = h.voice_route(u32::from(route));
+                }
+            }
         }
     }
 }

@@ -483,6 +483,10 @@ pub struct Bridges {
     cell_voice_thread: Option<JoinHandle<()>>,
     cell_rtp_thread: Option<JoinHandle<()>>,
     cell_voice_audio_hook: Option<Arc<VoiceHelperAudioHook>>,
+    /// Non-blocking coalescing publisher thread (`onecell-pub`) decoupling `xh-binder-loop` from `to_guest` / `probe_qrtr_rf`.
+    cell_radio_pub: Option<CoalescingRadioPublisher>,
+    /// Dedicated worker thread (`onecell-ipc`) decoupling guest cell IPC execution from `Virtio<BridgeDevice>::lock`.
+    cell_ipc_worker: Option<CellIpcWorker>,
     /// Demand-activated GNSS / GPS bridge (`gnss=1`, session-mode=takeover only)
     gnss: Option<Arc<bridge_dev::GnssBridge>>,
     /// Opt-in biometric bridge transport + AIDL `IFingerprint` session service (`bio=1`, takeover only)
@@ -520,6 +524,126 @@ enum CellArbMsg {
 struct En1Desired {
     en1_up: bool,
     setup_data: bool,
+}
+
+type CellIpcFrame = (u16, Vec<u8>);
+type CellIpcSenderSlot = Arc<Mutex<Option<Sender<CellIpcFrame>>>>;
+
+struct CellIpcWorker {
+    tx: CellIpcSenderSlot,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CellIpcWorker {
+    fn spawn<F>(mut handler: F) -> Self
+    where
+        F: FnMut(u16, &[u8]) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<CellIpcFrame>();
+        let thread = std::thread::Builder::new()
+            .name("onecell-ipc".into())
+            .spawn(move || {
+                while let Ok((msg_type, payload)) = rx.recv() {
+                    handler(msg_type, &payload);
+                }
+            })
+            .ok();
+        Self { tx: Arc::new(Mutex::new(Some(tx))), thread }
+    }
+
+    fn callback(&self) -> Arc<dyn Fn(u16, &[u8]) + Send + Sync> {
+        let tx_slot = Arc::clone(&self.tx);
+        Arc::new(move |msg_type, payload| {
+            let sender = tx_slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(tx) = sender {
+                let _ = tx.send((msg_type, payload.to_vec()));
+            }
+        })
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for CellIpcWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct RadioPubInner {
+    latest: Option<onecell::client::RadioSlotState>,
+    stop: bool,
+}
+
+struct CoalescingRadioPublisher {
+    state: Arc<(Mutex<RadioPubInner>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CoalescingRadioPublisher {
+    fn spawn<F>(mut handler: F) -> Self
+    where
+        F: FnMut(onecell::client::RadioSlotState) + Send + 'static,
+    {
+        let state = Arc::new((Mutex::new(RadioPubInner { latest: None, stop: false }), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("onecell-pub".into())
+            .spawn(move || loop {
+                let next = {
+                    let (lock, cv) = &*worker_state;
+                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    while g.latest.is_none() && !g.stop {
+                        g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if g.stop && g.latest.is_none() {
+                        break;
+                    }
+                    g.latest.take()
+                };
+                if let Some(radio) = next {
+                    handler(radio);
+                }
+            })
+            .ok();
+        Self { state, thread }
+    }
+
+    fn callback(&self) -> onecell::client::StateChangeFn {
+        let state = Arc::clone(&self.state);
+        Arc::new(move |radio| {
+            let (lock, cv) = &*state;
+            let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if !g.stop {
+                g.latest = Some(radio.clone());
+                cv.notify_one();
+            }
+        })
+    }
+
+    fn shutdown(&mut self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            g.stop = true;
+            g.latest = None;
+            cv.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for CoalescingRadioPublisher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// Voice-call audio backend bridging `onecell::ims::rtp::RtpMediaSession` to `oneios-audio --voice`.
@@ -2234,6 +2358,9 @@ impl Bridges {
                     self.cell_profile = Some(profile.clone());
                     self.cell_imsi_prefix = imsi_prefix;
 
+                    if let Some(mut old_pub) = self.cell_radio_pub.take() {
+                        old_pub.shutdown();
+                    }
                     let status_cb = Arc::clone(cell_status);
                     let arb_tx = Arc::clone(&self.cell_arbitrator_tx);
                     let sim_mgr_cb = Arc::clone(&self.cell_sim_manager);
@@ -2241,8 +2368,8 @@ impl Bridges {
                     let props_cb = Arc::clone(&self.cell_props_map);
                     let ims_cb = Arc::clone(&self.cell_ims_reg_state);
                     let auto_prof_cb = profile.clone();
-                    client.on_state_change(Some(Arc::new(move |radio| {
-                        let merged = cell_state_merge_radio(&base_cell, radio);
+                    let pub_worker = CoalescingRadioPublisher::spawn(move |radio| {
+                        let merged = cell_state_merge_radio(&base_cell, &radio);
                         status_cb.update(merged);
                         let probes = {
                             let mut g = probes_cb.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2254,7 +2381,7 @@ impl Bridges {
                         publish_cell_manager_and_rf(
                             &status_cb,
                             &state_now,
-                            Some(radio),
+                            Some(&radio),
                             &sim_mgr_cb,
                             &props,
                             &probes,
@@ -2264,7 +2391,9 @@ impl Bridges {
                         if let Some(tx) = arb_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                             let _ = tx.send(CellArbMsg::RadioChanged);
                         }
-                    })));
+                    });
+                    client.on_state_change(Some(pub_worker.callback()));
+                    self.cell_radio_pub = Some(pub_worker);
 
                     let eff_profile = self.cell_sim_manager.resolve_effective_profile(&profile);
                     let is_roaming =
@@ -2761,7 +2890,10 @@ impl Bridges {
         }
     }
 
-    fn install_cell_ipc_handler(&self, cell_status: &Arc<bridge_dev::CellStatus>) {
+    fn install_cell_ipc_handler(&mut self, cell_status: &Arc<bridge_dev::CellStatus>) {
+        if let Some(mut old_ipc) = self.cell_ipc_worker.take() {
+            old_ipc.shutdown();
+        }
         let sms_cb = self.cell_sms_bridge.clone();
         let voice_cb = self.cell_voice_bridge.clone();
         let sim_mgr = Arc::clone(&self.cell_sim_manager);
@@ -2772,7 +2904,7 @@ impl Bridges {
         let props_cb = Arc::clone(&self.cell_props_map);
         let ims_cb = Arc::clone(&self.cell_ims_reg_state);
         let auto_prof = self.cell_profile.clone().unwrap_or_else(|| onecell::iradio::DataProfileInfo::internet(""));
-        cell_status.set_ipc_handler(Some(Arc::new(move |msg_type, payload| {
+        let worker = CellIpcWorker::spawn(move |msg_type, payload| {
             use onebridges::proto::{OB_CELL_SET_APN, OB_CELL_SET_DATA_SLOT, OB_CELL_SET_ROAMING};
             if matches!(msg_type, OB_CELL_SET_APN | OB_CELL_SET_DATA_SLOT | OB_CELL_SET_ROAMING) {
                 if let Some(cmd) = sim_mgr.apply_guest_command(msg_type, payload) {
@@ -2816,7 +2948,9 @@ impl Bridges {
                 return;
             }
             dispatch_cell_ipc_frame(sms_cb.as_deref(), voice_cb.as_deref(), msg_type, payload);
-        })));
+        });
+        cell_status.set_ipc_handler(Some(worker.callback()));
+        self.cell_ipc_worker = Some(worker);
     }
 
     fn install_cell_qmux_handler(&self, cell_status: &Arc<bridge_dev::CellStatus>) {
@@ -4033,9 +4167,21 @@ impl Bridges {
         if self.net_up || self.net_up_dynamic.load(Acquire) {
             net_script(&self.runtime, "down");
         }
+        if let Some(status) = &self.cell_status {
+            status.on_qmux_tx(None);
+            status.set_ipc_handler(None);
+            status.on_set_data(None);
+            status.listen(None);
+        }
+        if let Some(cell) = &self.cell {
+            cell.on_state_change(None);
+        }
         if let Some((lock, cv)) = self.cell_voice_stop.take().as_deref() {
             *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
             cv.notify_all();
+        }
+        if let Some(mut ipc_worker) = self.cell_ipc_worker.take() {
+            ipc_worker.shutdown();
         }
         if let Some(h) = self.cell_voice_thread.take() {
             let _ = h.join();
@@ -4046,11 +4192,8 @@ impl Bridges {
         if let Some(hook) = self.cell_voice_audio_hook.take() {
             hook.shutdown();
         }
-        if let Some(status) = &self.cell_status {
-            status.on_qmux_tx(None);
-            status.set_ipc_handler(None);
-            status.on_set_data(None);
-            status.listen(None);
+        if let Some(mut pub_worker) = self.cell_radio_pub.take() {
+            pub_worker.shutdown();
         }
         if let Some(sms) = &self.cell_sms_bridge {
             sms.core().nack_pending_on_shutdown();
@@ -4637,5 +4780,101 @@ mod uplink_tests {
         assert!(rx[0].1.len() > OB_CELL_QMUX_HDR_SIZE);
         let rx_hdr = ObCellQmuxHdr::read_from(&rx[0].1[..OB_CELL_QMUX_HDR_SIZE]);
         assert_eq!(rx_hdr.channel, OB_CELL_QMUX_CH_QMUX1);
+    }
+
+    #[test]
+    fn cell_ipc_worker_enqueues_without_blocking_and_dispatches_off_caller_thread() {
+        use onebridges::devices::bridge_dev::CellStatus;
+        use onebridges::proto::{Wire, OB_CELL_VOICE_CMD, OB_CELL_VOICE_IMS_STATUS};
+        use onecell::iradio::RadioSlot;
+        use onecell::voice_bridge::{VoiceBridge, OB_CELL_VOICE_OP_IMS_PROBE};
+        use std::sync::{mpsc, Arc, Mutex, PoisonError};
+        use std::time::Duration;
+
+        let status = Arc::new(CellStatus::new(None));
+        let (done_tx, done_rx) = mpsc::channel::<(u16, Vec<u8>, Option<String>)>();
+        status.set_ipc_sender(Some(Arc::new(move |kind, bytes| {
+            let tname = std::thread::current().name().map(str::to_owned);
+            let _ = done_tx.send((kind, bytes.to_vec(), tname));
+        })));
+
+        let mut vb = VoiceBridge::new(RadioSlot::Slot1);
+        let status_sink = Arc::clone(&status);
+        vb.set_event_sink(Some(Arc::new(move |kind, payload| {
+            let _ = status_sink.send_ipc(kind, &payload);
+        })));
+        let voice_arc = Arc::new(Mutex::new(vb));
+        let voice_cb = Arc::clone(&voice_arc);
+        let mut worker = super::CellIpcWorker::spawn(move |kind, payload| {
+            super::dispatch_cell_ipc_frame(None, Some(voice_cb.as_ref()), kind, payload);
+        });
+        status.set_ipc_handler(Some(worker.callback()));
+
+        let probe = onebridges::proto::ObCellVoiceCmd {
+            seq: 1,
+            call_id: 0,
+            op: OB_CELL_VOICE_OP_IMS_PROBE,
+            slot: 1,
+            flags: 0,
+            dtmf: 0,
+            addr: [0u8; onebridges::proto::OB_CELL_ADDR_MAX],
+        };
+
+        // Hold VoiceBridge mutex on the caller thread; handle_guest_ipc must return immediately without blocking.
+        let guard = voice_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        status.handle_guest_ipc(OB_CELL_VOICE_CMD, &probe.to_bytes());
+        assert!(done_rx.try_recv().is_err(), "worker must run asynchronously off the caller thread");
+        drop(guard);
+
+        let (kind, payload, tname) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(kind, OB_CELL_VOICE_IMS_STATUS);
+        assert_eq!(payload.len(), onebridges::proto::ObCellVoiceImsStatus::SIZE);
+        assert_eq!(tname.as_deref(), Some("onecell-ipc"));
+
+        status.set_ipc_handler(None);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn coalescing_radio_publisher_never_blocks_caller_and_coalesces_latest() {
+        use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
+        use std::time::Duration;
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_cb = Arc::clone(&gate);
+        let (entered_tx, entered_rx) = mpsc::channel::<u32>();
+        let (done_tx, done_rx) = mpsc::channel::<u32>();
+
+        let mut publisher = super::CoalescingRadioPublisher::spawn(move |radio| {
+            if radio.sim_status_changes == 1 {
+                let _ = entered_tx.send(1);
+                let (lock, cv) = &*gate_cb;
+                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*g {
+                    g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            let _ = done_tx.send(radio.sim_status_changes);
+        });
+        let cb = publisher.callback();
+
+        let mk = |seq: u32| onecell::client::RadioSlotState { sim_status_changes: seq, ..Default::default() };
+        cb(&mk(1));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        // While worker is blocked on event 1, caller posts 2, 3, 4 without blocking and coalesces to 4.
+        cb(&mk(2));
+        cb(&mk(3));
+        cb(&mk(4));
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
+        publisher.shutdown();
+        assert!(done_rx.try_recv().is_err(), "intermediate updates 2 and 3 must be coalesced");
     }
 }

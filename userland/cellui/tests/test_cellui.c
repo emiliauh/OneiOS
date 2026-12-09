@@ -978,6 +978,106 @@ test_native_ct_band_sim_and_radio_helpers(void)
 	assert(cellui_rat_to_data_status_bearer_tech(&st, NULL) == 0L);
 }
 
+static void
+test_plmn_and_ctplan_dynamic_helpers(void)
+{
+	/* PLMN component parsing: decimal base 10 (leading zeros preserved as decimal, never octal). */
+	uint32_t num = 12345u;
+	assert(cellui_parse_plmn_component("310", &num) && num == 310u);
+	assert(cellui_parse_plmn_component("410", &num) && num == 410u);
+	assert(cellui_parse_plmn_component("010", &num) && num == 10u);
+	assert(cellui_parse_plmn_component("01", &num) && num == 1u);
+	assert(cellui_parse_plmn_component("00", &num) && num == 0u);
+	assert(cellui_parse_plmn_component("999", &num) && num == 999u);
+	assert(cellui_parse_plmn_component("001", NULL));
+
+	/* Invalid PLMN strings fail without modifying *out. */
+	const char *bad_plmn[] = {
+		NULL, "", "31a", "-310", "+310", " 310", "310 ", "3100", "12345", "abc"
+	};
+	for (size_t i = 0u; i < sizeof(bad_plmn) / sizeof(bad_plmn[0]); i++) {
+		num = 777u;
+		assert(!cellui_parse_plmn_component(bad_plmn[i], &num));
+		assert(num == 777u);
+	}
+
+	/* CTCellularPlanManager dynamic area matching: strictly PendingTransfer or Provisioning. */
+	assert(cellui_ctplan_dyn_area("plansPendingTransfer") == CELLUI_CTPLAN_AREA_PENDING_TRANSFER);
+	assert(cellui_ctplan_dyn_area("pendingTransferPlansWithCompletion:") == CELLUI_CTPLAN_AREA_PENDING_TRANSFER);
+	assert(cellui_ctplan_dyn_area("startProvisioning:") == CELLUI_CTPLAN_AREA_PROVISIONING);
+	assert(cellui_ctplan_dyn_area("isProvisioningInProgress") == CELLUI_CTPLAN_AREA_PROVISIONING);
+	assert(cellui_ctplan_dyn_area("planItemsWithCompletion:") == CELLUI_CTPLAN_AREA_NONE);
+	assert(cellui_ctplan_dyn_area("danglingPlanItemsShouldUpdate:completion:") == CELLUI_CTPLAN_AREA_NONE);
+	assert(cellui_ctplan_dyn_area("") == CELLUI_CTPLAN_AREA_NONE);
+	assert(cellui_ctplan_dyn_area(NULL) == CELLUI_CTPLAN_AREA_NONE);
+
+	/* PendingTransfer list classification rejects Provisioning and non-list/mutator selectors. */
+	assert(cellui_ctplan_sel_is_pending_list("plansPendingTransfer"));
+	assert(cellui_ctplan_sel_is_pending_list("getPlansPendingTransferWithCompletion:"));
+	assert(cellui_ctplan_sel_is_pending_list("planItemsPendingTransferWithError:"));
+	assert(!cellui_ctplan_sel_is_pending_list("activatePlanPendingTransfer:completion:"));
+	assert(!cellui_ctplan_sel_is_pending_list("deletePlanPendingTransfer:completion:"));
+	assert(!cellui_ctplan_sel_is_pending_list("cancelPendingTransferPlan:completion:"));
+	assert(!cellui_ctplan_sel_is_pending_list("isPendingTransferSupported"));
+	assert(!cellui_ctplan_sel_is_pending_list("plansProvisioningWithError:"));
+
+	/* PendingTransfer list getters ('@' return). */
+	assert(cellui_ctplan_dyn_classify("plansPendingTransfer", '@', 2u, "", "", "") ==
+	       CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_0);
+	assert(cellui_ctplan_dyn_classify("plansPendingTransferWithError:", '@', 3u, "^@", "", "") ==
+	       CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_ERR);
+	assert(cellui_ctplan_dyn_classify("plansPendingTransferShouldUpdate:", '@', 3u, "B", "", "") ==
+	       CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL);
+	assert(cellui_ctplan_dyn_classify("plansPendingTransferWithUpdate:error:", '@', 4u, "B", "^@", "") ==
+	       CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL_ERR);
+	/* Provisioning object getters and mutators must NOT be misclassified as empty arrays. */
+	assert(cellui_ctplan_dyn_classify("provisioningState", '@', 2u, "", "", "") == CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("activatePlanPendingTransfer:", '@', 3u, "@", "", "") ==
+	       CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("copyPlansPendingTransfer", '@', 2u, "", "", "") == CELLUI_CTPLAN_DYN_SKIP);
+
+	/* BOOL ('B'/'c') getters across PendingTransfer & Provisioning. */
+	assert(cellui_ctplan_dyn_classify("isProvisioningActive", 'B', 2u, "", "", "") ==
+	       CELLUI_CTPLAN_DYN_RET_BOOL_NO_0);
+	assert(cellui_ctplan_dyn_classify("canSupportPendingTransferWithError:", 'c', 3u, "^@", "", "") ==
+	       CELLUI_CTPLAN_DYN_RET_BOOL_NO_ERR);
+	assert(cellui_ctplan_dyn_classify("provisioningEnabledForContext:", 'B', 3u, "@\"CTX\"", "", "") ==
+	       CELLUI_CTPLAN_DYN_RET_BOOL_NO_OBJ);
+	assert(cellui_ctplan_dyn_classify("isProvisioningReady:", 'B', 3u, "B", "", "") ==
+	       CELLUI_CTPLAN_DYN_RET_BOOL_NO_BOOL);
+	assert(cellui_ctplan_dyn_classify("isProvisioningWithCompletion:", 'B', 3u, "@?", "", "") ==
+	       CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("provisioningCheck:extra:", 'B', 4u, "@", "@", "") ==
+	       CELLUI_CTPLAN_DYN_SKIP);
+
+	/* Void completion handlers require strict '@?' encoding and safe arity/arg types. */
+	assert(cellui_ctplan_dyn_classify("plansPendingTransferWithCompletion:", 'v', 3u, "@?", "", "") ==
+	       CELLUI_CTPLAN_DYN_COMP_0);
+	assert(cellui_ctplan_dyn_classify("startProvisioningWithCompletion:", 'v', 3u, "@?", "", "") ==
+	       CELLUI_CTPLAN_DYN_COMP_0);
+	assert(cellui_ctplan_dyn_classify("plansPendingTransferShouldUpdate:completion:", 'v', 4u, "B", "@?", "") ==
+	       CELLUI_CTPLAN_DYN_COMP_BOOL);
+	assert(cellui_ctplan_dyn_classify("startProvisioningForContext:completion:", 'v', 4u, "@", "@?", "") ==
+	       CELLUI_CTPLAN_DYN_COMP_OBJ);
+	assert(cellui_ctplan_dyn_classify("startProvisioningWithMode:completion:", 'v', 4u, "q", "@?", "") ==
+	       CELLUI_CTPLAN_DYN_COMP_INT);
+	assert(cellui_ctplan_dyn_classify("didProvisioningPlan:isEnable:completion:", 'v', 5u, "@", "B", "@?") ==
+	       CELLUI_CTPLAN_DYN_COMP_2ARG);
+
+	/* Critical safety invariants: plain '@' is NEVER treated as a block '@?', structs & lifecycle skipped. */
+	assert(cellui_ctplan_dyn_classify("setProvisioningDelegate:", 'v', 3u, "@", "", "") == CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("didUpdatePendingTransfer:", 'v', 3u, "@", "", "") == CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("setProvisioningInfo:forContext:", 'v', 4u, "@", "@", "") ==
+	       CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("provisioningFrame:completion:", 'v', 4u, "{CGRect=dddd}", "@?", "") ==
+	       CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("initProvisioning", '@', 2u, "", "", "") == CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("initWithProvisioning:", 'v', 3u, "@?", "", "") == CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify(".cxx_destructProvisioning", 'v', 2u, "", "", "") == CELLUI_CTPLAN_DYN_SKIP);
+	assert(cellui_ctplan_dyn_classify("planItemsWithCompletion:", 'v', 3u, "@?", "", "") ==
+	       CELLUI_CTPLAN_DYN_SKIP);
+}
+
 int
 main(void)
 {
@@ -995,6 +1095,7 @@ main(void)
 	test_ftminternal_window_reentrancy_guard();
 	test_ftminternal_xpc_and_abm_guards();
 	test_native_ct_band_sim_and_radio_helpers();
+	test_plmn_and_ctplan_dynamic_helpers();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

@@ -1442,4 +1442,122 @@ mod tests {
         assert_eq!(hook.rx_pcm_calls.load(Ordering::Relaxed), 1);
         assert_eq!(hook.tx_pcm_calls.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn volte_tick_timers_15s_active_keepalive_failed_recovery_and_be_amr_wb_silence() {
+        use crate::ims::rtp::{RtpPacket, AMR_SILENCE_NO_DATA_BE};
+
+        struct SharedVoiceSip {
+            sent: Arc<Mutex<Vec<Vec<u8>>>>,
+            rx: Arc<Mutex<VecDeque<(Vec<u8>, SocketAddr)>>>,
+        }
+        impl SipTransport for SharedVoiceSip {
+            fn send_to(&mut self, bytes: &[u8], _remote: SocketAddr) -> Result<(), String> {
+                self.sent.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            }
+            fn recv_from(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<Option<(usize, SocketAddr)>, String> {
+                let Some((m, a)) = self.rx.lock().unwrap().pop_front() else {
+                    return Ok(None);
+                };
+                let n = m.len().min(buf.len());
+                buf[..n].copy_from_slice(&m[..n]);
+                Ok(Some((n, a)))
+            }
+        }
+
+        let pcscf: IpAddr = "2001:1890:1001:2::1".parse().unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let rx = Arc::new(Mutex::new(VecDeque::new()));
+
+        let mut r503 = SipMessage::response(503, "Service Unavailable");
+        r503.push_header("CSeq", "1 REGISTER");
+        rx.lock().unwrap().push_back((r503.encode(), SocketAddr::new(pcscf, 5060)));
+
+        let mut r401 = SipMessage::response(401, "Unauthorized");
+        r401.push_header("CSeq", "1 REGISTER");
+        r401.push_header(
+            "WWW-Authenticate",
+            format!(
+                "Digest realm=\"ims.mnc280.mcc310.3gppnetwork.org\", nonce=\"{}\", algorithm=AKAv1-MD5, qop=\"auth\"",
+                base64_encode(&[5u8; 32])
+            ),
+        );
+        r401.push_header(
+            "Security-Server",
+            "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=101;spi-s=102;port-c=6100;port-s=6001",
+        );
+        let mut r200 = SipMessage::response(200, "OK");
+        r200.push_header("CSeq", "2 REGISTER");
+        r200.push_header("Service-Route", "<sip:orig@scscf.att.net;lr>");
+
+        let mut bridge = VoiceBridge::new(RadioSlot::Slot1);
+        bridge.ims.set_sim_aka(Some(Arc::new(MockSim)));
+        bridge.ims.set_xfrm_factory(Some(Arc::new(|| Box::new(MockXfrm))));
+        let sent_fac = Arc::clone(&sent);
+        let rx_fac = Arc::clone(&rx);
+        bridge.ims.set_transport_factory(Some(Arc::new(move |_ip, _pc, _ps, _ifn| {
+            Ok(Box::new(SharedVoiceSip { sent: Arc::clone(&sent_fac), rx: Arc::clone(&rx_fac) }))
+        })));
+
+        let probe = ImsProbeResult {
+            ims_pdn_up: true,
+            local_ipv6: vec!["2600:387:1:2::5".parse().unwrap()],
+            pcscf_addrs: vec![pcscf],
+            ..Default::default()
+        };
+        let id = MockSim.resolve_ims_identity(Duration::from_secs(1)).unwrap();
+        bridge
+            .ims
+            .configure(probe, id, Some(Box::new(SharedVoiceSip { sent: Arc::clone(&sent), rx: Arc::clone(&rx) })))
+            .unwrap();
+
+        // 503 REGISTER puts engine into Failed; VoiceBridge::tick_timers recovers after 10 s backoff.
+        assert_eq!(bridge.ims.register(&MockSim, &|| Box::new(MockXfrm), Duration::from_secs(1)).unwrap(), 503);
+        assert_eq!(bridge.ims.reg_state(), ImsRegState::Failed);
+        let t_fail = Instant::now();
+        bridge.tick_timers(t_fail + Duration::from_secs(9));
+        assert_eq!(bridge.ims.reg_state(), ImsRegState::Failed);
+
+        {
+            let mut q = rx.lock().unwrap();
+            q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
+            q.push_back((r200.encode(), SocketAddr::new(pcscf, 6001)));
+        }
+        bridge.tick_timers(t_fail + Duration::from_secs(11));
+        assert_eq!(bridge.ims.reg_state(), ImsRegState::Registered);
+
+        // Dial in silent-test mode -> 183 with bandwidth-efficient AMR-WB (no octet-align=1).
+        let ev_dial = bridge
+            .handle_command(&ObCellVoiceCmd {
+                seq: 1,
+                call_id: 1,
+                op: OB_CELL_VOICE_OP_DIAL,
+                slot: 1,
+                flags: OB_CELL_VOICE_FLAG_SILENT_TEST,
+                dtmf: 0,
+                addr: copy_cstr_64("611"),
+            })
+            .unwrap();
+        assert_eq!(ev_dial.state, OB_CELL_CALL_DIALING);
+
+        let sip_cid = bridge.ims.ua.as_ref().unwrap().dialog(1).unwrap().sip_call_id.clone();
+        let mut r183 = SipMessage::response(183, "Session Progress");
+        r183.push_header("CSeq", "1 INVITE");
+        r183.push_header("Call-ID", sip_cid);
+        r183.push_header("To", "<sip:611@ims>;tag=srv");
+        r183.push_header("Content-Type", "application/sdp");
+        r183.body = b"v=0\r\no=- 1 1 IN IP6 2001:1890:1001:2::9\r\ns=-\r\nc=IN IP6 2001:1890:1001:2::9\r\nt=0 0\r\nm=audio 50010 RTP/AVP 104 101\r\na=rtpmap:104 AMR-WB/16000\r\na=fmtp:104 mode-change-capability=2\r\na=rtpmap:101 telephone-event/8000\r\na=sendrecv\r\n".to_vec();
+        bridge.on_sip_rx(&r183.encode()).unwrap();
+
+        let sess = bridge.ims.rtp_sessions.get_mut(&1).unwrap();
+        assert!(!sess.amr_octet_aligned);
+        let rtp_pkt = RtpPacket::decode(&sess.step_tx_frame()).unwrap();
+        assert_eq!(rtp_pkt.payload, AMR_SILENCE_NO_DATA_BE.to_vec());
+
+        // Active call still sends 15 s keepalive through VoiceBridge::tick_timers.
+        let t_ka = bridge.ims.last_keepalive_at.unwrap();
+        bridge.tick_timers(t_ka + Duration::from_secs(15));
+        assert!(sent.lock().unwrap().iter().any(|b| b == b"\r\n\r\n"));
+    }
 }

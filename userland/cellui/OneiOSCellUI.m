@@ -3161,6 +3161,7 @@ cellui_hook_id_getter_method(
 /* ---- Preferences: Native Settings -> Cellular (SettingsCellular / SettingsCellularUI) ---- */
 
 static char kOneiosSyntheticPlanKey;
+static char kOneiosSyntheticBackingPlanKey;
 
 static uint8_t
 synthetic_plan_slot_for_item(id item)
@@ -3211,6 +3212,7 @@ build_synthetic_user_label(uint8_t slotNum, NSString *uuidStr)
 }
 
 static id g_synthetic_plan_items[OB_CELL_MAX_SLOTS] = { nil, nil };
+static id g_synthetic_plans[OB_CELL_MAX_SLOTS] = { nil, nil };
 static pthread_mutex_t g_synthetic_plan_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static NSArray *
@@ -3230,6 +3232,7 @@ build_synthetic_plan_items(NSInteger *selectedIdxOut, NSInteger *dataIdxOut)
 	if (!itemCls) {
 		return @[];
 	}
+	Class planCls = NSClassFromString(@"CTCellularPlan");
 	struct ob_cell_manager_state mgr;
 	if (!read_cell_manager_state(&mgr)) {
 		cellui_manager_fallback_from_state(&st, &mgr);
@@ -3278,6 +3281,31 @@ build_synthetic_plan_items(NSInteger *selectedIdxOut, NSInteger *dataIdxOut)
 			g_synthetic_plan_items[idx] = item;
 		}
 
+		id backingPlan = g_synthetic_plans[idx];
+		if (!backingPlan && planCls) {
+			@try {
+				backingPlan = [[planCls alloc] init];
+			} @catch (NSException *ex) {
+				(void)ex;
+				backingPlan = nil;
+			}
+			if (backingPlan) {
+				g_synthetic_plans[idx] = backingPlan;
+			}
+		}
+		if (backingPlan) {
+			cellui_safe_set_obj_field(backingPlan, "setCarrierName:", "carrierName", "_carrierName", carrier);
+			cellui_safe_set_obj_field(backingPlan, "setIccid:", "iccid", "_iccid", nil);
+			cellui_safe_set_obj_field(backingPlan, "setPhoneNumber:", "phoneNumber", "_phoneNumber", nil);
+			cellui_safe_set_bool_field(
+			    backingPlan, "setIsHomePlan:", "isHomePlan", "_isHomePlan", st.reg_state != OB_CELL_REG_ROAMING);
+			cellui_safe_set_bool_field(backingPlan, "setIsSelected:", "isSelected", "_isSelected", isSelected);
+			cellui_safe_set_bool_field(backingPlan, "setSelected:", "selected", "_selected", isSelected);
+			cellui_safe_set_bool_field(backingPlan, "setIsSelectable:", "isSelectable", "_isSelectable", YES);
+			objc_setAssociatedObject(
+			    item, &kOneiosSyntheticBackingPlanKey, backingPlan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		}
+
 		id userLabelVal = cellui_prop_has_type(itemCls, "userLabel", "NSString")
 		    ? (id)slotLabel
 		    : build_synthetic_user_label(slotNum, uuidStr);
@@ -3294,7 +3322,14 @@ build_synthetic_plan_items(NSInteger *selectedIdxOut, NSInteger *dataIdxOut)
 		cellui_safe_set_obj_field(item, "setUuid:", "uuid", "_uuid", uuidVal);
 		cellui_safe_set_obj_field(item, "setIccid:", "iccid", "_iccid", nil);
 		cellui_safe_set_obj_field(item, "setPhoneNumber:", "phoneNumber", "_phoneNumber", nil);
+		if (backingPlan) {
+			cellui_safe_set_obj_field(item, "setPlan:", "plan", "_plan", backingPlan);
+		}
 		cellui_safe_set_bool_field(item, "setIsSelected:", "isSelected", "_isSelected", isSelected);
+		cellui_safe_set_bool_field(item, "setSelected:", "selected", "_selected", isSelected);
+		cellui_safe_set_bool_field(
+		    item, "setIsSelectedOverride:", "isSelectedOverride", "_isSelectedOverride", isSelected);
+		cellui_safe_set_bool_field(item, "setIsDefaultVoice:", "isDefaultVoice", "_isDefaultVoice", isSelected);
 		cellui_safe_set_bool_field(item, "setIsSimStateValid:", "isSimStateValid", "_isSimStateValid", YES);
 		cellui_safe_set_bool_field(
 		    item, "setIsBackedByCellularPlan:", "isBackedByCellularPlan", "_isBackedByCellularPlan", YES);
@@ -3338,6 +3373,7 @@ static IMP orig_planItem_label = NULL;
 static IMP orig_planItem_uuid = NULL;
 static IMP orig_planItem_iccid = NULL;
 static IMP orig_planItem_phoneNumber = NULL;
+static IMP orig_planItem_plan = NULL;
 static IMP orig_planItem_isSelected = NULL;
 static IMP orig_planItem_isSimStateValid = NULL;
 static IMP orig_planItem_isBackedByCellularPlan = NULL;
@@ -3428,6 +3464,18 @@ hook_planItem_phoneNumber(id self, SEL _cmd)
 		return nil;
 	}
 	return orig_planItem_phoneNumber ? ((id(*)(id, SEL))orig_planItem_phoneNumber)(self, _cmd) : nil;
+}
+
+static id
+hook_planItem_plan(id self, SEL _cmd)
+{
+	if (synthetic_plan_slot_for_item(self) > 0u) {
+		id plan = objc_getAssociatedObject(self, &kOneiosSyntheticBackingPlanKey);
+		if (plan) {
+			return plan;
+		}
+	}
+	return orig_planItem_plan ? ((id(*)(id, SEL))orig_planItem_plan)(self, _cmd) : nil;
 }
 
 static BOOL
@@ -3657,7 +3705,7 @@ hook_simCache_simStatus(id self, SEL _cmd, id ctx)
 }
 
 /* Per-selector original IMP table for multi-variant iOS 27 cache hooks */
-#define CELLUI_SEL_ORIG_CAP 96u
+#define CELLUI_SEL_ORIG_CAP 256u
 struct cellui_sel_orig_entry {
 	Class cls;
 	SEL sel;
@@ -3706,7 +3754,7 @@ cellui_install_variant_hook(
 		return NO;
 	}
 	SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selName]);
-	if (!sel) {
+	if (!sel || !class_getInstanceMethod(cls, sel)) {
 		return NO;
 	}
 	unsigned int n = atomic_load_explicit(&g_cellui_sel_orig_count, memory_order_acquire);
@@ -3742,6 +3790,37 @@ cellui_install_variant_hook(
 		ok = cellui_hook_matching_int_arg(cls, sel, expectedArgs, expectedLastArg, hookImp, &slot->orig);
 	}
 	if (!ok && newSlot) {
+		slot->cls = Nil;
+		slot->sel = NULL;
+	}
+	return ok;
+}
+
+static BOOL
+cellui_install_dynamic_sel_hook(Class cls, SEL sel, IMP hookImp)
+{
+	if (!cls || !sel || !hookImp) {
+		return NO;
+	}
+	unsigned int n = atomic_load_explicit(&g_cellui_sel_orig_count, memory_order_acquire);
+	if (n > CELLUI_SEL_ORIG_CAP) {
+		n = CELLUI_SEL_ORIG_CAP;
+	}
+	for (unsigned int i = 0u; i < n; i++) {
+		if (g_cellui_sel_origs[i].cls == cls && g_cellui_sel_origs[i].sel == sel) {
+			return NO;
+		}
+	}
+	if (n >= CELLUI_SEL_ORIG_CAP) {
+		return NO;
+	}
+	struct cellui_sel_orig_entry *slot = &g_cellui_sel_origs[n];
+	slot->cls = cls;
+	slot->sel = sel;
+	__atomic_store_n(&slot->orig, NULL, __ATOMIC_RELEASE);
+	atomic_store_explicit(&g_cellui_sel_orig_count, n + 1u, memory_order_release);
+	BOOL ok = cellui_hook_method_own(cls, sel, hookImp, &slot->orig);
+	if (!ok) {
 		slot->cls = Nil;
 		slot->sel = NULL;
 	}
@@ -3920,24 +3999,23 @@ hook_planMgr_selectedPlanItemForData(id self, SEL _cmd)
 static id
 hook_planMgr_planFromReference(id self, SEL _cmd, id ref)
 {
+	struct ob_cell_state st;
+	if (read_cell_state(&st) && (st.flags & OB_CELL_FLAG_SIM_PRESENT) != 0u) {
+		id synth = cellui_synthetic_plan_for_reference(ref);
+		if (synth) {
+			static atomic_bool loggedRef = false;
+			if (!atomic_exchange(&loggedRef, true)) {
+				os_log(OS_LOG_DEFAULT,
+				       "oneios-cellui: PSUICellularPlanManagerCache %{public}s returned synthetic plan",
+				       sel_getName(_cmd));
+			}
+			return synth;
+		}
+	}
 	IMP origImp = (_cmd == NSSelectorFromString(@"planFromReferenceSafe:"))
 	    ? orig_planMgr_planFromReferenceSafe
 	    : orig_planMgr_planFromReference;
-	id orig = origImp ? ((id (*)(id, SEL, id))origImp)(self, _cmd, ref) : nil;
-	if (orig) {
-		return orig;
-	}
-	id synth = cellui_synthetic_plan_for_reference(ref);
-	if (synth) {
-		static atomic_bool loggedRef = false;
-		if (!atomic_exchange(&loggedRef, true)) {
-			os_log(OS_LOG_DEFAULT,
-			       "oneios-cellui: PSUICellularPlanManagerCache %{public}s returned synthetic plan",
-			       sel_getName(_cmd));
-		}
-		return synth;
-	}
-	return orig;
+	return origImp ? ((id (*)(id, SEL, id))origImp)(self, _cmd, ref) : nil;
 }
 
 static BOOL
@@ -4401,6 +4479,344 @@ hook_ctPlanMgr_supportedFlowsErrInt(id self, SEL _cmd, NSError **errOut)
 	return orig ? ((long (*)(id, SEL, NSError **))orig)(self, _cmd, errOut) : 0L;
 }
 
+static void
+cellui_invoke_ctplan_dyn_completion(SEL _cmd, id completion)
+{
+	if (!completion) {
+		return;
+	}
+	Class blkCls = NSClassFromString(@"NSBlock");
+	if (blkCls && ![completion isKindOfClass:blkCls]) {
+		return;
+	}
+	const char *selName = _cmd ? sel_getName(_cmd) : NULL;
+	bool isPendingList = cellui_ctplan_sel_is_pending_list(selName);
+	const char *sig = NULL;
+	struct cellui_block_layout *blk = (__bridge struct cellui_block_layout *)completion;
+	if (blk && (blk->flags & (1 << 30)) != 0 && blk->descriptor) {
+		const uint8_t *desc = (const uint8_t *)blk->descriptor;
+		desc += sizeof(struct cellui_block_descriptor_1);
+		if ((blk->flags & (1 << 25)) != 0) {
+			desc += sizeof(struct cellui_block_descriptor_2);
+		}
+		sig = ((const struct cellui_block_descriptor_3 *)desc)->signature;
+	}
+	if (sig && sig[0] != '\0') {
+		@try {
+			NSMethodSignature *ms = [NSMethodSignature signatureWithObjCTypes:sig];
+			if (ms) {
+				const char *retT = ms.methodReturnType;
+				if (!retT || retT[0] != 'v') {
+					return;
+				}
+				NSUInteger nargs = ms.numberOfArguments;
+				if (nargs <= 1u) {
+					((void (^)(void))completion)();
+					return;
+				}
+				const char *arg1 = [ms getArgumentTypeAtIndex:1u];
+				if (nargs == 2u) {
+					if (arg1 && (arg1[0] == 'B' || arg1[0] == 'c' || arg1[0] == 'C')) {
+						((void (^)(BOOL))completion)(NO);
+						return;
+					}
+					if (arg1 && arg1[0] == '@') {
+						id argVal = (strstr(arg1, "NSArray") != NULL) ? @[] : nil;
+						((void (^)(id))completion)(argVal);
+						return;
+					}
+					if (arg1 && cellui_ctplan_arg_is_int(arg1)) {
+						((void (^)(long))completion)(0L);
+						return;
+					}
+					return;
+				}
+				if (nargs == 3u) {
+					const char *arg2 = [ms getArgumentTypeAtIndex:2u];
+					if (!arg2 || arg2[0] != '@') {
+						return;
+					}
+					if (arg1 && arg1[0] == '@') {
+						id firstVal =
+						    (isPendingList || strstr(arg1, "NSArray") != NULL) ? @[] : nil;
+						((void (^)(id, NSError *))completion)(firstVal, nil);
+						return;
+					}
+					if (arg1 && (arg1[0] == 'B' || arg1[0] == 'c' || arg1[0] == 'C')) {
+						((void (^)(BOOL, NSError *))completion)(NO, nil);
+						return;
+					}
+					if (arg1 && cellui_ctplan_arg_is_int(arg1)) {
+						((void (^)(long, NSError *))completion)(0L, nil);
+						return;
+					}
+					return;
+				}
+				return;
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+	if (isPendingList) {
+		((void (^)(NSArray *, NSError *))completion)(@[], nil);
+	} else {
+		((void (^)(BOOL, NSError *))completion)(NO, nil);
+	}
+}
+
+static id
+hook_ctPlanMgr_syncEmptyItemsShouldUpdateErr(id self, SEL _cmd, BOOL shouldUpdate, NSError **errOut)
+{
+	(void)shouldUpdate;
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		if (errOut) {
+			*errOut = nil;
+		}
+		return @[];
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((id (*)(id, SEL, BOOL, NSError **))orig)(self, _cmd, shouldUpdate, errOut) : @[];
+}
+
+static BOOL
+hook_ctPlanMgr_dynBoolNo_0(id self, SEL _cmd)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		return NO;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((BOOL (*)(id, SEL))orig)(self, _cmd) : NO;
+}
+
+static BOOL
+hook_ctPlanMgr_dynBoolNo_err(id self, SEL _cmd, NSError **errOut)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		if (errOut) {
+			*errOut = nil;
+		}
+		return NO;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((BOOL (*)(id, SEL, NSError **))orig)(self, _cmd, errOut) : NO;
+}
+
+static BOOL
+hook_ctPlanMgr_dynBoolNo_bool(id self, SEL _cmd, BOOL flag)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		return NO;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((BOOL (*)(id, SEL, BOOL))orig)(self, _cmd, flag) : NO;
+}
+
+static BOOL
+hook_ctPlanMgr_dynBoolNo_obj(id self, SEL _cmd, id obj)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		return NO;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	return orig ? ((BOOL (*)(id, SEL, id))orig)(self, _cmd, obj) : NO;
+}
+
+static void
+hook_ctPlanMgr_dynComp_0(id self, SEL _cmd, id completion)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		cellui_invoke_ctplan_dyn_completion(_cmd, completion);
+		return;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	if (orig) {
+		((void (*)(id, SEL, id))orig)(self, _cmd, completion);
+	}
+}
+
+static void
+hook_ctPlanMgr_dynComp_bool(id self, SEL _cmd, BOOL flag, id completion)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		(void)flag;
+		cellui_invoke_ctplan_dyn_completion(_cmd, completion);
+		return;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	if (orig) {
+		((void (*)(id, SEL, BOOL, id))orig)(self, _cmd, flag, completion);
+	}
+}
+
+static void
+hook_ctPlanMgr_dynComp_obj(id self, SEL _cmd, id obj, id completion)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		(void)obj;
+		cellui_invoke_ctplan_dyn_completion(_cmd, completion);
+		return;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	if (orig) {
+		((void (*)(id, SEL, id, id))orig)(self, _cmd, obj, completion);
+	}
+}
+
+static void
+hook_ctPlanMgr_dynComp_int(id self, SEL _cmd, long val, id completion)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		(void)val;
+		cellui_invoke_ctplan_dyn_completion(_cmd, completion);
+		return;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	if (orig) {
+		((void (*)(id, SEL, long, id))orig)(self, _cmd, val, completion);
+	}
+}
+
+static void
+hook_ctPlanMgr_dynComp_2arg(id self, SEL _cmd, uintptr_t a0, uintptr_t a1, id completion)
+{
+	struct ob_cell_state st;
+	if (read_cell_state(&st)) {
+		(void)a0;
+		(void)a1;
+		cellui_invoke_ctplan_dyn_completion(_cmd, completion);
+		return;
+	}
+	IMP orig = cellui_lookup_orig_imp([self class], _cmd);
+	if (orig) {
+		((void (*)(id, SEL, uintptr_t, uintptr_t, id))orig)(self, _cmd, a0, a1, completion);
+	}
+}
+
+static unsigned int
+install_ct_plan_mgr_dynamic_hooks(Class ctPlanMgrCls)
+{
+	if (!ctPlanMgrCls) {
+		return 0u;
+	}
+	unsigned int mc = 0u;
+	Method *methods = class_copyMethodList(ctPlanMgrCls, &mc);
+	if (!methods) {
+		return 0u;
+	}
+	unsigned int dynCnt = 0u;
+	char dynList[512];
+	dynList[0] = '\0';
+	size_t dynOff = 0u;
+	for (unsigned int i = 0u; i < mc; i++) {
+		Method m = methods[i];
+		SEL sel = method_getName(m);
+		const char *selName = sel ? sel_getName(sel) : NULL;
+		if (!selName || cellui_ctplan_dyn_area(selName) == CELLUI_CTPLAN_AREA_NONE) {
+			continue;
+		}
+		unsigned int nargs = method_getNumberOfArguments(m);
+		char retType[32] = { 0 };
+		method_getReturnType(m, retType, sizeof(retType));
+		size_t rOff = 0u;
+		while (retType[rOff] == 'V' || retType[rOff] == 'r' || retType[rOff] == 'n' ||
+		       retType[rOff] == 'N' || retType[rOff] == 'o' || retType[rOff] == 'O' ||
+		       retType[rOff] == 'R') {
+			rOff++;
+		}
+		char rt = retType[rOff];
+		char arg2[32] = { 0 };
+		char arg3[32] = { 0 };
+		char arg4[32] = { 0 };
+		if (nargs > 2u) {
+			method_getArgumentType(m, 2u, arg2, sizeof(arg2));
+		}
+		if (nargs > 3u) {
+			method_getArgumentType(m, 3u, arg3, sizeof(arg3));
+		}
+		if (nargs > 4u) {
+			method_getArgumentType(m, 4u, arg4, sizeof(arg4));
+		}
+		enum cellui_ctplan_dyn_action act = cellui_ctplan_dyn_classify(selName, rt, nargs, arg2, arg3, arg4);
+		IMP imp = NULL;
+		switch (act) {
+		case CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_0:
+			imp = (IMP)hook_ctPlanMgr_syncEmptyItems;
+			break;
+		case CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_ERR:
+			imp = (IMP)hook_ctPlanMgr_syncEmptyItemsWithError;
+			break;
+		case CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL:
+			imp = (IMP)hook_ctPlanMgr_syncEmptyItemsShouldUpdate;
+			break;
+		case CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL_ERR:
+			imp = (IMP)hook_ctPlanMgr_syncEmptyItemsShouldUpdateErr;
+			break;
+		case CELLUI_CTPLAN_DYN_RET_BOOL_NO_0:
+			imp = (IMP)hook_ctPlanMgr_dynBoolNo_0;
+			break;
+		case CELLUI_CTPLAN_DYN_RET_BOOL_NO_ERR:
+			imp = (IMP)hook_ctPlanMgr_dynBoolNo_err;
+			break;
+		case CELLUI_CTPLAN_DYN_RET_BOOL_NO_BOOL:
+			imp = (IMP)hook_ctPlanMgr_dynBoolNo_bool;
+			break;
+		case CELLUI_CTPLAN_DYN_RET_BOOL_NO_OBJ:
+			imp = (IMP)hook_ctPlanMgr_dynBoolNo_obj;
+			break;
+		case CELLUI_CTPLAN_DYN_COMP_0:
+			imp = (IMP)hook_ctPlanMgr_dynComp_0;
+			break;
+		case CELLUI_CTPLAN_DYN_COMP_BOOL:
+			imp = (IMP)hook_ctPlanMgr_dynComp_bool;
+			break;
+		case CELLUI_CTPLAN_DYN_COMP_OBJ:
+			imp = (IMP)hook_ctPlanMgr_dynComp_obj;
+			break;
+		case CELLUI_CTPLAN_DYN_COMP_INT:
+			imp = (IMP)hook_ctPlanMgr_dynComp_int;
+			break;
+		case CELLUI_CTPLAN_DYN_COMP_2ARG:
+			imp = (IMP)hook_ctPlanMgr_dynComp_2arg;
+			break;
+		default:
+			continue;
+		}
+		if (imp && cellui_install_dynamic_sel_hook(ctPlanMgrCls, sel, imp)) {
+			if (dynOff + 2u < sizeof(dynList)) {
+				int n = snprintf(dynList + dynOff,
+				                 sizeof(dynList) - dynOff,
+				                 "%s%s",
+				                 (dynCnt > 0u) ? "," : "",
+				                 selName);
+				if (n > 0) {
+					dynOff = (dynOff + (size_t)n < sizeof(dynList))
+					    ? dynOff + (size_t)n
+					    : sizeof(dynList) - 1u;
+				}
+			}
+			dynCnt++;
+		}
+	}
+	free(methods);
+	if (dynCnt > 0u) {
+		os_log(OS_LOG_DEFAULT,
+		       "oneios-cellui: cellular-native CTCellularPlanManager dynamic hooks=%u (%{public}s)",
+		       dynCnt,
+		       dynList);
+	}
+	return dynCnt;
+}
+
 /* PSUICarrierSpaceManager hooks */
 static IMP orig_carrierSpace_capabilities = NULL;
 
@@ -4716,6 +5132,7 @@ install_preferences_cellular_native_hooks(void)
 		if (cellui_hook_matching_sig(planItemCls, NSSelectorFromString(@"uuid"), 2u, '@', (IMP)hook_planItem_uuid, &orig_planItem_uuid)) cnt++;
 		if (cellui_hook_matching_sig(planItemCls, NSSelectorFromString(@"iccid"), 2u, '@', (IMP)hook_planItem_iccid, &orig_planItem_iccid)) cnt++;
 		if (cellui_hook_matching_sig(planItemCls, NSSelectorFromString(@"phoneNumber"), 2u, '@', (IMP)hook_planItem_phoneNumber, &orig_planItem_phoneNumber)) cnt++;
+		if (cellui_hook_matching_sig(planItemCls, NSSelectorFromString(@"plan"), 2u, '@', (IMP)hook_planItem_plan, &orig_planItem_plan)) cnt++;
 		if (cellui_hook_matching_bool(planItemCls, NSSelectorFromString(@"isSelected"), 2u, (IMP)hook_planItem_isSelected, &orig_planItem_isSelected)) cnt++;
 		if (cellui_hook_matching_bool(planItemCls, NSSelectorFromString(@"isSimStateValid"), 2u, (IMP)hook_planItem_isSimStateValid, &orig_planItem_isSimStateValid)) cnt++;
 		if (cellui_hook_matching_bool(planItemCls, NSSelectorFromString(@"isBackedByCellularPlan"), 2u, (IMP)hook_planItem_isBackedByCellularPlan, &orig_planItem_isBackedByCellularPlan)) cnt++;
@@ -4795,6 +5212,7 @@ install_preferences_cellular_native_hooks(void)
 		if (cellui_install_variant_hook(ctPlanMgrCls, "supportedFlowTypes", CELLUI_VAR_INT, 2u, '\0', NULL, NULL, (IMP)hook_ctPlanMgr_supportedFlowsInt)) { cnt++; mask |= 1u << 20; }
 		if (cellui_install_variant_hook(ctPlanMgrCls, "getSupportedFlowTypesWithError:", CELLUI_VAR_INT, 3u, '\0', "^", "^", (IMP)hook_ctPlanMgr_supportedFlowsErrInt)) { cnt++; mask |= 1u << 21; }
 		if (cellui_install_variant_hook(ctPlanMgrCls, "supportedFlowTypesWithError:", CELLUI_VAR_INT, 3u, '\0', "^", "^", (IMP)hook_ctPlanMgr_supportedFlowsErrInt)) { cnt++; mask |= 1u << 22; }
+		cnt += install_ct_plan_mgr_dynamic_hooks(ctPlanMgrCls);
 		if (cnt > 0u && (atomic_fetch_or(&g_prefs_hooks_mask, PREF_HOOK_CT_PLAN_MGR) & PREF_HOOK_CT_PLAN_MGR) == 0u) {
 			os_log(OS_LOG_DEFAULT,
 			       "oneios-cellui: cellular-native installed CTCellularPlanManager (hooks=%u mask=0x%x)",
@@ -4921,43 +5339,6 @@ cellui_specifier_is_data_options(id spec)
 	return NO;
 }
 
-static long
-cellui_specifier_cell_type(id spec)
-{
-	if (!spec) {
-		return 0L;
-	}
-	@try {
-		SEL ctSel = NSSelectorFromString(@"cellType");
-		if ([spec respondsToSelector:ctSel]) {
-			return ((long (*)(id, SEL))objc_msgSend)(spec, ctSel);
-		}
-	} @catch (NSException *ex) {
-		(void)ex;
-	}
-	return 0L;
-}
-
-static BOOL
-cellui_specifier_is_enabled(id spec)
-{
-	if (!spec) {
-		return NO;
-	}
-	@try {
-		SEL propSel = NSSelectorFromString(@"propertyForKey:");
-		if ([spec respondsToSelector:propSel]) {
-			id val = ((id (*)(id, SEL, NSString *))objc_msgSend)(spec, propSel, @"enabled");
-			if ([val respondsToSelector:@selector(boolValue)]) {
-				return [val boolValue];
-			}
-		}
-	} @catch (NSException *ex) {
-		(void)ex;
-	}
-	return YES;
-}
-
 static void
 cellui_log_cellular_specifiers_once(id controller, NSArray *specs, const char *tag)
 {
@@ -4973,85 +5354,6 @@ cellui_log_cellular_specifiers_once(id controller, NSArray *specs, const char *t
 	       "oneios-cellui: %{public}s specifiers count=%lu",
 	       tag ? tag : "Cellular",
 	       (unsigned long)specs.count);
-	for (NSUInteger i = 0; i < specs.count; i++) {
-		id sp = specs[i];
-		NSString *ident = cellui_specifier_id(sp);
-		BOOL isOpts = cellui_specifier_is_data_options(sp);
-		BOOL en = cellui_specifier_is_enabled(sp);
-		long ctype = cellui_specifier_cell_type(sp);
-		const char *detName = "-";
-		@try {
-			SEL detSel = NSSelectorFromString(@"detailControllerClass");
-			if ([sp respondsToSelector:detSel]) {
-				Class detCls = ((Class(*)(id, SEL))objc_msgSend)(sp, detSel);
-				if (detCls) {
-					detName = class_getName(detCls);
-				}
-			}
-		} @catch (NSException *ex) {
-			(void)ex;
-		}
-		os_log(OS_LOG_DEFAULT,
-		       "oneios-cellui:   spec[%lu] id=%{public}s opts=%d type=%ld en=%d detail=%{public}s",
-		       (unsigned long)i,
-		       ident ? ident.UTF8String : "(nil)",
-		       isOpts ? 1 : 0,
-		       ctype,
-		       en ? 1 : 0,
-		       detName);
-	}
-	if (bit == 1u) {
-		__weak id weakCtrl = controller;
-		dispatch_async(dispatch_get_main_queue(), ^{
-			id ctrl = weakCtrl;
-			if (!ctrl) {
-				return;
-			}
-			@try {
-				SEL tblSel = NSSelectorFromString(@"table");
-				SEL idxSel = NSSelectorFromString(@"indexPathForSpecifier:");
-				SEL rectSel = NSSelectorFromString(@"rectForRowAtIndexPath:");
-				if (![ctrl respondsToSelector:tblSel] || ![ctrl respondsToSelector:idxSel]) {
-					return;
-				}
-				id tbl = ((id (*)(id, SEL))objc_msgSend)(ctrl, tblSel);
-				if (!tbl || ![tbl respondsToSelector:rectSel]) {
-					return;
-				}
-				NSMethodSignature *rSig = [tbl methodSignatureForSelector:rectSel];
-				if (!rSig || rSig.methodReturnLength != sizeof(CellUIRect)) {
-					return;
-				}
-				SEL specsSel = NSSelectorFromString(@"specifiers");
-				NSArray *cur = [ctrl respondsToSelector:specsSel]
-				    ? ((id (*)(id, SEL))objc_msgSend)(ctrl, specsSel)
-				    : nil;
-				if (![cur isKindOfClass:[NSArray class]]) {
-					return;
-				}
-				for (NSUInteger i = 0; i < cur.count; i++) {
-					id sp = cur[i];
-					if (!cellui_specifier_is_data_options(sp) && i > 6) {
-						continue;
-					}
-					id ip = ((id (*)(id, SEL, id))objc_msgSend)(ctrl, idxSel, sp);
-					if (ip) {
-						CellUIRect r = ((CellUIRect(*)(id, SEL, id))objc_msgSend)(tbl, rectSel, ip);
-						NSString *ident = cellui_specifier_id(sp);
-						os_log(OS_LOG_DEFAULT,
-						       "oneios-cellui:   row[%lu] id=%{public}s y=%.1f h=%.1f en=%d",
-						       (unsigned long)i,
-						       ident ? ident.UTF8String : "(nil)",
-						       r.y,
-						       r.height,
-						       cellui_specifier_is_enabled(sp) ? 1 : 0);
-					}
-				}
-			} @catch (NSException *ex) {
-				(void)ex;
-			}
-		});
-	}
 }
 
 static id
@@ -5462,11 +5764,13 @@ build_ftm_cell_info(void)
 		const char *ratSym = cellui_rf_rat_symbol_name(&rf);
 		cell[kRat] = ct_const_str(ratSym, [NSString stringWithUTF8String:ratSym]);
 
-		if (rf.mcc[0] != '\0') {
-			cell[ct_const_str("kCTCellMonitorMCC", @"kCTCellMonitorMCC")] = ns_string_or_empty(rf.mcc);
+		uint32_t mccNum = 0u;
+		if (cellui_parse_plmn_component(rf.mcc, &mccNum)) {
+			cell[ct_const_str("kCTCellMonitorMCC", @"kCTCellMonitorMCC")] = @(mccNum);
 		}
-		if (rf.mnc[0] != '\0') {
-			cell[ct_const_str("kCTCellMonitorMNC", @"kCTCellMonitorMNC")] = ns_string_or_empty(rf.mnc);
+		uint32_t mncNum = 0u;
+		if (cellui_parse_plmn_component(rf.mnc, &mncNum)) {
+			cell[ct_const_str("kCTCellMonitorMNC", @"kCTCellMonitorMNC")] = @(mncNum);
 		}
 		if (rf.band > 0u) {
 			cell[ct_const_str("kCTCellMonitorBandInfo", @"kCTCellMonitorBandInfo")] = @(rf.band);
@@ -6062,6 +6366,10 @@ static IMP orig_ct_get_op_err = NULL;
 static IMP orig_ct_get_loc_op_err = NULL;
 static IMP orig_ct_copy_op_comp = NULL;
 static IMP orig_ct_copy_op_err = NULL;
+static IMP orig_ct_copy_mcc_err = NULL;
+static IMP orig_ct_copy_mnc_err = NULL;
+static IMP orig_ct_copy_last_mcc_err = NULL;
+static IMP orig_ct_copy_last_mnc_err = NULL;
 static IMP orig_ct_copy_reg_status_err = NULL;
 static IMP orig_ct_copy_reg_disp_err = NULL;
 static IMP orig_ct_copy_reg_disp_comp = NULL;
@@ -6648,6 +6956,90 @@ hook_ct_copy_op_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
 	return orig_ct_copy_op_err
 	    ? CFBridgingRelease(((CFTypeRef (*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_copy_op_err)(
 	          self, _cmd, ctx, err))
+	    : nil;
+}
+
+static NSString *
+ct_plmn_code_string(BOOL isMnc)
+{
+	struct ob_cell_state st;
+	if (!read_cell_state(&st) || (st.flags & OB_CELL_FLAG_SIM_PRESENT) == 0u) {
+		return nil;
+	}
+	struct ob_cell_rf_state rf;
+	if (!read_cell_rf_state(&rf) || !rf.valid) {
+		return nil;
+	}
+	const char *code = isMnc ? rf.mnc : rf.mcc;
+	if (!cellui_parse_plmn_component(code, NULL)) {
+		return nil;
+	}
+	return [NSString stringWithUTF8String:code];
+}
+
+static id __attribute__((ns_returns_retained))
+hook_ct_copy_mcc_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	NSString *code = ct_plmn_code_string(NO);
+	if (code) {
+		if (err) {
+			*err = nil;
+		}
+		return code;
+	}
+	return orig_ct_copy_mcc_err
+	    ? CFBridgingRelease(((CFTypeRef (*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_copy_mcc_err)(
+	          self, _cmd, ctx, err))
+	    : nil;
+}
+
+static id __attribute__((ns_returns_retained))
+hook_ct_copy_mnc_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	NSString *code = ct_plmn_code_string(YES);
+	if (code) {
+		if (err) {
+			*err = nil;
+		}
+		return code;
+	}
+	return orig_ct_copy_mnc_err
+	    ? CFBridgingRelease(((CFTypeRef (*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_copy_mnc_err)(
+	          self, _cmd, ctx, err))
+	    : nil;
+}
+
+static id __attribute__((ns_returns_retained))
+hook_ct_copy_last_mcc_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	NSString *code = ct_plmn_code_string(NO);
+	if (code) {
+		if (err) {
+			*err = nil;
+		}
+		return code;
+	}
+	return orig_ct_copy_last_mcc_err
+	    ? CFBridgingRelease(
+	          ((CFTypeRef (*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_copy_last_mcc_err)(
+	              self, _cmd, ctx, err))
+	    : nil;
+}
+
+static id __attribute__((ns_returns_retained))
+hook_ct_copy_last_mnc_err(id self, SEL _cmd, id ctx, NSError *__autoreleasing *err)
+{
+	NSString *code = ct_plmn_code_string(YES);
+	if (code) {
+		if (err) {
+			*err = nil;
+		}
+		return code;
+	}
+	return orig_ct_copy_last_mnc_err
+	    ? CFBridgingRelease(
+	          ((CFTypeRef (*)(id, SEL, id, NSError * __autoreleasing *))orig_ct_copy_last_mnc_err)(
+	              self, _cmd, ctx, err))
 	    : nil;
 }
 
@@ -8104,6 +8496,10 @@ install_coretelephony_client_hooks(void)
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"getLocalizedOperatorName:error:"), 4u, '@', "^", (IMP)hook_ct_get_loc_op_err, &orig_ct_get_loc_op_err)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyOperatorName:completion:"), 4u, 'v', "@?", (IMP)hook_ct_copy_op_comp, &orig_ct_copy_op_comp)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyOperatorName:error:"), 4u, '@', "^", (IMP)hook_ct_copy_op_err, &orig_ct_copy_op_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyMobileCountryCode:error:"), 4u, '@', "^", (IMP)hook_ct_copy_mcc_err, &orig_ct_copy_mcc_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyMobileNetworkCode:error:"), 4u, '@', "^", (IMP)hook_ct_copy_mnc_err, &orig_ct_copy_mnc_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyLastKnownMobileCountryCode:error:"), 4u, '@', "^", (IMP)hook_ct_copy_last_mcc_err, &orig_ct_copy_last_mcc_err)) cnt++;
+	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyLastKnownMobileNetworkCode:error:"), 4u, '@', "^", (IMP)hook_ct_copy_last_mnc_err, &orig_ct_copy_last_mnc_err)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyRegistrationStatus:error:"), 4u, '@', "^", (IMP)hook_ct_copy_reg_status_err, &orig_ct_copy_reg_status_err)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyRegistrationDisplayStatus:error:"), 4u, '@', "^", (IMP)hook_ct_copy_reg_disp_err, &orig_ct_copy_reg_disp_err)) cnt++;
 	if (cellui_hook_matching_sig_arg(ctCls, NSSelectorFromString(@"copyRegistrationDisplayStatus:completion:"), 4u, 'v', "@?", (IMP)hook_ct_copy_reg_disp_comp, &orig_ct_copy_reg_disp_comp)) cnt++;

@@ -967,7 +967,7 @@ impl SipUa {
             ),
         );
         msg.push_header("Max-Forwards", "70");
-        msg.push_header("Route", self.pcscf_route_header());
+        msg.push_header("Route", self.active_pcscf_route_header());
         msg.push_header("From", format!("<{}>;tag={}", self.cfg.impu, self.reg_from_tag));
         msg.push_header("To", format!("<{}>", self.cfg.impu));
         msg.push_header("Call-ID", self.reg_call_id.clone());
@@ -1209,6 +1209,10 @@ impl SipUa {
         }
     }
 
+    pub fn has_active_dialogs(&self) -> bool {
+        self.dialogs.values().any(|d| !matches!(d.phase, SipCallPhase::Ended | SipCallPhase::Failed))
+    }
+
     /// Starts an outgoing VoLTE/VoNR call (`INVITE` with SDP offer) for `call_id`.
     pub fn start_outgoing_invite(&mut self, call_id: u32, callee: &str, rtp_port: u16) -> SipMessage {
         let target_uri = normalize_callee_uri(callee, &self.cfg.domain);
@@ -1240,6 +1244,7 @@ impl SipUa {
         msg.push_header("CSeq", "1 INVITE");
         msg.push_header("Contact", self.contact_header(self.cfg.port_s, false));
         msg.push_header("Supported", "100rel, precondition");
+        msg.push_header("P-Early-Media", "supported");
         msg.push_header("Proxy-Require", "sec-agree");
         msg.push_header("P-Access-Network-Info", self.p_access_network_info());
         msg.push_header("P-Preferred-Service", "urn:urn-7:3gpp-service.ims.icsi.mmtel");
@@ -1917,6 +1922,7 @@ mod tests {
         assert_eq!(invite.header("P-Access-Network-Info"), Some("3GPP-NR-FDD"));
         assert_eq!(invite.header("P-Preferred-Service"), Some("urn:urn-7:3gpp-service.ims.icsi.mmtel"));
         assert_eq!(invite.header("Supported"), Some("100rel, precondition"));
+        assert_eq!(invite.header("P-Early-Media"), Some("supported"));
         assert_eq!(
             invite.header("To"),
             Some("<sip:611;phone-context=ims.mnc280.mcc310.3gppnetwork.org@ims.mnc280.mcc310.3gppnetwork.org;user=phone>")
@@ -2181,7 +2187,7 @@ mod tests {
         let refresh = ua.build_refresh_register();
         assert_eq!(refresh.header("Security-Client"), None);
         assert!(refresh.header("Security-Verify").is_some());
-        assert_eq!(refresh.header("Route"), Some("<sip:[2001:1890:1001:2::1]:5060;lr>"));
+        assert_eq!(refresh.header("Route"), Some("<sip:[2001:1890:1001:2::1]:6001;lr>"));
         assert!(
             refresh.header("Contact").unwrap().starts_with("<sip:310280123456789@[2600:387:1:2::5]:6101"),
             "refresh Contact must pin to impu user-part: {:?}",
@@ -2189,8 +2195,20 @@ mod tests {
         );
         assert!(refresh.encode().len() < 1200, "refresh REGISTER should fit unfragmented (<1200 B)");
 
+        // Sticky TCP transport propagates to refresh 3 REGISTER on port_s :6001.
+        ua.cfg.transport = SipTransportKind::Tcp;
+        let tcp_refresh = ua.build_refresh_register();
+        assert!(tcp_refresh.header("Via").unwrap().starts_with("SIP/2.0/TCP "));
+        assert!(!tcp_refresh.header("Via").unwrap().contains(";rport"));
+        assert!(tcp_refresh.header("Contact").unwrap().contains(";transport=tcp>"));
+        assert_eq!(tcp_refresh.header("Route"), Some("<sip:[2001:1890:1001:2::1]:6001;lr>"));
+        ua.cfg.transport = SipTransportKind::Udp;
+
         // INVITE -> 183 (UPDATE omits Require: sec-agree) -> CANCEL reuses invite_branch + invite_uri.
+        assert!(!ua.has_active_dialogs());
         let inv = ua.start_outgoing_invite(1, "611", 40000);
+        assert!(ua.has_active_dialogs());
+        assert_eq!(inv.header("P-Early-Media"), Some("supported"));
         let inv_branch = extract_uri_param(inv.header("Via").unwrap(), "branch").unwrap().to_owned();
         let inv_uri = match &inv.start {
             SipStartLine::Request { uri, .. } => uri.clone(),
@@ -2240,5 +2258,6 @@ mod tests {
             .unwrap();
         assert!(matches!(&ack.start, SipStartLine::Request { method, uri } if method == "ACK" && uri == &inv2_uri));
         assert_eq!(extract_uri_param(ack.header("Via").unwrap(), "branch"), Some(inv2_branch.as_str()));
+        assert!(!ua.has_active_dialogs());
     }
 }

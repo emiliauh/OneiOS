@@ -1613,4 +1613,248 @@ cellui_ftm_should_handle_vc_appear(const void *vc, const void *dashboard_vc)
 	return true;
 }
 
+static inline bool
+cellui_parse_plmn_component(const char *s, uint32_t *out)
+{
+	if (!s || s[0] == '\0') {
+		return false;
+	}
+	uint32_t val = 0u;
+	size_t len = 0u;
+	for (const char *p = s; *p != '\0'; p++) {
+		unsigned char ch = (unsigned char)*p;
+		if (ch < '0' || ch > '9') {
+			return false;
+		}
+		len++;
+		if (len > 3u) {
+			return false;
+		}
+		val = val * 10u + (uint32_t)(ch - '0');
+	}
+	if (out) {
+		*out = val;
+	}
+	return true;
+}
+
+enum cellui_ctplan_dyn_area_kind {
+	CELLUI_CTPLAN_AREA_NONE             = 0,
+	CELLUI_CTPLAN_AREA_PENDING_TRANSFER = 1,
+	CELLUI_CTPLAN_AREA_PROVISIONING     = 2,
+};
+
+enum cellui_ctplan_dyn_action {
+	CELLUI_CTPLAN_DYN_SKIP                 = 0,
+	CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_0    = 1,
+	CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_ERR  = 2,
+	CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL = 3,
+	CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL_ERR = 4,
+	CELLUI_CTPLAN_DYN_RET_BOOL_NO_0        = 5,
+	CELLUI_CTPLAN_DYN_RET_BOOL_NO_ERR      = 6,
+	CELLUI_CTPLAN_DYN_RET_BOOL_NO_BOOL     = 7,
+	CELLUI_CTPLAN_DYN_RET_BOOL_NO_OBJ      = 8,
+	CELLUI_CTPLAN_DYN_COMP_0               = 9,
+	CELLUI_CTPLAN_DYN_COMP_BOOL            = 10,
+	CELLUI_CTPLAN_DYN_COMP_OBJ             = 11,
+	CELLUI_CTPLAN_DYN_COMP_INT             = 12,
+	CELLUI_CTPLAN_DYN_COMP_2ARG            = 13,
+};
+
+static inline bool
+cellui_ctplan_arg_is_block(const char *enc)
+{
+	return enc != NULL && enc[0] == '@' && enc[1] == '?';
+}
+
+static inline bool
+cellui_ctplan_arg_is_plain_obj(const char *enc)
+{
+	return enc != NULL && enc[0] == '@' && enc[1] != '?';
+}
+
+static inline bool
+cellui_ctplan_arg_is_bool(const char *enc)
+{
+	return enc != NULL && (enc[0] == 'B' || enc[0] == 'c');
+}
+
+static inline bool
+cellui_ctplan_arg_is_ptr(const char *enc)
+{
+	return enc != NULL && enc[0] == '^';
+}
+
+static inline bool
+cellui_ctplan_arg_is_int(const char *enc)
+{
+	if (!enc) {
+		return false;
+	}
+	switch (enc[0]) {
+	case 'i':
+	case 'I':
+	case 'l':
+	case 'L':
+	case 'q':
+	case 'Q':
+	case 's':
+	case 'S':
+	case 'C':
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline enum cellui_ctplan_dyn_area_kind
+cellui_ctplan_dyn_area(const char *sel_name)
+{
+	if (!sel_name || sel_name[0] == '\0') {
+		return CELLUI_CTPLAN_AREA_NONE;
+	}
+	if (strstr(sel_name, "PendingTransfer") != NULL || strstr(sel_name, "pendingTransfer") != NULL) {
+		return CELLUI_CTPLAN_AREA_PENDING_TRANSFER;
+	}
+	if (strstr(sel_name, "Provisioning") != NULL || strstr(sel_name, "provisioning") != NULL) {
+		return CELLUI_CTPLAN_AREA_PROVISIONING;
+	}
+	return CELLUI_CTPLAN_AREA_NONE;
+}
+
+static inline bool
+cellui_ctplan_has_prefix(const char *s, const char *prefix)
+{
+	if (!s || !prefix) {
+		return false;
+	}
+	size_t plen = strlen(prefix);
+	return strncmp(s, prefix, plen) == 0;
+}
+
+static inline bool
+cellui_ctplan_sel_is_pending_list(const char *sel_name)
+{
+	if (cellui_ctplan_dyn_area(sel_name) != CELLUI_CTPLAN_AREA_PENDING_TRANSFER) {
+		return false;
+	}
+	static const char *const k_non_list_prefixes[] = {
+		"activate",
+		"delete",
+		"cancel",
+		"remove",
+		"set",
+		"transfer",
+		"add",
+		"copy",
+		"mutableCopy",
+		"new",
+		"alloc",
+		"init",
+	};
+	for (size_t i = 0u; i < sizeof(k_non_list_prefixes) / sizeof(k_non_list_prefixes[0]); i++) {
+		if (cellui_ctplan_has_prefix(sel_name, k_non_list_prefixes[i])) {
+			return false;
+		}
+	}
+	return strstr(sel_name, "Plan") != NULL || strstr(sel_name, "plan") != NULL;
+}
+
+static inline enum cellui_ctplan_dyn_action
+cellui_ctplan_dyn_classify(const char *sel_name,
+                           char ret_type,
+                           unsigned int nargs,
+                           const char *arg2,
+                           const char *arg3,
+                           const char *arg4)
+{
+	enum cellui_ctplan_dyn_area_kind area = cellui_ctplan_dyn_area(sel_name);
+	if (area == CELLUI_CTPLAN_AREA_NONE || sel_name[0] == '.') {
+		return CELLUI_CTPLAN_DYN_SKIP;
+	}
+	static const char *const k_skip_prefixes[] = {
+		"init",
+		"alloc",
+		"new",
+		"copy",
+		"mutableCopy",
+	};
+	for (size_t i = 0u; i < sizeof(k_skip_prefixes) / sizeof(k_skip_prefixes[0]); i++) {
+		if (cellui_ctplan_has_prefix(sel_name, k_skip_prefixes[i])) {
+			return CELLUI_CTPLAN_DYN_SKIP;
+		}
+	}
+	if (strcmp(sel_name, "dealloc") == 0 ||
+	    strcmp(sel_name, "description") == 0 ||
+	    strcmp(sel_name, "debugDescription") == 0) {
+		return CELLUI_CTPLAN_DYN_SKIP;
+	}
+
+	if (ret_type == '@') {
+		if (area == CELLUI_CTPLAN_AREA_PENDING_TRANSFER && cellui_ctplan_sel_is_pending_list(sel_name)) {
+			if (nargs == 2u) {
+				return CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_0;
+			}
+			if (nargs == 3u && cellui_ctplan_arg_is_ptr(arg2)) {
+				return CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_ERR;
+			}
+			if (nargs == 3u && cellui_ctplan_arg_is_bool(arg2)) {
+				return CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL;
+			}
+			if (nargs == 4u && cellui_ctplan_arg_is_bool(arg2) && cellui_ctplan_arg_is_ptr(arg3)) {
+				return CELLUI_CTPLAN_DYN_RET_EMPTY_ARRAY_BOOL_ERR;
+			}
+		}
+		return CELLUI_CTPLAN_DYN_SKIP;
+	}
+
+	if (ret_type == 'B' || ret_type == 'c') {
+		if (nargs == 2u) {
+			return CELLUI_CTPLAN_DYN_RET_BOOL_NO_0;
+		}
+		if (nargs == 3u && cellui_ctplan_arg_is_ptr(arg2)) {
+			return CELLUI_CTPLAN_DYN_RET_BOOL_NO_ERR;
+		}
+		if (nargs == 3u && cellui_ctplan_arg_is_bool(arg2)) {
+			return CELLUI_CTPLAN_DYN_RET_BOOL_NO_BOOL;
+		}
+		if (nargs == 3u && cellui_ctplan_arg_is_plain_obj(arg2)) {
+			return CELLUI_CTPLAN_DYN_RET_BOOL_NO_OBJ;
+		}
+		return CELLUI_CTPLAN_DYN_SKIP;
+	}
+
+	if (ret_type == 'v') {
+		if (nargs == 3u && cellui_ctplan_arg_is_block(arg2)) {
+			return CELLUI_CTPLAN_DYN_COMP_0;
+		}
+		if (nargs == 4u && cellui_ctplan_arg_is_block(arg3)) {
+			if (cellui_ctplan_arg_is_bool(arg2)) {
+				return CELLUI_CTPLAN_DYN_COMP_BOOL;
+			}
+			if (cellui_ctplan_arg_is_plain_obj(arg2)) {
+				return CELLUI_CTPLAN_DYN_COMP_OBJ;
+			}
+			if (cellui_ctplan_arg_is_int(arg2)) {
+				return CELLUI_CTPLAN_DYN_COMP_INT;
+			}
+			return CELLUI_CTPLAN_DYN_SKIP;
+		}
+		if (nargs == 5u && cellui_ctplan_arg_is_block(arg4)) {
+			bool ok2 = cellui_ctplan_arg_is_plain_obj(arg2) ||
+			           cellui_ctplan_arg_is_bool(arg2) ||
+			           cellui_ctplan_arg_is_int(arg2);
+			bool ok3 = cellui_ctplan_arg_is_plain_obj(arg3) ||
+			           cellui_ctplan_arg_is_bool(arg3) ||
+			           cellui_ctplan_arg_is_int(arg3);
+			if (ok2 && ok3) {
+				return CELLUI_CTPLAN_DYN_COMP_2ARG;
+			}
+		}
+		return CELLUI_CTPLAN_DYN_SKIP;
+	}
+
+	return CELLUI_CTPLAN_DYN_SKIP;
+}
+
 #endif

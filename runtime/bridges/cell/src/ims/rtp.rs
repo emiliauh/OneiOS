@@ -27,6 +27,9 @@ pub const RTCP_PT_BYE: u8 = 203;
 /// RFC 4867 octet-aligned AMR / AMR-WB silence (`CMR=15`, `FT=15 NO_DATA`).
 pub const AMR_SILENCE_NO_DATA: [u8; 2] = [0xF0, 0x78];
 
+/// RFC 4867 bandwidth-efficient AMR / AMR-WB silence (`CMR=15`, `F=0`, `FT=15 NO_DATA`, `Q=0`).
+pub const AMR_SILENCE_NO_DATA_BE: [u8; 2] = [0xF7, 0x80];
+
 /// Bidirectional PCM or encoded-frame audio callback hook for VoLTE RTP media.
 pub trait RtpAudioHook: Send + Sync {
     fn on_rx_pcm(&self, pcm_mono: &[i16], sample_rate_hz: u32);
@@ -178,9 +181,15 @@ pub fn codec_samples_per_20ms(codec: ImsCodec) -> u32 {
     codec_sample_rate(codec) / 50
 }
 
-pub fn silence_payload_for(codec: ImsCodec) -> Vec<u8> {
+pub fn silence_payload_for(codec: ImsCodec, octet_aligned: bool) -> Vec<u8> {
     match codec {
-        ImsCodec::AmrWb | ImsCodec::Amr => AMR_SILENCE_NO_DATA.to_vec(),
+        ImsCodec::AmrWb | ImsCodec::Amr => {
+            if octet_aligned {
+                AMR_SILENCE_NO_DATA.to_vec()
+            } else {
+                AMR_SILENCE_NO_DATA_BE.to_vec()
+            }
+        }
         ImsCodec::Pcmu | ImsCodec::None => vec![0xFFu8; 160],
     }
 }
@@ -421,31 +430,31 @@ impl RtpMediaSession {
     pub fn step_tx_frame(&mut self) -> Vec<u8> {
         let samples_per_frame = codec_samples_per_20ms(self.codec) as usize;
         let payload = if self.silent_test || self.muted || self.hold {
-            silence_payload_for(self.codec)
+            silence_payload_for(self.codec, self.amr_octet_aligned)
         } else if let Some(hook) = &self.audio_hook {
             match self.codec {
                 ImsCodec::AmrWb | ImsCodec::Amr if hook.supports_codec(self.codec) => {
                     let mut storage = Vec::with_capacity(64);
                     if hook.read_tx_codec_frame(self.codec, &mut storage) {
                         pack_rfc4867(self.codec == ImsCodec::AmrWb, self.amr_octet_aligned, 15, &storage)
-                            .unwrap_or_else(|| silence_payload_for(self.codec))
+                            .unwrap_or_else(|| silence_payload_for(self.codec, self.amr_octet_aligned))
                     } else {
-                        silence_payload_for(self.codec)
+                        silence_payload_for(self.codec, self.amr_octet_aligned)
                     }
                 }
                 ImsCodec::Pcmu => {
                     let mut pcm = vec![0i16; samples_per_frame];
                     let got = hook.read_tx_pcm(&mut pcm, 8000);
                     if got == 0 {
-                        silence_payload_for(self.codec)
+                        silence_payload_for(self.codec, self.amr_octet_aligned)
                     } else {
                         pcm[..samples_per_frame].iter().map(|&s| pcmu_encode_sample(s)).collect()
                     }
                 }
-                _ => silence_payload_for(self.codec),
+                _ => silence_payload_for(self.codec, self.amr_octet_aligned),
             }
         } else {
-            silence_payload_for(self.codec)
+            silence_payload_for(self.codec, self.amr_octet_aligned)
         };
 
         let pkt = RtpPacket {
@@ -876,5 +885,30 @@ mod tests {
         peer.send_to(&pcmu_pkt.encode(), SocketAddr::new(lo, bound_port)).unwrap();
         let _ = sess.poll_rx();
         assert_eq!(sess.codec, ImsCodec::Amr);
+    }
+
+    #[test]
+    fn amr_silence_payload_respects_octet_alignment_mode() {
+        assert_eq!(AMR_SILENCE_NO_DATA, [0xF0, 0x78]);
+        assert_eq!(AMR_SILENCE_NO_DATA_BE, [0xF7, 0x80]);
+
+        assert_eq!(silence_payload_for(ImsCodec::AmrWb, false), vec![0xF7, 0x80]);
+        assert_eq!(silence_payload_for(ImsCodec::AmrWb, true), vec![0xF0, 0x78]);
+        assert_eq!(silence_payload_for(ImsCodec::Amr, false), vec![0xF7, 0x80]);
+        assert_eq!(silence_payload_for(ImsCodec::Amr, true), vec![0xF0, 0x78]);
+        assert_eq!(silence_payload_for(ImsCodec::Pcmu, false), vec![0xFFu8; 160]);
+
+        assert_eq!(unpack_rfc4867_strict(true, false, &AMR_SILENCE_NO_DATA_BE), Some(Vec::new()));
+        assert_eq!(unpack_rfc4867_strict(true, true, &AMR_SILENCE_NO_DATA), Some(Vec::new()));
+
+        let mut be_sess = RtpMediaSession::new(ImsCodec::AmrWb, PT_AMR_WB, PT_DTMF, 0x6666, true);
+        be_sess.amr_octet_aligned = false;
+        let be_pkt = RtpPacket::decode(&be_sess.step_tx_frame()).unwrap();
+        assert_eq!(be_pkt.payload, vec![0xF7, 0x80]);
+
+        let mut oa_sess = RtpMediaSession::new(ImsCodec::AmrWb, PT_AMR_WB, PT_DTMF, 0x7777, true);
+        oa_sess.amr_octet_aligned = true;
+        let oa_pkt = RtpPacket::decode(&oa_sess.step_tx_frame()).unwrap();
+        assert_eq!(oa_pkt.payload, vec![0xF0, 0x78]);
     }
 }

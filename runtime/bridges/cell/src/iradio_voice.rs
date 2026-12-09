@@ -1034,6 +1034,9 @@ impl<T: SimAkaBackend + ?Sized> SimAkaBackend for Arc<T> {
 
 /// Low-level `IRadioSim` RPC transport shared between [`crate::client::RadioClient`] and [`SimAkaClient`].
 pub(crate) trait SimAkaRpc {
+    fn cached_sim_card_status(&self) -> Option<CardStatus> {
+        None
+    }
     fn sim_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError>;
     fn sim_icc_io_for_app(&self, io: &IccIo, timeout: Duration) -> Result<IccIoResult, RadioClientError>;
     fn sim_request_icc_auth(
@@ -1110,11 +1113,21 @@ fn read_linear_isim_impu<T: SimAkaRpc + ?Sized>(rpc: &T, aid: &str, timeout: Dur
     out
 }
 
+fn cached_or_fetch_card_status<T: SimAkaRpc + ?Sized>(
+    rpc: &T,
+    timeout: Duration,
+) -> Result<CardStatus, RadioClientError> {
+    if let Some(card) = rpc.cached_sim_card_status().filter(|c| !c.applications.is_empty()) {
+        return Ok(card);
+    }
+    rpc.sim_card_status(timeout)
+}
+
 fn select_auth_aids<T: SimAkaRpc + ?Sized>(
     rpc: &T,
     timeout: Duration,
 ) -> Result<(Option<String>, Option<String>), RadioClientError> {
-    let card = rpc.sim_card_status(timeout)?;
+    let card = cached_or_fetch_card_status(rpc, timeout)?;
     let isim = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)).map(|a| a.aid.clone());
     let usim = card
         .applications
@@ -1129,7 +1142,7 @@ pub(crate) fn isim_resolve_identity<T: SimAkaRpc + ?Sized>(
     rpc: &T,
     timeout: Duration,
 ) -> Result<IsimIdentity, RadioClientError> {
-    let card = rpc.sim_card_status(timeout)?;
+    let card = cached_or_fetch_card_status(rpc, timeout)?;
     if let Some(isim) = card.applications.iter().find(|a| a.aid.starts_with(ISIM_AID_PREFIX)) {
         if let (Some(impi), Some(domain)) = (
             read_transparent_isim_ef(rpc, EF_IMPI, &isim.aid, timeout),
@@ -1673,6 +1686,8 @@ pub struct SimExtDispatcher {
 
 struct SimExtInner {
     replies: BTreeMap<i32, SimExtReply>,
+    card: Option<CardStatus>,
+    card_dirty: bool,
     version: i32,
     hal_died: bool,
 }
@@ -1682,9 +1697,20 @@ impl SimExtDispatcher {
         let ver = if version >= RADIO_AIDL_VERSION_V3 { RADIO_AIDL_VERSION_V3 } else { RADIO_AIDL_VERSION };
         Arc::new(SimExtDispatcher {
             slot,
-            inner: Mutex::new(SimExtInner { replies: BTreeMap::new(), version: ver, hal_died: false }),
+            inner: Mutex::new(SimExtInner {
+                replies: BTreeMap::new(),
+                card: None,
+                card_dirty: false,
+                version: ver,
+                hal_died: false,
+            }),
             wake: Condvar::new(),
         })
+    }
+
+    pub(crate) fn cached_card_status(&self) -> Option<CardStatus> {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (!g.card_dirty).then(|| g.card.clone()).flatten().filter(|c| !c.applications.is_empty())
     }
 
     pub fn set_version(&self, version: i32) {
@@ -1754,6 +1780,10 @@ impl SimExtDispatcher {
                     let card = CardStatus::decode(r)?;
                     need_ack = info.response_type.needs_ack();
                     let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if info.error == 0 {
+                        g.card = Some(card.clone());
+                        g.card_dirty = false;
+                    }
                     g.replies.insert(info.serial, SimExtReply { info, payload: SimExtPayload::CardStatus(card) });
                     self.wake.notify_all();
                 }
@@ -1781,7 +1811,9 @@ impl SimExtDispatcher {
                 return Err(aidl::BAD_TYPE);
             }
             need_ack = ind_type.needs_ack();
-            let _ = SIM_IND_SIM_STATUS_CHANGED;
+            if code == SIM_IND_SIM_STATUS_CHANGED {
+                self.inner.lock().unwrap_or_else(PoisonError::into_inner).card_dirty = true;
+            }
         }
 
         let mut reply = Parcel::new();
@@ -1903,6 +1935,9 @@ impl SimAkaClient {
     }
 
     pub fn get_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError> {
+        if let Some(card) = self.dispatcher.cached_card_status() {
+            return Ok(card);
+        }
         let s = self.serial.fetch_add(1, Ordering::Relaxed);
         let mut p = Parcel::with_token(RADIO_SIM);
         p.put_i32(s);
@@ -1945,6 +1980,10 @@ impl SimAkaClient {
 }
 
 impl SimAkaRpc for SimAkaClient {
+    fn cached_sim_card_status(&self) -> Option<CardStatus> {
+        self.dispatcher.cached_card_status()
+    }
+
     fn sim_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError> {
         self.get_card_status(timeout)
     }
@@ -2239,5 +2278,91 @@ mod tests {
         let err = isim_authenticate_aka(&rpc_other, &rand, &autn, Duration::from_secs(1)).unwrap_err();
         assert_eq!(err, RadioClientError::RadioError(1));
         assert_eq!(rpc_other.attempts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn select_auth_aids_uses_cached_card_when_populated_and_falls_back_when_empty() {
+        use crate::iradio::{AppState, AppStatus, AppType, CardState, PinState};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CachedMockRpc {
+            cached: Option<CardStatus>,
+            live: CardStatus,
+            live_calls: AtomicUsize,
+        }
+        impl SimAkaRpc for CachedMockRpc {
+            fn cached_sim_card_status(&self) -> Option<CardStatus> {
+                self.cached.clone()
+            }
+            fn sim_card_status(&self, _timeout: Duration) -> Result<CardStatus, RadioClientError> {
+                self.live_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.live.clone())
+            }
+            fn sim_icc_io_for_app(&self, _io: &IccIo, _timeout: Duration) -> Result<IccIoResult, RadioClientError> {
+                unreachable!()
+            }
+            fn sim_request_icc_auth(
+                &self,
+                _auth_context: i32,
+                _auth_data: &str,
+                _aid: &str,
+                _timeout: Duration,
+            ) -> Result<IccIoResult, RadioClientError> {
+                unreachable!()
+            }
+            fn sim_imsi_fallback_identity(
+                &self,
+                _aid: &str,
+                _timeout: Duration,
+            ) -> Result<IsimIdentity, RadioClientError> {
+                unreachable!()
+            }
+        }
+
+        let populated = CardStatus {
+            card_state: CardState::Present,
+            gsm_umts_app_index: 0,
+            ims_app_index: 1,
+            applications: vec![
+                AppStatus {
+                    app_type: AppType::Usim,
+                    app_state: AppState::Ready,
+                    perso_substate: 0,
+                    aid: format!("{USIM_AID_PREFIX}0001"),
+                    pin1_replaced: false,
+                    pin1: PinState::Disabled,
+                    pin2: PinState::Disabled,
+                },
+                AppStatus {
+                    app_type: AppType::Isim,
+                    app_state: AppState::Ready,
+                    perso_substate: 0,
+                    aid: format!("{ISIM_AID_PREFIX}0001"),
+                    pin1_replaced: false,
+                    pin1: PinState::Disabled,
+                    pin2: PinState::Disabled,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Populated cached CardStatus avoids binder getIccCardStatus RPC completely.
+        let rpc_cached = CachedMockRpc {
+            cached: Some(populated.clone()),
+            live: CardStatus::default(),
+            live_calls: AtomicUsize::new(0),
+        };
+        let (isim, usim) = select_auth_aids(&rpc_cached, Duration::from_secs(1)).unwrap();
+        assert_eq!(isim.as_deref(), Some(format!("{ISIM_AID_PREFIX}0001").as_str()));
+        assert_eq!(usim.as_deref(), Some(format!("{USIM_AID_PREFIX}0001").as_str()));
+        assert_eq!(rpc_cached.live_calls.load(Ordering::Relaxed), 0);
+
+        // Cached CardStatus with empty applications falls back to live sim_card_status RPC.
+        let empty_cached = CardStatus { card_state: CardState::Present, ..Default::default() };
+        let rpc_empty = CachedMockRpc { cached: Some(empty_cached), live: populated, live_calls: AtomicUsize::new(0) };
+        let (isim2, usim2) = select_auth_aids(&rpc_empty, Duration::from_secs(1)).unwrap();
+        assert_eq!(isim2.as_deref(), Some(format!("{ISIM_AID_PREFIX}0001").as_str()));
+        assert_eq!(usim2.as_deref(), Some(format!("{USIM_AID_PREFIX}0001").as_str()));
+        assert_eq!(rpc_empty.live_calls.load(Ordering::Relaxed), 1);
     }
 }

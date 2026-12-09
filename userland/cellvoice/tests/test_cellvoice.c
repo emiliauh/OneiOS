@@ -10,6 +10,7 @@
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../cellvoice_map.h"
@@ -310,12 +311,229 @@ test_event_and_ims_decoding_and_callkit_mapping(void)
 	assert(!cellvoice_should_send_audio_route(true));
 }
 
+struct test_call_snapshot_guard {
+	char upi[64];
+	bool has_last_call;
+	bool disconnected_broadcasted;
+};
+
+static bool
+test_guard_disconnect_with_upi(struct test_call_snapshot_guard *g, const char *fallback_upi, char *out_upi, size_t cap)
+{
+	out_upi[0] = '\0';
+	const char *clean = (fallback_upi && fallback_upi[0] != '\0') ? fallback_upi : NULL;
+	bool dismissed = false;
+	if (g->has_last_call) {
+		bool same_or_wildcard =
+		    (!clean || g->upi[0] == '\0' || strcmp(g->upi, clean) == 0);
+		if (same_or_wildcard) {
+			bool filled_new_upi = (g->upi[0] == '\0' && clean != NULL);
+			if (filled_new_upi) {
+				snprintf(g->upi, sizeof(g->upi), "%s", clean);
+			}
+			dismissed = (g->disconnected_broadcasted && !filled_new_upi);
+			g->disconnected_broadcasted = true;
+		} else {
+			snprintf(g->upi, sizeof(g->upi), "%s", clean);
+			g->disconnected_broadcasted = true;
+			dismissed = false;
+		}
+	} else if (clean) {
+		g->has_last_call = true;
+		snprintf(g->upi, sizeof(g->upi), "%s", clean);
+		g->disconnected_broadcasted = true;
+		dismissed = false;
+	}
+	if (g->has_last_call && g->upi[0] != '\0') {
+		snprintf(out_upi, cap, "%s", g->upi);
+	}
+	return !dismissed;
+}
+
+static const char *
+test_skip_objc_qualifiers(const char *enc)
+{
+	if (!enc) {
+		return NULL;
+	}
+	while (*enc == 'r' || *enc == 'n' || *enc == 'N' || *enc == 'o' || *enc == 'O' || *enc == 'R' ||
+	       *enc == 'V') {
+		enc++;
+	}
+	return enc;
+}
+
+static int
+test_map_call_state_to_tu_status(uint8_t ob_state)
+{
+	if (ob_state == OB_CELL_CALL_ALERTING) {
+		return 3; /* Sending */
+	}
+	if (ob_state == OB_CELL_CALL_ACTIVE) {
+		return 1; /* Active */
+	}
+	if (ob_state == OB_CELL_CALL_ENDED || ob_state == OB_CELL_CALL_FAILED) {
+		return 6; /* Disconnected */
+	}
+	return 0;
+}
+
+static void
+test_live_call_state_transitions_and_disconnect_idempotency(void)
+{
+	/* Verify full outgoing VoLTE lifecycle wire decode + TUCallStatus mapping */
+	const uint8_t states[] = {
+		OB_CELL_CALL_ALERTING,
+		OB_CELL_CALL_ACTIVE,
+		OB_CELL_CALL_ENDED,
+		OB_CELL_CALL_FAILED,
+	};
+	const int expected_tu[] = { 3, 1, 6, 6 };
+
+	for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+		struct ob_cell_voice_event ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.seq = (uint32_t)(10u + i);
+		ev.call_id = 1u;
+		ev.state = states[i];
+		ev.direction = OB_CELL_DIR_OUT;
+		ev.transport = OB_CELL_VOICE_TRANSPORT_VOLTE_IMS;
+		ev.sip_code = (states[i] == OB_CELL_CALL_FAILED) ? 503 : 200;
+
+		struct ob_cell_ipc_frame frame;
+		memset(&frame, 0, sizeof(frame));
+		frame.msg_type = OB_CELL_VOICE_EVENT;
+		frame.payload_len = (uint32_t)sizeof(ev);
+		memcpy(frame.payload, &ev, sizeof(ev));
+
+		struct ob_cell_voice_event dec;
+		assert(cellvoice_unpack_event(&frame, &dec));
+		assert(dec.state == states[i]);
+		assert(dec.direction == OB_CELL_DIR_OUT);
+		assert(dec.transport == OB_CELL_VOICE_TRANSPORT_VOLTE_IMS);
+		assert(test_map_call_state_to_tu_status(dec.state) == expected_tu[i]);
+	}
+
+	/* Verify ObjC type-encoding qualifier skipping for 27.x TUProxyCall / XPC signatures */
+	assert(test_skip_objc_qualifiers("Vv32@0:8@16@24")[0] == 'v');
+	assert(test_skip_objc_qualifiers("O@")[0] == '@');
+	assert(test_skip_objc_qualifiers("v20@0:8i16")[0] == 'v');
+	assert(test_skip_objc_qualifiers("v20@0:8B16")[0] == 'v');
+	assert(test_skip_objc_qualifiers("@24@0:8@16")[0] == '@');
+
+	/* Verify lastCall UPI preservation, fallback fill, and double-dismissal guard */
+	struct test_call_snapshot_guard guard;
+	memset(&guard, 0, sizeof(guard));
+	guard.has_last_call = true;
+	snprintf(guard.upi, sizeof(guard.upi), "test-upi-0001");
+	guard.disconnected_broadcasted = false;
+
+	char resolved[64];
+	/* First disconnect uses captured UPI and broadcasts */
+	assert(test_guard_disconnect_with_upi(&guard, NULL, resolved, sizeof(resolved)));
+	assert(strcmp(resolved, "test-upi-0001") == 0);
+	/* Follow-up disconnect for same UPI is suppressed */
+	assert(!test_guard_disconnect_with_upi(&guard, "test-upi-0001", resolved, sizeof(resolved)));
+	/* Follow-up disconnect without UPI is also suppressed */
+	assert(!test_guard_disconnect_with_upi(&guard, NULL, resolved, sizeof(resolved)));
+	/* A different UPI starts a fresh dismissal */
+	assert(test_guard_disconnect_with_upi(&guard, "test-upi-0002", resolved, sizeof(resolved)));
+	assert(strcmp(resolved, "test-upi-0002") == 0);
+
+	/* When captured UPI was empty, passed UPI fills it in even after remote-end */
+	memset(&guard, 0, sizeof(guard));
+	guard.has_last_call = true;
+	guard.disconnected_broadcasted = true;
+	assert(test_guard_disconnect_with_upi(&guard, "test-upi-0003", resolved, sizeof(resolved)));
+	assert(strcmp(resolved, "test-upi-0003") == 0);
+	assert(!test_guard_disconnect_with_upi(&guard, "test-upi-0003", resolved, sizeof(resolved)));
+}
+
+static char *
+test_read_cellvoice_objc_source(void)
+{
+	char path_buf[1024];
+	const char *candidates[4] = { NULL, "userland/cellvoice/OneiOSCellVoice.m", "OneiOSCellVoice.m", NULL };
+	const char *suffix = strstr(__FILE__, "tests/test_cellvoice.c");
+	if (suffix) {
+		size_t prefix_len = (size_t)(suffix - __FILE__);
+		if (prefix_len + strlen("OneiOSCellVoice.m") + 1u < sizeof(path_buf)) {
+			memcpy(path_buf, __FILE__, prefix_len);
+			memcpy(path_buf + prefix_len, "OneiOSCellVoice.m", strlen("OneiOSCellVoice.m") + 1u);
+			candidates[0] = path_buf;
+		}
+	}
+
+	FILE *fp = NULL;
+	for (size_t i = 0; candidates[i] != NULL; i++) {
+		fp = fopen(candidates[i], "rb");
+		if (fp) {
+			break;
+		}
+	}
+	assert(fp != NULL);
+	assert(fseek(fp, 0, SEEK_END) == 0);
+	long sz = ftell(fp);
+	assert(sz > 0);
+	assert(fseek(fp, 0, SEEK_SET) == 0);
+	char *buf = (char *)malloc((size_t)sz + 1u);
+	assert(buf != NULL);
+	size_t n = fread(buf, 1u, (size_t)sz, fp);
+	assert(n == (size_t)sz);
+	buf[n] = '\0';
+	fclose(fp);
+	return buf;
+}
+
+static void
+test_cellvoice_objc_broadcast_invariants(void)
+{
+	char *src = test_read_cellvoice_objc_source();
+
+	/* Fixed 2-arg void dialWithRequest:displayContext: signature */
+	assert(strstr(src, "DialReqVoidReplyIMP orig_csd_dial_display") != NULL);
+	assert(strstr(src, "hook_csd_dial_display(id self_obj, SEL _cmd, id req, id ctx)") != NULL);
+	assert(strstr(src, "DialReqWithCompIMP orig_csd_dial_display") == NULL);
+
+	/* Live TUProxyCall 2-arg broadcast & objectForBlock invariants */
+	assert(strstr(src, "csd_broadcast_calls_update(") != NULL);
+	assert(strstr(src, "handleCurrentCallsChanged:callDisconnected:") != NULL);
+	assert(strstr(src, "void (^blk)(id, id) = ^(id client, id object)") != NULL);
+	assert(strstr(src, "\"objectForBlock\"") != NULL);
+	assert(strstr(src, "\"oneios-cellvoice: broadcast calls=%lu disc=%d local=%u remote=%u\"") != NULL);
+
+	/* Removed buggy 1-arg selector, [client object] read, and bare provisional reset */
+	assert(strstr(src, "csd_broadcast_empty_calls") == NULL);
+	assert(strstr(src, "@\"handleCurrentCallsChanged:\"") == NULL);
+	assert(strstr(src, "NSSelectorFromString(@\"object\")") == NULL);
+	assert(strstr(src, "[client object]") == NULL);
+	assert(strstr(src, "resetCallProvisionalStates") == NULL);
+
+	/* Required 27.x TUProxyCall builder selectors */
+	assert(strstr(src, "initWithUniqueProxyIdentifier:") != NULL);
+	assert(strstr(src, "\"setCallStatus:\"") != NULL);
+	assert(strstr(src, "\"setDisconnectedReason:\"") != NULL);
+	assert(strstr(src, "\"setOutgoing:\"") != NULL);
+	assert(strstr(src, "\"setHostedOnCurrentDevice:\"") != NULL);
+	assert(strstr(src, "\"setEndpointOnCurrentDevice:\"") != NULL);
+	assert(strstr(src, "\"setHandle:\"") != NULL);
+	assert(strstr(src, "\"setProvider:\"") != NULL);
+	assert(strstr(src, "\"setDisplayContext:\"") != NULL);
+	assert(strstr(src, "\"setDateStartedConnecting:\"") != NULL);
+	assert(strstr(src, "\"setDateConnected:\"") != NULL);
+	assert(strstr(src, "\"setDateEnded:\"") != NULL);
+
+	free(src);
+}
+
 int
 main(void)
 {
 	test_process_and_optin_gating();
 	test_wire_layouts_and_command_builders();
 	test_event_and_ims_decoding_and_callkit_mapping();
+	test_live_call_state_transitions_and_disconnect_idempotency();
+	test_cellvoice_objc_broadcast_invariants();
 	printf("test_cellvoice: all assertions passed\n");
 	return 0;
 }

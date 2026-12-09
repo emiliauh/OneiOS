@@ -339,6 +339,7 @@ pub struct RadioDispatcher {
 
 struct DispatcherInner {
     state: RadioSlotState,
+    card_dirty: bool,
     replies: BTreeMap<i32, SolicitedReply>,
     acks_sent: u64,
     domain_versions: [i32; 6],
@@ -359,6 +360,7 @@ impl RadioDispatcher {
             slot,
             inner: Mutex::new(DispatcherInner {
                 state: RadioSlotState { slot: Some(slot), ..Default::default() },
+                card_dirty: false,
                 replies: BTreeMap::new(),
                 acks_sent: 0,
                 domain_versions: [ver; 6],
@@ -369,6 +371,11 @@ impl RadioDispatcher {
             }),
             wake: Condvar::new(),
         })
+    }
+
+    pub(crate) fn cached_card_status(&self) -> Option<CardStatus> {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (!g.card_dirty).then(|| g.state.card.clone()).flatten().filter(|c| !c.applications.is_empty())
     }
 
     /// Returns P-CSCF addresses decoded from unsolicited `IRadioDataIndication.pcoData` for `cid`.
@@ -523,6 +530,7 @@ impl RadioDispatcher {
         }
 
         let mut ack_domain = None;
+        let mut state_changed = true;
 
         if object == obj_modem_resp {
             match code {
@@ -587,6 +595,7 @@ impl RadioDispatcher {
             match code {
                 SIM_RESP_ACK_REQUEST => {
                     let _serial = r.i32();
+                    state_changed = false;
                 }
                 SIM_RESP_GET_ICC_CARD_STATUS => {
                     let info = RadioResponseInfo::decode(r)?;
@@ -596,7 +605,14 @@ impl RadioDispatcher {
                     }
                     let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     if info.error == 0 {
-                        g.state.card = Some(card.clone());
+                        let changed = g.state.card.as_ref() != Some(&card);
+                        if changed {
+                            g.state.card = Some(card.clone());
+                        }
+                        g.card_dirty = false;
+                        state_changed = changed;
+                    } else {
+                        state_changed = false;
                     }
                     g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::CardStatus(card) });
                     self.wake.notify_all();
@@ -615,6 +631,7 @@ impl RadioDispatcher {
                     };
                     g.replies.insert(info.serial, SolicitedReply { info, payload });
                     self.wake.notify_all();
+                    state_changed = false;
                 }
                 SIM_RESP_ICC_IO_FOR_APP => {
                     let info = RadioResponseInfo::decode(r)?;
@@ -625,6 +642,7 @@ impl RadioDispatcher {
                     let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::IccIo(io) });
                     self.wake.notify_all();
+                    state_changed = false;
                 }
                 SIM_RESP_REQUEST_ICC_SIM_AUTHENTICATION => {
                     let info = RadioResponseInfo::decode(r)?;
@@ -635,6 +653,7 @@ impl RadioDispatcher {
                     let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     g.replies.insert(info.serial, SolicitedReply { info, payload: ResponsePayload::IccIo(auth) });
                     self.wake.notify_all();
+                    state_changed = false;
                 }
                 _ => return Err(aidl::UNKNOWN_TRANSACTION),
             }
@@ -647,7 +666,9 @@ impl RadioDispatcher {
                 ack_domain = Some(RadioDomain::Sim);
             }
             if code == SIM_IND_SIM_STATUS_CHANGED {
-                self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.sim_status_changes += 1;
+                let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                g.state.sim_status_changes += 1;
+                g.card_dirty = true;
             }
         } else if object == obj_net_resp {
             match code {
@@ -915,7 +936,9 @@ impl RadioDispatcher {
             let _ = CONFIG_IND_SIM_SLOTS_STATUS_CHANGED;
         }
 
-        self.notify_state_change();
+        if state_changed {
+            self.notify_state_change();
+        }
 
         let mut reply = Parcel::new();
         reply.put_ok();
@@ -1171,6 +1194,9 @@ impl RadioClient {
     }
 
     pub fn get_icc_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError> {
+        if let Some(card) = self.dispatcher.cached_card_status() {
+            return Ok(card);
+        }
         let s = self.next_serial();
         let p = encode_serial_request(RADIO_SIM, s);
         match self.request(RadioDomain::Sim, SIM_GET_ICC_CARD_STATUS, &p, s, timeout)? {
@@ -1265,10 +1291,7 @@ impl RadioClient {
     ///
     /// Calling `getImsiForApp` also populates Samsung `rild`'s internal `GetImsi()` cache before `setupDataCall`.
     pub fn get_imsi_prefix_for_slot(&self, timeout: Duration) -> Result<Option<String>, RadioClientError> {
-        let card = match self.state().card {
-            Some(c) => c,
-            None => self.get_icc_card_status(timeout)?,
-        };
+        let card = self.get_icc_card_status(timeout)?;
         let Some(app) = card.primary_app() else {
             return Ok(None);
         };
@@ -1535,6 +1558,10 @@ fn release_handles_on_close(h: &mut Handles, mut release: impl FnMut(u32)) {
 }
 
 impl SimAkaRpc for RadioClient {
+    fn cached_sim_card_status(&self) -> Option<CardStatus> {
+        self.dispatcher.cached_card_status()
+    }
+
     fn sim_card_status(&self, timeout: Duration) -> Result<CardStatus, RadioClientError> {
         self.get_icc_card_status(timeout)
     }
@@ -1777,5 +1804,94 @@ mod tests {
         invalid_sig.encode(&mut p);
         disp.dispatch(obj_net_ind, NET_IND_CURRENT_SIGNAL_STRENGTH, &mut p.reader()).unwrap();
         assert_eq!(disp.snapshot().signal.unwrap().best_dbm(), None);
+    }
+
+    #[test]
+    fn sim_auth_and_unchanged_card_status_suppress_notify_and_cache_populated_apps() {
+        use crate::iradio::{AppState, AppStatus, AppType, CardState, PinState};
+        use crate::iradio_voice::{ISIM_AID_PREFIX, USIM_AID_PREFIX};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let disp = RadioDispatcher::new_with_version(RadioSlot::Slot1, RADIO_AIDL_VERSION_V3);
+        let obj_sim_resp = slot_obj(RadioSlot::Slot1, OBJ_SIM_RESP);
+        let obj_sim_ind = slot_obj(RadioSlot::Slot1, OBJ_SIM_IND);
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let notify_cb = Arc::clone(&notify_count);
+        disp.on_state_change(Some(Arc::new(move |_| {
+            notify_cb.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        // 1. CardStatus with empty applications triggers notify once, but is NOT cached for reuse.
+        let empty_card = CardStatus { card_state: CardState::Present, ..Default::default() };
+        let mut p = Parcel::with_token(RADIO_SIM_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 1, error: 0 }.encode(&mut p);
+        empty_card.encode_for_test(&mut p, "", "");
+        disp.dispatch(obj_sim_resp, SIM_RESP_GET_ICC_CARD_STATUS, &mut p.reader()).unwrap();
+        let _ = disp.wait_reply(1, Duration::from_millis(50)).unwrap();
+        assert_eq!(notify_count.load(Ordering::Relaxed), 1);
+        assert!(disp.cached_card_status().is_none());
+
+        // 2. Populated CardStatus triggers notify once and populates cached_card_status().
+        let populated = CardStatus {
+            card_state: CardState::Present,
+            gsm_umts_app_index: 0,
+            ims_app_index: 1,
+            applications: vec![
+                AppStatus {
+                    app_type: AppType::Usim,
+                    app_state: AppState::Ready,
+                    perso_substate: 0,
+                    aid: format!("{USIM_AID_PREFIX}0001"),
+                    pin1_replaced: false,
+                    pin1: PinState::Disabled,
+                    pin2: PinState::Disabled,
+                },
+                AppStatus {
+                    app_type: AppType::Isim,
+                    app_state: AppState::Ready,
+                    perso_substate: 0,
+                    aid: format!("{ISIM_AID_PREFIX}0001"),
+                    pin1_replaced: false,
+                    pin1: PinState::Disabled,
+                    pin2: PinState::Disabled,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut p = Parcel::with_token(RADIO_SIM_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 2, error: 0 }.encode(&mut p);
+        populated.encode_for_test(&mut p, "", "");
+        disp.dispatch(obj_sim_resp, SIM_RESP_GET_ICC_CARD_STATUS, &mut p.reader()).unwrap();
+        let _ = disp.wait_reply(2, Duration::from_millis(50)).unwrap();
+        assert_eq!(notify_count.load(Ordering::Relaxed), 2);
+        assert_eq!(disp.cached_card_status(), Some(populated.clone()));
+
+        // 3. Unchanged getIccCardStatus reply must NOT fire notify_state_change().
+        let mut p = Parcel::with_token(RADIO_SIM_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::Solicited, serial: 3, error: 0 }.encode(&mut p);
+        populated.encode_for_test(&mut p, "", "");
+        disp.dispatch(obj_sim_resp, SIM_RESP_GET_ICC_CARD_STATUS, &mut p.reader()).unwrap();
+        let _ = disp.wait_reply(3, Duration::from_millis(50)).unwrap();
+        assert_eq!(notify_count.load(Ordering::Relaxed), 2);
+
+        // 4. Solicited SIM AKA auth reply must NEVER fire notify_state_change().
+        let mut auth_p = Parcel::with_token(RADIO_SIM_RESPONSE);
+        RadioResponseInfo { response_type: RadioResponseType::SolicitedAckExp, serial: 4, error: 0 }
+            .encode(&mut auth_p);
+        IccIoResult { sw1: 0x90, sw2: 0x00, sim_response: "db04aabb".into() }.encode(&mut auth_p);
+        let (_rep, ack) =
+            disp.dispatch(obj_sim_resp, SIM_RESP_REQUEST_ICC_SIM_AUTHENTICATION, &mut auth_p.reader()).unwrap();
+        assert_eq!(ack, Some(RadioDomain::Sim));
+        let auth_reply = disp.wait_reply(4, Duration::from_millis(50)).unwrap();
+        assert!(matches!(auth_reply.payload, ResponsePayload::IccIo(_)));
+        assert_eq!(notify_count.load(Ordering::Relaxed), 2);
+
+        // 5. Unsolicited simStatusChanged marks cache dirty (forces live RPC) while notifying listeners.
+        let mut ind_p = Parcel::with_token(RADIO_SIM_INDICATION);
+        ind_p.put_i32(RadioIndicationType::Unsolicited as i32);
+        disp.dispatch(obj_sim_ind, SIM_IND_SIM_STATUS_CHANGED, &mut ind_p.reader()).unwrap();
+        assert_eq!(notify_count.load(Ordering::Relaxed), 3);
+        assert!(disp.cached_card_status().is_none());
+        assert_eq!(disp.snapshot().card, Some(populated));
     }
 }

@@ -41,6 +41,7 @@ pub const XFRM_MODE_TRANSPORT: u8 = 0;
 pub const XFRM_POLICY_IN: u8 = 0;
 pub const XFRM_POLICY_OUT: u8 = 1;
 pub const XFRM_POLICY_ALLOW: u8 = 0;
+pub const XFRM_POLICY_LOCALOK: u8 = 1;
 pub const XFRM_SHARE_ANY: u8 = 0;
 
 pub const IPPROTO_ESP: u8 = 50;
@@ -249,7 +250,7 @@ impl ImsIpsecBundle {
             dir,
             spi,
             reqid,
-            priority: 1000,
+            priority: 0,
         };
 
         // TS 33.203 Section 7.1 Table 1 — 4 unidirectional SAs:
@@ -338,21 +339,14 @@ fn encode_algo_auth_trunc(name: &str, trunc_bits: u32, key: &[u8]) -> Vec<u8> {
 
 fn build_sa_msg_with(msg_type: u16, flags: u16, seq: u32, sa: &IpsecSaSpec) -> Vec<u8> {
     let mut body = vec![0u8; XFRM_USERSA_INFO_SIZE];
-    let sel = XfrmSelectorSpec {
-        saddr: sa.saddr,
-        daddr: sa.daddr,
-        sport: sa.sport,
-        sport_mask: sa.sport_mask,
-        dport: sa.dport,
-        dport_mask: sa.dport_mask,
-        proto: 0,
-    }
-    .to_bytes();
-    body[0..56].copy_from_slice(&sel);
-
     // xfrm_id (24 bytes at 56..80): daddr (16), spi (be32), proto (u8)
     let (daddr_b, family, _) = encode_xfrm_addr(sa.daddr);
     let (saddr_b, _, _) = encode_xfrm_addr(sa.saddr);
+
+    // Wildcard xfrm_selector (56 bytes at 0..56): sel src ::/0 dst ::/0 (or 0.0.0.0/0),
+    // all addresses/ports/masks/prefixlens/proto zeroed, family matching sa.daddr.
+    body[40..42].copy_from_slice(&family.to_ne_bytes());
+
     body[56..72].copy_from_slice(&daddr_b);
     body[72..76].copy_from_slice(&sa.spi.to_be_bytes());
     body[76] = IPPROTO_ESP;
@@ -422,14 +416,14 @@ fn build_policy_msg_with(msg_type: u16, flags: u16, seq: u32, pol: &IpsecPolicyS
     body[156..160].copy_from_slice(&0u32.to_ne_bytes()); // index = 0 (kernel assigns)
     body[160] = pol.dir;
     body[161] = XFRM_POLICY_ALLOW;
-    body[162] = 0; // flags
+    body[162] = XFRM_POLICY_LOCALOK;
     body[163] = XFRM_SHARE_ANY;
 
     let mut tmpl = [0u8; XFRM_USER_TMPL_SIZE];
     let (daddr_b, family, _) = encode_xfrm_addr(pol.daddr);
     let (saddr_b, _, _) = encode_xfrm_addr(pol.saddr);
     tmpl[0..16].copy_from_slice(&daddr_b);
-    tmpl[16..20].copy_from_slice(&pol.spi.to_be_bytes());
+    tmpl[16..20].copy_from_slice(&0u32.to_be_bytes());
     tmpl[20] = IPPROTO_ESP;
     tmpl[24..26].copy_from_slice(&family.to_ne_bytes());
     tmpl[28..44].copy_from_slice(&saddr_b);
@@ -714,11 +708,20 @@ mod tests {
             100,
         );
 
+        let assert_wildcard_sa_sel = |msg: &[u8], expected_family: u16| {
+            assert_eq!(&msg[16..56], &[0u8; 40]);
+            let fam = u16::from_ne_bytes(msg[56..58].try_into().unwrap());
+            assert_eq!(fam, expected_family);
+            assert_ne!(fam, 0);
+            assert_eq!(&msg[58..72], &[0u8; 14]);
+        };
+
         let newsa = build_newsa_msg(7, &bundle.sas[0]);
         // nlmsghdr (16) + xfrm_usersa_info (224) + nla_auth (4 + 72 + 20 = 96) + nla_crypt (4 + 68 + 0 = 72) = 408
         assert_eq!(newsa.len(), 408);
         assert_eq!(u32::from_ne_bytes(newsa[0..4].try_into().unwrap()), 408);
         assert_eq!(u16::from_ne_bytes(newsa[4..6].try_into().unwrap()), XFRM_MSG_NEWSA);
+        assert_wildcard_sa_sel(&newsa, libc::AF_INET6 as u16);
         // SPI in xfrm_id at payload offset 72 (msg offset 16 + 72 = 88) in big-endian
         assert_eq!(u32::from_be_bytes(newsa[88..92].try_into().unwrap()), 0xddee_ff00);
         assert_eq!(newsa[92], IPPROTO_ESP);
@@ -737,6 +740,11 @@ mod tests {
         // nlmsghdr (16) + xfrm_userpolicy_info (168) + nla_tmpl (4 + 64 = 68) = 252
         assert_eq!(newpol.len(), 252);
         assert_eq!(u16::from_ne_bytes(newpol[4..6].try_into().unwrap()), XFRM_MSG_NEWPOLICY);
+        assert!(bundle.policies.iter().all(|p| p.priority == 0));
+        assert_eq!(u32::from_ne_bytes(newpol[16 + 152..16 + 156].try_into().unwrap()), 0);
+        assert_eq!(newpol[16 + 162], XFRM_POLICY_LOCALOK);
+        assert_eq!(u32::from_be_bytes(newpol[16 + 168 + 4 + 16..16 + 168 + 4 + 20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_ne_bytes(newpol[16 + 168 + 4 + 44..16 + 168 + 4 + 48].try_into().unwrap()), 100);
 
         let delpol = build_delpolicy_msg(10, &bundle.policies[0]);
         assert_eq!(delpol.len(), 16 + 64);
@@ -749,6 +757,7 @@ mod tests {
             u16::from_ne_bytes(updsa[6..8].try_into().unwrap()),
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
         );
+        assert_wildcard_sa_sel(&updsa, libc::AF_INET6 as u16);
 
         let updpol = build_updpolicy_msg(9, &bundle.policies[0]);
         assert_eq!(updpol.len(), 252);
@@ -757,6 +766,7 @@ mod tests {
             u16::from_ne_bytes(updpol[6..8].try_into().unwrap()),
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
         );
+        assert_eq!(updpol[16 + 162], XFRM_POLICY_LOCALOK);
 
         // Redacted Debug check on SA and bundle (no keys or raw carrier/P-CSCF IPs)
         let dbg = format!("{bundle:?}");
@@ -766,6 +776,7 @@ mod tests {
         // - SA0/POL0: sport=6100/0xffff, dport=31101/0xffff
         // - inbound SA1/POL1 and SA2/POL2: sport=0/0 (sport_any), dport=port_c|port_s/0xffff
         // - outbound SA3/POL3: sport=6101/0xffff, dport=0/0 (dport_any so TCP SYN-ACKs to ephemeral P-CSCF ports match)
+        // SAs use wildcard sel (::/0) while exact 4-policy selectors + tmpl.reqid enforce port matching.
         assert_eq!(bundle.sas[0].sport, 6100);
         assert_eq!(bundle.sas[0].sport_mask, 0xffff);
         assert_eq!(bundle.sas[0].dport, 31101);
@@ -778,13 +789,18 @@ mod tests {
         assert_eq!(bundle.policies[3].dport, 0);
         assert_eq!(bundle.policies[3].dport_mask, 0);
         let sa3_msg = build_newsa_msg(14, &bundle.sas[3]);
-        assert_eq!(&sa3_msg[48..52], &[0, 0, 0, 0]);
-        assert_eq!(&sa3_msg[52..54], &6101u16.to_be_bytes());
-        assert_eq!(&sa3_msg[54..56], &[0xff, 0xff]);
+        assert_wildcard_sa_sel(&sa3_msg, libc::AF_INET6 as u16);
         let pol3_msg = build_newpolicy_msg(15, &bundle.policies[3]);
         assert_eq!(&pol3_msg[48..52], &[0, 0, 0, 0]);
+        assert_eq!(&pol3_msg[52..54], &6101u16.to_be_bytes());
+        assert_eq!(&pol3_msg[54..56], &[0xff, 0xff]);
+        assert_eq!(u32::from_ne_bytes(pol3_msg[16 + 152..16 + 156].try_into().unwrap()), 0);
+        assert_eq!(pol3_msg[16 + 162], XFRM_POLICY_LOCALOK);
+        assert_eq!(u32::from_be_bytes(pol3_msg[16 + 168 + 4 + 16..16 + 168 + 4 + 20].try_into().unwrap()), 0);
         let delpol3_msg = build_delpolicy_msg(16, &bundle.policies[3]);
         assert_eq!(&delpol3_msg[48..52], &[0, 0, 0, 0]);
+        assert_eq!(&delpol3_msg[52..54], &6101u16.to_be_bytes());
+        assert_eq!(&delpol3_msg[54..56], &[0xff, 0xff]);
         for (idx, exp_dport, exp_spi, exp_reqid) in
             [(1usize, 6100u16, 0x1122_3344u32, 101u32), (2usize, 6101u16, 0x5566_7788u32, 102u32)]
         {
@@ -809,19 +825,43 @@ mod tests {
                 (pcscf, ue, 0, 0, exp_dport, 0xffff, XFRM_POLICY_IN, exp_spi, exp_reqid)
             );
             let in_sa_msg = build_newsa_msg(11, sa);
-            // Selector sport at payload 36..38 (msg 52..54), sport_mask at payload 38..40 (msg 54..56).
-            assert_eq!(&in_sa_msg[48..50], &exp_dport.to_be_bytes());
-            assert_eq!(&in_sa_msg[50..52], &[0xff, 0xff]);
-            assert_eq!(&in_sa_msg[52..54], &[0, 0]);
-            assert_eq!(&in_sa_msg[54..56], &[0, 0]);
+            assert_wildcard_sa_sel(&in_sa_msg, libc::AF_INET6 as u16);
             let in_pol_msg = build_newpolicy_msg(12, pol);
             assert_eq!(&in_pol_msg[48..50], &exp_dport.to_be_bytes());
             assert_eq!(&in_pol_msg[50..52], &[0xff, 0xff]);
             assert_eq!(&in_pol_msg[52..56], &[0, 0, 0, 0]);
+            assert_eq!(u32::from_ne_bytes(in_pol_msg[16 + 152..16 + 156].try_into().unwrap()), 0);
+            assert_eq!(in_pol_msg[16 + 162], XFRM_POLICY_LOCALOK);
+            assert_eq!(u32::from_be_bytes(in_pol_msg[16 + 168 + 4 + 16..16 + 168 + 4 + 20].try_into().unwrap()), 0);
+            assert_eq!(
+                u32::from_ne_bytes(in_pol_msg[16 + 168 + 4 + 44..16 + 168 + 4 + 48].try_into().unwrap()),
+                exp_reqid
+            );
             let in_delpol_msg = build_delpolicy_msg(13, pol);
             assert_eq!(&in_delpol_msg[48..52], &[exp_dport.to_be_bytes()[0], exp_dport.to_be_bytes()[1], 0xff, 0xff]);
             assert_eq!(&in_delpol_msg[52..56], &[0, 0, 0, 0]);
         }
+
+        // IPv4 SA also emits wildcard sel with AF_INET and zeroed addresses/ports/masks/prefixlens.
+        let v4_bundle = ImsIpsecBundle::from_negotiation(
+            "10.0.0.2".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            6100,
+            6101,
+            0x11,
+            0x22,
+            31100,
+            31101,
+            0x33,
+            0x44,
+            IpsecIntegrityAlg::HmacSha196,
+            &[0x12; 16],
+            IpsecEncAlg::Null,
+            &[],
+            200,
+        );
+        let v4_sa_msg = build_newsa_msg(17, &v4_bundle.sas[0]);
+        assert_wildcard_sa_sel(&v4_sa_msg, libc::AF_INET as u16);
     }
 
     #[derive(Default)]

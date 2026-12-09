@@ -1840,7 +1840,7 @@ csd_broadcast_to_manager_on_queue(id mgr, NSArray *callsCopy, id disconnectedCal
 	}
 	static const char *const kClientsSels[] = { "clients" };
 	static const char *const kClientsIvars[] = { "_clients", "clients" };
-	__block unsigned int localCount = 0;
+	const unsigned int localCount = 0;
 	__block unsigned int remoteCount = 0;
 
 	@try {
@@ -1852,13 +1852,13 @@ csd_broadcast_to_manager_on_queue(id mgr, NSArray *callsCopy, id disconnectedCal
 			    (sig && sig.numberOfArguments == 3) ? csd_enc_skip_qualifiers([sig getArgumentTypeAtIndex:2]) : NULL;
 			if (arg2 && arg2[0] == '@') {
 				void (^blk)(id, id) = ^(id client, id object) {
+					/* Skip callservicesd's in-process local CSDClient (!isRemote): its observers expect CSDCall (-liveVoicemailStatus), not TUProxyCall. */
+					if (!csd_client_is_remote(client)) {
+						return;
+					}
 					id target = object ?: csd_client_object_for_block(client);
 					if (csd_notify_client_calls_update(target, callsCopy, disconnectedCall)) {
-						if (csd_client_is_remote(client)) {
-							remoteCount++;
-						} else {
-							localCount++;
-						}
+						remoteCount++;
 					}
 				};
 				((void (*)(id, SEL, id))objc_msgSend)(mgr, perfSel, blk);
@@ -1882,13 +1882,12 @@ csd_broadcast_to_manager_on_queue(id mgr, NSArray *callsCopy, id disconnectedCal
 					snapshot = tmp;
 				}
 				for (id client in snapshot) {
+					if (!csd_client_is_remote(client)) {
+						continue;
+					}
 					id target = csd_client_object_for_block(client);
 					if (csd_notify_client_calls_update(target, callsCopy, disconnectedCall)) {
-						if (csd_client_is_remote(client)) {
-							remoteCount++;
-						} else {
-							localCount++;
-						}
+						remoteCount++;
 					}
 				}
 			}

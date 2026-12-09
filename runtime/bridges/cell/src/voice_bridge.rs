@@ -1557,9 +1557,21 @@ mod tests {
         let rtp_pkt = RtpPacket::decode(&sess.step_tx_frame()).unwrap();
         assert_eq!(rtp_pkt.payload, AMR_SILENCE_NO_DATA_BE.to_vec());
 
-        // Active call still sends 15 s keepalive through VoiceBridge::tick_timers.
+        // Active calls skip CRLF keepalives; once idle, 60 s keepalive fires through VoiceBridge::tick_timers.
         let t_ka = bridge.ims.last_keepalive_at.unwrap();
-        bridge.tick_timers(t_ka + Duration::from_secs(15));
+        bridge.tick_timers(t_ka + Duration::from_secs(60));
+        assert!(!sent.lock().unwrap().iter().any(|b| b == b"\r\n\r\n"));
+
+        let _ = bridge.handle_command(&ObCellVoiceCmd {
+            seq: 2,
+            call_id: 1,
+            op: OB_CELL_VOICE_OP_HANGUP,
+            slot: 1,
+            flags: 0,
+            dtmf: 0,
+            addr: [0u8; 64],
+        });
+        bridge.tick_timers(t_ka + Duration::from_secs(60));
         assert!(sent.lock().unwrap().iter().any(|b| b == b"\r\n\r\n"));
     }
 }

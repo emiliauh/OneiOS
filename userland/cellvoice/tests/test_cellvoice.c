@@ -485,6 +485,81 @@ test_read_cellvoice_objc_source(void)
 	return buf;
 }
 
+struct test_csd_client {
+	bool is_remote;
+	bool has_target;
+	bool notified;
+};
+
+static void
+test_broadcast_remote_only(struct test_csd_client *clients,
+                           size_t count,
+                           unsigned int *local_out,
+                           unsigned int *remote_out)
+{
+	unsigned int local_count = 0u;
+	unsigned int remote_count = 0u;
+	for (size_t i = 0; i < count; i++) {
+		if (!clients[i].is_remote) {
+			continue;
+		}
+		if (clients[i].has_target) {
+			clients[i].notified = true;
+			remote_count++;
+		}
+	}
+	*local_out = local_count;
+	*remote_out = remote_count;
+}
+
+static void
+test_csd_remote_client_broadcast_filter(void)
+{
+	/* Boot 19 mixed case: 1 local CSDClient + 17 remote XPC clients -> local skipped, 17 remote notified */
+	struct test_csd_client mixed[18];
+	memset(mixed, 0, sizeof(mixed));
+	mixed[0].is_remote = false;
+	mixed[0].has_target = true;
+	for (size_t i = 1; i < 18; i++) {
+		mixed[i].is_remote = true;
+		mixed[i].has_target = true;
+	}
+	unsigned int local_count = 99u;
+	unsigned int remote_count = 99u;
+	test_broadcast_remote_only(mixed, 18u, &local_count, &remote_count);
+	assert(local_count == 0u);
+	assert(remote_count == 17u);
+	assert(!mixed[0].notified);
+	for (size_t i = 1; i < 18; i++) {
+		assert(mixed[i].notified);
+	}
+
+	/* Local-only case: 2 local clients, 0 remote -> neither notified */
+	struct test_csd_client local_only[2] = {
+		{ .is_remote = false, .has_target = true, .notified = false },
+		{ .is_remote = false, .has_target = true, .notified = false },
+	};
+	test_broadcast_remote_only(local_only, 2u, &local_count, &remote_count);
+	assert(local_count == 0u);
+	assert(remote_count == 0u);
+	assert(!local_only[0].notified && !local_only[1].notified);
+
+	/* Mixed with missing target on a remote client -> only remote clients with targets notified */
+	struct test_csd_client partial[4] = {
+		{ .is_remote = false, .has_target = true, .notified = false },
+		{ .is_remote = true, .has_target = false, .notified = false },
+		{ .is_remote = true, .has_target = true, .notified = false },
+		{ .is_remote = false, .has_target = false, .notified = false },
+	};
+	test_broadcast_remote_only(partial, 4u, &local_count, &remote_count);
+	assert(local_count == 0u);
+	assert(remote_count == 1u);
+	assert(!partial[0].notified);
+	assert(!partial[1].notified);
+	assert(partial[2].notified);
+	assert(!partial[3].notified);
+}
+
 static void
 test_cellvoice_objc_broadcast_invariants(void)
 {
@@ -501,6 +576,24 @@ test_cellvoice_objc_broadcast_invariants(void)
 	assert(strstr(src, "void (^blk)(id, id) = ^(id client, id object)") != NULL);
 	assert(strstr(src, "\"objectForBlock\"") != NULL);
 	assert(strstr(src, "\"oneios-cellvoice: broadcast calls=%lu disc=%d local=%u remote=%u\"") != NULL);
+
+	/* Local CSDClient filtering: never increment localCount or notify !isRemote clients */
+	assert(strstr(src, "localCount++") == NULL);
+	const char *fn_start = strstr(src, "csd_broadcast_to_manager_on_queue(");
+	const char *fn_end = fn_start ? strstr(fn_start, "csd_broadcast_calls_update(") : NULL;
+	assert(fn_start != NULL && fn_end != NULL && fn_start < fn_end);
+
+	const char *blk_start = strstr(fn_start, "void (^blk)(id, id) = ^(id client, id object)");
+	assert(blk_start != NULL && blk_start < fn_end);
+	const char *blk_guard = strstr(blk_start, "if (!csd_client_is_remote(client))");
+	const char *blk_notify = strstr(blk_start, "csd_notify_client_calls_update(");
+	assert(blk_guard != NULL && blk_notify != NULL && blk_guard < blk_notify && blk_notify < fn_end);
+
+	const char *loop_start = strstr(fn_start, "for (id client in snapshot)");
+	assert(loop_start != NULL && loop_start < fn_end);
+	const char *loop_guard = strstr(loop_start, "if (!csd_client_is_remote(client))");
+	const char *loop_notify = strstr(loop_start, "csd_notify_client_calls_update(");
+	assert(loop_guard != NULL && loop_notify != NULL && loop_guard < loop_notify && loop_notify < fn_end);
 
 	/* Removed buggy 1-arg selector, [client object] read, and bare provisional reset */
 	assert(strstr(src, "csd_broadcast_empty_calls") == NULL);
@@ -533,6 +626,7 @@ main(void)
 	test_wire_layouts_and_command_builders();
 	test_event_and_ims_decoding_and_callkit_mapping();
 	test_live_call_state_transitions_and_disconnect_idempotency();
+	test_csd_remote_client_broadcast_filter();
 	test_cellvoice_objc_broadcast_invariants();
 	printf("test_cellvoice: all assertions passed\n");
 	return 0;

@@ -338,10 +338,10 @@ fn configure_tcp_keepalive_and_timeout(fd: std::os::fd::RawFd) {
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let keep_idle: libc::c_int = 15;
-        let keep_intvl: libc::c_int = 5;
-        let keep_cnt: libc::c_int = 2;
-        let user_timeout_ms: libc::c_int = 3000;
+        let keep_idle: libc::c_int = 60;
+        let keep_intvl: libc::c_int = 10;
+        let keep_cnt: libc::c_int = 3;
+        let user_timeout_ms: libc::c_int = 5000;
         // SAFETY: `fd` is an open Linux/Android TCP socket descriptor and each option pointer stays valid.
         unsafe {
             libc::setsockopt(
@@ -702,6 +702,7 @@ pub struct LiveSipTransport {
     port_s: u16,
     ifname: Option<String>,
     last_rx_tag: Option<&'static str>,
+    last_rx_peer: Option<SocketAddr>,
 }
 
 impl LiveSipTransport {
@@ -721,6 +722,7 @@ impl LiveSipTransport {
             port_s: actual_port_s,
             ifname: ifname.map(str::to_owned),
             last_rx_tag: None,
+            last_rx_peer: None,
         })
     }
 
@@ -789,6 +791,7 @@ impl LiveSipTransport {
             match drain_one_tcp(&mut self.tcp_servers[i], 'S', buf, do_read) {
                 TcpDrainResult::Packet(n, peer) => {
                     self.last_rx_tag = Some("TCP-S");
+                    self.last_rx_peer = Some(peer);
                     return Some((n, peer));
                 }
                 TcpDrainResult::Pending => {
@@ -810,12 +813,12 @@ impl SipTransport for LiveSipTransport {
     }
 
     fn send_from_server(&mut self, bytes: &[u8], remote: SocketAddr) -> Result<(), String> {
-        if let Some(idx) = self
-            .tcp_servers
-            .iter()
-            .rposition(|s| !s.eof && s.peer == remote)
-            .or_else(|| self.tcp_servers.iter().rposition(|s| !s.eof))
-        {
+        let idx = self
+            .last_rx_peer
+            .and_then(|peer| self.tcp_servers.iter().rposition(|s| !s.eof && s.peer == peer))
+            .or_else(|| self.tcp_servers.iter().rposition(|s| !s.eof && s.peer == remote))
+            .or_else(|| self.tcp_servers.iter().rposition(|s| !s.eof));
+        if let Some(idx) = idx {
             match self.tcp_servers[idx].send_to(bytes, remote) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -1239,6 +1242,7 @@ pub struct ImsEngine {
     pub refresh_timeout: Duration,
     pub sa_max_age: Duration,
     pub keepalive_interval: Duration,
+    pub auto_subscribe_reg: bool,
     pub port_c: u16,
     pub port_s: u16,
     pub spi_c: u32,
@@ -1295,8 +1299,9 @@ impl ImsEngine {
             invite_timeout: Duration::from_secs(16),
             tcp_invite_timeout: Duration::from_secs(5),
             refresh_timeout: Duration::from_secs(4),
-            sa_max_age: Duration::from_secs(120),
-            keepalive_interval: Duration::from_secs(15),
+            sa_max_age: Duration::from_secs(600),
+            keepalive_interval: Duration::from_secs(60),
+            auto_subscribe_reg: false,
             port_c,
             port_s,
             spi_c,
@@ -1411,6 +1416,9 @@ impl ImsEngine {
         self.failed_retry_backoff = FAILED_REG_BACKOFF_INITIAL;
         self.tcp_needs_idle_recovery = false;
         self.uses_live_transport = false;
+        if self.transport.is_some() {
+            self.auto_subscribe_reg = false;
+        }
         self.active_sec = None;
         Ok(())
     }
@@ -1461,6 +1469,35 @@ impl ImsEngine {
                     ua.cfg.port_s,
                 ),
             );
+        }
+    }
+
+    fn send_reg_subscribe_if_enabled(&mut self) {
+        if !self.auto_subscribe_reg {
+            return;
+        }
+        let Some(ua) = self.ua.as_mut() else {
+            return;
+        };
+        let remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port());
+        let force_tcp = ua.cfg.transport == SipTransportKind::Tcp;
+        let mut sub = ua.build_reg_subscribe();
+        let Some(tp) = self.transport.as_mut() else {
+            return;
+        };
+        match Self::send_sip_msg(&mut **tp, &mut sub, remote, None, force_tcp, true) {
+            Ok(true) => {
+                if let Some(ua) = &mut self.ua {
+                    ua.cfg.transport = SipTransportKind::Tcp;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                onebridges::log::log(
+                    onebridges::log::Level::Info,
+                    &format!("cell: ims: SUBSCRIBE Event: reg send non-fatal: {e}"),
+                );
+            }
         }
     }
 
@@ -1522,6 +1559,7 @@ impl ImsEngine {
                 .map_err(|e| ImsEngineError::Io(e.to_string()))?;
             self.transport = Some(Box::new(tp));
             self.uses_live_transport = true;
+            self.auto_subscribe_reg = true;
         }
 
         onebridges::log::log(
@@ -1634,6 +1672,7 @@ impl ImsEngine {
                 }
                 RegisterStep::Registered { sip_code } => {
                     self.on_register_200_ok(now, &resp);
+                    self.send_reg_subscribe_if_enabled();
                     return Ok(sip_code);
                 }
                 RegisterStep::Failed { sip_code } => {
@@ -1656,6 +1695,7 @@ impl ImsEngine {
                 .map_err(|e| ImsEngineError::Io(e.to_string()))?;
             self.transport = Some(Box::new(tp));
             self.uses_live_transport = true;
+            self.auto_subscribe_reg = true;
         }
         let xfrm_fac = self.xfrm_factory.clone();
         match xfrm_fac {
@@ -1664,9 +1704,11 @@ impl ImsEngine {
         }
     }
 
-    /// Sends a lightweight 4-byte RFC 5626 §3.5.1 CRLF keepalive every `15 s` over the active SIP flow
-    /// (both while idle and during active calls) while `Registered`.
+    /// Sends a lightweight 4-byte RFC 5626 §3.5.1 CRLF keepalive every `60 s` while idle and `Registered`.
     pub fn maybe_send_keepalive(&mut self, now: Instant) -> Result<bool, ImsEngineError> {
+        if self.keepalive_interval.is_zero() || !self.is_idle() {
+            return Ok(false);
+        }
         let Some(ua) = &self.ua else {
             return Ok(false);
         };
@@ -1688,7 +1730,7 @@ impl ImsEngine {
         Ok(true)
     }
 
-    /// Sends a periodic re-`REGISTER` at `min(reg_expires_secs / 2, 120)` seconds when due,
+    /// Sends a periodic re-`REGISTER` at `min(reg_expires_secs / 2, 600)` seconds when due,
     /// recovers/rotates stale SAs if an in-flight refresh times out (`refresh_timeout`),
     /// and retries `ImsRegState::Failed` with bounded backoff (`10 s`, capped at `30 s`).
     pub fn maybe_refresh_register(&mut self, now: Instant) -> Result<bool, ImsEngineError> {
@@ -1741,7 +1783,7 @@ impl ImsEngine {
             return Ok(false);
         };
         let reg_expires = self.ua.as_ref().map_or(3600, |u| u.reg_expires_secs);
-        let half_ttl = Duration::from_secs((reg_expires / 2).clamp(30, 120));
+        let half_ttl = Duration::from_secs((reg_expires / 2).clamp(30, 600));
         if now.saturating_duration_since(last) < half_ttl {
             return Ok(false);
         }
@@ -1850,7 +1892,7 @@ impl ImsEngine {
     }
 
     /// Drives RFC 3261 Timer A (`500ms -> 1s -> 2s -> 4s`) retransmits, Timer B timeout (`OB_CELL_CALL_FAILED`),
-    /// fast 5 s TCP INVITE recovery, and periodic 15 s SIP CRLF keepalives (idle & active calls).
+    /// fast 5 s TCP INVITE recovery, and periodic 60 s idle SIP CRLF keepalives.
     pub fn tick_timers(&mut self, now: Instant) -> Vec<SipCallAction> {
         let ka_err = self.maybe_send_keepalive(now).err();
         let tcp_dropped = self.transport.as_mut().is_some_and(|tp| tp.take_tcp_dropped());
@@ -2102,6 +2144,7 @@ impl ImsEngine {
                         }
                         RegisterStep::Registered { .. } => {
                             self.on_register_200_ok(Instant::now(), &msg);
+                            self.send_reg_subscribe_if_enabled();
                         }
                         RegisterStep::Failed { .. } => {
                             self.refresh_in_flight = false;
@@ -2110,6 +2153,22 @@ impl ImsEngine {
                             self.schedule_failed_recovery(Instant::now());
                         }
                     }
+                    return Ok((Vec::new(), None));
+                }
+
+                if ua.reg_sub_call_id().is_some_and(|cid| cid == sip_cid)
+                    || msg.cseq().is_some_and(|(_, m)| m == "SUBSCRIBE")
+                {
+                    let via_tag = format_via_tag("SUB", rx_tag);
+                    log_sip_summary("rx", &msg, None, &via_tag, bytes.len());
+                    let exp = msg.header("Expires").map_or_else(|| "-".to_owned(), |v| sanitize_sip_diag_header(v, 32));
+                    let sub_state = msg
+                        .header("Subscription-State")
+                        .map_or_else(|| "-".to_owned(), |v| sanitize_sip_diag_header(v, 64));
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!("cell: ims: SUBSCRIBE response code={code} expires={exp} sub_state=\"{sub_state}\""),
+                    );
                     return Ok((Vec::new(), None));
                 }
 
@@ -2190,9 +2249,23 @@ impl ImsEngine {
                 }
                 Ok((actions, None))
             }
-            SipStartLine::Request { .. } => {
+            SipStartLine::Request { method, .. } => {
                 let via_tag = format_via_tag("REQ", rx_tag);
                 log_sip_summary("rx", &msg, None, &via_tag, bytes.len());
+                if method == "NOTIFY" {
+                    let ev_hdr =
+                        msg.header("Event").map_or_else(|| "-".to_owned(), |v| sanitize_sip_diag_header(v, 64));
+                    let sub_state = msg
+                        .header("Subscription-State")
+                        .map_or_else(|| "-".to_owned(), |v| sanitize_sip_diag_header(v, 64));
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!(
+                            "cell: ims: NOTIFY rx via={via_tag} event=\"{ev_hdr}\" sub_state=\"{sub_state}\" body_len={}",
+                            msg.body.len()
+                        ),
+                    );
+                }
                 let reply_remote = SocketAddr::new(ua.cfg.pcscf_ip, ua.active_pcscf_port_c());
                 let (replies, ev) = ua.handle_incoming_request(&msg, 40000).map_err(ImsEngineError::Sip)?;
                 if let Some(tp) = self.transport.as_mut() {
@@ -2713,7 +2786,7 @@ mod tests {
     }
 
     #[test]
-    fn capped_120s_refresh_and_4s_timeout_triggers_sa_rotation_and_5060_register() {
+    fn capped_600s_refresh_and_4s_timeout_triggers_sa_rotation_and_5060_register() {
         let (probe, id, pcscf) = make_test_probe_and_id();
         let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
 
@@ -2726,6 +2799,7 @@ mod tests {
         ])));
 
         let mut eng = ImsEngine::new();
+        assert_eq!(eng.sa_max_age, Duration::from_secs(600));
         eng.set_sim_aka(Some(Arc::new(TestSim)));
         let xf = Arc::clone(&xfrm_log);
         eng.set_xfrm_factory(Some(Arc::new(move || Box::new(MockXfrmBackend(Arc::clone(&xf))))));
@@ -2742,14 +2816,14 @@ mod tests {
         let initial_ports_spis = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
         assert_eq!(eng.register_live(&TestSim, Duration::from_secs(1)).unwrap(), 200);
 
-        // Even with Expires: 3600 (half=1800s), periodic refresh is capped at 120s.
+        // Even with Expires: 3600 (half=1800s), periodic refresh is capped at 600s.
         let reg_at = eng.last_registered_at.unwrap();
-        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(119)).unwrap());
-        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(120)).unwrap());
+        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(599)).unwrap());
+        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(600)).unwrap());
         assert!(eng.refresh_in_flight);
 
         // Before 4s timeout, refresh remains in flight without rotation.
-        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(123)).unwrap());
+        assert!(!eng.maybe_refresh_register(reg_at + Duration::from_secs(603)).unwrap());
         assert_eq!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), initial_ports_spis);
 
         // Enqueue fresh 401 + 200 for the recovery :5060 REGISTER, then cross the 4s refresh timeout.
@@ -2758,7 +2832,7 @@ mod tests {
             q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
             q.push_back((r200.encode(), SocketAddr::new(pcscf, 6101)));
         }
-        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(124)).unwrap());
+        assert!(eng.maybe_refresh_register(reg_at + Duration::from_secs(604)).unwrap());
         assert!(!eng.refresh_in_flight);
         assert_eq!(eng.reg_state(), ImsRegState::Registered);
 
@@ -2845,7 +2919,7 @@ mod tests {
             vec![SipCallAction::StateChanged { call_id: 1, phase: SipCallPhase::Failed, sip_code: 408, media: None }]
         );
 
-        // Stale SA (> 120s) at dial() time triggers rotation + :5060 re-REGISTER proactively before INVITE.
+        // Stale SA (> 600s) at dial() time triggers rotation + :5060 re-REGISTER proactively before INVITE.
         eng.sa_max_age = Duration::from_millis(1);
         eng.last_registered_at = Instant::now().checked_sub(Duration::from_secs(1));
         let pre_stale_tuple = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
@@ -2911,7 +2985,7 @@ mod tests {
     }
 
     #[test]
-    fn configure_tears_down_ipsec_rotates_tuple_and_sends_15s_keepalive() {
+    fn configure_tears_down_ipsec_rotates_tuple_and_sends_60s_keepalive() {
         let (probe, id, pcscf) = make_test_probe_and_id();
         let (r401, r200) = make_register_401_and_200("3600", "2 REGISTER");
 
@@ -2923,7 +2997,8 @@ mod tests {
         ])));
 
         let mut eng = ImsEngine::new();
-        assert_eq!(eng.keepalive_interval, Duration::from_secs(15));
+        assert_eq!(eng.keepalive_interval, Duration::from_secs(60));
+        assert_eq!(eng.sa_max_age, Duration::from_secs(600));
         assert_eq!(eng.tcp_invite_timeout, Duration::from_secs(5));
         eng.configure(
             probe.clone(),
@@ -2935,10 +3010,10 @@ mod tests {
         eng.register(&TestSim, &|| Box::new(MockXfrmBackend(Arc::clone(&xf1))), Duration::from_secs(1)).unwrap();
 
         let reg_at = eng.last_registered_at.unwrap();
-        assert!(eng.tick_timers(reg_at + Duration::from_secs(14)).is_empty());
+        assert!(eng.tick_timers(reg_at + Duration::from_secs(59)).is_empty());
         assert!(!sent.lock().unwrap().iter().any(|(b, _)| b == b"\r\n\r\n"));
 
-        assert!(eng.tick_timers(reg_at + Duration::from_secs(15)).is_empty());
+        assert!(eng.tick_timers(reg_at + Duration::from_secs(60)).is_empty());
         assert!(sent.lock().unwrap().iter().any(|(b, addr)| b == b"\r\n\r\n" && addr.port() == 6101));
 
         let prev_tuple = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
@@ -2953,7 +3028,7 @@ mod tests {
     }
 
     #[test]
-    fn active_call_keepalive_dead_tcp_recovery_and_5s_tcp_invite_timeout() {
+    fn idle_only_keepalive_dead_tcp_recovery_and_5s_tcp_invite_timeout() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct KaControlTransport {
@@ -3050,34 +3125,33 @@ mod tests {
         assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), tuple_before_5s);
         assert!(eng.pending_invites[&1].sa_retried);
 
-        // Mark provisional received so call stays active, then test 15 s active-call keepalive & deferred dead-TCP recovery.
+        // Mark provisional received so call stays active: mid-call CRLF keepalives must be skipped.
         eng.pending_invites.get_mut(&1).unwrap().got_provisional = true;
         let t_ka_base = eng.last_keepalive_at.unwrap();
         let before_ka_count = sent.lock().unwrap().iter().filter(|(b, _)| b == b"\r\n\r\n").count();
-        assert!(eng.tick_timers(t_ka_base + Duration::from_secs(15)).is_empty());
+        assert!(eng.tick_timers(t_ka_base + Duration::from_secs(60)).is_empty());
         let after_ka_count = sent.lock().unwrap().iter().filter(|(b, _)| b == b"\r\n\r\n").count();
-        assert_eq!(after_ka_count, before_ka_count + 1, "active call must still send 15 s keepalive");
+        assert_eq!(after_ka_count, before_ka_count, "active call must skip unsolicited CRLF keepalives");
 
-        // Dead TCP keepalive during active call must NOT rotate SA mid-call; sets deferred recovery until idle.
+        // Dead TCP detected during active call must NOT rotate SA mid-call; sets deferred recovery until idle.
         let tuple_during_call = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
-        fail_ka.store(true, Ordering::Relaxed);
-        assert!(eng.tick_timers(t_ka_base + Duration::from_secs(30)).is_empty());
+        tcp_dropped.store(true, Ordering::Relaxed);
+        assert!(eng.tick_timers(t_ka_base + Duration::from_secs(61)).is_empty());
         assert_eq!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), tuple_during_call);
         assert!(eng.tcp_needs_idle_recovery);
 
         // Once call hangs up (idle), next tick proactively rotates SA and re-registers.
-        fail_ka.store(false, Ordering::Relaxed);
         eng.hangup(1).unwrap();
         {
             let mut q = rx.lock().unwrap();
             q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
             q.push_back((r200.encode(), SocketAddr::new(pcscf, 6101)));
         }
-        assert!(eng.tick_timers(t_ka_base + Duration::from_secs(31)).is_empty());
+        assert!(eng.tick_timers(t_ka_base + Duration::from_secs(62)).is_empty());
         assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), tuple_during_call);
         assert!(!eng.tcp_needs_idle_recovery);
 
-        // Dead TCP while idle immediately triggers proactive rotation & re-REGISTER on next tick.
+        // Dead TCP keepalive while idle at +60s immediately triggers proactive rotation & re-REGISTER on next tick.
         let tuple_idle = (eng.port_c, eng.port_s, eng.spi_c, eng.spi_s);
         let t_idle_ka = eng.last_keepalive_at.unwrap();
         fail_ka.store(true, Ordering::Relaxed);
@@ -3086,9 +3160,18 @@ mod tests {
             q.push_back((r401.encode(), SocketAddr::new(pcscf, 5060)));
             q.push_back((r200.encode(), SocketAddr::new(pcscf, 6101)));
         }
-        assert!(eng.tick_timers(t_idle_ka + Duration::from_secs(15)).is_empty());
+        assert!(eng.tick_timers(t_idle_ka + Duration::from_secs(60)).is_empty());
         assert_ne!((eng.port_c, eng.port_s, eng.spi_c, eng.spi_s), tuple_idle);
         assert_eq!(eng.reg_state(), ImsRegState::Registered);
+
+        // Zero keepalive_interval disables CRLF keepalives even when idle.
+        fail_ka.store(false, Ordering::Relaxed);
+        eng.keepalive_interval = Duration::ZERO;
+        let t_zero_ka = eng.last_keepalive_at.unwrap();
+        let before_zero_ka = sent.lock().unwrap().iter().filter(|(b, _)| b == b"\r\n\r\n").count();
+        assert!(eng.tick_timers(t_zero_ka + Duration::from_secs(60)).is_empty());
+        let after_zero_ka = sent.lock().unwrap().iter().filter(|(b, _)| b == b"\r\n\r\n").count();
+        assert_eq!(after_zero_ka, before_zero_ka);
         let _ = t_reg;
     }
 
@@ -3170,5 +3253,185 @@ mod tests {
         assert!(!diag.contains("2001:1890"), "{diag}");
         assert!(!diag.contains("5551234567"), "{diag}");
         assert!(!diag.contains("50010"), "{diag}");
+    }
+
+    #[test]
+    fn auto_subscribe_reg_tcp_and_inbound_notify_replies_on_same_tcp_s_stream() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let pcscf_udp = UdpSocket::bind(SocketAddr::new(lo, 0)).unwrap();
+        pcscf_udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let pcscf_udp_port = pcscf_udp.local_addr().unwrap().port();
+        let pcscf_tcp = TcpListener::bind(SocketAddr::new(lo, 0)).unwrap();
+        let pcscf_tcp_port = pcscf_tcp.local_addr().unwrap().port();
+
+        let tp = LiveSipTransport::bind(lo, 0, 0, None).unwrap();
+        let (ue_port_c, ue_port_s) = tp.ports();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            let mut ubuf = [0u8; 4096];
+            let (n1, ue_udp_src) = pcscf_udp.recv_from(&mut ubuf).unwrap();
+            let reg1 = SipMessage::parse(&ubuf[..n1]).unwrap();
+            assert_eq!(reg1.cseq(), Some((1, "REGISTER")));
+
+            let mut r401 = SipMessage::response(401, "Unauthorized");
+            for v in reg1.headers_all("Via") {
+                r401.push_header("Via", v);
+            }
+            r401.push_header("From", reg1.header("From").unwrap());
+            r401.push_header("To", format!("{};tag=pcscf1", reg1.header("To").unwrap()));
+            r401.push_header("Call-ID", reg1.header("Call-ID").unwrap());
+            r401.push_header("CSeq", "1 REGISTER");
+            r401.push_header(
+                "WWW-Authenticate",
+                format!(
+                    "Digest realm=\"ims.mnc280.mcc310.3gppnetwork.org\", nonce=\"{}\", algorithm=AKAv1-MD5, qop=\"auth\"",
+                    base64_encode(&[9u8; 32])
+                ),
+            );
+            r401.push_header(
+                "Security-Server",
+                format!(
+                    "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=7001;spi-s=7002;port-c={pcscf_udp_port};port-s={pcscf_tcp_port}"
+                ),
+            );
+            pcscf_udp.send_to(&r401.encode(), ue_udp_src).unwrap();
+
+            let (stream, peer) = pcscf_tcp.accept().unwrap();
+            let mut pcscf_conn = TcpSipTransport::from_stream(stream, peer).unwrap();
+            let mut tbuf = [0u8; 4096];
+            let (n2, _) = pcscf_conn.recv_from(&mut tbuf, Duration::from_secs(5)).unwrap().unwrap();
+            let reg2 = SipMessage::parse(&tbuf[..n2]).unwrap();
+            assert_eq!(reg2.cseq(), Some((2, "REGISTER")));
+            assert!(reg2.header("Via").unwrap().starts_with("SIP/2.0/TCP "));
+            assert_eq!(reg2.header("Route"), Some(format!("<sip:127.0.0.1:{pcscf_tcp_port};lr>").as_str()));
+            assert!(reg2.header("Contact").unwrap().contains(";+sip.instance=\"<urn:uuid:"));
+            assert_eq!(reg2.header("P-Access-Network-Info"), Some("3GPP-E-UTRAN-FDD"));
+
+            let mut r200 = SipMessage::response(200, "OK");
+            for v in reg2.headers_all("Via") {
+                r200.push_header("Via", v);
+            }
+            r200.push_header("From", reg2.header("From").unwrap());
+            r200.push_header("To", format!("{};tag=scscf1", reg2.header("To").unwrap()));
+            r200.push_header("Call-ID", reg2.header("Call-ID").unwrap());
+            r200.push_header("CSeq", "2 REGISTER");
+            r200.push_header("Service-Route", "<sip:orig@scscf.att.net;lr>");
+            r200.push_header(
+                "P-Associated-URI",
+                "<tel:+15551234567>, <sip:+15551234567@ims.mnc280.mcc310.3gppnetwork.org>",
+            );
+            pcscf_conn.send_to(&r200.encode(), peer).unwrap();
+
+            let (ns, _) = pcscf_conn.recv_from(&mut tbuf, Duration::from_secs(5)).unwrap().unwrap();
+            let sub = SipMessage::parse(&tbuf[..ns]).unwrap();
+            assert!(matches!(
+                &sub.start,
+                SipStartLine::Request { method, uri }
+                    if method == "SUBSCRIBE" && uri == "sip:+15551234567@ims.mnc280.mcc310.3gppnetwork.org"
+            ));
+            assert_eq!(sub.header("Event"), Some("reg"));
+            assert_eq!(sub.header("Accept"), Some("application/reginfo+xml"));
+            assert_eq!(sub.header("Proxy-Require"), Some("sec-agree"));
+            assert!(sub.header("Via").unwrap().starts_with("SIP/2.0/TCP "));
+
+            let mut sub_ok = SipMessage::response(200, "OK");
+            for v in sub.headers_all("Via") {
+                sub_ok.push_header("Via", v);
+            }
+            sub_ok.push_header("From", sub.header("From").unwrap());
+            sub_ok.push_header("To", format!("{};tag=sub200", sub.header("To").unwrap()));
+            sub_ok.push_header("Call-ID", sub.header("Call-ID").unwrap());
+            sub_ok.push_header("CSeq", sub.header("CSeq").unwrap());
+            sub_ok.push_header("Expires", "600000");
+            sub_ok.push_header("Subscription-State", "active;expires=600000");
+            pcscf_conn.send_to(&sub_ok.encode(), peer).unwrap();
+
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let probe = ImsProbeResult {
+            ims_pdn_up: true,
+            local_ipv4: vec!["127.0.0.1".parse().unwrap()],
+            pcscf_addrs: vec![lo],
+            ..Default::default()
+        };
+        let id = IsimIdentity {
+            impi: "310280123456789@ims.mnc280.mcc310.3gppnetwork.org".into(),
+            domain: "ims.mnc280.mcc310.3gppnetwork.org".into(),
+            impu: vec!["sip:310280123456789@ims.mnc280.mcc310.3gppnetwork.org".into()],
+            from_isim: true,
+        };
+
+        let mut eng = ImsEngine::new();
+        eng.configure(probe, id, Some(Box::new(tp))).unwrap();
+        eng.port_c = ue_port_c;
+        eng.port_s = ue_port_s;
+        eng.auto_subscribe_reg = true;
+        {
+            let ua = eng.ua.as_mut().unwrap();
+            ua.cfg.port_c = ue_port_c;
+            ua.cfg.port_s = ue_port_s;
+            ua.cfg.pcscf_port = pcscf_udp_port;
+        }
+
+        let code =
+            eng.register(&TestSim, &|| Box::new(MockXfrmBackend(Arc::default())), Duration::from_secs(5)).unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(eng.ua.as_ref().unwrap().cfg.transport, SipTransportKind::Tcp);
+        let sub_cid = eng.ua.as_ref().unwrap().reg_sub_call_id().expect("SUBSCRIBE Call-ID recorded").to_owned();
+
+        let mut buf = [0u8; 4096];
+        let (n_sub_ok, _) =
+            eng.transport.as_mut().unwrap().recv_from(&mut buf, Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(eng.transport.as_deref().unwrap().last_rx_transport_tag(), Some("TCP-C"));
+        let (sub_acts, sub_ev) = eng.handle_sip_bytes(&buf[..n_sub_ok]).unwrap();
+        assert!(sub_acts.is_empty() && sub_ev.is_none());
+
+        // Connect two TCP-S streams to port_s (notify_stream first, decoy_stream second) and prove NOTIFY 200 OK
+        // routes back over notify_stream via last_rx_peer rather than decoy_stream or UDP.
+        let ue_srv_addr = SocketAddr::new(lo, ue_port_s);
+        let mut notify_stream = TcpStream::connect(ue_srv_addr).unwrap();
+        notify_stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let notify_peer = notify_stream.local_addr().unwrap();
+        let mut decoy_stream = TcpStream::connect(ue_srv_addr).unwrap();
+        decoy_stream.set_nonblocking(true).unwrap();
+
+        let mut notify =
+            SipMessage::request("NOTIFY", &format!("sip:+15551234567@127.0.0.1:{ue_port_s};transport=tcp"));
+        notify.push_header("Via", format!("SIP/2.0/TCP 127.0.0.1:{pcscf_tcp_port};branch=z9hG4bK-ntf1"));
+        notify.push_header("From", "<sip:+15551234567@ims.mnc280.mcc310.3gppnetwork.org>;tag=scscf-ntf");
+        notify.push_header("To", "<sip:+15551234567@ims.mnc280.mcc310.3gppnetwork.org>;tag=sub1");
+        notify.push_header("Call-ID", sub_cid.clone());
+        notify.push_header("CSeq", "1 NOTIFY");
+        notify.push_header("Event", "reg");
+        notify.push_header("Subscription-State", "active;expires=600000");
+        notify.push_header("Content-Type", "application/reginfo+xml");
+        notify.body = b"<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\" version=\"0\" state=\"full\"/>".to_vec();
+        notify_stream.write_all(&notify.encode()).unwrap();
+        notify_stream.flush().unwrap();
+
+        let (n_ntf, src_ntf) =
+            eng.transport.as_mut().unwrap().recv_from(&mut buf, Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(src_ntf, notify_peer);
+        assert_eq!(eng.transport.as_deref().unwrap().last_rx_transport_tag(), Some("TCP-S"));
+        let (ntf_acts, ntf_ev) = eng.handle_sip_bytes(&buf[..n_ntf]).unwrap();
+        assert!(ntf_acts.is_empty() && ntf_ev.is_none());
+
+        let mut notify_rx = TcpSipTransport::from_stream(notify_stream, ue_srv_addr).unwrap();
+        let mut reply_buf = [0u8; 4096];
+        let (rn, _) = notify_rx.recv_from(&mut reply_buf, Duration::from_secs(5)).unwrap().unwrap();
+        let ok = SipMessage::parse(&reply_buf[..rn]).unwrap();
+        assert!(matches!(&ok.start, SipStartLine::Response { code: 200, reason } if reason == "OK"));
+        assert_eq!(ok.header("CSeq"), Some("1 NOTIFY"));
+        assert_eq!(ok.header("Call-ID"), Some(sub_cid.as_str()));
+        assert!(ok.header("Contact").is_some());
+        assert_eq!(ok.header("P-Access-Network-Info"), Some("3GPP-E-UTRAN-FDD"));
+
+        let mut decoy_buf = [0u8; 64];
+        assert!(matches!(decoy_stream.read(&mut decoy_buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+
+        let _ = done_tx.send(());
+        responder.join().unwrap();
     }
 }

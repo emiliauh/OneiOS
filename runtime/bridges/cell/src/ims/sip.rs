@@ -796,7 +796,9 @@ pub struct SipUa {
     pub security_verify: Option<String>,
     pub negotiated_sec: Option<SecurityAgreement>,
     reg_call_id: String,
+    reg_sub_call_id: Option<String>,
     reg_from_tag: String,
+    instance_id: String,
     reg_cseq: u32,
     next_call_id: u32,
     branch_seq: u32,
@@ -823,6 +825,41 @@ impl Drop for SipUa {
     }
 }
 
+fn synthetic_instance_id(spi_c: u32, spi_s: u32, seq: u64) -> String {
+    let mut a = (u64::from(spi_c) << 32) | u64::from(spi_s);
+    let mut b = seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6a09_e667_bb67_ae85;
+    a = (a ^ (a >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    a = (a ^ (a >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    a ^= a >> 31;
+    b = (b ^ (b >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    b = (b ^ (b >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    b ^= b >> 31;
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a.to_be_bytes());
+    bytes[8..].copy_from_slice(&b.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "urn:uuid:{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
 impl SipUa {
     pub fn new(cfg: SipUaConfig) -> Self {
         static REG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -830,7 +867,9 @@ impl SipUa {
         let host = format_sip_host(cfg.ue_ip);
         Self {
             reg_call_id: format!("oneios-reg-{}-{seq}@{host}", cfg.spi_c),
+            reg_sub_call_id: None,
             reg_from_tag: format!("reg{}-{seq}", cfg.spi_c),
+            instance_id: synthetic_instance_id(cfg.spi_c, cfg.spi_s, seq),
             reg_cseq: 0,
             next_call_id: 1,
             branch_seq: 1,
@@ -864,6 +903,10 @@ impl SipUa {
         &self.reg_call_id
     }
 
+    pub fn reg_sub_call_id(&self) -> Option<&str> {
+        self.reg_sub_call_id.as_deref()
+    }
+
     fn next_branch(&mut self) -> String {
         let b = self.branch_seq;
         self.branch_seq = self.branch_seq.wrapping_add(1);
@@ -871,7 +914,14 @@ impl SipUa {
     }
 
     fn preferred_public_uri(&self) -> &str {
-        self.associated_uris.first().map(String::as_str).unwrap_or(&self.cfg.impu)
+        self.associated_uris
+            .iter()
+            .find(|u| {
+                u.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("sip:"))
+                    || u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("sips:"))
+            })
+            .or_else(|| self.associated_uris.first())
+            .map_or(self.cfg.impu.as_str(), String::as_str)
     }
 
     fn user_part_of(uri: &str) -> &str {
@@ -893,7 +943,11 @@ impl SipUa {
     }
 
     fn reg_contact_header(&self, port: u16, include_sms: bool) -> String {
-        self.contact_header_for_user(Self::user_part_of(&self.cfg.impu), port, include_sms)
+        format!(
+            "{};+sip.instance=\"<{}>\"",
+            self.contact_header_for_user(Self::user_part_of(&self.cfg.impu), port, include_sms),
+            self.instance_id
+        )
     }
 
     fn contact_header(&self, port: u16, include_sms: bool) -> String {
@@ -974,7 +1028,7 @@ impl SipUa {
         msg.push_header("CSeq", format!("{} REGISTER", self.reg_cseq));
         msg.push_header("Contact", self.reg_contact_header(self.cfg.port_s, true));
         msg.push_header("Expires", "600000");
-        msg.push_header("Supported", "path, sec-agree");
+        msg.push_header("Supported", "path, gruu, sec-agree");
         msg.push_header("Require", "sec-agree");
         msg.push_header("Proxy-Require", "sec-agree");
         if let Some(sv) = &self.security_verify {
@@ -1016,10 +1070,11 @@ impl SipUa {
         msg.push_header("CSeq", format!("{} REGISTER", self.reg_cseq));
         msg.push_header("Contact", self.reg_contact_header(self.cfg.port_s, true));
         msg.push_header("Expires", "600000");
-        msg.push_header("Supported", "path, sec-agree");
+        msg.push_header("Supported", "path, gruu, sec-agree");
         msg.push_header("Require", "sec-agree");
         msg.push_header("Proxy-Require", "sec-agree");
         msg.push_header("Security-Client", self.security_client_header());
+        msg.push_header("P-Access-Network-Info", self.p_access_network_info());
         msg.push_header(
             "Authorization",
             format!(
@@ -1106,9 +1161,9 @@ impl SipUa {
             let host = format_sip_host(self.cfg.ue_ip);
             let branch = self.next_branch();
 
-            let via_port = match &auth_res {
-                SimAuthResult::Success(_) => self.cfg.port_s,
-                SimAuthResult::AutsResync(_) => self.cfg.port_c,
+            let (via_port, route_hdr) = match &auth_res {
+                SimAuthResult::Success(_) => (self.cfg.port_s, self.active_pcscf_route_header()),
+                SimAuthResult::AutsResync(_) => (self.cfg.port_c, self.pcscf_route_header()),
             };
             let mut msg = SipMessage::request("REGISTER", &uri);
             msg.push_header(
@@ -1120,18 +1175,19 @@ impl SipUa {
                 ),
             );
             msg.push_header("Max-Forwards", "70");
-            msg.push_header("Route", self.pcscf_route_header());
+            msg.push_header("Route", route_hdr);
             msg.push_header("From", format!("<{}>;tag={}", self.cfg.impu, self.reg_from_tag));
             msg.push_header("To", format!("<{}>", self.cfg.impu));
             msg.push_header("Call-ID", self.reg_call_id.clone());
             msg.push_header("CSeq", format!("{} REGISTER", self.reg_cseq));
             msg.push_header("Contact", self.reg_contact_header(self.cfg.port_s, true));
             msg.push_header("Expires", "600000");
-            msg.push_header("Supported", "path, sec-agree");
+            msg.push_header("Supported", "path, gruu, sec-agree");
             msg.push_header("Require", "sec-agree");
             msg.push_header("Proxy-Require", "sec-agree");
             msg.push_header("Security-Client", self.security_client_header());
             msg.push_header("Security-Verify", sec_verify);
+            msg.push_header("P-Access-Network-Info", self.p_access_network_info());
 
             match &auth_res {
                 SimAuthResult::AutsResync(auts) => {
@@ -1189,6 +1245,49 @@ impl SipUa {
 
         self.reg_state = ImsRegState::Failed;
         Ok(RegisterStep::Failed { sip_code: *code })
+    }
+
+    /// Builds a 3GPP TS 24.229 §5.1.1.3 `SUBSCRIBE Event: reg` over the protected P-CSCF port.
+    pub fn build_reg_subscribe(&mut self) -> SipMessage {
+        let pub_uri = self.preferred_public_uri().to_owned();
+        let host = format_sip_host(self.cfg.ue_ip);
+        let branch = self.next_branch();
+        let sub_seq = self.branch_seq;
+        let call_id = format!("oneios-sub-{}-{sub_seq}@{host}", self.cfg.spi_c);
+        self.reg_sub_call_id = Some(call_id.clone());
+        let routes = self.initial_route_set();
+
+        let mut msg = SipMessage::request("SUBSCRIBE", &pub_uri);
+        msg.push_header(
+            "Via",
+            format!(
+                "SIP/2.0/{} {host}:{};branch={branch}{}",
+                self.cfg.transport.via_proto(),
+                self.cfg.port_s,
+                self.cfg.transport.via_rport_suffix()
+            ),
+        );
+        msg.push_header("Max-Forwards", "70");
+        for sr in &routes {
+            msg.push_header("Route", sr.clone());
+        }
+        msg.push_header("From", format!("<{pub_uri}>;tag=sub{}-{sub_seq}", self.cfg.spi_c));
+        msg.push_header("To", format!("<{pub_uri}>"));
+        msg.push_header("P-Preferred-Identity", format!("<{pub_uri}>"));
+        msg.push_header("Call-ID", call_id);
+        msg.push_header("CSeq", "1 SUBSCRIBE");
+        msg.push_header("Contact", self.contact_header(self.cfg.port_s, false));
+        msg.push_header("Event", "reg");
+        msg.push_header("Accept", "application/reginfo+xml");
+        msg.push_header("Expires", "600000");
+        msg.push_header("Supported", "path, gruu, sec-agree");
+        msg.push_header("Proxy-Require", "sec-agree");
+        if let Some(sv) = &self.security_verify {
+            msg.push_header("Security-Verify", sv.clone());
+        }
+        msg.push_header("P-Access-Network-Info", self.p_access_network_info());
+        msg.push_header("Allow-Events", "reg");
+        msg
     }
 
     pub fn active_pcscf_port(&self) -> u16 {
@@ -1572,7 +1671,7 @@ impl SipUa {
         Ok(msg)
     }
 
-    /// Processes an incoming SIP request (`INVITE`, `BYE`, `MESSAGE`, `OPTIONS`), returning optional SIP response + event.
+    /// Processes an incoming SIP request (`INVITE`, `BYE`, `MESSAGE`, `NOTIFY`, `OPTIONS`), returning optional SIP response + event.
     pub fn handle_incoming_request(
         &mut self,
         req: &SipMessage,
@@ -1677,6 +1776,12 @@ impl SipUa {
                 let ok = make_reply(200, "OK", Some("msg200"));
                 let ev = (!req.body.is_empty()).then(|| SipIncomingEvent::SmsReceived { rp_data: req.body.clone() });
                 Ok((vec![ok], ev))
+            }
+            "NOTIFY" => {
+                let mut ok = make_reply(200, "OK", Some("ntf200"));
+                ok.push_header("Contact", self.contact_header(self.cfg.port_s, false));
+                ok.push_header("P-Access-Network-Info", self.p_access_network_info());
+                Ok((vec![ok], None))
             }
             "OPTIONS" | "ACK" => {
                 let replies =
@@ -2259,5 +2364,138 @@ mod tests {
         assert!(matches!(&ack.start, SipStartLine::Request { method, uri } if method == "ACK" && uri == &inv2_uri));
         assert_eq!(extract_uri_param(ack.header("Via").unwrap(), "branch"), Some(inv2_branch.as_str()));
         assert!(!ua.has_active_dialogs());
+    }
+
+    #[test]
+    fn reg_subscribe_preferred_sip_uri_instance_id_and_notify_200_ok() {
+        let dom = "ims.mnc280.mcc310.3gppnetwork.org";
+        let cfg = SipUaConfig {
+            ue_ip: "2600:387:1:2::5".parse().unwrap(),
+            pcscf_ip: "2001:1890:1001:2::1".parse().unwrap(),
+            pcscf_port: 5060,
+            port_c: 6100,
+            port_s: 6101,
+            spi_c: 0x4001,
+            spi_s: 0x4002,
+            impi: format!("310280123456789@{dom}"),
+            impu: format!("sip:310280123456789@{dom}"),
+            domain: dom.into(),
+            transport: SipTransportKind::Udp,
+        };
+        let mut ua = SipUa::new(cfg);
+        ua.set_active_rat(RadioTech::Nr);
+
+        let reg1 = ua.build_initial_register();
+        assert_eq!(reg1.header("Supported"), Some("path, gruu, sec-agree"));
+        assert_eq!(reg1.header("P-Access-Network-Info"), Some("3GPP-NR-FDD"));
+        let contact1 = reg1.header("Contact").unwrap();
+        let inst_prefix = ";+sip.instance=\"<urn:uuid:";
+        let inst_pos = contact1.find(inst_prefix).expect("Contact must contain +sip.instance");
+        let uuid_tail = &contact1[inst_pos + inst_prefix.len()..];
+        let uuid_str = uuid_tail.split('>').next().unwrap();
+        assert_eq!(uuid_str.len(), 36, "UUID v4 string must be 36 chars: {uuid_str}");
+        assert_eq!(uuid_str.as_bytes()[14], b'4', "UUID version nibble must be 4: {uuid_str}");
+        assert!(
+            matches!(uuid_str.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+            "UUID variant must be RFC4122: {uuid_str}"
+        );
+        assert!(!uuid_str.contains("310280123456789"));
+
+        let sim_auts = MockSimAka { autn_calls: Mutex::new(0), force_auts_first: true };
+        let mut r401 = SipMessage::response(401, "Unauthorized");
+        r401.push_header("CSeq", "1 REGISTER");
+        r401.push_header(
+            "WWW-Authenticate",
+            format!(
+                "Digest realm=\"{dom}\", nonce=\"{}\", algorithm=AKAv1-MD5, qop=\"auth\"",
+                base64_encode(&[2u8; 32])
+            ),
+        );
+        r401.push_header(
+            "Security-Server",
+            "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=9001;spi-s=9002;port-c=6100;port-s=6001",
+        );
+
+        // AUTS retry remains on :5060 Route.
+        match ua.handle_register_response(&r401, &sim_auts, Duration::from_secs(1)).unwrap() {
+            RegisterStep::SendAuthRetry { register_msg } => {
+                assert_eq!(register_msg.header("Route"), Some("<sip:[2001:1890:1001:2::1]:5060;lr>"));
+                assert_eq!(register_msg.header("Supported"), Some("path, gruu, sec-agree"));
+                assert_eq!(register_msg.header("P-Access-Network-Info"), Some("3GPP-NR-FDD"));
+            }
+            other => panic!("expected SendAuthRetry, got {other:?}"),
+        }
+
+        // Protected 2 REGISTER uses :6001 Route, P-Access-Network-Info, Supported: path, gruu, sec-agree, and +sip.instance.
+        match ua.handle_register_response(&r401, &sim_auts, Duration::from_secs(1)).unwrap() {
+            RegisterStep::NeedIpsecAndAuth { register_msg, pcscf_port_s, .. } => {
+                assert_eq!(pcscf_port_s, 6001);
+                assert_eq!(register_msg.header("Route"), Some("<sip:[2001:1890:1001:2::1]:6001;lr>"));
+                assert_eq!(register_msg.header("Supported"), Some("path, gruu, sec-agree"));
+                assert_eq!(register_msg.header("P-Access-Network-Info"), Some("3GPP-NR-FDD"));
+                assert!(register_msg.header("Contact").unwrap().contains(inst_prefix));
+            }
+            other => panic!("expected NeedIpsecAndAuth, got {other:?}"),
+        }
+
+        // P-Associated-URI with tel: first and sip: second selects sip: over tel:.
+        let mut r200 = SipMessage::response(200, "OK");
+        r200.push_header("CSeq", "3 REGISTER");
+        r200.push_header("Service-Route", "<sip:orig@scscf.att.net;lr>");
+        r200.push_header("P-Associated-URI", format!("<tel:+15551234567>, <sip:+15551234567@{dom}>"));
+        ua.handle_register_response(&r200, &sim_auts, Duration::from_secs(1)).unwrap();
+        let expected_sip_pub = format!("sip:+15551234567@{dom}");
+        assert_eq!(ua.preferred_public_uri(), expected_sip_pub);
+
+        // Fallback when only tel: exists in P-Associated-URI still returns the first entry.
+        ua.associated_uris = vec!["tel:+15550000000".into()];
+        assert_eq!(ua.preferred_public_uri(), "tel:+15550000000");
+        ua.associated_uris = vec!["tel:+15551234567".into(), expected_sip_pub.clone()];
+
+        ua.cfg.transport = SipTransportKind::Tcp;
+        let sub = ua.build_reg_subscribe();
+        assert!(matches!(
+            &sub.start,
+            SipStartLine::Request { method, uri } if method == "SUBSCRIBE" && uri == &expected_sip_pub
+        ));
+        let sub_routes = sub.headers_all("Route");
+        assert_eq!(sub_routes.len(), 2);
+        assert_eq!(sub_routes[0], "<sip:[2001:1890:1001:2::1]:6001;lr>");
+        assert_eq!(sub_routes[1], "<sip:orig@scscf.att.net;lr>");
+        assert!(sub.header("Via").unwrap().starts_with("SIP/2.0/TCP [2600:387:1:2::5]:6101;branch="));
+        assert!(!sub.header("Via").unwrap().contains(";rport"));
+        assert_eq!(sub.header("CSeq"), Some("1 SUBSCRIBE"));
+        assert_eq!(sub.header("Event"), Some("reg"));
+        assert_eq!(sub.header("Accept"), Some("application/reginfo+xml"));
+        assert_eq!(sub.header("Expires"), Some("600000"));
+        assert_eq!(sub.header("Supported"), Some("path, gruu, sec-agree"));
+        assert_eq!(sub.header("Proxy-Require"), Some("sec-agree"));
+        assert_eq!(sub.header("P-Access-Network-Info"), Some("3GPP-NR-FDD"));
+        assert_eq!(sub.header("Allow-Events"), Some("reg"));
+        assert!(sub.header("Security-Verify").is_some());
+        assert_eq!(sub.header("P-Preferred-Identity"), Some(format!("<{expected_sip_pub}>").as_str()));
+        assert_eq!(ua.reg_sub_call_id(), sub.header("Call-ID"));
+
+        // Inbound NOTIFY Event: reg returns 200 OK (never 405 Method Not Allowed) with Contact and P-Access-Network-Info.
+        let mut notify = SipMessage::request("NOTIFY", "sip:+15551234567@[2600:387:1:2::5]:6101;transport=tcp");
+        notify.push_header("Via", "SIP/2.0/TCP [2001:1890:1001:2::1]:6001;branch=z9hG4bK-pcscf-ntf1");
+        notify.push_header("From", format!("<{expected_sip_pub}>;tag=scscf-reg1"));
+        notify.push_header("To", format!("<{expected_sip_pub}>;tag=sub1"));
+        notify.push_header("Call-ID", ua.reg_sub_call_id().unwrap().to_owned());
+        notify.push_header("CSeq", "1 NOTIFY");
+        notify.push_header("Event", "reg");
+        notify.push_header("Subscription-State", "active;expires=600000");
+        notify.push_header("Content-Type", "application/reginfo+xml");
+        notify.body = b"<reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\" version=\"0\" state=\"full\"/>".to_vec();
+
+        let (replies, ev) = ua.handle_incoming_request(&notify, 40000).unwrap();
+        assert!(ev.is_none());
+        assert_eq!(replies.len(), 1);
+        let ok = &replies[0];
+        assert!(matches!(&ok.start, SipStartLine::Response { code: 200, reason } if reason == "OK"));
+        assert_eq!(ok.header("CSeq"), Some("1 NOTIFY"));
+        assert_eq!(ok.header("Call-ID"), ua.reg_sub_call_id());
+        assert!(ok.header("Contact").is_some());
+        assert_eq!(ok.header("P-Access-Network-Info"), Some("3GPP-NR-FDD"));
     }
 }

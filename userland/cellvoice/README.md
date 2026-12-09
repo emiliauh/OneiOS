@@ -13,9 +13,9 @@ Guest-side `arm64e` dylib (`liboneios-cellvoice.dylib`, bundle ID `com.oneios.ce
 Inspected directly against Xcode `iPhoneOS27.2.sdk/System/Library/Frameworks/CallKit.framework` and macOS `/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd`:
 
 - **`CallKit.framework` (`CXProvider`, `CXProviderConfiguration`, `CXCallController`, `CXHandle`, `CXCallUpdate`, `CXTransaction`, `CXStartCallAction`, `CXAnswerCallAction`, `CXEndCallAction`, `CXSetHeldCallAction`, `CXSetMutedCallAction`, `CXPlayDTMFCallAction`):**
-  - `initWithConfiguration:`, `setDelegate:queue:`, `reportNewIncomingCallWithUUID:update:completion:`, `reportOutgoingCallWithUUID:startedConnectingAtDate:`, `reportOutgoingCallWithUUID:connectedAtDate:`, `reportCallWithUUID:endedAtDate:reason:`, `requestTransaction:completion:`, `supportedHandleTypes`, `fulfillWithDateStarted:`, `fulfillWithDateConnected:`, `fulfillWithDateEnded:`
-- **`TelephonyUtilities.framework` / `callservicesd` (`TUCallCenter`, `TUCallProviderManager`, `TUDialRequest`, `TUHandle`, `CSDCallController`):**
-  - `dialWithRequest:completionWithError:`, `dialWithRequest:reply:`, `answerCallWithRequest:`, `disconnectCall:`, `holdCall:`, `unholdCall:`, `setUplinkMuted:`, `telephonyProvider`, `handle`, `uniqueProxyIdentifier`
+  - `initWithConfiguration:`, `setDelegate:queue:`, `reportNewIncomingCallWithUUID:update:completion:`, `reportNewOutgoingCallWithUUID:update:`, `reportOutgoingCallWithUUID:startedConnectingAtDate:`, `reportOutgoingCallWithUUID:connectedAtDate:`, `reportCallWithUUID:endedAtDate:reason:`, `requestTransaction:completion:`, `supportedHandleTypes`, `fulfillWithDateStarted:`, `fulfillWithDateConnected:`, `fulfillWithDateEnded:`
+- **`TelephonyUtilities.framework` / `callservicesd` (`TUCallCenter`, `TUCallProviderManager`, `TUDialRequest`, `TUHandle`, `CSDCallController`, `TURouteController`, `CSDRouteController`, `CSDRouteManager`, `TURoute`):**
+  - `dialWithRequest:completionWithError:`, `dialWithRequest:reply:`, `answerCallWithRequest:`, `disconnectCall:`, `holdCall:`, `unholdCall:`, `setUplinkMuted:`, `pickRoute:`, `pickRoute:error:`, `pickRoute:routeSelectionProvenance:`, `pickRouteWithUniqueIdentifier:`, `pickRouteWithUniqueIdentifier:routeSelectionProvenance:`, `pickRouteWithUniqueIdentifier:shouldWaitUntilAvailable:routeSelectionProvenance:`, `telephonyProvider`, `handle`, `uniqueProxyIdentifier`, `isSpeaker`, `isBluetooth`
 
 ## Gating, Silent Test Mode, & Privacy
 

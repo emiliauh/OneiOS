@@ -481,6 +481,8 @@ pub struct Bridges {
     cell_ims_route_cleanup: Arc<Mutex<Option<CellLinkGuard>>>,
     cell_voice_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
     cell_voice_thread: Option<JoinHandle<()>>,
+    cell_rtp_thread: Option<JoinHandle<()>>,
+    cell_voice_audio_hook: Option<Arc<VoiceHelperAudioHook>>,
     /// Demand-activated GNSS / GPS bridge (`gnss=1`, session-mode=takeover only)
     gnss: Option<Arc<bridge_dev::GnssBridge>>,
     /// Opt-in biometric bridge transport + AIDL `IFingerprint` session service (`bio=1`, takeover only)
@@ -518,6 +520,199 @@ enum CellArbMsg {
 struct En1Desired {
     en1_up: bool,
     setup_data: bool,
+}
+
+/// Voice-call audio backend bridging `onecell::ims::rtp::RtpMediaSession` to `oneios-audio --voice`.
+struct VoiceHelperAudioHook {
+    helper_path: Option<String>,
+    rtp_wake: Arc<(Mutex<bool>, Condvar)>,
+    inner: Mutex<VoiceAudioInner>,
+}
+
+struct VoiceAudioInner {
+    helper: Option<AudioHelper>,
+    active: Option<(onecell::ims::sip::ImsCodec, u8)>,
+    tx_codec_q: std::collections::VecDeque<Vec<u8>>,
+    tx_pcm_q: std::collections::VecDeque<Vec<i16>>,
+    rx_buf: Vec<u8>,
+}
+
+impl VoiceHelperAudioHook {
+    fn new(helper_path: Option<String>, rtp_wake: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        let cap = onebridges::audio::proto::AU_HEADER + onebridges::audio::proto::AU_MAX_FRAMES as usize * 2;
+        Self {
+            helper_path,
+            rtp_wake,
+            inner: Mutex::new(VoiceAudioInner {
+                helper: None,
+                active: None,
+                tx_codec_q: std::collections::VecDeque::with_capacity(8),
+                tx_pcm_q: std::collections::VecDeque::with_capacity(8),
+                rx_buf: vec![0u8; cap],
+            }),
+        }
+    }
+
+    fn codec_wire(codec: onecell::ims::sip::ImsCodec) -> (u32, u8) {
+        use onebridges::audio::proto::{AU_VOICE_CODEC_AMR_NB, AU_VOICE_CODEC_AMR_WB, AU_VOICE_CODEC_PCM};
+        match codec {
+            onecell::ims::sip::ImsCodec::AmrWb => (16_000, AU_VOICE_CODEC_AMR_WB),
+            onecell::ims::sip::ImsCodec::Amr => (8_000, AU_VOICE_CODEC_AMR_NB),
+            onecell::ims::sip::ImsCodec::Pcmu | onecell::ims::sip::ImsCodec::None => (8_000, AU_VOICE_CODEC_PCM),
+        }
+    }
+
+    fn drain_helper_tx(inner: &mut VoiceAudioInner) {
+        use onebridges::audio::proto::{samples, AU_HEADER, AU_PCM, AU_VOICE_TX_CODEC};
+        let VoiceAudioInner { helper, tx_codec_q, tx_pcm_q, rx_buf, .. } = inner;
+        let Some(h) = helper.as_ref() else { return };
+        let mut closed = false;
+        for _ in 0..8 {
+            match h.recv_packet(rx_buf) {
+                Ok(Some((hdr, body_len))) => {
+                    let body = &rx_buf[AU_HEADER..AU_HEADER + body_len];
+                    if hdr.kind == AU_VOICE_TX_CODEC {
+                        let take = body.len().min(hdr.value as usize);
+                        if take > 0 {
+                            while tx_codec_q.len() >= 8 {
+                                tx_codec_q.pop_front();
+                            }
+                            tx_codec_q.push_back(body[..take].to_vec());
+                        }
+                    } else if hdr.kind == AU_PCM {
+                        let count = (body.len() / 2).min(hdr.value as usize);
+                        if count > 0 {
+                            while tx_pcm_q.len() >= 8 {
+                                tx_pcm_q.pop_front();
+                            }
+                            tx_pcm_q.push_back(samples(&body[..count * 2]).collect());
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            if let Some(old) = helper.take() {
+                let pid = old.pid();
+                drop(old);
+                if pid > 0 {
+                    let mut st = 0;
+                    // SAFETY: `pid` is our terminated voice helper child process.
+                    unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+                }
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active = None;
+        st.tx_codec_q.clear();
+        st.tx_pcm_q.clear();
+        if let Some(h) = st.helper.take() {
+            let _ = h.voice_stop();
+            let pid = h.pid();
+            drop(h);
+            if pid > 0 {
+                // SAFETY: `pid` is our spawned `oneios-audio --voice` child process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                    let mut status = 0;
+                    libc::waitpid(pid, &mut status, 0);
+                }
+            }
+        }
+    }
+}
+
+impl onecell::ims::rtp::RtpAudioHook for VoiceHelperAudioHook {
+    fn on_rx_pcm(&self, pcm_mono: &[i16], _sample_rate_hz: u32) {
+        let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(h) = st.helper.as_ref() {
+            let _ = h.send_voice_pcm(pcm_mono);
+        }
+    }
+
+    fn read_tx_pcm(&self, out_mono: &mut [i16], _sample_rate_hz: u32) -> usize {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::drain_helper_tx(&mut st);
+        let Some(pkt) = st.tx_pcm_q.pop_front() else {
+            return 0;
+        };
+        let n = pkt.len().min(out_mono.len());
+        out_mono[..n].copy_from_slice(&pkt[..n]);
+        n
+    }
+
+    fn supports_codec(&self, codec: onecell::ims::sip::ImsCodec) -> bool {
+        matches!(codec, onecell::ims::sip::ImsCodec::AmrWb | onecell::ims::sip::ImsCodec::Amr)
+    }
+
+    fn on_rx_codec_frame(&self, codec: onecell::ims::sip::ImsCodec, storage_frame: &[u8]) -> bool {
+        let (_, codec_id) = Self::codec_wire(codec);
+        let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.helper.as_ref().is_some_and(|h| h.send_voice_codec(codec_id, storage_frame).is_ok())
+    }
+
+    fn read_tx_codec_frame(&self, _codec: onecell::ims::sip::ImsCodec, out: &mut Vec<u8>) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::drain_helper_tx(&mut st);
+        let Some(pkt) = st.tx_codec_q.pop_front() else {
+            return false;
+        };
+        out.clear();
+        out.extend_from_slice(&pkt);
+        !out.is_empty()
+    }
+
+    fn start_voice(&self, codec: onecell::ims::sip::ImsCodec, route: u8) {
+        let Some(path) = self.helper_path.as_deref() else { return };
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.active == Some((codec, route)) && st.helper.is_some() {
+            return;
+        }
+        if st.helper.is_none() {
+            st.helper = AudioHelper::spawn_voice(path);
+        }
+        if let Some(h) = st.helper.as_ref() {
+            let (rate, codec_id) = Self::codec_wire(codec);
+            if h.voice_start(rate, codec_id, u32::from(route)).is_ok() {
+                st.active = Some((codec, route));
+                st.tx_codec_q.clear();
+                st.tx_pcm_q.clear();
+            }
+        }
+        drop(st);
+        self.rtp_wake.1.notify_all();
+    }
+
+    fn stop_voice(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.active.take().is_some() {
+            st.tx_codec_q.clear();
+            st.tx_pcm_q.clear();
+            if let Some(h) = st.helper.as_ref() {
+                let _ = h.voice_stop();
+            }
+        }
+    }
+
+    fn set_route(&self, route: u8) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((codec, prev_route)) = st.active {
+            if prev_route != route {
+                st.active = Some((codec, route));
+            }
+        }
+        if let Some(h) = st.helper.as_ref() {
+            let _ = h.voice_route(u32::from(route));
+        }
+    }
 }
 
 /// Pure arbitration policy for Stage 3 cellular Ethernet (`en1`, `oneios,ethernet`) beside Wi-Fi (`en0`, `wlan0`).
@@ -2221,10 +2416,21 @@ impl Bridges {
             .or_else(|| cell_status.get().and_then(|s| onecell::iradio::RadioSlot::from_number(s.active_slot)))
             .unwrap_or(onecell::iradio::RadioSlot::Slot1);
 
+        let voice_stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
         if want_voice {
             let mut vb = onecell::voice_bridge::VoiceBridge::new(slot);
             vb.ims.silent_test_default =
                 config.boot_args.split_ascii_whitespace().any(|w| w == "oneios-cell-voice-silent=1");
+            vb.ims.set_sim_aka(self.cell.clone().map(|c| c as Arc<dyn onecell::iradio_voice::SimAkaBackend>));
+            if let Some(rat) = self.cell.as_ref().and_then(|c| c.state().data_reg.map(|r| r.rat)) {
+                vb.ims.set_active_rat(rat);
+            }
+            let voice_hook = Arc::new(VoiceHelperAudioHook::new(
+                runtime_path(&config.runtime, "oneios-audio"),
+                Arc::clone(&voice_stop_pair),
+            ));
+            vb.ims.audio_hook = Some(Arc::clone(&voice_hook) as Arc<dyn onecell::ims::rtp::RtpAudioHook>);
+            self.cell_voice_audio_hook = Some(voice_hook);
             let status_sink = Arc::clone(cell_status);
             vb.set_event_sink(Some(Arc::new(move |msg_type, payload| {
                 let _ = status_sink.send_ipc(msg_type, &payload);
@@ -2277,9 +2483,12 @@ impl Bridges {
         let ims_client = self.cell.clone();
 
         if let Some(voice_arc) = self.cell_voice_bridge.clone() {
-            let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop_pair = Arc::clone(&voice_stop_pair);
             let stop_worker = Arc::clone(&stop_pair);
+            let stop_rtp = Arc::clone(&stop_pair);
+            let voice_rtp_arc = Arc::clone(&voice_arc);
             let client = self.cell.clone();
+            let client_rat = self.cell.clone();
             let imsi_prefix = self.cell_imsi_prefix.clone();
             let sms_rx_fwd = self.cell_sms_bridge.clone();
             let ims_cid_slot = Arc::clone(&self.cell_ims_cid);
@@ -2293,6 +2502,24 @@ impl Bridges {
                 .name("onecell-voice".into())
                 .spawn(move || {
                     let is_stopped = || *stop_worker.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    let publish_ims_state = |reg_state: u8| {
+                        ims_state_slot.store(reg_state, Release);
+                        if let Some(st_now) = ims_status_sink.get() {
+                            let radio_opt = ims_client.as_ref().map(|c| c.state());
+                            let props = ims_props.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                            let probes = ims_probes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                            publish_cell_manager_and_rf(
+                                &ims_status_sink,
+                                &st_now,
+                                radio_opt.as_ref(),
+                                &ims_sim_mgr,
+                                &props,
+                                &probes,
+                                &ims_auto_prof,
+                                reg_state,
+                            );
+                        }
+                    };
                     if wait_for_arbitrator {
                         let (lock, cv) = &*stop_worker;
                         let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2307,24 +2534,6 @@ impl Bridges {
                             Duration::from_secs(5),
                             Duration::from_secs(10),
                         ];
-                        let publish_ims_state = |reg_state: u8| {
-                            ims_state_slot.store(reg_state, Release);
-                            if let Some(st_now) = ims_status_sink.get() {
-                                let radio_opt = ims_client.as_ref().map(|c| c.state());
-                                let props = ims_props.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                                let probes = ims_probes.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                                publish_cell_manager_and_rf(
-                                    &ims_status_sink,
-                                    &st_now,
-                                    radio_opt.as_ref(),
-                                    &ims_sim_mgr,
-                                    &props,
-                                    &probes,
-                                    &ims_auto_prof,
-                                    reg_state,
-                                );
-                            }
-                        };
 
                         publish_ims_state(2); // Registering
                         let mut settled = false;
@@ -2420,17 +2629,23 @@ impl Bridges {
                         }
                     }
 
-                    let mut sip_buf = [0u8; 4096];
+                    let mut sip_buf = [0u8; 16384];
                     let mut ticks = 0u32;
                     loop {
                         let mut sms_over_ims = Vec::new();
+                        let active_rat = client_rat.as_ref().and_then(|c| c.state().data_reg.map(|r| r.rat));
+                        let mut ims_dirty_state = None;
                         {
                             let mut vb = voice_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(rat) = active_rat {
+                                vb.ims.set_active_rat(rat);
+                            }
                             for _ in 0..16 {
-                                let rx =
-                                    vb.ims.transport.as_mut().and_then(|tp| {
-                                        tp.recv_from(&mut sip_buf, Duration::from_millis(1)).ok().flatten()
-                                    });
+                                let rx = vb
+                                    .ims
+                                    .transport
+                                    .as_mut()
+                                    .and_then(|tp| tp.recv_from(&mut sip_buf, Duration::from_millis(0)).ok().flatten());
                                 let Some((n, _)) = rx else { break };
                                 if let Ok(onecell::voice_bridge::VoiceBridgeRxEffect::SmsOverIms { rp_data }) =
                                     vb.on_sip_rx(&sip_buf[..n])
@@ -2438,13 +2653,23 @@ impl Bridges {
                                     sms_over_ims.push(rp_data);
                                 }
                             }
-                            for sess in vb.ims.rtp_sessions.values_mut() {
-                                let _ = sess.poll_rx();
+                            vb.tick_timers(Instant::now());
+                            if vb.ims.take_reg_status_dirty() {
+                                vb.emit_ims_status();
+                                let st_code = match vb.ims.reg_state() {
+                                    onecell::ims::sip::ImsRegState::Registered => 1,
+                                    onecell::ims::sip::ImsRegState::Registering => 2,
+                                    _ => 3,
+                                };
+                                ims_dirty_state = Some(st_code);
                             }
                             ticks = ticks.wrapping_add(1);
-                            if ticks % 40 == 0 {
+                            if ticks % 40 == 0 && !(vb.has_active_rtp() && !vb.has_cs_calls()) {
                                 vb.sync_cs_calls(Duration::from_millis(500));
                             }
+                        }
+                        if let Some(st_code) = ims_dirty_state {
+                            publish_ims_state(st_code);
                         }
                         if let Some(sms) = &sms_rx_fwd {
                             for rp_data in sms_over_ims {
@@ -2463,7 +2688,54 @@ impl Bridges {
                             break;
                         }
                         let (guard, _) =
-                            cv.wait_timeout(guard, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+                            cv.wait_timeout(guard, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+
+            let rtp_handle = std::thread::Builder::new()
+                .name("onecell-rtp".into())
+                .spawn(move || {
+                    let mut stats_ticks = 0u32;
+                    let mut next_tick = Instant::now();
+                    loop {
+                        let (active, tx_pkts, rx_pkts) = {
+                            let mut vb = voice_rtp_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                            let act = vb.has_active_rtp();
+                            if act {
+                                let (tx, rx) = vb.step_rtp_20ms();
+                                (true, tx, rx)
+                            } else {
+                                (false, 0, 0)
+                            }
+                        };
+                        let wait_dur = if active {
+                            stats_ticks = stats_ticks.wrapping_add(1);
+                            if stats_ticks % 250 == 0 {
+                                logi!("cell: ims: rtp stats tx={tx_pkts} rx={rx_pkts}");
+                            }
+                            next_tick += Duration::from_millis(20);
+                            let now = Instant::now();
+                            if next_tick <= now {
+                                next_tick = now;
+                                Duration::from_millis(1)
+                            } else {
+                                next_tick.saturating_duration_since(now)
+                            }
+                        } else {
+                            stats_ticks = 0;
+                            next_tick = Instant::now();
+                            Duration::from_millis(200)
+                        };
+                        let (lock, cv) = &*stop_rtp;
+                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) = cv.wait_timeout(guard, wait_dur).unwrap_or_else(|e| e.into_inner());
                         if *guard {
                             break;
                         }
@@ -2472,6 +2744,7 @@ impl Bridges {
                 .ok();
             self.cell_voice_stop = Some(stop_pair);
             self.cell_voice_thread = handle;
+            self.cell_rtp_thread = rtp_handle;
         }
     }
 
@@ -3753,6 +4026,12 @@ impl Bridges {
         }
         if let Some(h) = self.cell_voice_thread.take() {
             let _ = h.join();
+        }
+        if let Some(h) = self.cell_rtp_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(hook) = self.cell_voice_audio_hook.take() {
+            hook.shutdown();
         }
         if let Some(status) = &self.cell_status {
             status.on_qmux_tx(None);

@@ -268,6 +268,17 @@ test_event_and_ims_decoding_and_callkit_mapping(void)
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 480) == 3L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 403) == 1L);
 	assert(cellvoice_cx_ended_reason(OB_CELL_CALL_ENDED, 200) == 2L);
+
+	/* Audio route mapping for CallKit / TelephonyUtilities speaker routing */
+	assert(OB_CELL_AUDIO_ROUTE_EARPIECE == 0u);
+	assert(OB_CELL_AUDIO_ROUTE_SPEAKER == 1u);
+	assert(OB_CELL_AUDIO_ROUTE_BLUETOOTH == 2u);
+	assert(cellvoice_map_tu_route_flags(0, 0) == OB_CELL_AUDIO_ROUTE_EARPIECE);
+	assert(cellvoice_map_tu_route_flags(1, 0) == OB_CELL_AUDIO_ROUTE_SPEAKER);
+	assert(cellvoice_map_tu_route_flags(0, 1) == OB_CELL_AUDIO_ROUTE_BLUETOOTH);
+	assert(cellvoice_map_tu_route_flags(1, 1) == OB_CELL_AUDIO_ROUTE_BLUETOOTH);
+	assert(cellvoice_should_send_audio_route(false));
+	assert(!cellvoice_should_send_audio_route(true));
 }
 
 int

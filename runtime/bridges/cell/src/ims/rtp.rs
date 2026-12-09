@@ -6,7 +6,9 @@
 //! `NO_DATA` frames and processes real incoming RTP + RFC 4733 DTMF packets while **never** invoking any
 //! speaker output callback (`rx_suppressed_audio_packets` tracks received media frames with zero audible output).
 
+use crate::ims::codec::{pack_rfc4867, unpack_rfc4867};
 use crate::ims::sip::ImsCodec;
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 
@@ -25,10 +27,22 @@ pub const RTCP_PT_BYE: u8 = 203;
 /// RFC 4867 octet-aligned AMR / AMR-WB silence (`CMR=15`, `FT=15 NO_DATA`).
 pub const AMR_SILENCE_NO_DATA: [u8; 2] = [0xF0, 0x78];
 
-/// Bidirectional PCM audio callback hook (48 kHz or codec native 8/16 kHz mono i16).
+/// Bidirectional PCM or encoded-frame audio callback hook for VoLTE RTP media.
 pub trait RtpAudioHook: Send + Sync {
     fn on_rx_pcm(&self, pcm_mono: &[i16], sample_rate_hz: u32);
     fn read_tx_pcm(&self, out_mono: &mut [i16], sample_rate_hz: u32) -> usize;
+    fn supports_codec(&self, _codec: ImsCodec) -> bool {
+        false
+    }
+    fn on_rx_codec_frame(&self, _codec: ImsCodec, _storage_frame: &[u8]) -> bool {
+        false
+    }
+    fn read_tx_codec_frame(&self, _codec: ImsCodec, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+    fn start_voice(&self, _codec: ImsCodec, _route: u8) {}
+    fn stop_voice(&self) {}
+    fn set_route(&self, _route: u8) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,10 +214,112 @@ pub enum RtpRxEvent {
 }
 
 /// RTP/RTCP media session with explicit silent-test enforcement (`silent_test` suppresses all speaker output).
+#[inline]
+fn seq_before(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) < 0
+}
+
+/// 2–4 frame RTP jitter buffer ordering incoming packets by 16-bit RTP sequence number.
+#[derive(Clone, Debug)]
+pub struct JitterBuffer {
+    target_frames: usize,
+    max_frames: usize,
+    queue: VecDeque<RtpPacket>,
+    primed: bool,
+    next_seq: Option<u16>,
+}
+
+impl Default for JitterBuffer {
+    fn default() -> Self {
+        Self::new(2, 4)
+    }
+}
+
+impl JitterBuffer {
+    pub fn new(target_frames: usize, max_frames: usize) -> Self {
+        let target = target_frames.clamp(1, 4);
+        let max = max_frames.max(target);
+        Self {
+            target_frames: target,
+            max_frames: max,
+            queue: VecDeque::with_capacity(max),
+            primed: false,
+            next_seq: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.primed = false;
+        self.next_seq = None;
+    }
+
+    pub fn push(&mut self, pkt: RtpPacket) {
+        if let Some(expected) = self.next_seq {
+            if self.primed && seq_before(pkt.seq, expected) {
+                return;
+            }
+        }
+        if self.queue.iter().any(|p| p.seq == pkt.seq) {
+            return;
+        }
+        let pos = self.queue.iter().position(|p| seq_before(pkt.seq, p.seq)).unwrap_or(self.queue.len());
+        self.queue.insert(pos, pkt);
+        while self.queue.len() > self.max_frames {
+            if let Some(dropped) = self.queue.pop_front() {
+                self.next_seq = Some(dropped.seq.wrapping_add(1));
+            }
+        }
+        if !self.primed && self.queue.len() >= self.target_frames {
+            self.primed = true;
+            if self.next_seq.is_none() {
+                self.next_seq = self.queue.front().map(|p| p.seq);
+            }
+        }
+    }
+
+    pub fn pop_ready(&mut self) -> Option<RtpPacket> {
+        if !self.primed {
+            if self.queue.len() < self.target_frames {
+                return None;
+            }
+            self.primed = true;
+            if self.next_seq.is_none() {
+                self.next_seq = self.queue.front().map(|p| p.seq);
+            }
+        }
+        let Some(front) = self.queue.front() else {
+            self.primed = false;
+            return None;
+        };
+        if let Some(expected) = self.next_seq {
+            if front.seq != expected && self.queue.len() < self.target_frames {
+                self.next_seq = Some(expected.wrapping_add(1));
+                return None;
+            }
+        }
+        let pkt = self.queue.pop_front()?;
+        self.next_seq = Some(pkt.seq.wrapping_add(1));
+        if self.queue.is_empty() {
+            self.primed = false;
+        }
+        Some(pkt)
+    }
+}
+
 pub struct RtpMediaSession {
     pub codec: ImsCodec,
     pub payload_type: u8,
     pub dtmf_pt: u8,
+    pub amr_octet_aligned: bool,
     pub ssrc: u32,
     pub seq: u16,
     pub timestamp: u32,
@@ -211,6 +327,8 @@ pub struct RtpMediaSession {
     pub muted: bool,
     pub hold: bool,
     pub remote_addr: Option<SocketAddr>,
+    pub jitter_enabled: bool,
+    jitter: JitterBuffer,
     socket: Option<UdpSocket>,
     audio_hook: Option<Arc<dyn RtpAudioHook>>,
     pub tx_packets: u64,
@@ -239,6 +357,7 @@ impl RtpMediaSession {
             codec,
             payload_type,
             dtmf_pt,
+            amr_octet_aligned: false,
             ssrc,
             seq: 1,
             timestamp: 0,
@@ -246,6 +365,8 @@ impl RtpMediaSession {
             muted: false,
             hold: false,
             remote_addr: None,
+            jitter_enabled: false,
+            jitter: JitterBuffer::default(),
             socket: None,
             audio_hook: None,
             tx_packets: 0,
@@ -256,6 +377,11 @@ impl RtpMediaSession {
 
     pub fn set_audio_hook(&mut self, hook: Option<Arc<dyn RtpAudioHook>>) {
         self.audio_hook = hook;
+    }
+
+    pub fn set_jitter_frames(&mut self, target: usize, max: usize) {
+        self.jitter_enabled = target > 0;
+        self.jitter = JitterBuffer::new(target.max(1), max.max(1));
     }
 
     /// Binds a non-blocking RTP UDP socket to `local_ip:local_port`, optionally sets `SO_BINDTODEVICE(ifname)`,
@@ -275,6 +401,7 @@ impl RtpMediaSession {
         let bound_port = sock.local_addr()?.port();
         self.socket = Some(sock);
         self.remote_addr = remote_addr;
+        self.jitter_enabled = true;
         Ok(bound_port)
     }
 
@@ -288,16 +415,26 @@ impl RtpMediaSession {
         let payload = if self.silent_test || self.muted || self.hold {
             silence_payload_for(self.codec)
         } else if let Some(hook) = &self.audio_hook {
-            if self.codec == ImsCodec::Pcmu {
-                let mut pcm = vec![0i16; samples_per_frame];
-                let got = hook.read_tx_pcm(&mut pcm, 8000);
-                if got == 0 {
-                    silence_payload_for(self.codec)
-                } else {
-                    pcm[..samples_per_frame].iter().map(|&s| pcmu_encode_sample(s)).collect()
+            match self.codec {
+                ImsCodec::AmrWb | ImsCodec::Amr if hook.supports_codec(self.codec) => {
+                    let mut storage = Vec::with_capacity(64);
+                    if hook.read_tx_codec_frame(self.codec, &mut storage) {
+                        pack_rfc4867(self.codec == ImsCodec::AmrWb, self.amr_octet_aligned, 15, &storage)
+                            .unwrap_or_else(|| silence_payload_for(self.codec))
+                    } else {
+                        silence_payload_for(self.codec)
+                    }
                 }
-            } else {
-                silence_payload_for(self.codec)
+                ImsCodec::Pcmu => {
+                    let mut pcm = vec![0i16; samples_per_frame];
+                    let got = hook.read_tx_pcm(&mut pcm, 8000);
+                    if got == 0 {
+                        silence_payload_for(self.codec)
+                    } else {
+                        pcm[..samples_per_frame].iter().map(|&s| pcmu_encode_sample(s)).collect()
+                    }
+                }
+                _ => silence_payload_for(self.codec),
             }
         } else {
             silence_payload_for(self.codec)
@@ -357,6 +494,21 @@ impl RtpMediaSession {
         sent
     }
 
+    fn deliver_rx_packet(&self, pkt: &RtpPacket) {
+        if self.silent_test {
+            return;
+        }
+        let Some(hook) = &self.audio_hook else { return };
+        if pkt.payload_type == PT_PCMU || self.codec == ImsCodec::Pcmu {
+            let pcm: Vec<i16> = pkt.payload.iter().copied().map(pcmu_decode_sample).collect();
+            hook.on_rx_pcm(&pcm, 8000);
+        } else if matches!(self.codec, ImsCodec::AmrWb | ImsCodec::Amr) && hook.supports_codec(self.codec) {
+            for frame in unpack_rfc4867(self.codec == ImsCodec::AmrWb, self.amr_octet_aligned, &pkt.payload) {
+                let _ = hook.on_rx_codec_frame(self.codec, &frame);
+            }
+        }
+    }
+
     /// Processes an incoming RTP packet. Never invokes `audio_hook.on_rx_pcm` when `silent_test` is true.
     pub fn handle_rx_packet(&mut self, bytes: &[u8]) -> Option<RtpRxEvent> {
         let pkt = RtpPacket::decode(bytes)?;
@@ -378,18 +530,35 @@ impl RtpMediaSession {
             });
         }
 
-        if let Some(hook) = &self.audio_hook {
-            if pkt.payload_type == PT_PCMU {
-                let pcm: Vec<i16> = pkt.payload.iter().copied().map(pcmu_decode_sample).collect();
-                hook.on_rx_pcm(&pcm, 8000);
-            }
-        }
-        Some(RtpRxEvent::AudioFrame {
+        let summary = RtpRxEvent::AudioFrame {
             seq: pkt.seq,
             pt: pkt.payload_type,
             bytes: pkt.payload.len(),
             suppressed_silent: false,
-        })
+        };
+        if self.jitter_enabled {
+            self.jitter.push(pkt);
+        } else {
+            self.deliver_rx_packet(&pkt);
+        }
+        Some(summary)
+    }
+
+    /// Pops and delivers one ordered packet from the jitter buffer (called once per 20 ms tick).
+    pub fn step_rx_playout(&mut self) -> bool {
+        if self.silent_test {
+            self.jitter.clear();
+            return false;
+        }
+        if !self.jitter_enabled {
+            return false;
+        }
+        if let Some(pkt) = self.jitter.pop_ready() {
+            self.deliver_rx_packet(&pkt);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn poll_rx(&mut self) -> Vec<RtpRxEvent> {
@@ -422,9 +591,22 @@ impl RtpMediaSession {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     struct SpyHook {
         rx_calls: AtomicUsize,
+        rx_codec_frames: Mutex<Vec<Vec<u8>>>,
+        tx_codec_frame: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl SpyHook {
+        fn new() -> Self {
+            Self {
+                rx_calls: AtomicUsize::new(0),
+                rx_codec_frames: Mutex::new(Vec::new()),
+                tx_codec_frame: Mutex::new(None),
+            }
+        }
     }
 
     impl RtpAudioHook for SpyHook {
@@ -434,6 +616,22 @@ mod tests {
         fn read_tx_pcm(&self, out_mono: &mut [i16], _sample_rate_hz: u32) -> usize {
             out_mono.fill(1000);
             out_mono.len()
+        }
+        fn supports_codec(&self, codec: ImsCodec) -> bool {
+            matches!(codec, ImsCodec::AmrWb | ImsCodec::Amr)
+        }
+        fn on_rx_codec_frame(&self, _codec: ImsCodec, storage_frame: &[u8]) -> bool {
+            self.rx_calls.fetch_add(1, Ordering::Relaxed);
+            self.rx_codec_frames.lock().unwrap().push(storage_frame.to_vec());
+            true
+        }
+        fn read_tx_codec_frame(&self, _codec: ImsCodec, out: &mut Vec<u8>) -> bool {
+            if let Some(f) = self.tx_codec_frame.lock().unwrap().as_ref() {
+                out.extend_from_slice(f);
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -461,7 +659,7 @@ mod tests {
 
     #[test]
     fn silent_test_never_emits_speaker_audio() {
-        let hook = Arc::new(SpyHook { rx_calls: AtomicUsize::new(0) });
+        let hook = Arc::new(SpyHook::new());
 
         // Silent test mode: sends comfort noise / NO_DATA and suppresses rx audio callback completely.
         let mut silent_sess = RtpMediaSession::new(ImsCodec::Pcmu, PT_PCMU, PT_DTMF, 0x1111, true);
@@ -480,5 +678,64 @@ mod tests {
         live_sess.set_audio_hook(Some(hook.clone()));
         let _ = live_sess.handle_rx_packet(&tx).unwrap();
         assert_eq!(hook.rx_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn jitter_buffer_reorders_dedups_and_bounds_depth() {
+        let mut jb = JitterBuffer::new(2, 4);
+        let mk = |seq: u16| RtpPacket {
+            marker: false,
+            payload_type: PT_AMR_WB,
+            seq,
+            timestamp: u32::from(seq) * 320,
+            ssrc: 1,
+            payload: vec![seq as u8],
+        };
+
+        // Reorders out-of-order arrival across wraparound (65535 -> 0 -> 1).
+        jb.push(mk(1));
+        assert!(jb.pop_ready().is_none(), "waits until 2 frames buffered");
+        jb.push(mk(65535));
+        jb.push(mk(0));
+        jb.push(mk(0)); // duplicate ignored
+        assert_eq!(jb.len(), 3);
+
+        assert_eq!(jb.pop_ready().unwrap().seq, 65535);
+        assert_eq!(jb.pop_ready().unwrap().seq, 0);
+        assert_eq!(jb.pop_ready().unwrap().seq, 1);
+
+        // Caps at max_frames=4.
+        for s in 10..17 {
+            jb.push(mk(s));
+        }
+        assert_eq!(jb.len(), 4);
+        assert_eq!(jb.pop_ready().unwrap().seq, 13);
+    }
+
+    #[test]
+    fn amr_wb_tx_and_rx_jitter_hook_roundtrip() {
+        let hook = Arc::new(SpyHook::new());
+        let mut storage = vec![0x04u8]; // FT=0 (132 bits -> 17 bytes), Q=1
+        storage.extend((0..17).map(|i| (i * 11) as u8));
+        storage[17] &= 0xf0;
+        *hook.tx_codec_frame.lock().unwrap() = Some(storage.clone());
+
+        let mut sess = RtpMediaSession::new(ImsCodec::AmrWb, PT_AMR_WB, PT_DTMF, 0x3333, false);
+        sess.amr_octet_aligned = false;
+        sess.set_jitter_frames(2, 4);
+        sess.set_audio_hook(Some(hook.clone()));
+
+        let tx1 = sess.step_tx_frame();
+        let tx2 = sess.step_tx_frame();
+        sess.handle_rx_packet(&tx2).unwrap();
+        assert!(!sess.step_rx_playout());
+        sess.handle_rx_packet(&tx1).unwrap();
+        assert!(sess.step_rx_playout());
+        assert!(sess.step_rx_playout());
+
+        let frames = hook.rx_codec_frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], storage);
+        assert_eq!(frames[1], storage);
     }
 }

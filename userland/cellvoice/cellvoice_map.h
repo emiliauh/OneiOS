@@ -72,6 +72,12 @@ enum {
 };
 
 enum {
+	OB_CELL_AUDIO_ROUTE_EARPIECE  = 0,
+	OB_CELL_AUDIO_ROUTE_SPEAKER   = 1,
+	OB_CELL_AUDIO_ROUTE_BLUETOOTH = 2,
+};
+
+enum {
 	OB_CELL_IMS_UNREGISTERED = 0,
 	OB_CELL_IMS_REGISTERING  = 1,
 	OB_CELL_IMS_REGISTERED   = 2,
@@ -398,6 +404,24 @@ cellvoice_cx_ended_reason(uint8_t call_state, int32_t sip_code)
 		return 1L; /* CXCallEndedReasonFailed */
 	}
 	return 2L; /* CXCallEndedReasonRemoteEnded */
+}
+
+static inline uint8_t
+cellvoice_map_tu_route_flags(bool is_speaker, bool is_bluetooth)
+{
+	if (is_bluetooth) {
+		return OB_CELL_AUDIO_ROUTE_BLUETOOTH;
+	}
+	if (is_speaker) {
+		return OB_CELL_AUDIO_ROUTE_SPEAKER;
+	}
+	return OB_CELL_AUDIO_ROUTE_EARPIECE;
+}
+
+static inline bool
+cellvoice_should_send_audio_route(bool silent_test)
+{
+	return !silent_test;
 }
 
 #ifdef __cplusplus

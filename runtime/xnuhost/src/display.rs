@@ -4662,10 +4662,12 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         // is the time Android takes to free what the switch stopped, and session.rs refreshes ram=auto right after
         // this. Without it the refresh came 0.5 s too early on the S25 Ultra's 832x1802 row (0.1.53-s25u.19: the
         // guest kept 3584 MiB, where every session that waited got 5376-5632 MiB) and iOS ran out of memory.
-        if let Some((_, flags)) = helper_report(listen.as_ref(), &mut first_client) {
+        if let Some((p, flags)) = helper_report(listen.as_ref(), &mut first_client) {
             first_flags = flags;
+            (Some(p), true, false)
+        } else {
+            (None, false, false)
         }
-        (None, false, false)
     } else if session && !pinned {
         let report =
             if backend == DisplayBackend::Shm { helper_report(listen.as_ref(), &mut first_client) } else { None };
@@ -4782,7 +4784,20 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         }
     }
     if pinned && session {
-        logi!("display: the mode is the configured one (width, height, hz); the panel's was not asked for");
+        if reported {
+            let p = panel.unwrap();
+            logi!(
+                "display: the display helper reports the panel at {}x{}, {} Hz (using configured {}x{} at {} Hz)",
+                p.width,
+                p.height,
+                p.hz,
+                c.width,
+                c.height,
+                c.hz
+            );
+        } else {
+            logi!("display: the mode is the configured one (width, height, hz); the panel's was not asked for");
+        }
     } else if reported {
         let p = panel.unwrap();
         logi!("display: the display helper reports the panel at {}x{}, {} Hz", p.width, p.height, p.hz);

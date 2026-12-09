@@ -57,8 +57,18 @@ public final class OneiOSDisplay {
 
     private static int usage() {
         log("usage: oneios-display (--session DIR | --socket PATH) [--takeover] [--wait SECONDS] [--logical WxH]"
-            + " [--hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear] [--no-projection] [--no-direct]");
+            + " [--hz N] [--min-hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear] [--no-projection] [--no-direct]");
         return 2;
+    }
+
+    static int parseMinHz(String raw) {
+        if (raw == null || raw.isEmpty()) return 0;
+        try {
+            int value = Integer.parseInt(raw.trim());
+            return value > 0 ? value : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
     }
 
     /** The value of a --dataspace name; -2 for a name that is not one. */
@@ -80,7 +90,7 @@ public final class OneiOSDisplay {
 
     private static int run(String[] args) throws Exception {
         String socket = null, lib = null, ready = null;
-        int wait = 30, hz = 0, format = BGRA_8888, dataspace = -1;
+        int wait = 30, hz = 0, minHz = -1, format = BGRA_8888, dataspace = -1;
         boolean takeover = false, projection = true, direct = true;
         int[] logical = null;
         for (int i = 0; i < args.length; i++) {
@@ -95,12 +105,14 @@ public final class OneiOSDisplay {
             else if (a.equals("--lib")) lib = v;
             else if (a.equals("--wait")) wait = Integer.parseInt(v);
             else if (a.equals("--hz")) hz = Integer.parseInt(v);
+            else if (a.equals("--min-hz")) minHz = Math.max(0, Integer.parseInt(v));
             else if (a.equals("--logical")) { String[] p = v.split("x"); logical = new int[]{Integer.parseInt(p[0]), Integer.parseInt(p[1])}; }
             else if (a.equals("--format")) format = v.equals("rgbx") ? RGBX_8888 : BGRA_8888;
             else if (a.equals("--dataspace")) { dataspace = dataspace(v); if (dataspace == -2) return usage(); }
             else return usage();
         }
         if (socket == null || lib == null) return usage();
+        if (minHz < 0) minHz = parseMinHz(System.getenv("ONEIOS_DISPLAY_MIN_HZ"));
         System.load(lib);
         SC = Class.forName("android.view.SurfaceControl");
         TX = Class.forName("android.view.SurfaceControl$Transaction");
@@ -111,7 +123,7 @@ public final class OneiOSDisplay {
 
         // Then the panel, then the frame: in a session xnuhost sizes the guest's frame from this report.
         Object transaction = TX.getConstructor().newInstance();
-        int[] panel = panel(transaction, takeover && projection, takeover, logical);
+        int[] panel = panel(transaction, takeover && projection, takeover, logical, minHz);
         log("reporting the panel to xnuhost: " + panel[0] + "x" + panel[1] + " at " + panel[2] + " Hz");
         if (!nHello(handle, panel[0], panel[1], panel[2], direct)) { nClose(handle); return 3; }
         int[] guest = nInfo(handle);
@@ -226,7 +238,7 @@ public final class OneiOSDisplay {
      * is then the panel's own pixels. Otherwise nothing of the display is changed: the logical size comes
      * from the display manager (One UI running), --logical, or the active mode.
      */
-    private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical) {
+    private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical, int minHz) {
         Object token = null;
         int[] mode = null;                 // pick(): active width, height, hz; native width, height, hz, id; active id
         boolean stagedSize = false;
@@ -252,7 +264,7 @@ public final class OneiOSDisplay {
                 boolean asked;
                 try {
                     asked = nativeMode(SC, TX, binder, tryResize ? rect : null, transaction, token,
-                        mode[6], mode[5], tryResize ? mode[3] : 0, tryResize ? mode[4] : 0, false);
+                        mode[6], mode[5], tryResize ? mode[3] : 0, tryResize ? mode[4] : 0, false, minHz);
                     if (asked && tryResize) stagedSize = true;
                     if (asked && !was) {
                         mode = waitForNative(displayId, token, mode, signal ? 10 : 20);
@@ -381,16 +393,21 @@ public final class OneiOSDisplay {
     }
 
     static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Object transaction, Object token, int id, int hz) {
-        return nativeMode(sc, tx, binder, null, transaction, token, id, hz, 0, 0);
+        return nativeMode(sc, tx, binder, null, transaction, token, id, hz, 0, 0, 0);
     }
 
     static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Class<?> rect,
             Object transaction, Object token, int id, int hz, int projW, int projH) {
-        return nativeMode(sc, tx, binder, rect, transaction, token, id, hz, projW, projH, projW > 0 && projH > 0);
+        return nativeMode(sc, tx, binder, rect, transaction, token, id, hz, projW, projH, 0);
+    }
+
+    static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Class<?> rect,
+            Object transaction, Object token, int id, int hz, int projW, int projH, int minHz) {
+        return nativeMode(sc, tx, binder, rect, transaction, token, id, hz, projW, projH, projW > 0 && projH > 0, minHz);
     }
 
     private static boolean nativeMode(Class<?> sc, Class<?> tx, Class<?> binder, Class<?> rect,
-            Object transaction, Object token, int id, int hz, int projW, int projH, boolean startChange) {
+            Object transaction, Object token, int id, int hz, int projW, int projH, boolean startChange, int minHz) {
         try {
             if (startChange && projW > 0 && projH > 0 && transaction != null && tx != null) {
                 signalResolutionChange(tx, binder, transaction, token, true);
@@ -399,18 +416,19 @@ public final class OneiOSDisplay {
             if (specs == null) throw new IllegalStateException("no desired mode specs");
             specs.getClass().getField("defaultMode").setInt(specs, id);
             try { specs.getClass().getField("allowGroupSwitching").setBoolean(specs, true); } catch (NoSuchFieldException older) { /* Android 11 */ }
+            float minRate = (minHz > 0 && minHz <= hz) ? (float) minHz : 0f;
             for (String name : new String[]{"primaryRanges", "appRequestRanges"}) {
                 try {
                     Object ranges = specs.getClass().getField(name).get(specs);
                     for (String part : new String[]{"physical", "render"}) {
                         Object range = ranges.getClass().getField(part).get(ranges);
-                        range.getClass().getField("min").setFloat(range, 0f);
+                        range.getClass().getField("min").setFloat(range, minRate);
                         range.getClass().getField("max").setFloat(range, (float) hz);
                     }
                 } catch (NoSuchFieldException older) {
                     // Android 13 and earlier: four floats on the specs themselves
                     String prefix = name.equals("primaryRanges") ? "primaryRefreshRate" : "appRequestRefreshRate";
-                    specs.getClass().getField(prefix + "Min").setFloat(specs, 0f);
+                    specs.getClass().getField(prefix + "Min").setFloat(specs, minRate);
                     specs.getClass().getField(prefix + "Max").setFloat(specs, (float) hz);
                 }
             }
@@ -431,7 +449,8 @@ public final class OneiOSDisplay {
                     tx.getMethod("apply").invoke(transaction);
                 }
             }
-            log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz)"
+            log("asked surfaceflinger for the native mode (id " + id + ", "
+                + (minRate > 0f ? (minHz + ".." + hz + " Hz") : ("up to " + hz + " Hz")) + ")"
                 + (via[0] != null ? " via " + via[0] : ""));
             return true;
         } catch (Throwable refused) {

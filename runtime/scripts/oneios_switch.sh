@@ -564,9 +564,11 @@ check_list() {
 #   55.7 C). The floors (scaling_min_freq, cpufreq_min_limit) and the GPU are lifted in both. The Android takeover's
 #   cell cap scales from what is written here (its top: the third column of control/base/clocks).
 CLOCKS_TOP=hardware
+HOST_DEVICE=""
 clocks_top_pick() { # <xnuhost to ask>
     ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
     case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
+    case "$ci" in *" device="*) HOST_DEVICE=${ci#* device=}; HOST_DEVICE=${HOST_DEVICE%% *} ;; *) HOST_DEVICE="" ;; esac
     echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
 }
 clock_top() { # <list of numbers>: the largest
@@ -2076,6 +2078,24 @@ elif [ -f "$DH" ] && [ ! -L "$DH" ] && [ -x "$DH" ] && root_only "$DH"; then
     # This session's log only: the boot screen's hand-off (display_up) reads its markers, and a
     # "first frame posted" of an earlier session must not end this session's boot screen early.
     [ -f "$CTL/display.log" ] && mv -f "$CTL/display.log" "$CTL/display.log.1" 2>/dev/null
+    # Propagate optional ONEIOS_DISPLAY_MIN_HZ to oneios-display -> app_process -> OneiOSDisplay.
+    # xnuhost applies host_device.env only inside its own --inner namespace process; this outer One UI
+    # process launches oneios-display, so default 120 Hz LTPO lock for galaxy-s25-ultra unless already set
+    # or capped down in xnuhost.conf (hz=/display-hz=).
+    if [ -z "${ONEIOS_DISPLAY_MIN_HZ+x}" ]; then
+        _d_dev=${HOST_DEVICE:-}
+        if [ -z "$_d_dev" ]; then
+            case "${P_MODEL:-}:${P_DEVICE:-}:${P_SOC:-}" in
+                SM-S938*:pa3q:SM8750) _d_dev=galaxy-s25-ultra ;;
+            esac
+        fi
+        _d_hz=$(takeover_conf hz)
+        _d_preset=$(takeover_conf display-hz)
+        if [ "$_d_dev" = galaxy-s25-ultra ] && [ "${_d_hz:-120}" = 120 ] && { [ -z "$_d_preset" ] || [ "$_d_preset" = auto ] || [ "$_d_preset" = 120 ]; }; then
+            ONEIOS_DISPLAY_MIN_HZ=120
+        fi
+    fi
+    [ -n "${ONEIOS_DISPLAY_MIN_HZ:-}" ] && export ONEIOS_DISPLAY_MIN_HZ
     "$BB" setsid "$DH" --session "$SESSION" --takeover --wait 60 </dev/null >>"$CTL/display.log" 2>&1 &
     DP=$!
     echo "$DP" > "$CTL/display.pid"

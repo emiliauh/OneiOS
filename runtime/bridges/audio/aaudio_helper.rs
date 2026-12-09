@@ -91,9 +91,13 @@
 //! overflows, slips, silence cut, the ring's fill, the level against its need, the latency.
 
 use super::proto::{
-    AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_STATE, AU_STOP, AU_TOLD,
+    au_bytes_message, au_message, samples, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START,
+    AU_STATE, AU_STOP, AU_TOLD, AU_VOICE_CODEC_AMR_NB, AU_VOICE_CODEC_AMR_WB, AU_VOICE_CODEC_PCM, AU_VOICE_ROUTE,
+    AU_VOICE_ROUTE_EARPIECE, AU_VOICE_ROUTE_SPEAKER, AU_VOICE_RX_CODEC, AU_VOICE_START, AU_VOICE_STOP,
+    AU_VOICE_TX_CODEC,
 };
 use crate::proto::Wire;
+use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -115,14 +119,20 @@ pub const SHARING_SHARED: i32 = 1;
 /// AAudio_setMMapPolicy's values (AAudioTesting.h).
 pub const POLICY_NEVER: i32 = 1;
 pub const POLICY_AUTO: i32 = 2;
+/// AAudio usage & content type (aaudio/AAudio.h).
+pub const USAGE_MEDIA: i32 = 1;
+pub const USAGE_VOICE_COMMUNICATION: i32 = 2;
+pub const CONTENT_TYPE_SPEECH: i32 = 1;
+pub const CONTENT_TYPE_MUSIC: i32 = 2;
 /// AAudio input presets (aaudio/AAudio.h).
 pub const INPUT_PRESET_GENERIC: i32 = 1;
 pub const INPUT_PRESET_CAMCORDER: i32 = 5;
 pub const INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
+pub const INPUT_PRESET_VOICE_COMMUNICATION: i32 = 7;
 pub const INPUT_PRESET_UNPROCESSED: i32 = 9;
 
-/// What a stream is opened with (the builder's settings; the format is always PCM_I16, the speaker usage MEDIA and
-/// content MUSIC, the microphone preset from `input_preset`).
+/// What a stream is opened with (the builder's settings; the format is always PCM_I16, media streams pass
+/// `USAGE_MEDIA`/`CONTENT_TYPE_MUSIC`, voice calls pass `USAGE_VOICE_COMMUNICATION`/`CONTENT_TYPE_SPEECH`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamRequest {
     pub output: bool,
@@ -131,6 +141,9 @@ pub struct StreamRequest {
     pub perf: i32,
     pub sharing: i32,
     pub input_preset: i32,
+    pub usage: i32,
+    pub content_type: i32,
+    pub device_id: i32,
 }
 
 /// Which of libaudioclient's AudioSystem volume calls were found (by their mangled names).
@@ -155,6 +168,10 @@ pub trait AAudio: Send + Sync {
     fn volume_max(&self) -> (i32, i32);
     /// setVolumeIndexForAttributes(media, index, [muted false,] speaker): its status. The `muted` form when there is one.
     fn set_volume_index(&self, index: i32) -> i32;
+    /// Selects communication output routing (`AU_VOICE_ROUTE_*`: earpiece, speakerphone, bluetooth).
+    fn set_voice_route(&self, _route: u32) -> bool {
+        false
+    }
 }
 
 /// One AAudio stream; every call may come from any thread (AAudio's own rules).
@@ -1132,7 +1149,17 @@ impl Helper {
         sharing: i32,
         input_preset: i32,
     ) -> Option<Arc<dyn AStream>> {
-        match self.aaudio.open(&StreamRequest { output, rate, channels, perf, sharing, input_preset }) {
+        match self.aaudio.open(&StreamRequest {
+            output,
+            rate,
+            channels,
+            perf,
+            sharing,
+            input_preset,
+            usage: USAGE_MEDIA,
+            content_type: CONTENT_TYPE_MUSIC,
+            device_id: 0,
+        }) {
             Ok(s) => Some(s),
             Err(rc) => {
                 eprintln!(
@@ -2453,6 +2480,547 @@ pub fn main_with(args: &[String], aaudio: Arc<dyn AAudio>) -> i32 {
     // SAFETY: the descriptor xnuhost handed this process (its end of the pair), owned from here.
     let sock = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     Helper::new(sock, aaudio).run()
+}
+
+// ---- two-way VoLTE voice helper (`oneios-audio --voice FD`) ---------------------------------------
+
+/// Synchronous voice-frame codec adapter (AMR-WB / AMR-NB IF1 `[ToC | speech_bytes]` <-> mono PCM16).
+pub trait VoiceCodec: Send {
+    fn encode(&mut self, pcm_mono: &[i16], out: &mut Vec<u8>) -> bool;
+    fn decode(&mut self, frame: &[u8], out_pcm: &mut Vec<i16>) -> bool;
+}
+
+/// Factory creating AMR-WB / AMR-NB codecs for `--voice` mode (implemented with `dlopen("libmediandk.so")` on Android).
+pub trait VoiceCodecFactory: Send + Sync {
+    fn create_amr_wb(&self) -> Option<Box<dyn VoiceCodec>>;
+    fn create_amr_nb(&self) -> Option<Box<dyn VoiceCodec>>;
+}
+
+/// Fallback factory used when no platform codec library is loaded.
+#[derive(Debug, Default)]
+pub struct NoopVoiceCodecFactory;
+
+impl VoiceCodecFactory for NoopVoiceCodecFactory {
+    fn create_amr_wb(&self) -> Option<Box<dyn VoiceCodec>> {
+        None
+    }
+    fn create_amr_nb(&self) -> Option<Box<dyn VoiceCodec>> {
+        None
+    }
+}
+
+/// Resamples mono PCM16 between voice rates (`8000`/`16000`/`48000`), using boxcar anti-alias decimation for integer
+/// downsampling (such as 48 kHz -> 16 kHz / 8 kHz) and linear interpolation otherwise.
+pub fn resample_pcm_mono(input: &[i16], in_rate: u32, out_rate: u32, out: &mut Vec<i16>) {
+    out.clear();
+    if input.is_empty() {
+        return;
+    }
+    if in_rate == out_rate || in_rate == 0 || out_rate == 0 {
+        out.extend_from_slice(input);
+        return;
+    }
+    if in_rate > out_rate && in_rate % out_rate == 0 {
+        let factor = (in_rate / out_rate) as usize;
+        let frames = input.len() / factor;
+        out.reserve(frames);
+        for chunk in input.chunks_exact(factor) {
+            let sum: i32 = chunk.iter().map(|&s| i32::from(s)).sum();
+            out.push((sum / factor as i32) as i16);
+        }
+        return;
+    }
+    let out_len = ((input.len() as u64 * u64::from(out_rate)) / u64::from(in_rate)).max(1) as usize;
+    out.reserve(out_len);
+    for i in 0..out_len {
+        let num = (i as u64) * (in_rate as u64);
+        let idx = (num / u64::from(out_rate)) as usize;
+        let frac_num = num % u64::from(out_rate);
+        let a = input[idx.min(input.len() - 1)];
+        let b = input[(idx + 1).min(input.len() - 1)];
+        let interp = i64::from(a) + ((i64::from(b) - i64::from(a)) * frac_num as i64) / i64::from(out_rate);
+        out.push(interp.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
+    }
+}
+
+fn pcm_to_stream_channels(mono: &[i16], channels: u32, out: &mut Vec<i16>) {
+    out.clear();
+    if channels <= 1 {
+        out.extend_from_slice(mono);
+        return;
+    }
+    let ch = channels as usize;
+    out.reserve(mono.len() * ch);
+    for &s in mono {
+        for _ in 0..ch {
+            out.push(s);
+        }
+    }
+}
+
+fn stream_to_pcm_mono(interleaved: &[i16], frames: usize, channels: u32, out: &mut Vec<i16>) {
+    out.clear();
+    let ch = channels.max(1) as usize;
+    if ch == 1 {
+        let n = frames.min(interleaved.len());
+        out.extend_from_slice(&interleaved[..n]);
+        return;
+    }
+    let avail = frames.min(interleaved.len() / ch);
+    out.reserve(avail);
+    for f in 0..avail {
+        let base = f * ch;
+        let sum: i32 = interleaved[base..base + ch].iter().map(|&s| i32::from(s)).sum();
+        out.push((sum / ch as i32) as i16);
+    }
+}
+
+struct VoiceState {
+    active: bool,
+    generation: u64,
+    target_rate: u32,
+    codec: u8,
+    route: u32,
+    rx_queue: VecDeque<Vec<i16>>,
+    rx_codec_dec: Option<(u8, Box<dyn VoiceCodec>)>,
+    spk: Option<Arc<dyn AStream>>,
+    mic: Option<Arc<dyn AStream>>,
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            generation: 0,
+            target_rate: 16_000,
+            codec: AU_VOICE_CODEC_PCM,
+            route: AU_VOICE_ROUTE_EARPIECE,
+            rx_queue: VecDeque::with_capacity(16),
+            rx_codec_dec: None,
+            spk: None,
+            mic: None,
+        }
+    }
+}
+
+/// Host-side voice call audio helper (`oneios-audio --voice FD`).
+pub struct VoiceHelper {
+    sock: OwnedFd,
+    sock_send: Mutex<()>,
+    aaudio: Arc<dyn AAudio>,
+    codecs: Arc<dyn VoiceCodecFactory>,
+    state: Mutex<VoiceState>,
+    rx_cv: Condvar,
+    spk_thread: Mutex<Option<JoinHandle<()>>>,
+    mic_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl VoiceHelper {
+    /// Constructs a voice helper bound to `sock`.
+    pub fn new(sock: OwnedFd, aaudio: Arc<dyn AAudio>, codecs: Arc<dyn VoiceCodecFactory>) -> Arc<Self> {
+        Arc::new(Self {
+            sock,
+            sock_send: Mutex::new(()),
+            aaudio,
+            codecs,
+            state: Mutex::new(VoiceState::default()),
+            rx_cv: Condvar::new(),
+            spk_thread: Mutex::new(None),
+            mic_thread: Mutex::new(None),
+        })
+    }
+
+    fn send_pkt(&self, bytes: &[u8]) -> Result<(), i32> {
+        let _g = locked(&self.sock_send);
+        // SAFETY: `self.sock` is an open SEQPACKET socket and `bytes` is a valid slice.
+        let n = unsafe { libc::send(self.sock.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+        if n < 0 {
+            Err(errno())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn open_voice_speaker(&self, rate: u32) -> Option<Arc<dyn AStream>> {
+        let attempts = [(rate, 1), (rate, 2), (RATE, 1), (RATE, 2)];
+        for (r, ch) in attempts {
+            if let Ok(s) = self.aaudio.open(&StreamRequest {
+                output: true,
+                rate: r,
+                channels: ch,
+                perf: PERF_NONE,
+                sharing: SHARING_SHARED,
+                input_preset: 0,
+                usage: USAGE_VOICE_COMMUNICATION,
+                content_type: CONTENT_TYPE_SPEECH,
+                device_id: 0,
+            }) {
+                let rc = s.request_start();
+                if rc == AAUDIO_OK {
+                    return Some(s);
+                }
+                s.close();
+            }
+        }
+        None
+    }
+
+    fn open_voice_mic(&self, rate: u32) -> Option<Arc<dyn AStream>> {
+        let presets = [INPUT_PRESET_VOICE_COMMUNICATION, INPUT_PRESET_VOICE_RECOGNITION, INPUT_PRESET_GENERIC];
+        for (r, ch) in [(rate, 1), (rate, 2), (RATE, 1), (RATE, 2)] {
+            for &preset in &presets {
+                if let Ok(s) = self.aaudio.open(&StreamRequest {
+                    output: false,
+                    rate: r,
+                    channels: ch,
+                    perf: PERF_NONE,
+                    sharing: SHARING_SHARED,
+                    input_preset: preset,
+                    usage: USAGE_VOICE_COMMUNICATION,
+                    content_type: CONTENT_TYPE_SPEECH,
+                    device_id: 0,
+                }) {
+                    let rc = s.request_start();
+                    if rc == AAUDIO_OK {
+                        return Some(s);
+                    }
+                    s.close();
+                }
+            }
+        }
+        None
+    }
+
+    fn create_codec(&self, codec: u8) -> Option<Box<dyn VoiceCodec>> {
+        match codec {
+            AU_VOICE_CODEC_AMR_WB => self.codecs.create_amr_wb(),
+            AU_VOICE_CODEC_AMR_NB => self.codecs.create_amr_nb(),
+            _ => None,
+        }
+    }
+
+    fn start_call(self: &Arc<Self>, rate: u32, codec: u8, route: u32) {
+        self.stop_call();
+        let target_rate = match rate {
+            8000 | 16000 | 48000 => rate,
+            _ if codec == AU_VOICE_CODEC_AMR_NB => 8000,
+            _ => 16000,
+        };
+        let _ = self.aaudio.set_voice_route(route);
+        let spk = self.open_voice_speaker(target_rate);
+        let mic = self.open_voice_mic(target_rate);
+        let rx_dec = self.create_codec(codec).map(|c| (codec, c));
+        let tx_enc = self.create_codec(codec);
+        let spk_ok = spk.is_some();
+        let mic_ok = mic.is_some();
+
+        let my_gen = {
+            let mut st = locked(&self.state);
+            st.generation = st.generation.wrapping_add(1);
+            st.active = true;
+            st.target_rate = target_rate;
+            st.codec = codec;
+            st.route = route;
+            st.rx_queue.clear();
+            st.rx_codec_dec = rx_dec;
+            st.spk = spk.clone();
+            st.mic = mic.clone();
+            st.generation
+        };
+        eprintln!(
+            "oneios-audio: voice start rate={} codec={} route={} spk={} mic={} amr_dec={}",
+            target_rate,
+            codec,
+            route,
+            spk_ok,
+            mic_ok,
+            locked(&self.state).rx_codec_dec.is_some()
+        );
+
+        if let Some(spk_stream) = spk {
+            let me = Arc::clone(self);
+            if let Ok(t) = xh_core::thread::spawn("voice-spk", move || me.speaker_loop(my_gen, target_rate, spk_stream))
+            {
+                *locked(&self.spk_thread) = Some(t);
+            }
+        }
+        if let Some(mic_stream) = mic {
+            let me = Arc::clone(self);
+            if let Ok(t) =
+                xh_core::thread::spawn("voice-mic", move || me.mic_loop(my_gen, target_rate, codec, tx_enc, mic_stream))
+            {
+                *locked(&self.mic_thread) = Some(t);
+            }
+        }
+        demote_realtime();
+    }
+
+    fn stop_call(&self) {
+        let (spk, mic) = {
+            let mut st = locked(&self.state);
+            st.active = false;
+            st.generation = st.generation.wrapping_add(1);
+            st.rx_queue.clear();
+            st.rx_codec_dec = None;
+            (st.spk.take(), st.mic.take())
+        };
+        self.rx_cv.notify_all();
+        if let Some(s) = &spk {
+            let _ = s.request_stop();
+        }
+        if let Some(m) = &mic {
+            let _ = m.request_stop();
+        }
+        if let Some(t) = locked(&self.spk_thread).take() {
+            let _ = t.join();
+        }
+        if let Some(t) = locked(&self.mic_thread).take() {
+            let _ = t.join();
+        }
+        if let Some(s) = spk {
+            s.close();
+        }
+        if let Some(m) = mic {
+            m.close();
+        }
+    }
+
+    fn push_rx_pcm(&self, pcm_mono: Vec<i16>) {
+        if pcm_mono.is_empty() {
+            return;
+        }
+        let mut st = locked(&self.state);
+        if !st.active {
+            return;
+        }
+        while st.rx_queue.len() >= 12 {
+            st.rx_queue.pop_front();
+        }
+        st.rx_queue.push_back(pcm_mono);
+        self.rx_cv.notify_one();
+    }
+
+    fn decode_rx_codec_and_push(&self, codec: u8, frame: &[u8]) {
+        if frame.is_empty() {
+            return;
+        }
+        let mut pcm = Vec::new();
+        {
+            let mut st = locked(&self.state);
+            if !st.active {
+                return;
+            }
+            if st.rx_codec_dec.as_ref().is_none_or(|(c, _)| *c != codec) {
+                st.rx_codec_dec = self.create_codec(codec).map(|c| (codec, c));
+            }
+            if let Some((_, dec)) = st.rx_codec_dec.as_mut() {
+                if !dec.decode(frame, &mut pcm) {
+                    return;
+                }
+            }
+        }
+        if !pcm.is_empty() {
+            self.push_rx_pcm(pcm);
+        }
+    }
+
+    fn speaker_loop(self: Arc<Self>, my_gen: u64, src_rate: u32, spk: Arc<dyn AStream>) {
+        let spk_rate = u32::try_from(spk.sample_rate()).unwrap_or(src_rate).max(8000);
+        let spk_ch = u32::try_from(spk.channel_count()).unwrap_or(1).max(1);
+        let mut resampled = Vec::new();
+        let mut interleaved = Vec::new();
+        loop {
+            let pcm = {
+                let mut st = locked(&self.state);
+                while st.active && st.generation == my_gen && st.rx_queue.is_empty() {
+                    let (guard, _) =
+                        self.rx_cv.wait_timeout(st, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                }
+                if !st.active || st.generation != my_gen {
+                    break;
+                }
+                st.rx_queue.pop_front()
+            };
+            let Some(mono) = pcm else { continue };
+            resample_pcm_mono(&mono, src_rate, spk_rate, &mut resampled);
+            pcm_to_stream_channels(&resampled, spk_ch, &mut interleaved);
+            let frames = resampled.len() as i32;
+            if frames > 0 {
+                let n = spk.write(&interleaved, frames, 40_000_000);
+                if n < 0 {
+                    if n == AAUDIO_ERROR_DISCONNECTED {
+                        eprintln!("oneios-audio: voice speaker disconnected");
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    fn mic_loop(
+        self: Arc<Self>,
+        my_gen: u64,
+        target_rate: u32,
+        codec: u8,
+        mut enc: Option<Box<dyn VoiceCodec>>,
+        mic: Arc<dyn AStream>,
+    ) {
+        let mic_rate = u32::try_from(mic.sample_rate()).unwrap_or(target_rate).max(8000);
+        let mic_ch = u32::try_from(mic.channel_count()).unwrap_or(1).max(1);
+        let period_frames = (mic_rate / 50).clamp(160, 960) as usize;
+        let mut raw = vec![0i16; period_frames * mic_ch as usize];
+        let mut mono = Vec::with_capacity(period_frames);
+        let mut resampled = Vec::with_capacity((target_rate / 50) as usize);
+        let mut encoded = Vec::with_capacity(128);
+        loop {
+            {
+                let st = locked(&self.state);
+                if !st.active || st.generation != my_gen {
+                    break;
+                }
+            }
+            let got = mic.read(&mut raw, period_frames as i32, 40_000_000);
+            if got < 0 {
+                if got == AAUDIO_ERROR_DISCONNECTED {
+                    eprintln!("oneios-audio: voice mic disconnected");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            if got == 0 {
+                continue;
+            }
+            stream_to_pcm_mono(&raw, got as usize, mic_ch, &mut mono);
+            resample_pcm_mono(&mono, mic_rate, target_rate, &mut resampled);
+            if resampled.is_empty() {
+                continue;
+            }
+            let mut sent_codec = false;
+            if codec != AU_VOICE_CODEC_PCM {
+                if let Some(c) = enc.as_mut() {
+                    encoded.clear();
+                    if c.encode(&resampled, &mut encoded) && !encoded.is_empty() {
+                        let pkt = au_bytes_message(
+                            AuHeader {
+                                kind: AU_VOICE_TX_CODEC,
+                                output: 0,
+                                channels: 1,
+                                reserved: codec,
+                                value: encoded.len() as u32,
+                            },
+                            &encoded,
+                        );
+                        let _ = self.send_pkt(&pkt);
+                        sent_codec = true;
+                    }
+                }
+            }
+            if !sent_codec {
+                let pkt = au_message(
+                    AuHeader {
+                        kind: AU_PCM,
+                        output: 0,
+                        channels: 1,
+                        value: resampled.len() as u32,
+                        ..Default::default()
+                    },
+                    &resampled,
+                );
+                let _ = self.send_pkt(&pkt);
+            }
+        }
+    }
+
+    /// Runs the `--voice` event loop until the parent closes the socket.
+    pub fn run(self: &Arc<Self>) -> i32 {
+        let mut packet = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
+        loop {
+            let mut wait = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let pr = unsafe { libc::poll(&mut wait, 1, 250) };
+            if pr < 0 {
+                if errno() == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            if pr == 0 {
+                continue;
+            }
+            // SAFETY: `packet` is a valid buffer of length `packet.len()`.
+            let got = unsafe {
+                libc::recv(self.sock.as_raw_fd(), packet.as_mut_ptr().cast(), packet.len(), libc::MSG_DONTWAIT)
+            };
+            if got < 0 {
+                match errno() {
+                    libc::EAGAIN | libc::EINTR => continue,
+                    _ => break,
+                }
+            }
+            if got == 0 {
+                break;
+            }
+            let got = got as usize;
+            if got < AU_HEADER {
+                continue;
+            }
+            let h = AuHeader::read_from(&packet);
+            let body = &packet[AU_HEADER..got];
+            match h.kind {
+                AU_VOICE_START => {
+                    let route = if body.len() >= 4 {
+                        u32::from_le_bytes([body[0], body[1], body[2], body[3]])
+                    } else {
+                        AU_VOICE_ROUTE_EARPIECE
+                    };
+                    self.start_call(h.value, h.reserved, route);
+                }
+                AU_VOICE_STOP => {
+                    self.stop_call();
+                }
+                AU_VOICE_ROUTE => {
+                    let ok = self.aaudio.set_voice_route(h.value);
+                    let mut st = locked(&self.state);
+                    st.route = h.value;
+                    if !ok && h.value == AU_VOICE_ROUTE_SPEAKER {
+                        eprintln!("oneios-audio: voice route speaker unavailable on this host");
+                    }
+                }
+                AU_VOICE_RX_CODEC => {
+                    let take = body.len().min(h.value as usize);
+                    self.decode_rx_codec_and_push(h.reserved, &body[..take]);
+                }
+                AU_PCM => {
+                    let count = (body.len() / 2).min(h.value as usize);
+                    if count > 0 {
+                        let mono: Vec<i16> = samples(&body[..count * 2]).collect();
+                        self.push_rx_pcm(mono);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.stop_call();
+        eprintln!("oneios-audio: voice socket closed: exit");
+        0
+    }
+}
+
+/// Entrypoint for `oneios-audio --voice SOCKET_FD`.
+pub fn main_voice_with(args: &[String], aaudio: Arc<dyn AAudio>, codecs: Arc<dyn VoiceCodecFactory>) -> i32 {
+    if args.len() != 3 || args[1] != "--voice" {
+        eprintln!("usage: oneios-audio --voice SOCKET_FD (started by xnuhost)");
+        return 2;
+    }
+    // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+    let fd: i32 = xh_core::parse::leading_i64(&args[2], 10).map_or(0, |(v, _)| v as i32);
+    // SAFETY: the descriptor xnuhost handed this process (its end of the pair), owned from here.
+    let sock = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    VoiceHelper::new(sock, aaudio, codecs).run()
 }
 
 #[cfg(test)]

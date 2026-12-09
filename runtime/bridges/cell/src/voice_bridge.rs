@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---- OB_CH_CELL Voice Wire Constants & Fixed-Size Little-Endian Structs --------------------------------------------
 
@@ -512,6 +512,13 @@ impl VoiceBridge {
                 let any_silent = cmd.is_silent_test() || self.calls.values().any(|c| c.silent_test);
                 if !any_silent {
                     self.audio_route = cmd.dtmf;
+                    if let Some(hook) = &self.ims.audio_hook {
+                        hook.set_route(self.audio_route);
+                    }
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!("cell: voice: audio_route={}", self.audio_route),
+                    );
                 }
                 None
             }
@@ -558,10 +565,14 @@ impl VoiceBridge {
             self.next_call_id += 1;
             id
         };
-        let silent = cmd.is_silent_test();
+        let silent = cmd.is_silent_test() || self.ims.silent_test_default;
         let rtp_port = self.rtp_base_port + ((call_id as u16 & 0x3f) * 2);
 
         if clean_addr.is_empty() {
+            onebridges::log::log(
+                onebridges::log::Level::Info,
+                &format!("cell: voice: dial call={call_id} transport=none addr_len=0 silent={}", u8::from(silent)),
+            );
             let ev = ObCellVoiceEvent {
                 seq: self.next_seq(),
                 call_id,
@@ -580,6 +591,14 @@ impl VoiceBridge {
         if self.ims.reg_state() == ImsRegState::Registered {
             match self.ims.dial(call_id, &clean_addr, rtp_port, silent) {
                 Ok(()) => {
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!(
+                            "cell: voice: dial call={call_id} transport=ims addr_len={} silent={}",
+                            clean_addr.len(),
+                            u8::from(silent)
+                        ),
+                    );
                     self.calls.insert(
                         call_id,
                         BridgeCall {
@@ -607,8 +626,11 @@ impl VoiceBridge {
                     self.emit_event(&ev);
                     return ev;
                 }
-                Err(_) => {
-                    // Fall through to CS IRadioVoice if available (unless silent_test disables CS radio).
+                Err(e) => {
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!("cell: voice: ims dial call={call_id} failed ({e}); checking CS fallback"),
+                    );
                 }
             }
         }
@@ -616,6 +638,14 @@ impl VoiceBridge {
         if let Some(radio) = &self.voice_radio {
             let dial = DialInfo { address: clean_addr.clone(), clir: 0, uus_info: Vec::new() };
             if radio.dial(&dial, timeout).is_ok() {
+                onebridges::log::log(
+                    onebridges::log::Level::Info,
+                    &format!(
+                        "cell: voice: dial call={call_id} transport=cs addr_len={} silent={}",
+                        clean_addr.len(),
+                        u8::from(silent)
+                    ),
+                );
                 self.calls.insert(
                     call_id,
                     BridgeCall {
@@ -645,6 +675,15 @@ impl VoiceBridge {
             }
         }
 
+        onebridges::log::log(
+            onebridges::log::Level::Info,
+            &format!(
+                "cell: voice: dial call={call_id} transport=none addr_len={} silent={} failed",
+                clean_addr.len(),
+                u8::from(silent)
+            ),
+        );
+
         let ev = ObCellVoiceEvent {
             seq: self.next_seq(),
             call_id,
@@ -660,7 +699,7 @@ impl VoiceBridge {
     }
 
     fn cmd_accept(&mut self, cmd: &ObCellVoiceCmd, timeout: Duration) -> Option<ObCellVoiceEvent> {
-        let silent = cmd.is_silent_test();
+        let silent = cmd.is_silent_test() || self.ims.silent_test_default;
         let target_id = if cmd.call_id != 0 {
             cmd.call_id
         } else {
@@ -694,6 +733,7 @@ impl VoiceBridge {
             addr: addr_arr,
         };
         self.emit_event(&ev);
+        self.sync_voice_audio_state();
         Some(ev)
     }
 
@@ -717,6 +757,7 @@ impl VoiceBridge {
             addr: copy_cstr_64(&call.addr),
         };
         self.emit_event(&ev);
+        self.sync_voice_audio_state();
         Some(ev)
     }
 
@@ -776,9 +817,27 @@ impl VoiceBridge {
         }
     }
 
-    /// Feeds incoming SIP bytes from the IMS transport and emits corresponding [`ObCellVoiceEvent`] updates.
-    pub fn on_sip_rx(&mut self, bytes: &[u8]) -> Result<VoiceBridgeRxEffect, ImsEngineError> {
-        let (actions, incoming) = self.ims.handle_sip_bytes(bytes)?;
+    fn sync_voice_audio_state(&self) {
+        let Some(hook) = &self.ims.audio_hook else {
+            return;
+        };
+        let active_codec = self
+            .ims
+            .rtp_sessions
+            .iter()
+            .filter(|(cid, sess)| {
+                !sess.silent_test && sess.remote_addr.is_some() && self.calls.get(cid).is_some_and(|c| !c.silent_test)
+            })
+            .map(|(_, sess)| sess.codec)
+            .next();
+        if let Some(codec) = active_codec {
+            hook.start_voice(codec, self.audio_route);
+        } else {
+            hook.stop_voice();
+        }
+    }
+
+    fn apply_call_actions(&mut self, actions: Vec<SipCallAction>) {
         for act in actions {
             if let SipCallAction::StateChanged { call_id, phase, sip_code, .. } = act {
                 let next_state = match phase {
@@ -813,6 +872,54 @@ impl VoiceBridge {
                 self.emit_event(&ev);
             }
         }
+        self.sync_voice_audio_state();
+    }
+
+    pub fn has_active_rtp(&self) -> bool {
+        !self.ims.rtp_sessions.is_empty()
+    }
+
+    pub fn has_cs_calls(&self) -> bool {
+        self.calls.values().any(|c| c.transport == OB_CELL_VOICE_TRANSPORT_CS)
+    }
+
+    /// Drives one 20 ms RTP media tick (RX poll + jitter playout + TX frame) across active sessions.
+    pub fn step_rtp_20ms(&mut self) -> (u64, u64) {
+        let mut tx_total = 0u64;
+        let mut rx_total = 0u64;
+        for sess in self.ims.rtp_sessions.values_mut() {
+            let _ = sess.poll_rx();
+            let _ = sess.step_rx_playout();
+            if sess.remote_addr.is_some() {
+                let _ = sess.step_tx_frame();
+            }
+            tx_total = tx_total.saturating_add(sess.tx_packets);
+            rx_total = rx_total.saturating_add(sess.rx_packets);
+        }
+        (tx_total, rx_total)
+    }
+
+    /// Drives SIP transaction timers (RFC 3261 Timer A/B) and periodic `REGISTER` refresh.
+    pub fn tick_timers(&mut self, now: Instant) {
+        let actions = self.ims.tick_timers(now);
+        if !actions.is_empty() {
+            self.apply_call_actions(actions);
+        }
+        if let Err(e) = self.ims.maybe_refresh_register(now) {
+            onebridges::log::log(
+                onebridges::log::Level::Info,
+                &format!("cell: ims: periodic REGISTER refresh failed: {e}"),
+            );
+        }
+    }
+
+    /// Feeds incoming SIP bytes from the IMS transport and emits corresponding [`ObCellVoiceEvent`] updates.
+    pub fn on_sip_rx(&mut self, bytes: &[u8]) -> Result<VoiceBridgeRxEffect, ImsEngineError> {
+        let (actions, incoming) = self.ims.handle_sip_bytes(bytes)?;
+        if self.ims.take_reg_status_dirty() {
+            self.emit_ims_status();
+        }
+        self.apply_call_actions(actions);
 
         if let Some(ev) = incoming {
             match ev {
@@ -858,6 +965,7 @@ impl VoiceBridge {
                         addr: addr_arr,
                     };
                     self.emit_event(&wire_ev);
+                    self.sync_voice_audio_state();
                 }
                 SipIncomingEvent::SmsReceived { rp_data } => {
                     return Ok(VoiceBridgeRxEffect::SmsOverIms { rp_data });

@@ -107,6 +107,18 @@ cellui_bootargs_disabled(const char *bootargs)
 }
 
 static inline bool
+cellui_ftm_overlay_enabled(const char *bootargs)
+{
+	return cellui_has_bootarg_token(bootargs, "oneios-ftm-overlay=1");
+}
+
+static inline bool
+cellui_custom_cellular_ui_enabled(const char *bootargs)
+{
+	return cellui_has_bootarg_token(bootargs, "oneios-cell-custom-ui=1");
+}
+
+static inline bool
 cellui_decode_state(const uint8_t *buf, size_t len, struct ob_cell_state *out)
 {
 	if (!buf || !out || len > UINT32_MAX) {
@@ -367,9 +379,15 @@ cellui_sim_display(const struct ob_cell_state *st, char *out, size_t out_cap)
 }
 
 static inline bool
+cellui_mg_process_allowed(int proc_kind)
+{
+	return proc_kind == CELLUI_PROCESS_PREFERENCES || proc_kind == CELLUI_PROCESS_FTMINTERNAL;
+}
+
+static inline bool
 cellui_mg_bool_override(int proc_kind, const struct ob_cell_state *st, const char *key, bool *out_val)
 {
-	if (proc_kind != CELLUI_PROCESS_PREFERENCES || !st || !key) {
+	if (!cellui_mg_process_allowed(proc_kind) || !st || !key) {
 		return false;
 	}
 	if ((st->flags & OB_CELL_FLAG_SIM_PRESENT) == 0) {
@@ -386,6 +404,96 @@ cellui_mg_bool_override(int proc_kind, const struct ob_cell_state *st, const cha
 		return true;
 	}
 	return false;
+}
+
+static inline bool
+cellui_mg_string_override(
+    int proc_kind, const struct ob_cell_state *st, const char *key, char *out, size_t out_cap)
+{
+	if (!cellui_mg_process_allowed(proc_kind) || !st || !key) {
+		return false;
+	}
+	if ((st->flags & OB_CELL_FLAG_SIM_PRESENT) == 0) {
+		return false;
+	}
+	if (strcmp(key, "BasebandChipset") == 0) {
+		if (out && out_cap > 0u) {
+			snprintf(out, out_cap, "mav25");
+		}
+		return true;
+	}
+	if (strcmp(key, "BasebandRegionSKU") == 0) {
+		if (out && out_cap > 0u) {
+			snprintf(out, out_cap, "LL/A");
+		}
+		return true;
+	}
+	if (strcmp(key, "BasebandFirmwareVersion") == 0) {
+		char clean[OB_CELL_BASEBAND_MAX];
+		memcpy(clean, st->baseband_version, sizeof(clean));
+		clean[sizeof(clean) - 1u] = '\0';
+		ob_cell_sanitize_baseband(clean, sizeof(clean));
+		if (clean[0] == '\0') {
+			return false;
+		}
+		if (out && out_cap > 0u) {
+			snprintf(out, out_cap, "%s", clean);
+		}
+		return true;
+	}
+	return false;
+}
+
+static inline bool
+cellui_ct_radio_is_dead(const struct ob_cell_state *st)
+{
+	if (!st) {
+		return true;
+	}
+	return (st->flags & (OB_CELL_FLAG_RADIO_ON | OB_CELL_FLAG_SIM_PRESENT)) == 0;
+}
+
+static inline const char *
+cellui_ct_sim_tray_status(const struct ob_cell_state *st)
+{
+	if (st && (st->flags & OB_CELL_FLAG_SIM_PRESENT) != 0) {
+		return "kCTSIMSupportSIMTrayInsertedWithSIM";
+	}
+	return "kCTSIMSupportSIMTrayInsertedNoSIM";
+}
+
+static inline int32_t
+cellui_ct_dual_sim_capability(const struct ob_cell_state *st, const struct ob_cell_manager_state *mgr)
+{
+	if (!st || (st->flags & OB_CELL_FLAG_SIM_PRESENT) == 0) {
+		return 0;
+	}
+	if ((mgr && mgr->slot_count >= 2u) || (st->flags & OB_CELL_FLAG_DUAL_SIM) != 0) {
+		return 2;
+	}
+	return 1;
+}
+
+static inline const char *
+cellui_sub_slot_label(uint8_t slot_num)
+{
+	return (slot_num == 2u) ? "Secondary" : "Primary";
+}
+
+static inline const char *
+cellui_ct_reg_display_status_symbol(const struct ob_cell_state *st)
+{
+	if (!st || (st->flags & OB_CELL_FLAG_RADIO_ON) == 0) {
+		return "kCTRegistrationStatusNotRegistered";
+	}
+	switch (st->reg_state) {
+	case OB_CELL_REG_HOME:      return "kCTRegistrationStatusRegisteredHome";
+	case OB_CELL_REG_ROAMING:   return "kCTRegistrationStatusRegisteredRoaming";
+	case OB_CELL_REG_SEARCHING: return "kCTRegistrationStatusSearching";
+	case OB_CELL_REG_DENIED:    return "kCTRegistrationStatusDenied";
+	case OB_CELL_REG_EMERGENCY: return "kCTRegistrationStatusEmergencyOnly";
+	default:                    return "kCTRegistrationStatusNotRegistered";
+	}
 }
 
 struct cellui_about_plan {
@@ -898,6 +1006,22 @@ cellui_rf_band_label(const struct ob_cell_rf_state *rf, char *out, size_t out_ca
 	} else {
 		snprintf(out, out_cap, "Band %u", (unsigned)rf->band);
 	}
+}
+
+static inline const char *
+cellui_rf_band_info_key_symbol(const struct ob_cell_rf_state *rf, const struct ob_cell_state *st)
+{
+	if (cellui_rf_is_nr(rf) || (st && st->rat == OB_CELL_RAT_5G_NR)) {
+		return "kCTBandInfo5GBand";
+	}
+	uint8_t rat = (rf && rf->valid) ? rf->rat : (st ? st->rat : OB_CELL_RAT_NONE);
+	if (rat == OB_CELL_RAT_LTE || rat == OB_CELL_RAT_LTE_CA) {
+		return "kCTBandInfoLTEBand";
+	}
+	if (rat == OB_CELL_RAT_3G) {
+		return "kCTBandInfoUTRANBand";
+	}
+	return "kCTBandInfoGSMBand";
 }
 
 static inline void

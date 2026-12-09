@@ -23,6 +23,17 @@ test_process_and_bootarg_gates(void)
 	assert(cellui_bootargs_disabled("serial=3 oneios-cell=0"));
 	assert(cellui_bootargs_disabled("oneios-cell-ui=0 debug=1"));
 	assert(!cellui_bootargs_disabled("oneios-cell-ui=10"));
+
+	/* Legacy custom FTM overlay & custom Cellular UI are opt-in only. */
+	assert(!cellui_ftm_overlay_enabled(NULL));
+	assert(!cellui_ftm_overlay_enabled("serial=3 oneios-ftm-overlay=0"));
+	assert(!cellui_ftm_overlay_enabled("oneios-ftm-overlay=10"));
+	assert(cellui_ftm_overlay_enabled("serial=3 oneios-ftm-overlay=1 debug=1"));
+
+	assert(!cellui_custom_cellular_ui_enabled(NULL));
+	assert(!cellui_custom_cellular_ui_enabled("serial=3 oneios-cell-custom-ui=0"));
+	assert(!cellui_custom_cellular_ui_enabled("oneios-cell-custom-ui=12"));
+	assert(cellui_custom_cellular_ui_enabled("oneios-cell-custom-ui=1"));
 }
 
 static void
@@ -248,24 +259,61 @@ test_mobilegestalt_override_policy(void)
 
 	ob_cell_state_init(&st);
 
-	/* No SIM: NEVER override even in Preferences. */
+	/* No SIM: NEVER override even in Preferences or FTMInternal. */
 	for (size_t i = 0; i < sizeof(allowed_keys) / sizeof(allowed_keys[0]); i++) {
 		assert(!cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, &st, allowed_keys[i], &val));
+		assert(!cellui_mg_bool_override(CELLUI_PROCESS_FTMINTERNAL, &st, allowed_keys[i], &val));
 	}
 
-	/* With SIM present: ONLY override in Preferences and ONLY the cellular keys. */
+	/* With SIM present: override in BOTH Preferences and FTMInternal, ONLY cellular keys (never personal-hotspot). */
 	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_RADIO_ON;
 	for (size_t i = 0; i < sizeof(allowed_keys) / sizeof(allowed_keys[0]); i++) {
 		val = false;
 		assert(cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, &st, allowed_keys[i], &val));
+		assert(val == true);
+		val = false;
+		assert(cellui_mg_bool_override(CELLUI_PROCESS_FTMINTERNAL, &st, allowed_keys[i], &val));
 		assert(val == true);
 		assert(!cellui_mg_bool_override(CELLUI_PROCESS_SPRINGBOARD, &st, allowed_keys[i], &val));
 		assert(!cellui_mg_bool_override(CELLUI_PROCESS_IGNORE, &st, allowed_keys[i], &val));
 	}
 	for (size_t i = 0; i < sizeof(untouched_keys) / sizeof(untouched_keys[0]); i++) {
 		assert(!cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, &st, untouched_keys[i], &val));
+		assert(!cellui_mg_bool_override(CELLUI_PROCESS_FTMINTERNAL, &st, untouched_keys[i], &val));
 	}
 	assert(!cellui_mg_bool_override(CELLUI_PROCESS_PREFERENCES, NULL, "cellular-data", &val));
+
+	/* String MobileGestalt overrides for BasebandChipset / BasebandRegionSKU / BasebandFirmwareVersion. */
+	char str_buf[64];
+	ob_cell_state_init(&st);
+	assert(!cellui_mg_string_override(CELLUI_PROCESS_FTMINTERNAL, &st, "BasebandChipset", str_buf, sizeof(str_buf)));
+	assert(!cellui_mg_string_override(CELLUI_PROCESS_PREFERENCES, &st, "BasebandRegionSKU", str_buf, sizeof(str_buf)));
+
+	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_RADIO_ON;
+	assert(cellui_mg_string_override(CELLUI_PROCESS_FTMINTERNAL, &st, "BasebandChipset", str_buf, sizeof(str_buf)));
+	assert(strcmp(str_buf, "mav25") == 0);
+	assert(cellui_mg_string_override(CELLUI_PROCESS_PREFERENCES, &st, "BasebandChipset", str_buf, sizeof(str_buf)));
+	assert(strcmp(str_buf, "mav25") == 0);
+	assert(cellui_mg_string_override(CELLUI_PROCESS_FTMINTERNAL, &st, "BasebandRegionSKU", str_buf, sizeof(str_buf)));
+	assert(strcmp(str_buf, "LL/A") == 0);
+	/* Empty baseband_version does not fabricate BasebandFirmwareVersion. */
+	assert(!cellui_mg_string_override(
+	    CELLUI_PROCESS_FTMINTERNAL, &st, "BasebandFirmwareVersion", str_buf, sizeof(str_buf)));
+	snprintf(st.baseband_version, sizeof(st.baseband_version), "S938USQUDDZJB");
+	assert(cellui_mg_string_override(
+	    CELLUI_PROCESS_FTMINTERNAL, &st, "BasebandFirmwareVersion", str_buf, sizeof(str_buf)));
+	assert(strcmp(str_buf, "S938USQUDDZJB") == 0);
+	assert(cellui_mg_string_override(
+	    CELLUI_PROCESS_PREFERENCES, &st, "BasebandFirmwareVersion", str_buf, sizeof(str_buf)));
+	assert(strcmp(str_buf, "S938USQUDDZJB") == 0);
+	/* Reject suspicious 10+ digit identifier in baseband_version as defense-in-depth. */
+	snprintf(st.baseband_version, sizeof(st.baseband_version), "123456789012345");
+	assert(!cellui_mg_string_override(
+	    CELLUI_PROCESS_FTMINTERNAL, &st, "BasebandFirmwareVersion", str_buf, sizeof(str_buf)));
+	assert(!cellui_mg_string_override(CELLUI_PROCESS_SPRINGBOARD, &st, "BasebandChipset", str_buf, sizeof(str_buf)));
+	assert(!cellui_mg_string_override(CELLUI_PROCESS_IGNORE, &st, "BasebandChipset", str_buf, sizeof(str_buf)));
+	assert(!cellui_mg_string_override(CELLUI_PROCESS_FTMINTERNAL, &st, "ProductType", str_buf, sizeof(str_buf)));
+	assert(!cellui_mg_string_override(CELLUI_PROCESS_FTMINTERNAL, &st, NULL, str_buf, sizeof(str_buf)));
 }
 
 static void
@@ -792,6 +840,75 @@ test_ftminternal_xpc_and_abm_guards(void)
 	}
 }
 
+static void
+test_native_ct_band_sim_and_radio_helpers(void)
+{
+	struct ob_cell_state st;
+	struct ob_cell_manager_state mgr;
+	struct ob_cell_rf_state rf;
+
+	ob_cell_state_init(&st);
+	ob_cell_manager_state_init(&mgr);
+	ob_cell_rf_state_init(&rf);
+
+	/* Empty / absent state reports radio dead, no SIM tray, 0 dual-sim cap, NotRegistered. */
+	assert(cellui_ct_radio_is_dead(NULL));
+	assert(cellui_ct_radio_is_dead(&st));
+	assert(strcmp(cellui_ct_sim_tray_status(NULL), "kCTSIMSupportSIMTrayInsertedNoSIM") == 0);
+	assert(strcmp(cellui_ct_sim_tray_status(&st), "kCTSIMSupportSIMTrayInsertedNoSIM") == 0);
+	assert(cellui_ct_dual_sim_capability(&st, &mgr) == 0);
+	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusNotRegistered") == 0);
+	assert(strcmp(cellui_sub_slot_label(0u), "Primary") == 0);
+	assert(strcmp(cellui_sub_slot_label(1u), "Primary") == 0);
+	assert(strcmp(cellui_sub_slot_label(2u), "Secondary") == 0);
+
+	/* Active single SIM + radio on + 5G NR. */
+	st.flags = OB_CELL_FLAG_SIM_PRESENT | OB_CELL_FLAG_SIM_READY | OB_CELL_FLAG_RADIO_ON;
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	st.rat = OB_CELL_RAT_5G_NR;
+	assert(!cellui_ct_radio_is_dead(&st));
+	assert(strcmp(cellui_ct_sim_tray_status(&st), "kCTSIMSupportSIMTrayInsertedWithSIM") == 0);
+	assert(cellui_ct_dual_sim_capability(&st, NULL) == 1);
+	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusRegisteredHome") == 0);
+
+	/* Dual SIM via flag or manager slot_count >= 2. */
+	mgr.slot_count = 2u;
+	assert(cellui_ct_dual_sim_capability(&st, &mgr) == 2);
+	st.flags |= OB_CELL_FLAG_DUAL_SIM;
+	assert(cellui_ct_dual_sim_capability(&st, NULL) == 2);
+
+	/* Registration display status mapping across states. */
+	st.reg_state = OB_CELL_REG_ROAMING;
+	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusRegisteredRoaming") == 0);
+	st.reg_state = OB_CELL_REG_SEARCHING;
+	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusSearching") == 0);
+	st.reg_state = OB_CELL_REG_DENIED;
+	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusDenied") == 0);
+	st.reg_state = OB_CELL_REG_EMERGENCY;
+	assert(strcmp(cellui_ct_reg_display_status_symbol(&st), "kCTRegistrationStatusEmergencyOnly") == 0);
+
+	/* Band info key symbols for 5G NR / LTE / 3G / GSM. */
+	rf.valid = 1u;
+	rf.rat = OB_CELL_RAT_5G_NR;
+	rf.flags = OB_CELL_RF_FLAG_NR_SA;
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfo5GBand") == 0);
+
+	ob_cell_rf_state_init(&rf);
+	rf.valid = 1u;
+	rf.rat = OB_CELL_RAT_LTE_CA;
+	st.rat = OB_CELL_RAT_LTE_CA;
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfoLTEBand") == 0);
+
+	rf.rat = OB_CELL_RAT_3G;
+	st.rat = OB_CELL_RAT_3G;
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfoUTRANBand") == 0);
+
+	rf.rat = OB_CELL_RAT_GSM;
+	st.rat = OB_CELL_RAT_GSM;
+	assert(strcmp(cellui_rf_band_info_key_symbol(&rf, &st), "kCTBandInfoGSMBand") == 0);
+}
+
 int
 main(void)
 {
@@ -808,6 +925,7 @@ main(void)
 	test_pdp_interface_and_ftm_dashboard_formatting();
 	test_ftminternal_window_reentrancy_guard();
 	test_ftminternal_xpc_and_abm_guards();
+	test_native_ct_band_sim_and_radio_helpers();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

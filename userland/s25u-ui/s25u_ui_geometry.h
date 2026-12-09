@@ -26,6 +26,13 @@ typedef struct s25u_edge_insets {
     double right;
 } s25u_edge_insets_t;
 
+typedef struct s25u_aperture_transform {
+    double sx;
+    double sy;
+    double ty;
+    bool valid;
+} s25u_aperture_transform_t;
+
 typedef enum s25u_process_role {
     S25U_ROLE_NONE = 0,
     S25U_ROLE_SPRINGBOARD = 1,
@@ -109,6 +116,29 @@ double s25u_ui_jindo_dy_for_pill(double pill_y,
                                  double pill_h,
                                  const s25u_ui_layout_t *layout,
                                  const char *bootargs);
+
+// Computes the center-pivot UIWindow transform (`CGAffineTransformMake(sx, 0, 0, sy, 0, ty)`)
+// for a measured Dynamic Island pill (`pill_y`, `pill_w`, `pill_h` inside a window of height
+// `win_h`):
+// - Portrait idle / compact pills enlarge uniformly in Y (and uniformly in X when idle, or
+//   capped at `max_compact_w` when wide) so the capsule encloses the punch-hole at `y = 4.0..50.67 pt`
+//   (`440 pt`), `4.5..50.67 pt` (`480 pt`), or `3.0..48.0 pt` (`360 pt`).
+// - Tall expanded Live Activities (`pill_h > 44.0`) keep `sx = 1.0, sy = 1.0` with pure upward
+//   translation `ty = fmin(0.0, target_top - pill_y)`.
+// - Landscape (`!layout->show_island`) returns identity `{1.0, 1.0, 0.0, true}`.
+// - Optional bootarg overrides: `oneios-s25u-jindo-bot=<38..56>` and `oneios-s25u-jindo-dy=<0..12>`.
+s25u_aperture_transform_t s25u_ui_aperture_transform_for_pill(double pill_y,
+                                                               double pill_w,
+                                                               double pill_h,
+                                                               double win_h,
+                                                               const s25u_ui_layout_t *layout,
+                                                               const char *bootargs);
+
+// Returns the upward portrait status-bar translation in UIKit points (>= 0.0, applied as -dy)
+// to center the clock & right-ear icons vertically with the enlarged Dynamic Island (`5.0 pt` at
+// `440 pt`, `4.5 pt` at `480 pt`, `3.5 pt` at `360 pt`, `0.0` in landscape; overridable via
+// `oneios-s25u-sb-dy=<0..10>`).
+double s25u_ui_status_bar_portrait_dy(const s25u_ui_layout_t *layout, const char *bootargs);
 
 // Returns the safe-area edge insets enforced on UIKeyboardDockView and its left/right dock
 // buttons (Emoji/Globe and Dictation/Mic) in both portrait and landscape:

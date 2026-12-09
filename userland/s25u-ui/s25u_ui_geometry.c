@@ -118,7 +118,8 @@ s25u_process_role_t s25u_ui_process_role(const char *progname) {
         strcmp(progname, "Camera") == 0 ||
         strcmp(progname, "MobileSMS") == 0 ||
         strcmp(progname, "Maps") == 0 ||
-        strcmp(progname, "MobilePhone") == 0) {
+        strcmp(progname, "MobilePhone") == 0 ||
+        strcmp(progname, "FTMInternal") == 0) {
         return S25U_ROLE_UI_APP;
     }
     return S25U_ROLE_NONE;
@@ -163,7 +164,11 @@ bool s25u_ui_parse_pill_override(const char *bootargs, double *width, double *he
     return true;
 }
 
-static bool parse_jindo_dy_token(const char *bootargs, const char *key, double *dy_out) {
+static bool parse_double_token(const char *bootargs,
+                               const char *key,
+                               double min_val,
+                               double max_val,
+                               double *val_out) {
     const char *val = NULL;
     size_t len = 0;
     if (!find_bootarg_token(bootargs, key, &val, &len) || len == 0 || len >= 64) {
@@ -174,17 +179,21 @@ static bool parse_jindo_dy_token(const char *bootargs, const char *key, double *
     buf[len] = '\0';
 
     char *end = NULL;
-    double dy = strtod(buf, &end);
-    if (!end || end == buf || *end != '\0' || !isfinite(dy) || dy < 0.0 || dy > 12.0) {
+    double v = strtod(buf, &end);
+    if (!end || end == buf || *end != '\0' || !isfinite(v) || v < min_val || v > max_val) {
         return false;
     }
-    if (dy == 0.0) {
-        dy = 0.0;
+    if (v == 0.0) {
+        v = 0.0;
     }
-    if (dy_out) {
-        *dy_out = dy;
+    if (val_out) {
+        *val_out = v;
     }
     return true;
+}
+
+static bool parse_jindo_dy_token(const char *bootargs, const char *key, double *dy_out) {
+    return parse_double_token(bootargs, key, 0.0, 12.0, dy_out);
 }
 
 bool s25u_ui_parse_jindo_dy_override(const char *bootargs, double *dy_out) {
@@ -243,6 +252,105 @@ double s25u_ui_jindo_dy_for_pill(double pill_y,
         dy = max_dy;
     }
     return dy;
+}
+
+s25u_aperture_transform_t s25u_ui_aperture_transform_for_pill(double pill_y,
+                                                               double pill_w,
+                                                               double pill_h,
+                                                               double win_h,
+                                                               const s25u_ui_layout_t *layout,
+                                                               const char *bootargs) {
+    s25u_aperture_transform_t out = {1.0, 1.0, 0.0, false};
+    if (!layout || !layout->valid) {
+        return out;
+    }
+    if (!layout->show_island) {
+        out.valid = true;
+        return out;
+    }
+    if (!isfinite(pill_y) || !isfinite(pill_w) || !isfinite(pill_h) || !isfinite(win_h) ||
+        pill_w <= 0.0 || pill_h <= 0.0 || win_h <= 0.0) {
+        return out;
+    }
+
+    // Snap minor spring-bounce jitter near nominal idle (14.0, 36.67) to eliminate 10.0->9.3->10.0 chatter.
+    if (fabs(pill_y - 14.0) <= 1.5 && fabs(pill_h - 36.67) <= 2.0) {
+        pill_y = 14.0;
+        pill_h = 36.67;
+    }
+
+    double short_pt = fmin(layout->screen_w, layout->screen_h);
+    double target_top = 3.0;
+    double target_bot = 48.0;
+    double max_compact_w = 212.0;
+    if (short_pt >= 460.0) {
+        target_top = 4.5;
+        target_bot = 50.67;
+        max_compact_w = 278.0;
+    } else if (short_pt >= 420.0) {
+        target_top = 4.0;
+        target_bot = 50.67;
+        max_compact_w = 256.0;
+    }
+
+    double bot_ov = 0.0;
+    bool has_bot_ov = parse_double_token(bootargs, "oneios-s25u-jindo-bot", 38.0, 56.0, &bot_ov);
+    if (has_bot_ov) {
+        target_bot = bot_ov;
+    }
+
+    double dy_ov = 0.0;
+    if (parse_jindo_dy_token(bootargs, "oneios-s25u-jindo-dy", &dy_ov) ||
+        parse_jindo_dy_token(bootargs, "oneios-s25u-ui-jindo-dy", &dy_ov)) {
+        if (!has_bot_ov) {
+            out.ty = (dy_ov == 0.0) ? 0.0 : -dy_ov;
+            out.valid = true;
+            return out;
+        }
+        target_top = fmax(0.0, pill_y - dy_ov);
+    }
+
+    if (pill_h > 44.0) {
+        out.sx = 1.0;
+        out.sy = 1.0;
+        out.ty = fmin(0.0, target_top - pill_y);
+        if (out.ty == 0.0) {
+            out.ty = 0.0;
+        }
+        out.valid = true;
+        return out;
+    }
+
+    double sy = (target_bot - target_top) / pill_h;
+    double sx = (s25u_ui_is_idle_aperture_size(pill_w, pill_h) || pill_w <= 132.0)
+                    ? sy
+                    : fmin(sy, max_compact_w / pill_w);
+    double cy = win_h * 0.5;
+    double ty = (target_top - pill_y) + (sy - 1.0) * (cy - pill_y);
+
+    out.sx = sx;
+    out.sy = sy;
+    out.ty = (ty == 0.0) ? 0.0 : ty;
+    out.valid = true;
+    return out;
+}
+
+double s25u_ui_status_bar_portrait_dy(const s25u_ui_layout_t *layout, const char *bootargs) {
+    if (!layout || !layout->valid || !layout->show_island) {
+        return 0.0;
+    }
+    double ov = 0.0;
+    if (parse_double_token(bootargs, "oneios-s25u-sb-dy", 0.0, 10.0, &ov)) {
+        return ov;
+    }
+    double short_pt = fmin(layout->screen_w, layout->screen_h);
+    if (short_pt >= 460.0) {
+        return 4.5;
+    }
+    if (short_pt >= 420.0) {
+        return 5.0;
+    }
+    return 3.5;
 }
 
 s25u_edge_insets_t s25u_ui_dock_insets(const s25u_ui_layout_t *layout) {

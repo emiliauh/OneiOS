@@ -92,6 +92,9 @@ struct Knobs {
     out_opens: u32,
     in_opens: u32,
     last_in_preset: i32,
+    last_out_usage: i32,
+    last_out_content_type: i32,
+    voice_routes: Vec<u32>,
     mic_fail_presets: Vec<i32>,
     mic_fail_mono: bool,
     mic_short_chunk: i32,
@@ -124,6 +127,9 @@ impl Knobs {
             out_opens: 0,
             in_opens: 0,
             last_in_preset: 0,
+            last_out_usage: 0,
+            last_out_content_type: 0,
+            voice_routes: Vec::new(),
             mic_fail_presets: Vec::new(),
             mic_fail_mono: false,
             mic_short_chunk: 0,
@@ -501,6 +507,8 @@ impl AAudio for FakeAAudio {
         if r.output {
             k.last_out = Some(Arc::clone(&s));
             k.out_opens += 1;
+            k.last_out_usage = r.usage;
+            k.last_out_content_type = r.content_type;
             let server = Arc::clone(&s);
             *s.server.lock().unwrap() = Some(std::thread::spawn(move || server.server()));
         } else {
@@ -509,6 +517,10 @@ impl AAudio for FakeAAudio {
             k.last_in_preset = r.input_preset;
         }
         Ok(s)
+    }
+    fn set_voice_route(&self, route: u32) -> bool {
+        self.0.k().voice_routes.push(route);
+        true
     }
     fn result_text(&self, rc: i32) -> String {
         if rc != 0 { "error" } else { "ok" }.to_owned()
@@ -1527,4 +1539,119 @@ fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
     run.down();
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+struct FakeVoiceCodec;
+
+impl VoiceCodec for FakeVoiceCodec {
+    fn encode(&mut self, pcm_mono: &[i16], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        if pcm_mono.is_empty() {
+            return false;
+        }
+        // Fake IF1 header byte (mode 8, Q=1) + deterministic summary byte.
+        out.push(0x44);
+        out.push((pcm_mono.len() & 0xff) as u8);
+        true
+    }
+
+    fn decode(&mut self, frame: &[u8], out_pcm: &mut Vec<i16>) -> bool {
+        out_pcm.clear();
+        if frame.is_empty() {
+            return false;
+        }
+        out_pcm.resize(320, 400);
+        true
+    }
+}
+
+struct FakeVoiceCodecFactory;
+
+impl VoiceCodecFactory for FakeVoiceCodecFactory {
+    fn create_amr_wb(&self) -> Option<Box<dyn VoiceCodec>> {
+        Some(Box::new(FakeVoiceCodec))
+    }
+
+    fn create_amr_nb(&self) -> Option<Box<dyn VoiceCodec>> {
+        Some(Box::new(FakeVoiceCodec))
+    }
+}
+
+#[test]
+fn voice_resample_pcm_mono_decimation_and_upsample() {
+    let mut out = Vec::new();
+    let in_48k = [100i16, 200, 300, -100, -200, -300];
+    resample_pcm_mono(&in_48k, 48_000, 16_000, &mut out);
+    assert_eq!(out, [200, -200]);
+
+    resample_pcm_mono(&[100, -200], 16_000, 48_000, &mut out);
+    assert_eq!(out.len(), 6);
+}
+
+#[test]
+fn voice_helper_two_way_amr_wb_and_route() {
+    use super::super::proto::{
+        au_bytes_message, AU_VOICE_CODEC_AMR_WB, AU_VOICE_ROUTE, AU_VOICE_ROUTE_EARPIECE, AU_VOICE_ROUTE_SPEAKER,
+        AU_VOICE_RX_CODEC, AU_VOICE_START, AU_VOICE_STOP, AU_VOICE_TX_CODEC,
+    };
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    let (guest, theirs) = pair();
+    let helper = VoiceHelper::new(theirs, Arc::new(FakeAAudio(Arc::clone(&fake))), Arc::new(FakeVoiceCodecFactory));
+    let h = Arc::clone(&helper);
+    let thread = std::thread::spawn(move || h.run());
+
+    let start = au_bytes_message(
+        AuHeader { kind: AU_VOICE_START, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 16_000 },
+        &AU_VOICE_ROUTE_EARPIECE.to_le_bytes(),
+    );
+    send(guest.as_raw_fd(), &start);
+
+    // Push an encoded RX AMR-WB frame to be decoded into speaker output.
+    let rx_pkt = au_bytes_message(
+        AuHeader { kind: AU_VOICE_RX_CODEC, output: 1, channels: 1, reserved: AU_VOICE_CODEC_AMR_WB, value: 4 },
+        &[0x44, 0x01, 0x02, 0x03],
+    );
+    send(guest.as_raw_fd(), &rx_pkt);
+
+    let route_pkt =
+        AuHeader { kind: AU_VOICE_ROUTE, output: 1, channels: 1, value: AU_VOICE_ROUTE_SPEAKER, ..Default::default() };
+    send(guest.as_raw_fd(), &route_pkt.to_bytes());
+
+    // Wait for at least one TX codec frame emitted from mic_loop.
+    let mut tx_frames = 0u32;
+    let mut buf = [0u8; AU_HEADER + AU_MAX_FRAMES as usize * 2];
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 2.0 && tx_frames == 0 {
+        let mut p = libc::pollfd { fd: guest.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, 50) } > 0 {
+            // SAFETY: valid slice.
+            let n = unsafe { libc::recv(guest.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+            if n >= AU_HEADER as isize {
+                let hdr = AuHeader::read_from(&buf);
+                if hdr.kind == AU_VOICE_TX_CODEC && hdr.reserved == AU_VOICE_CODEC_AMR_WB {
+                    tx_frames += 1;
+                }
+            }
+        }
+    }
+    assert!(tx_frames >= 1, "expected encoded AMR-WB TX packet from VoiceHelper mic");
+
+    let t1 = time::monotonic_s();
+    while time::monotonic_s() - t1 < 1.0 && fake.last_out().frames_written() == 0 {
+        nap_s(0.01);
+    }
+    assert!(fake.last_out().frames_written() > 0, "expected decoded RX PCM written to speaker");
+    {
+        let k = fake.k();
+        assert_eq!(k.last_out_usage, USAGE_VOICE_COMMUNICATION);
+        assert_eq!(k.last_out_content_type, CONTENT_TYPE_SPEECH);
+        assert_eq!(k.last_in_preset, INPUT_PRESET_VOICE_COMMUNICATION);
+        assert_eq!(k.voice_routes, vec![AU_VOICE_ROUTE_EARPIECE, AU_VOICE_ROUTE_SPEAKER]);
+    }
+
+    let stop = AuHeader { kind: AU_VOICE_STOP, output: 1, ..Default::default() };
+    send(guest.as_raw_fd(), &stop.to_bytes());
+    drop(guest);
+    assert_eq!(thread.join().unwrap(), 0);
 }

@@ -536,6 +536,17 @@ pub const fn should_apply_own_uclamp(cur: u32, want: u32, elapsed_ticks: u64, ho
     }
 }
 
+/// Floor for `own_uclamp_active`: never drops below an active `cpu-ui-hold-ms` floor (`held`, already capped by
+/// `THERMAL_UCLAMP_MAX`), preventing brief background/default turns between bursty UI frames from collapsing WALT clocks.
+#[inline]
+pub const fn active_uclamp_floor(lo: u32, held: u32) -> u32 {
+    if held > lo {
+        held
+    } else {
+        lo
+    }
+}
+
 /// Target `own_uclamp` when entering guest WFI: applies `held` (`cpu-ui-hold-ms`) only when it lowers or preserves
 /// `current`, never boosting a sleeping vCPU from `0` back up to `ui_clamp` after a background/default turn already
 /// dropped the active vCPU clamp past the 2 ms hold.
@@ -583,13 +594,14 @@ pub fn own_uclamp(v: &Vcpu, lo: u32) {
 }
 
 /// Active-execution variant of [`own_uclamp`]: quantizes `lo` to 64-unit buckets, applies upward changes immediately,
-/// and holds downward drops for 2 ms (`counter_hz / 500`) so rapid context switches between UI and default/background
-/// threads do not hammer `sched_setattr`.
+/// never drops below an active `cpu-ui-hold-ms` floor (`idle_clamp`), and holds downward drops for 2 ms
+/// (`counter_hz / 500`) so rapid context switches between UI and default/background threads do not hammer
+/// `sched_setattr`.
 pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     if UCLAMP_ALL.load(Relaxed) {
         return;
     }
-    let want = quantized_own_uclamp(lo);
+    let want = quantized_own_uclamp(active_uclamp_floor(lo, idle_clamp(v, now_ticks)));
     let cur = v.own_uclamp.load(Relaxed);
     if want == cur {
         if want != 0 {
@@ -610,11 +622,18 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
 pub static UI_HOLD_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// What cpu-ui-hold-ms gives an idle vCPU's thread at `now` (`config.rs`'s switch): the clamp of its last interactive
-/// turn ([`stamp_ui_turn`]) while the hold lasts, else 0 as before. Pure apart from the loads.
+/// turn ([`stamp_ui_turn`]) capped by [`THERMAL_UCLAMP_MAX`] while the hold lasts, else 0 as before. Pure apart from
+/// the loads.
 #[inline]
 pub fn idle_clamp(v: &Vcpu, now: u64) -> u32 {
     if now < v.ui_until.load(Relaxed) {
-        v.ui_clamp.load(Relaxed)
+        let held = v.ui_clamp.load(Relaxed);
+        let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+        if held > hi {
+            hi
+        } else {
+            held
+        }
     } else {
         0
     }
@@ -2344,5 +2363,66 @@ int main(void)
         // Background/default turn already dropped own_uclamp to 0 while ui_until was active: do not boost on WFI.
         assert_eq!(idle_target(768, 0), 0);
         assert_eq!(idle_target(512, 320), 320);
+    }
+
+    #[test]
+    fn active_ui_hold_prevents_walt_drop_until_expiry() {
+        use super::{
+            active_uclamp_floor, counter_hz, idle_clamp, idle_target, own_uclamp_active, set_ui_hold, stamp_ui_turn,
+            vcpu, THERMAL_UCLAMP_MAX, UCLAMP_ALL,
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let _m = machine();
+        init(2).unwrap();
+        let hz = counter_hz();
+        let v = vcpu(0);
+        let prev_all = UCLAMP_ALL.swap(false, Relaxed);
+        let prev_max = THERMAL_UCLAMP_MAX.swap(1024, Relaxed);
+        v.own_uclamp.store(0, Relaxed);
+        v.own_uclamp_at.store(0, Relaxed);
+        v.ui_clamp.store(0, Relaxed);
+        v.ui_until.store(0, Relaxed);
+
+        set_ui_hold(500);
+        let hold = 500 * hz / 1000;
+        let ms = hz / 1000;
+        let now = 100 * hz;
+
+        assert_eq!(active_uclamp_floor(0, 768), 768);
+        assert_eq!(active_uclamp_floor(1024, 768), 1024);
+
+        // UI turn raises own_uclamp and stamps the 500 ms hold.
+        own_uclamp_active(v, 1024, now);
+        stamp_ui_turn(v, 1, now, 1024);
+        assert_eq!(v.own_uclamp.load(Relaxed), 1024);
+        assert_eq!(idle_clamp(v, now + 5 * ms), 1024);
+
+        // Brief background/default turn (lo=0) past the 2 ms hysteresis but inside ui_until keeps ui_clamp.
+        own_uclamp_active(v, 0, now + 5 * ms);
+        assert_eq!(v.own_uclamp.load(Relaxed), 1024);
+        // Entering WFI within the UI hold window preserves 1024.
+        assert_eq!(idle_target(idle_clamp(v, now + 8 * ms), v.own_uclamp.load(Relaxed)), 1024);
+
+        // Thermal ceiling caps both idle_clamp and active hold floor.
+        THERMAL_UCLAMP_MAX.store(640, Relaxed);
+        assert_eq!(idle_clamp(v, now + 10 * ms), 640);
+        own_uclamp_active(v, 0, now + 12 * ms);
+        assert_eq!(v.own_uclamp.load(Relaxed), 640);
+        assert_eq!(idle_target(idle_clamp(v, now + 14 * ms), v.own_uclamp.load(Relaxed)), 640);
+
+        // Once ui_until expires, idle_clamp and idle_target drop cleanly to 0, and active default turns drop to 0.
+        assert_eq!(idle_clamp(v, now + hold), 0);
+        assert_eq!(idle_target(idle_clamp(v, now + hold), v.own_uclamp.load(Relaxed)), 0);
+        own_uclamp_active(v, 0, now + hold + 5 * ms);
+        assert_eq!(v.own_uclamp.load(Relaxed), 0);
+
+        set_ui_hold(0);
+        v.own_uclamp.store(0, Relaxed);
+        v.own_uclamp_at.store(0, Relaxed);
+        v.ui_clamp.store(0, Relaxed);
+        v.ui_until.store(0, Relaxed);
+        THERMAL_UCLAMP_MAX.store(prev_max, Relaxed);
+        UCLAMP_ALL.store(prev_all, Relaxed);
     }
 }

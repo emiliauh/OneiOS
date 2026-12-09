@@ -546,5 +546,37 @@ public final class TestModes {
                 && "startChangeResolution:disp-17:false".equals(NativeTxSamsung17.events.get(3))
                 && "transaction.apply".equals(NativeTxSamsung17.events.get(4)),
                 "Samsung Android 17 rollback resets setDisplaySize + setDisplayProjection and clears startChangeResolution(false)");
+
+        // Optional LTPO min-Hz lock (S25 Ultra ONEIOS_DISPLAY_MIN_HZ=120 / --min-hz 120): locks physical & render min
+        // to 120f when 0 < minHz <= hz, and leaves out-of-range / invalid values falling back to 0f.
+        NativeTx.events.clear();
+        NativeTx minTx = new NativeTx();
+        ok = OneiOSDisplay.nativeMode(NativeArraySc.class, NativeTx.class, String.class, null,
+                minTx, "disp-17", 0, 120, 0, 0, 120);
+        check(ok && NativeArraySc.current.primaryRanges.physical.min == 120f
+                && NativeArraySc.current.primaryRanges.physical.max == 120f
+                && NativeArraySc.current.primaryRanges.render.min == 120f
+                && NativeArraySc.current.primaryRanges.render.max == 120f
+                && NativeArraySc.current.appRequestRanges.physical.min == 120f
+                && NativeArraySc.current.appRequestRanges.physical.max == 120f
+                && NativeArraySc.current.appRequestRanges.render.min == 120f
+                && NativeArraySc.current.appRequestRanges.render.max == 120f,
+                "nativeMode with minHz=120 locks physical and render ranges to 120..120 Hz");
+
+        NativeTx.events.clear();
+        NativeTx invalidMinTx = new NativeTx();
+        ok = OneiOSDisplay.nativeMode(NativeArraySc.class, NativeTx.class, String.class, null,
+                invalidMinTx, "disp-17", 0, 120, 0, 0, 240);
+        check(ok && NativeArraySc.current.primaryRanges.physical.min == 0f
+                && NativeArraySc.current.primaryRanges.render.min == 0f
+                && NativeArraySc.current.appRequestRanges.physical.min == 0f
+                && NativeArraySc.current.appRequestRanges.render.min == 0f,
+                "nativeMode ignores minHz > hz and keeps 0..120 Hz");
+        check(OneiOSDisplay.parseMinHz("120") == 120
+                && OneiOSDisplay.parseMinHz("0") == 0
+                && OneiOSDisplay.parseMinHz("-5") == 0
+                && OneiOSDisplay.parseMinHz("bad") == 0
+                && OneiOSDisplay.parseMinHz(null) == 0,
+                "parseMinHz validates positive integers cleanly");
     }
 }

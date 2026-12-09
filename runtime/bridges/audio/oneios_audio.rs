@@ -8,7 +8,10 @@
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use onebridges::audio::aaudio_helper::{AAudio, AStream, StreamRequest, VolumeCalls};
+    use onebridges::audio::aaudio_helper::{
+        AAudio, AStream, StreamRequest, VoiceCodec, VoiceCodecFactory, VolumeCalls,
+    };
+    use onebridges::audio::proto::{AU_VOICE_ROUTE_BLUETOOTH, AU_VOICE_ROUTE_SPEAKER};
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -21,14 +24,13 @@ mod ndk {
     const DIRECTION_OUTPUT: i32 = 0;
     const DIRECTION_INPUT: i32 = 1;
     const FORMAT_PCM_I16: i32 = 1;
-    const USAGE_MEDIA: i32 = 1;
-    const CONTENT_TYPE_MUSIC: i32 = 2;
 
     #[link(name = "aaudio")]
     extern "C" {
         fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> i32;
         fn AAudio_convertResultToText(result: i32) -> *const c_char;
         fn AAudioStreamBuilder_setDirection(b: *mut AAudioStreamBuilder, v: i32);
+        fn AAudioStreamBuilder_setDeviceId(b: *mut AAudioStreamBuilder, v: i32);
         fn AAudioStreamBuilder_setSampleRate(b: *mut AAudioStreamBuilder, v: i32);
         fn AAudioStreamBuilder_setChannelCount(b: *mut AAudioStreamBuilder, v: i32);
         fn AAudioStreamBuilder_setFormat(b: *mut AAudioStreamBuilder, v: i32);
@@ -113,6 +115,7 @@ mod ndk {
     type GetMax = unsafe extern "C" fn(*const Attributes, *mut i32) -> i32;
     type SetIndex = unsafe extern "C" fn(*const Attributes, i32, u32) -> i32;
     type SetIndexMuted = unsafe extern "C" fn(*const Attributes, i32, bool, u32) -> i32;
+    type SetForceUse = unsafe extern "C" fn(i32, i32) -> i32;
 
     #[derive(Clone, Copy)]
     struct Volume {
@@ -120,6 +123,7 @@ mod ndk {
         max: usize,
         set: usize,
         set_muted: usize,
+        set_force_use: usize,
     }
 
     fn volume() -> Volume {
@@ -144,6 +148,9 @@ mod ndk {
                 ),
                 set_muted: f(
                     c"_ZN7android11AudioSystem27setVolumeIndexForAttributesERK18audio_attributes_tib15audio_devices_t",
+                ),
+                set_force_use: f(
+                    c"_ZN7android11AudioSystem11setForceUseE24audio_policy_force_use_t25audio_policy_forced_cfg_t",
                 ),
             }
         })
@@ -236,14 +243,17 @@ mod ndk {
                     return Err(rc);
                 }
                 AAudioStreamBuilder_setDirection(b, if r.output { DIRECTION_OUTPUT } else { DIRECTION_INPUT });
+                if r.device_id != 0 {
+                    AAudioStreamBuilder_setDeviceId(b, r.device_id);
+                }
                 AAudioStreamBuilder_setSampleRate(b, r.rate as i32);
                 AAudioStreamBuilder_setChannelCount(b, r.channels as i32);
                 AAudioStreamBuilder_setFormat(b, FORMAT_PCM_I16);
                 AAudioStreamBuilder_setPerformanceMode(b, r.perf);
                 AAudioStreamBuilder_setSharingMode(b, r.sharing);
                 if r.output {
-                    AAudioStreamBuilder_setUsage(b, USAGE_MEDIA);
-                    AAudioStreamBuilder_setContentType(b, CONTENT_TYPE_MUSIC);
+                    AAudioStreamBuilder_setUsage(b, r.usage);
+                    AAudioStreamBuilder_setContentType(b, r.content_type);
                 } else {
                     AAudioStreamBuilder_setInputPreset(b, r.input_preset);
                 }
@@ -297,12 +307,254 @@ mod ndk {
                 }
             }
         }
+        fn set_voice_route(&self, route: u32) -> bool {
+            let p = volume().set_force_use;
+            if p == 0 {
+                return false;
+            }
+            const FOR_COMMUNICATION: i32 = 0;
+            let cfg = match route {
+                AU_VOICE_ROUTE_SPEAKER => 1,   // AUDIO_POLICY_FORCE_SPEAKER
+                AU_VOICE_ROUTE_BLUETOOTH => 3, // AUDIO_POLICY_FORCE_BT_SCO
+                _ => 0,                        // AUDIO_POLICY_FORCE_NONE (earpiece)
+            };
+            // SAFETY: resolved `AudioSystem::setForceUse` with `audio_policy_force_use_t` / `audio_policy_forced_cfg_t`.
+            unsafe { std::mem::transmute::<usize, SetForceUse>(p)(FOR_COMMUNICATION, cfg) == 0 }
+        }
+    }
+
+    // ---- Dynamic libmediandk.so AMR-WB / AMR-NB voice codec loader (zero static libmediandk symbols) -------
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AMediaCodecBufferInfo {
+        offset: i32,
+        size: i32,
+        presentation_time_us: i64,
+        flags: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct MediaNdkApi {
+        fmt_new: unsafe extern "C" fn() -> *mut c_void,
+        fmt_delete: unsafe extern "C" fn(*mut c_void) -> i32,
+        fmt_set_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+        fmt_set_int32: unsafe extern "C" fn(*mut c_void, *const c_char, i32),
+        enc_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        dec_by_type: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        configure: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void, u32) -> i32,
+        start: unsafe extern "C" fn(*mut c_void) -> i32,
+        stop: unsafe extern "C" fn(*mut c_void) -> i32,
+        delete: unsafe extern "C" fn(*mut c_void) -> i32,
+        deq_in: unsafe extern "C" fn(*mut c_void, i64) -> isize,
+        in_buf: unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8,
+        q_in: unsafe extern "C" fn(*mut c_void, usize, isize, usize, u64, u32) -> i32,
+        deq_out: unsafe extern "C" fn(*mut c_void, *mut AMediaCodecBufferInfo, i64) -> isize,
+        out_buf: unsafe extern "C" fn(*mut c_void, usize, *mut usize) -> *mut u8,
+        rel_out: unsafe extern "C" fn(*mut c_void, usize, bool) -> i32,
+    }
+
+    fn load_mediandk() -> Option<&'static MediaNdkApi> {
+        static API: OnceLock<Option<MediaNdkApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            // SAFETY: dlopen/dlsym on system `libmediandk.so` with NUL-terminated names; keeps zero DT_NEEDED entries.
+            unsafe {
+                let h = libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                if h.is_null() {
+                    return None;
+                }
+                let sym = |name: &CStr| -> Option<usize> {
+                    let p = libc::dlsym(h, name.as_ptr()) as usize;
+                    (p != 0).then_some(p)
+                };
+                Some(MediaNdkApi {
+                    fmt_new: std::mem::transmute(sym(c"AMediaFormat_new")?),
+                    fmt_delete: std::mem::transmute(sym(c"AMediaFormat_delete")?),
+                    fmt_set_string: std::mem::transmute(sym(c"AMediaFormat_setString")?),
+                    fmt_set_int32: std::mem::transmute(sym(c"AMediaFormat_setInt32")?),
+                    enc_by_type: std::mem::transmute(sym(c"AMediaCodec_createEncoderByType")?),
+                    dec_by_type: std::mem::transmute(sym(c"AMediaCodec_createDecoderByType")?),
+                    configure: std::mem::transmute(sym(c"AMediaCodec_configure")?),
+                    start: std::mem::transmute(sym(c"AMediaCodec_start")?),
+                    stop: std::mem::transmute(sym(c"AMediaCodec_stop")?),
+                    delete: std::mem::transmute(sym(c"AMediaCodec_delete")?),
+                    deq_in: std::mem::transmute(sym(c"AMediaCodec_dequeueInputBuffer")?),
+                    in_buf: std::mem::transmute(sym(c"AMediaCodec_getInputBuffer")?),
+                    q_in: std::mem::transmute(sym(c"AMediaCodec_queueInputBuffer")?),
+                    deq_out: std::mem::transmute(sym(c"AMediaCodec_dequeueOutputBuffer")?),
+                    out_buf: std::mem::transmute(sym(c"AMediaCodec_getOutputBuffer")?),
+                    rel_out: std::mem::transmute(sym(c"AMediaCodec_releaseOutputBuffer")?),
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    struct CodecSide {
+        api: &'static MediaNdkApi,
+        codec: *mut c_void,
+        pts_us: u64,
+    }
+
+    impl CodecSide {
+        fn open(mime: &CStr, rate: i32, bitrate: Option<i32>) -> Option<Self> {
+            let api = load_mediandk()?;
+            let encode = bitrate.is_some();
+            // SAFETY: verified function pointers loaded from `libmediandk.so`; objects released on error/Drop.
+            unsafe {
+                let codec = if encode { (api.enc_by_type)(mime.as_ptr()) } else { (api.dec_by_type)(mime.as_ptr()) };
+                if codec.is_null() {
+                    return None;
+                }
+                let fmt = (api.fmt_new)();
+                if fmt.is_null() {
+                    (api.delete)(codec);
+                    return None;
+                }
+                (api.fmt_set_string)(fmt, c"mime".as_ptr(), mime.as_ptr());
+                (api.fmt_set_int32)(fmt, c"sample-rate".as_ptr(), rate);
+                (api.fmt_set_int32)(fmt, c"channel-count".as_ptr(), 1);
+                if let Some(br) = bitrate {
+                    (api.fmt_set_int32)(fmt, c"bitrate".as_ptr(), br);
+                }
+                let flags = if encode { 1 } else { 0 };
+                let rc = (api.configure)(codec, fmt, std::ptr::null_mut(), std::ptr::null_mut(), flags);
+                (api.fmt_delete)(fmt);
+                if rc != 0 || (api.start)(codec) != 0 {
+                    (api.delete)(codec);
+                    return None;
+                }
+                Some(Self { api, codec, pts_us: 0 })
+            }
+        }
+
+        fn process(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
+            out.clear();
+            if input.is_empty() {
+                return false;
+            }
+            // SAFETY: valid configured & started `AMediaCodec*` and validated buffer bounds.
+            unsafe {
+                let in_idx = (self.api.deq_in)(self.codec, 10_000);
+                if in_idx < 0 {
+                    return false;
+                }
+                let mut cap = 0usize;
+                let ptr = (self.api.in_buf)(self.codec, in_idx as usize, &mut cap);
+                if ptr.is_null() || cap < input.len() {
+                    let _ = (self.api.q_in)(self.codec, in_idx as usize, 0, 0, self.pts_us, 0);
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(input.as_ptr(), ptr, input.len());
+                if (self.api.q_in)(self.codec, in_idx as usize, 0, input.len(), self.pts_us, 0) != 0 {
+                    return false;
+                }
+                self.pts_us += 20_000;
+                for _ in 0..4 {
+                    let mut info = AMediaCodecBufferInfo::default();
+                    let out_idx = (self.api.deq_out)(self.codec, &mut info, 10_000);
+                    if out_idx >= 0 {
+                        let mut out_cap = 0usize;
+                        let out_ptr = (self.api.out_buf)(self.codec, out_idx as usize, &mut out_cap);
+                        if !out_ptr.is_null() && info.size > 0 && info.offset >= 0 {
+                            let start = info.offset as usize;
+                            let end = start.saturating_add(info.size as usize);
+                            if end <= out_cap {
+                                out.extend_from_slice(std::slice::from_raw_parts(
+                                    out_ptr.add(start),
+                                    info.size as usize,
+                                ));
+                            }
+                        }
+                        let _ = (self.api.rel_out)(self.codec, out_idx as usize, false);
+                        return !out.is_empty();
+                    }
+                    if out_idx == -1 {
+                        break;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    impl Drop for CodecSide {
+        fn drop(&mut self) {
+            // SAFETY: `self.codec` was opened via `AMediaCodec_create*ByType` and started.
+            unsafe {
+                let _ = (self.api.stop)(self.codec);
+                let _ = (self.api.delete)(self.codec);
+            }
+        }
+    }
+
+    struct NdkVoiceCodec {
+        enc: Option<CodecSide>,
+        dec: Option<CodecSide>,
+        scratch: Vec<u8>,
+    }
+
+    // SAFETY: `NdkVoiceCodec` instances are created per thread (one for mic TX, one for speaker RX) with no alias.
+    unsafe impl Send for NdkVoiceCodec {}
+
+    impl VoiceCodec for NdkVoiceCodec {
+        fn encode(&mut self, pcm_mono: &[i16], out: &mut Vec<u8>) -> bool {
+            let Some(enc) = self.enc.as_mut() else { return false };
+            self.scratch.clear();
+            self.scratch.reserve(pcm_mono.len() * 2);
+            for &s in pcm_mono {
+                self.scratch.extend_from_slice(&s.to_le_bytes());
+            }
+            enc.process(&self.scratch, out)
+        }
+
+        fn decode(&mut self, frame: &[u8], out_pcm: &mut Vec<i16>) -> bool {
+            let Some(dec) = self.dec.as_mut() else { return false };
+            out_pcm.clear();
+            if !dec.process(frame, &mut self.scratch) {
+                return false;
+            }
+            out_pcm.reserve(self.scratch.len() / 2);
+            for chunk in self.scratch.chunks_exact(2) {
+                out_pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            !out_pcm.is_empty()
+        }
+    }
+
+    /// NDK `libmediandk.so` factory for AMR-WB / AMR-NB voice call codecs.
+    pub struct NdkVoiceCodecFactory;
+
+    impl VoiceCodecFactory for NdkVoiceCodecFactory {
+        fn create_amr_wb(&self) -> Option<Box<dyn VoiceCodec>> {
+            let enc = CodecSide::open(c"audio/amr-wb", 16_000, Some(23_850));
+            let dec = CodecSide::open(c"audio/amr-wb", 16_000, None);
+            if enc.is_none() && dec.is_none() {
+                return None;
+            }
+            Some(Box::new(NdkVoiceCodec { enc, dec, scratch: Vec::with_capacity(640) }))
+        }
+
+        fn create_amr_nb(&self) -> Option<Box<dyn VoiceCodec>> {
+            let enc = CodecSide::open(c"audio/3gpp", 8_000, Some(12_200));
+            let dec = CodecSide::open(c"audio/3gpp", 8_000, None);
+            if enc.is_none() && dec.is_none() {
+                return None;
+            }
+            Some(Box::new(NdkVoiceCodec { enc, dec, scratch: Vec::with_capacity(320) }))
+        }
     }
 }
 
 #[cfg(target_os = "android")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--voice") {
+        std::process::exit(onebridges::audio::aaudio_helper::main_voice_with(
+            &args,
+            std::sync::Arc::new(ndk::Ndk),
+            std::sync::Arc::new(ndk::NdkVoiceCodecFactory),
+        ));
+    }
     std::process::exit(onebridges::audio::aaudio_helper::main_with(&args, std::sync::Arc::new(ndk::Ndk)));
 }
 

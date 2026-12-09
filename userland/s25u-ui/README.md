@@ -8,7 +8,8 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
 ## Purpose
 
 - **Zero-bootarg gate & S24 Ultra safety:** Active only inside `SpringBoard`, `InputUI` (keyboard host), and selected
-  UIKit processes (`Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`, `MobileSMS`, `Maps`, `MobilePhone`)
+  UIKit processes (`Preferences`, `WidgetRenderer_Default`, `MobileSafari`, `Camera`, `MobileSMS`, `Maps`, `MobilePhone`,
+  `FTMInternal`)
   when enabled via `/chosen/xnuhost` `s25u-ui` (`u32 == 1` via `0124`/`0128`/loader), `DYLD_INSERT_LIBRARIES` containing
   `liboneios-s25u-ui.dylib`, `ONEIOS_S25U_UI=1`, or `kern.bootargs` `oneios-s25u-ui=1` (and always disabled by
   `oneios-s25u-ui=0`). Unrecognized screen geometries (`390x844`, `430x932`, S24 Ultra without opt-in) remain untouched.
@@ -34,26 +35,39 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
     scenes and preferring the scene owning `SBStatusBarWindow`, while `installOrUpdate` inspects windows across all
     `connectedScenes` (`SBStatusBarWindow`, `SBSystemApertureWindow`, `SBSystemApertureCurtain`, `CoverSheet`/`LockScreen`).
   - Covers the top physical punch hole under Apple's native Dynamic Island in **both portrait and landscape**, whether
-    idle or expanded into a Live Activity pill (such as an active Call pill): in portrait, `s25u_ui_jindo_dy_for_pill`
-    measures the live `SBSystemApertureContainerView` (or Curtain/backdrop capsule) `pill_y` and targets `y = 4.0 pt` at
-    `440 pt` (`1320x2860`, `jindoDy = 10.0 pt` at `pill_y = 14.0 pt`), `4.5 pt` at QHD+ (`>= 460 pt`, `jindoDy = 9.5 pt`),
-    and `3.0 pt` at FHD+ (`< 420 pt`, `jindoDy = 8.0 pt`, clamped to `[0, pill_y - min_top]`, overridable via
-    `oneios-s25u-jindo-dy=<0..12>` or `oneios-s25u-ui-jindo-dy=<0..12>`, and `0.0` in landscape);
-    `apply_aperture_windows_state` translates portrait-coordinate `SBSystemApertureWindow`s (`win.bounds.size.width <=
-    win.bounds.size.height`) upward by `-jindo_dy` (with a `0.05 pt` transform tolerance to prevent layout chatter) and
-    hooks `-[SBSystemApertureWindow setTransform:]`, `-[SBSystemApertureWindow setAlpha:]` (with
-    `g_applying_aperture_alpha` re-entrancy guard + `g_desired_aperture_alpha`), and
-    `-[SBSystemApertureWindow layoutSubviews]` (all installed strictly on concrete `SBSystemApertureWindow`, never
-    `UIWindow`).
-  - **Zero cyan corners & Dynamic Island subview masking (Boot 11A phone-verified):**
-    `install_aperture_subview_hooks_once` hooks `layoutSubviews` on concrete `SBSystemApertureContainerView`,
-    `_SBAdaptiveKeyLineBackdropView`, `_SBSystemApertureMagiciansCurtainView`, `_UILumaTrackingBackdropView`, and
-    `_SBSystemApertureContentBorderView` (keeping both `Jindo Super High Level Window` and `Jindo Window` visible at
-    `alpha = 1.0` when `g_island_enabled` is true). Gain-map overlays (`_SBGainMapView`, `_SBSystemApertureGainMapView`)
-    are hidden (`hidden = YES`, `alpha = 0.0`, `layer.hidden = YES`), `_SBAdaptiveKeyLineBackdropView` is hidden in
-    landscape, and `_SBAdaptiveKeyLineBackdropView` / `_UILumaTrackingBackdropView` receive persistent circular
-    `CAShapeLayer` capsule masks (`apply_capsule_mask_to_layer`) alongside `kCACornerCurveCircular` rounding so square
-    cyan backdrop corners never bleed around the capsule.
+    idle or expanded into a Live Activity pill (such as an active Call pill): in portrait,
+    `s25u_ui_aperture_transform_for_pill` measures the live `SBSystemApertureContainerView` (or Curtain/backdrop
+    capsule) and computes a center-pivot `CGAffineTransformMake(sx, 0, 0, sy, 0, ty)` (`ty = (target_top - pill_y) +
+    (sy - 1) * (win_h * 0.5 - pill_y)`) snapping minor spring-bounce jitter near `(14.0, 36.67)`:
+    - Idle (`125.33 x 36.67 @ y = 14.0 pt` on `440 pt`): uniform `sy = sx = (50.67 - 4.0) / 36.67 ≈ 1.2727x`, enlarging
+      the pill to `159.5 x 46.67 pt` spanning `y = 4.0..50.67 pt` (`cy = 27.33 pt`, `8.33 pt` clearance above
+      `59.0 pt` `safeTop`, `0` top bleed above the `6.14 pt` hole). Targets `4.5..50.67 pt` on QHD+ (`480 pt`) and
+      `3.0..48.0 pt` on FHD+ (`360 pt`), overridable via `oneios-s25u-jindo-bot=<38..56>` or
+      `oneios-s25u-jindo-dy=<0..12>` (and `0` / identity in landscape).
+    - Compact wide (`pill_h <= 44 && pill_w > 132`, e.g. `235.7 pt` Call pill): scales `sy` to `4.0..50.67 pt` and caps
+      `sx = min(sy, max_compact_w / pill_w)` (`256 / 278 / 212 pt`) so status-bar ears remain clear.
+    - Tall expanded Live Activity (`pill_h > 44`): keeps `sx = sy = 1.0` with pure upward translation
+      `ty = min(0, target_top - pill_y)` so tall cards stay undistorted.
+    `apply_aperture_windows_state` and `SBSystemApertureWindow` hooks (`setTransform:`, `setAlpha:`, `layoutSubviews`)
+    use axis-aligned tolerance checks (`0.002` scale / `0.05 pt` translate) to preserve UIKit rotations without chatter.
+  - **Aligned status bar (`s25u_ui_status_bar_portrait_dy`):** Hooks concrete `SBStatusBarWindow` (in `SpringBoard`) and
+    `UIStatusBarWindow` (in hooked `S25U_ROLE_UI_APP` processes, never `UIWindow`) `setTransform:` and `layoutSubviews`
+    to translate upright portrait status bars upward by `-5.0 pt` (`440 pt`), `-4.5 pt` (`480 pt`), or `-3.5 pt`
+    (`360 pt`) (overridable via `oneios-s25u-sb-dy=<0..10>`, identity in landscape), centering the `cy = 32.33` clock
+    and icons onto `cy = 27.33 pt` (`0.0 pt` vertical alignment with the enlarged Dynamic Island).
+  - **Zero-overhead masking & tree scanning:** Gain-map overlays (`_SBGainMapView`, `_SBSystemApertureGainMapView`) are
+    hidden (`hidden = YES`, `alpha = 0.0`, `layer.hidden = YES`), `_SBAdaptiveKeyLineBackdropView` is hidden in
+    landscape, and backdrop layers (`_SBAdaptiveKeyLineBackdropView`, `_UILumaTrackingBackdropView`) use
+    hardware-accelerated `layer.cornerRadius` + `kCACornerCurveCircular` + `layer.masksToBounds = YES` directly — **no**
+    offscreen `CAShapeLayer` `layer.mask` is attached to live `CABackdropLayer`s. Aperture tree probes are capped at
+    `128` nodes with at most one shallow read-only probe per `layoutSubviews` pass, scheduling `installOrUpdate` only on
+    state transitions, and `current_screen_layout` caches `(w, h, scale)` lookups.
+  - **UIKit 120 Hz `CADisplayLink` promotion (`S25U_ROLE_UI_APP`):** When `oneios-dl-full=0` is not set, hooks
+    `+[CADisplayLink displayLinkWithTarget:selector:]`, `+[CADisplayLink displayLinkWithDisplay:target:selector:]`,
+    `-[CADisplayLink setPreferredFramesPerSecond:]`, and `-[CADisplayLink setPreferredFrameRateRange:]` to promote
+    `InProcessAnimationManager` links to `CAFrameRateRangeDefault {0,0,0}` (panel 120 Hz) in pure-UIKit apps
+    (`Preferences`, `MobilePhone`, `MobileSMS`, `Maps`, `FTMInternal`), safely skipping or chaining if
+    `NativeAdrenoMetal` (`DisplayLinks.inc`) already hooked `CADisplayLink`.
   - **Keyboard dock clamping & screen DPI fallback in `SpringBoard`, UI apps, and `InputUI` (`s25u_ui_role_hosts_keyboard_dock`, `s25u_ui_dock_insets`, `s25u_ui_adjust_dock_item_for_glyph`):**
     Because `gop-display` omits `dot-pitch`, `UIScreen._nativePointsPerMillimeter` and `UIScreen._pointsPerInch`
     otherwise return `0.0`, collapsing `UIKeyboardDockView`'s mm-based button frames to `(0, 42, 0, 0)` and half-clipping
@@ -91,8 +105,9 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
     in landscape), `UIScreen._displayCornerRadius` (`17.5 pt` at `440x953` / `19.0 pt` at QHD+ / `14.0 pt` at FHD+
     when missing/19/44/62 fallback), and `UIScreen._nativePointsPerMillimeter` / `UIScreen._pointsPerInch` after
     verifying method type encodings.
-  - `oneios-s25u-ui-island=0|1`, `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-ui-jindo-dy=<0..12>`, and
-    `oneios-s25u-ui-clock=1` allow runtime tuning.
+  - `oneios-s25u-ui-island=0|1`, `oneios-s25u-ui-pill=WxH@Y`, `oneios-s25u-jindo-bot=<38..56>`,
+    `oneios-s25u-jindo-dy=<0..12>`, `oneios-s25u-sb-dy=<0..10>`, `oneios-dl-full=0`, and `oneios-s25u-ui-clock=1` allow
+    runtime tuning.
 
 ## Build, Test & Verification Status
 

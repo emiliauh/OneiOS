@@ -153,9 +153,9 @@ static TABLE: [HostDevice; 10] = [
     // Boot 3..12 tuning:
     // - display-zero-copy=0: use `display-present=ahb` AES tile diffing (~0.4 ms + unchanged-frame skip) instead of
     //   `XHDB`'s unconditional 9.64 MiB/frame CPU copy (`1.61-2.75 ms`).
-    // - ram-session-reserve=2048M, ram-view=auto, memory-class=auto, task-trim-idle=30, ram-tasks-awake=150: preserve
-    //   2 GiB One UI / return headroom (matching S24U's proven 2048M) so 12 GiB SM8750 avoids the 640 s continuous
-    //   host swap-in / 13 s `tasks: trim` pressure storm seen at 1536M (`Boot 11A`: MemAvailable down to 1000 MiB).
+    // - ram-session-reserve=1536M, ram-view=auto, memory-class=auto, task-trim-idle=30, ram-tasks-awake=150: preserve
+    //   1.5 GiB One UI / return headroom (Boot 10's 5888 MiB guest RAM kept MemAvailable above reserve without the
+    //   565 s continuous `tasks: trim` pressure storm seen at 2048M in Boot 15).
     // - artwork-subtype=2868, corner-radius=17, width=1320, height=2860, scale=3, hz=120: iPhone 17 Pro Max @3x
     //   geometry at 120 Hz (`sheng-vsync=120` + `sheng-vsync-fixed=1`); users can still opt into `display-hz=60`.
     // - host-storage-statfs=1, cpufreq-classes=968 (`0x3c8` via DT property), wifi-cell-if-no-wifi=1, wifi-mac=host,
@@ -180,8 +180,10 @@ static TABLE: [HostDevice; 10] = [
     // - gpu-level=hold + gpu-anim-hold-ms=1200: keeps Adreno 830 at PWR_MAX across frames (1.5-3.3 ms retirements vs
     //   `deadline`'s Mid/Governor clock-drop spiral up to 141.5 ms fence retirements in Boot 11A).
     // - clocks-top=hardware (default, not `oneui`): avoids freezing One UI's warm/idle `scaling_max_freq` ceilings for
-    //   the session; `ONEIOS_THERMAL_SKIN=41,44,46,48,50` + `thermal-cap-uclamp-max=512` + `thermal-cap-dwell-ms=120000`
-    //   keep normal 39-47 C use unthrottled while capping at 50% capacity (not 320 / <1.5 GHz) only at 50 C+ case temp.
+    //   the session; `ONEIOS_THERMAL_SKIN=41,44,46,48,51` + `thermal-cap-uclamp-max=640` + `thermal-cap-dwell-ms=120000`
+    //   keep normal 39-47 C use unthrottled while capping at 62.5% capacity only at 51 C+ case temp.
+    // - ONEIOS_DISPLAY_MIN_HZ=120: lock Samsung LTPO refresh range to 120..120 Hz so the panel stays at 120 Hz
+    //   between bursty UI frames (propagated to `oneios-display` / `OneiOSDisplay` by `oneios_switch.sh`).
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -197,7 +199,7 @@ static TABLE: [HostDevice; 10] = [
             "hz=120",
             "artwork-subtype=2868",
             "corner-radius=17",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd",
             "pen=auto",
             "encoder=auto",
@@ -206,9 +208,9 @@ static TABLE: [HostDevice; 10] = [
             "display-zero-copy=0",
             "gpu-level=hold",
             "gpu-anim-hold-ms=1200",
-            "cpu-ui-hold-ms=250",
+            "cpu-ui-hold-ms=500",
             "sensors-hz=20",
-            "ram-session-reserve=2048M",
+            "ram-session-reserve=1536M",
             "ram-view=auto",
             "memory-class=auto",
             "task-trim-idle=30",
@@ -233,18 +235,19 @@ static TABLE: [HostDevice; 10] = [
             "s25u-ui=1",
             "cell-ui=1",
             "container-fix=1",
-            "thermal-cap-uclamp-max=512",
+            "thermal-cap-uclamp-max=640",
             "thermal-cap-dwell-ms=120000",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
-            "ONEIOS_THERMAL_SKIN=41,44,46,48,50",
+            "ONEIOS_THERMAL_SKIN=41,44,46,48,51",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
             "ONEIOS_BRIGHT_MAX=2550",
             "ONEIOS_AUDIO_PROBE_PREFILL=1",
+            "ONEIOS_DISPLAY_MIN_HZ=120",
         ],
         takeover: true,
     },

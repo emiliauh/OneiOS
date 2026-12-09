@@ -73,6 +73,7 @@ static void test_process_roles(void) {
     assert(s25u_ui_process_role("MobileSMS") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("Maps") == S25U_ROLE_UI_APP);
     assert(s25u_ui_process_role("MobilePhone") == S25U_ROLE_UI_APP);
+    assert(s25u_ui_process_role("FTMInternal") == S25U_ROLE_UI_APP);
 
     // Keyboard dock hooks must attach in SpringBoard, UI apps (MobileSafari/Preferences/etc.),
     // and InputUI, never in non-UI daemons.
@@ -607,6 +608,97 @@ static void test_island_rect_and_corner_radius(void) {
     assert(!s25u_ui_is_idle_aperture_size(-INFINITY, 36.0));
 }
 
+static void test_enlarged_aperture_transform_and_status_bar(void) {
+    s25u_ui_layout_t pm = s25u_ui_compute_layout(440.0, 2860.0 / 3.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t qhd = s25u_ui_compute_layout(480.0, 1040.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t fhd = s25u_ui_compute_layout(360.0, 780.0, 3.0, "oneios-s25u-ui=1");
+    s25u_ui_layout_t land = s25u_ui_compute_layout(2860.0 / 3.0, 440.0, 3.0, "oneios-s25u-ui=1");
+
+    // 440x953.33 idle pill (125.3333 x 36.6667 @ y=14.0): uniform ~1.2727x scale -> y=4.0..50.67 (cy=27.335).
+    double win_h = 2860.0 / 3.0;
+    double cy = win_h * 0.5;
+    s25u_aperture_transform_t at_pm = s25u_ui_aperture_transform_for_pill(
+        14.0, 125.3333, 36.6667, win_h, &pm, "");
+    assert(at_pm.valid);
+    double expected_sy = (50.67 - 4.0) / 36.67;
+    assert(approx(at_pm.sx, expected_sy) && approx(at_pm.sy, expected_sy));
+    double mapped_top = cy + at_pm.sy * (14.0 - cy) + at_pm.ty;
+    double mapped_bot = cy + at_pm.sy * (14.0 + 36.67 - cy) + at_pm.ty;
+    assert(approx(mapped_top, 4.0) && approx(mapped_bot, 50.67));
+    assert(125.3333 * at_pm.sx > 159.0 && 125.3333 * at_pm.sx < 160.0);
+
+    // Minor spring-bounce jitter near nominal (14.0, 36.67) snaps to identical transform.
+    s25u_aperture_transform_t at_jit1 = s25u_ui_aperture_transform_for_pill(
+        14.7, 125.3333, 36.0, win_h, &pm, "");
+    s25u_aperture_transform_t at_jit2 = s25u_ui_aperture_transform_for_pill(
+        13.3, 125.3333, 37.5, win_h, &pm, "");
+    assert(approx(at_jit1.sx, at_pm.sx) && approx(at_jit1.sy, at_pm.sy) && approx(at_jit1.ty, at_pm.ty));
+    assert(approx(at_jit2.sx, at_pm.sx) && approx(at_jit2.sy, at_pm.sy) && approx(at_jit2.ty, at_pm.ty));
+
+    // Compact wide Call pill (235.7 x 36.67 @ y=14.0): width capped at 256.0 pt, height still 4.0..50.67.
+    s25u_aperture_transform_t at_call = s25u_ui_aperture_transform_for_pill(
+        14.0, 235.7, 36.67, win_h, &pm, "");
+    assert(at_call.valid);
+    assert(approx(at_call.sy, expected_sy));
+    assert(approx(235.7 * at_call.sx, 256.0));
+    assert(approx(cy + at_call.sy * (14.0 - cy) + at_call.ty, 4.0));
+    assert(approx(cy + at_call.sy * (14.0 + 36.67 - cy) + at_call.ty, 50.67));
+
+    // Tall expanded Live Activity (370x160 @ y=11.0): undistorted 1.0x scale, pure translate to y=4.0.
+    s25u_aperture_transform_t at_tall = s25u_ui_aperture_transform_for_pill(
+        11.0, 370.0, 160.0, win_h, &pm, "");
+    assert(at_tall.valid && approx(at_tall.sx, 1.0) && approx(at_tall.sy, 1.0) && approx(at_tall.ty, -7.0));
+
+    // QHD+ (480x1040) and FHD+ (360x780) targets.
+    s25u_aperture_transform_t at_qhd = s25u_ui_aperture_transform_for_pill(
+        14.0, 125.3333, 36.67, 1040.0, &qhd, "");
+    assert(at_qhd.valid);
+    assert(approx(520.0 + at_qhd.sy * (14.0 - 520.0) + at_qhd.ty, 4.5));
+    assert(approx(520.0 + at_qhd.sy * (14.0 + 36.67 - 520.0) + at_qhd.ty, 50.67));
+
+    s25u_aperture_transform_t at_fhd = s25u_ui_aperture_transform_for_pill(
+        11.0, 125.3333, 34.0, 780.0, &fhd, "");
+    assert(at_fhd.valid);
+    assert(approx(390.0 + at_fhd.sy * (11.0 - 390.0) + at_fhd.ty, 3.0));
+    assert(approx(390.0 + at_fhd.sy * (11.0 + 34.0 - 390.0) + at_fhd.ty, 48.0));
+
+    // Optional bootarg overrides: jindo-bot and jindo-dy.
+    s25u_aperture_transform_t at_bot = s25u_ui_aperture_transform_for_pill(
+        14.0, 125.3333, 36.67, win_h, &pm, "oneios-s25u-jindo-bot=48.0");
+    assert(at_bot.valid);
+    assert(approx(cy + at_bot.sy * (14.0 - cy) + at_bot.ty, 4.0));
+    assert(approx(cy + at_bot.sy * (14.0 + 36.67 - cy) + at_bot.ty, 48.0));
+
+    s25u_aperture_transform_t at_dy = s25u_ui_aperture_transform_for_pill(
+        14.0, 125.3333, 36.67, win_h, &pm, "oneios-s25u-jindo-dy=8.0");
+    assert(at_dy.valid && approx(at_dy.sx, 1.0) && approx(at_dy.sy, 1.0) && approx(at_dy.ty, -8.0));
+
+    s25u_aperture_transform_t at_dy0 = s25u_ui_aperture_transform_for_pill(
+        14.0, 125.3333, 36.67, win_h, &pm, "oneios-s25u-jindo-dy=0");
+    assert(at_dy0.valid && approx(at_dy0.sx, 1.0) && approx(at_dy0.sy, 1.0) && approx(at_dy0.ty, 0.0));
+
+    // Landscape returns identity; invalid inputs return valid=false.
+    s25u_aperture_transform_t at_land = s25u_ui_aperture_transform_for_pill(
+        14.0, 125.3333, 36.67, 440.0, &land, "");
+    assert(at_land.valid && approx(at_land.sx, 1.0) && approx(at_land.sy, 1.0) && approx(at_land.ty, 0.0));
+    assert(!s25u_ui_aperture_transform_for_pill(14.0, 0.0, 36.67, win_h, &pm, "").valid);
+    assert(!s25u_ui_aperture_transform_for_pill(14.0, 125.3333, 36.67, 0.0, &pm, "").valid);
+    assert(!s25u_ui_aperture_transform_for_pill(NAN, 125.3333, 36.67, win_h, &pm, "").valid);
+    assert(!s25u_ui_aperture_transform_for_pill(14.0, 125.3333, 36.67, win_h, NULL, "").valid);
+
+    // Portrait status bar alignment: 5.0 pt (440), 4.5 pt (480), 3.5 pt (360), 0.0 in landscape.
+    double sb_pm = s25u_ui_status_bar_portrait_dy(&pm, "");
+    assert(approx(sb_pm, 5.0));
+    // Verify exact 0.0 pt vertical alignment: native status bar cy (32.335) - 5.0 == enlarged island cy (27.335).
+    assert(approx(32.335 - sb_pm, (mapped_top + mapped_bot) * 0.5));
+    assert(approx(s25u_ui_status_bar_portrait_dy(&qhd, ""), 4.5));
+    assert(approx(s25u_ui_status_bar_portrait_dy(&fhd, ""), 3.5));
+    assert(approx(s25u_ui_status_bar_portrait_dy(&land, "oneios-s25u-sb-dy=6"), 0.0));
+    assert(approx(s25u_ui_status_bar_portrait_dy(&pm, "oneios-s25u-sb-dy=6.25"), 6.25));
+    assert(approx(s25u_ui_status_bar_portrait_dy(&pm, "oneios-s25u-sb-dy=12"), 5.0));
+    assert(approx(s25u_ui_status_bar_portrait_dy(NULL, ""), 0.0));
+}
+
 int main(void) {
     test_bootarg_gates();
     test_process_roles();
@@ -620,6 +712,7 @@ int main(void) {
     test_jindo_dy_and_fallback_clock_collision();
     test_dock_item_clamping();
     test_island_rect_and_corner_radius();
+    test_enlarged_aperture_transform_and_status_bar();
     printf("s25u-ui geometry tests: all checks passed\n");
     return 0;
 }

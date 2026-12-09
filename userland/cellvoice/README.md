@@ -27,6 +27,11 @@ Inspected directly against Xcode `iPhoneOS27.2.sdk/System/Library/Frameworks/Cal
 - **Silent test flag (`flags & 1`):** when `kern.bootargs` contains `oneios-cell-voice-silent=1`, all outgoing/incoming commands carry `OB_CELL_VOICE_FLAG_SILENT_TEST` so host `voice_bridge` + `ims::rtp` perform real SIP + RTP comfort-noise signaling with zero loudspeaker output.
 - **Privacy invariant:** phone numbers, `tel:` addresses, and handles are scrubbed cleanly and redacted (`<redacted len=...>`) in all `os_log` output.
 
+## Live Broadcast & Verification Status
+
+- **Remote-only `TUProxyCall` broadcast (`a6c60848`):** `csd_broadcast_to_manager_on_queue` skips local in-process `callservicesd` `CSDClient` listeners (`!csd_client_is_remote(client)`) and delivers synthesized `TUProxyCall` snapshots exclusively to remote XPC clients (`InCallService`, `SpringBoard`, `MobilePhone`), preventing `-[TUProxyCall liveVoicemailStatus]` `SIGABRT` crashes while driving live call status and hangup dismissal (`disc=1`).
+- **Boot 21 phone-booted on `SM-S938U` (`v0.1.68-s25u.21`, `92ea4f32`):** `0` `callservicesd` crashes across `6/6` Attempt-1 `611` calls (`3` 5G NR SA + `3` LTE-only), live `0:00` Dynamic Island call pill updates (`local=0 remote=17/18`), and clean `CANCEL` -> `200 OK` -> `487` -> `ACK` hangup with complete pill dismissal (`broadcast calls=0 disc=1`).
+
 ## Build & Host Test
 
 ```sh

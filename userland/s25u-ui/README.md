@@ -118,6 +118,12 @@ fallback (`1080x2340`, `360x780 pt @3x`, `corner-radius = 14 pt`).
   transforms (`0` `SpringBoard` freezes), gain-map hiding + `CAShapeLayer` capsule masks with `0` cyan corners
   (`78 fps` WebGL2 Aquarium), and `UIScreen._nativePointsPerMillimeter` (`6.0367 pt/mm`, `460 ppi`) +
   `UIScreen._pointsPerInch` + glyph-only dock clamping unclipping portrait Safari Emoji icons (`clamped=0`).
+- **Boots 16–21 phone-booted on `SM-S938U` (`v0.1.68-s25u.16`..`21`, `2e9613dc`..`92ea4f32`):**
+  verified the enlarged aligned Dynamic Island (`4.0..50.67 pt`, `~1.2727x` idle scale paired with `-5.0 pt` portrait
+  status-bar alignment at `cy = 27.33 pt`), hardware `layer.cornerRadius` masking replacing offscreen `CAShapeLayer`
+  backdrop masks (`0` cyan corners, `0` freezes), UIKit 120 Hz `CADisplayLink` promotion, and live Dynamic Island call
+  pill display plus complete dismissal after hangup across both 5G NR SA and LTE-only (`6/6` calls; minor non-blocking
+  polish note: the left handset glyph sits slightly tight inside the left rounded pill curve while remaining legible).
 
 Host C geometry tests (runs under CI `*/tests/host.sh`) + macOS `arm64e` dylib compile & sign:
 

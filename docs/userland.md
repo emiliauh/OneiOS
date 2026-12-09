@@ -925,7 +925,12 @@ without touching S24 Ultra (`S24U` defaults and non-matching screen geometries r
   eliminated cyan corners (confirmed beside `78 fps` WebGL2 Aquarium); and `-[UIScreen _nativePointsPerMillimeter]`
   (`6.0367 pt/mm`, `460 ppi`) + `-[UIScreen _pointsPerInch]` DPI hooks + glyph-only `UIKeyboardDockView` clamping
   across `SpringBoard`, UI apps (`MobileSafari`), and `InputUI` (`s25u_ui_adjust_dock_item_for_glyph`) rendered the
-  portrait Safari Emoji/Dictation dock icons unclipped (`clamped=0`).
+  portrait Safari Emoji/Dictation dock icons unclipped (`clamped=0`). **Boots 16–21 live-verified
+  (`v0.1.68-s25u.16`..`21`, `2e9613dc`..`92ea4f32`):** enlarged aligned Dynamic Island (`4.0..50.67 pt`, `~1.2727x`
+  idle scale paired with `-5.0 pt` portrait status-bar alignment), hardware `layer.cornerRadius` masking replacing
+  offscreen `CAShapeLayer` backdrop masks, UIKit 120 Hz `CADisplayLink` promotion, and clean Dynamic Island call pill
+  dismissal across 5G NR SA and LTE-only (`6/6` calls; left handset glyph sits slightly tight against the left rounded
+  curve as a minor visual polish item).
 
 ### 7.6 Cellular UI & Settings About hook (`userland/cellui`)
 
@@ -948,9 +953,14 @@ injection. **Boot 15 (`v0.1.68-s25u.15`, `1b87f6b2`) live-verified `FTMInternal`
 (`xpc_connection_create_mach_service`, `dispatch_activate`, `xpc_connection_send_message_with_reply`), fixed CoreTelephony
 setters (`setLegacyInfo:`, `initWithUUID:andSlot:`), and 1 Hz `UIWindowScene` presentation rendered the 8-card Snapdragon
 X80 `5G SA n77` Field Test dashboard (`pdp_ip0`, `MTU 1430`, `VoLTE / IMS Registered`, `S938USQUDDZJB`) with `0`
-`SIGSEGV`, `0` KVC errors, and `0` `FTMInternal` watchdogs.
+`SIGSEGV`, `0` KVC errors, and `0` `FTMInternal` watchdogs. **Boots 16–21 live-verified (`v0.1.68-s25u.16`..`21`,
+`2e9613dc`..`92ea4f32`):** native Apple `Settings -> Cellular` (`PSUICellularController` + `CTCellularPlanManager`
+hooks, `Cellular Data`, `Cellular Data Options: Roaming Off`, `AT&T` SIM line, `0` text overlap) and native SwiftUI
+`FTMInternal-4` (`AT&T`, `SA`, `PLMN: 310 410` `NSNumber`, `Band n5`, 32-bit `NRARFCN 174970`, `RSRP`/`RSRQ`/`SNR`,
+`TAC`/`Cell Id` `Unknown`, zero PII, `0` `SIGSEGV`) are enabled by default, keeping custom overlays opt-in via
+`oneios-cell-custom-ui=1` and `oneios-ftm-overlay=1`.
 
-### 7.7 Opt-in SMS, VoLTE/CallKit, and `pdp_ip0` helpers (`userland/cellsms`, `userland/cellvoice`, `userland/helpers/oneios-pdpd.m`) & Boot 6–15 status
+### 7.7 Opt-in SMS, VoLTE/CallKit, and `pdp_ip0` helpers (`userland/cellsms`, `userland/cellvoice`, `userland/helpers/oneios-pdpd.m`) & Boot 6–21 status
 
 Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{cell-sms,cell-voice}=1`,
 `oneios-cell-{sms,voice}=1`, or `/private/var/oneios/enabled/{cellsms,cellvoice}`; **default off**):
@@ -981,6 +991,12 @@ Gated strictly behind `0128-hosted-dyld-inject-multi.patch` (`/chosen/xnuhost/{c
   configure `pdp_ip0` IPv4, MTU, fallback default routes, and `SCDynamicStore` (retrying `publish_sc_dynamic_store`, healing
   `ServiceOrder` drift, and keeping `en0` ranked above `pdp_ip0`). Boot 15 proved live 5G Safari browsing (`https://example.com`
   and `https://1.1.1.1` with Wi-Fi OFF). Stays idle when `pdp_ip0` is absent or `oneios-baseband=1` (`CommCenter` owns `pdp_ip0`).
+- **Boot 21 `liboneios-cellvoice.dylib` live-verified (`a6c60848`, `v0.1.68-s25u.21`, `92ea4f32`):**
+  `csd_broadcast_to_manager_on_queue` delivers `TUProxyCall` snapshots strictly to remote XPC clients
+  (`!csd_client_is_remote(client)`, `local=0 remote=16..18`), skipping in-process `callservicesd` `CSDCall` listeners
+  that previously triggered `-[TUProxyCall liveVoicemailStatus]` `SIGABRT`. Proved `0` `callservicesd` crashes across
+  `6/6` Attempt-1 `611` calls (`3` 5G NR SA + `3` LTE-only), live Dynamic Island call pill updates, and clean `CANCEL` ->
+  `200 OK` -> `487` hangup with complete pill dismissal (`disc=1`).
 
 ## 8. What launchd, backboardd and SpringBoard need
 

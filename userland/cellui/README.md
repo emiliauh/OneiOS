@@ -85,6 +85,12 @@ sanitized cellular telemetry from `kern.oneios_cell_state` (`drivers/cell/OneiOS
 - **Defensive ObjC runtime usage:** all private UI/SystemStatus classes and selectors are resolved via
   `NSClassFromString`, `respondsToSelector:`, and `@try/@catch` guards.
 
+## Verification Status
+
+- **Boot 21 phone-booted on `SM-S938U` (`v0.1.68-s25u.21`, `92ea4f32`, `0` crashes):**
+  - **Settings -> Cellular:** native Apple `PSUICellularController` rendered `Cellular Data` (ON), `Cellular Data Options: Roaming Off`, `AT&T` SIM line (`Turn On This Line` ON), `My Number`, `Current Period: Zero KB`, and `Call Time` with `0` text overlap and `0` PII.
+  - **Field Test (`FTMInternal-4`, `*3001#12345#*`):** native Apple SwiftUI dashboard rendered `AT&T`, `Network Capabilities: SA`, `PLMN: 310 410` (`NSNumber`), `5G` `Band n5`, 32-bit `NRARFCN 174970`, `PCI 0`, `RSRP -100 dBm`, `RSRQ -12 dB`, `SNR 5.0`, and `TAC: Unknown` / `Cell Id: Unknown` (zero PII, `0` crashes).
+
 ## Build & Host Test
 
 ```sh

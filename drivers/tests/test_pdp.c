@@ -34,6 +34,7 @@ struct test_mbuf {
 	uint8_t buf[OEV_BUF_BYTES];
 	size_t len;
 	void *hdr;
+	ifnet_t rcvif;
 	struct test_mbuf *nextpkt;
 };
 
@@ -214,6 +215,9 @@ ifnet_attach_protocol(ifnet_t ifp, protocol_family_t protocol_family, const stru
 errno_t
 proto_input(protocol_family_t protocol, mbuf_t packet)
 {
+	assert(packet != NULL);
+	/* Mirrors XNU ip_input.c:1000 VERIFY(inifp != NULL). */
+	assert(mbuf_pkthdr_rcvif(packet) == g_mock.ifp);
 	if (g_mock.force_proto_in_err != 0) {
 		return g_mock.force_proto_in_err;
 	}
@@ -341,6 +345,8 @@ ifnet_input(ifnet_t ifp, mbuf_t first_packet, const struct ifnet_stat_increment_
 	protocol_family_t pf = 0;
 	errno_t err;
 
+	assert(ifp != NULL && first_packet != NULL);
+	assert(mbuf_pkthdr_rcvif(first_packet) == ifp);
 	if (stats) {
 		ifp->packets_in += stats->packets_in;
 		ifp->bytes_in += stats->bytes_in;
@@ -400,6 +406,22 @@ mbuf_pkthdr_setheader(mbuf_t m, void *hdr)
 	if (m) {
 		m->hdr = hdr;
 	}
+}
+
+ifnet_t
+mbuf_pkthdr_rcvif(const mbuf_t mbuf)
+{
+	return mbuf ? mbuf->rcvif : NULL;
+}
+
+errno_t
+mbuf_pkthdr_setrcvif(mbuf_t mbuf, ifnet_t ifp)
+{
+	if (!mbuf) {
+		return EINVAL;
+	}
+	mbuf->rcvif = ifp;
+	return 0;
 }
 
 size_t
@@ -552,6 +574,13 @@ main(void)
 	g_mock.eth_input(ip4_a, sizeof(ip4_a));
 	assert(g_mock.ifp->errors_in == 1u);
 	g_mock.force_proto_in_err = 0;
+
+	/* Direct pdp_proto_input fallback sets rcvif when initially NULL before proto_input. */
+	mbuf_t m_null_rcvif = make_mbuf(ip4_a, sizeof(ip4_a));
+	assert(mbuf_pkthdr_rcvif(m_null_rcvif) == NULL);
+	assert(g_mock.ifp->inet_proto.input(g_mock.ifp, PF_INET, m_null_rcvif, NULL) == 0);
+	assert(g_mock.proto_in_count == 3u);
+	assert(g_mock.proto_in_fams[2] == PF_INET && g_mock.proto_in_lens[2] == sizeof(ip4_a));
 
 	/* 4. ioctls: multicast + address + flags + MTU. */
 	assert(g_mock.ifp->params.ioctl(g_mock.ifp, SIOCADDMULTI, NULL) == 0);

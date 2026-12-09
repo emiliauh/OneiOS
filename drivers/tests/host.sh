@@ -25,6 +25,7 @@ grep -qE '^iokit[[:space:]]+baseband/OneiOSBaseband\.cpp$' sources.txt || { echo
 grep -q 'net_init_add(oneios_pdp_net_init)' net/oneios_pdp.c || { echo "drivers: oneios_pdp.c must defer attach via net_init_add" >&2; exit 1; }
 grep -q 'proto_register_plumber(PF_INET, IFNET_FAMILY_CELLULAR' net/oneios_pdp.c || { echo "drivers: oneios_pdp.c must register IFNET_FAMILY_CELLULAR PF_INET plumber" >&2; exit 1; }
 grep -q 'proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR' net/oneios_pdp.c || { echo "drivers: oneios_pdp.c must register IFNET_FAMILY_CELLULAR PF_INET6 plumber" >&2; exit 1; }
+grep -q 'mbuf_pkthdr_setrcvif(m, ifp)' net/oneios_pdp.c || { echo "drivers: oneios_pdp.c must set mbuf rcvif before ifnet_input" >&2; exit 1; }
 ! grep -qE 'ifnet_set_eflags\([^;]*0xffffffff' net/oneios_pdp.c || { echo "drivers: oneios_pdp.c must not mask away existing eflags with 0xffffffff" >&2; exit 1; }
 awk '/oneios_baseband_start\(void\)/ { in_fn = 1 } in_fn && /PE_parse_boot_argn\("oneios-baseband"/ { has_arg = 1 } in_fn && /SecureDTLookupEntry.*\/baseband/ { has_dt = 1 } in_fn && /registerService/ { if (!has_arg || !has_dt) exit 1; exit 0 } END { if (!has_arg || !has_dt) exit 1 }' baseband/OneiOSBaseband.cpp ||
   { echo "drivers: OneiOSBaseband.cpp must gate on oneios-baseband and /baseband before registerService()" >&2; exit 1; }

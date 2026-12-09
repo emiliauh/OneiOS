@@ -103,6 +103,12 @@ pdp_framer(ifnet_t ifp __unused, mbuf_t *m __unused, const struct sockaddr *dest
 static errno_t
 pdp_proto_input(ifnet_t ifp, protocol_family_t protocol, mbuf_t m, char *frame_header __unused)
 {
+	if (m == NULL) {
+		return EINVAL;
+	}
+	if (ifp != NULL && mbuf_pkthdr_rcvif(m) == NULL) {
+		(void)mbuf_pkthdr_setrcvif(m, ifp);
+	}
 	errno_t err = proto_input(protocol, m);
 	if (err != 0) {
 		if (ifp != NULL) {
@@ -313,6 +319,7 @@ pdp_rx_packet(const void *frame, unsigned length)
 		return;
 	}
 	mbuf_pkthdr_setlen(m, length);
+	(void)mbuf_pkthdr_setrcvif(m, ifp);
 	bpf_tap_in(ifp, DLT_RAW, m, NULL, 0);
 	mbuf_pkthdr_setheader(m, mbuf_data(m));
 

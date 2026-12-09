@@ -5,8 +5,6 @@
 #include <sys/socket.h>
 #include <net/if.h>
 
-struct test_ifnet;
-typedef struct test_ifnet *ifnet_t;
 typedef u_int32_t ifnet_family_t;
 typedef u_int32_t protocol_family_t;
 

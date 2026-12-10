@@ -49,7 +49,9 @@ pub const STA_REMOVE_NETWORK: u32 = 35;
 pub const STA_GET_SIGNAL_POLL_RESULTS: u32 = 62;
 pub const NET_GET_ID: u32 = 25;
 pub const NET_SELECT: u32 = 45;
+pub const NET_SET_BSSID: u32 = 53; // ISupplicantStaNetwork.setBssid(byte[]) (v2/v3 ordinal 53)
 pub const NET_SET_GROUP_CIPHER: u32 = 72;
+pub const NET_SET_GROUP_MGMT_CIPHER: u32 = 73; // ISupplicantStaNetwork.setGroupMgmtCipher(GroupMgmtCipherMask) (v2/v3 ordinal 73)
 pub const NET_SET_KEY_MGMT: u32 = 75;
 pub const NET_SET_PAIRWISE_CIPHER: u32 = 77;
 pub const NET_SET_PROTO: u32 = 80;
@@ -67,7 +69,10 @@ pub const CB_NETWORK_NOT_FOUND: u32 = 21;
 pub const CB_STATE_CHANGED: u32 = 24;
 pub const CB_BSS_FREQUENCY_CHANGED: u32 = 33;
 pub const CB_SUPPLICANT_STATE_CHANGED: u32 = 34;
-// KeyMgmtMask, ProtoMask, PairwiseCipherMask, GroupCipherMask
+// KeyMgmtMask, ProtoMask, PairwiseCipherMask, GroupCipherMask, GroupMgmtCipherMask, SaeH2eMode.
+// Note: AOSP ISupplicantStaNetwork KeyMgmtMask only allows KM_SAE (1 << 10) for SAE; sta_network.cpp rejects
+// WPA_KEY_MGMT_FT_SAE (1 << 11) / WPA_KEY_MGMT_SAE_EXT_KEY (1 << 26) in setKeyMgmt and adds them internally when
+// KM_SAE is set and the driver supports them.
 pub const KM_WPA_PSK: u32 = 1 << 1;
 pub const KM_NONE: u32 = 1 << 2;
 pub const KM_WPA_PSK_SHA256: u32 = 1 << 8;
@@ -83,6 +88,12 @@ pub const GC_TKIP: u32 = 1 << 3;
 pub const GC_CCMP: u32 = 1 << 4;
 pub const GC_GCMP_128: u32 = 1 << 6;
 pub const GC_GCMP_256: u32 = 1 << 8;
+pub const GMC_BIP_GMAC_128: u32 = 1 << 11;
+pub const GMC_BIP_GMAC_256: u32 = 1 << 12;
+pub const GMC_BIP_CMAC_256: u32 = 1 << 13;
+pub const SAE_H2E_DISABLED: i32 = 0;
+pub const SAE_H2E_OPTIONAL: i32 = 1;
+pub const SAE_H2E_MANDATORY: i32 = 2;
 // StaIfaceCallbackState
 pub const ST_DISCONNECTED: i32 = 0;
 pub const ST_IFACE_DISABLED: i32 = 1;
@@ -104,6 +115,8 @@ pub struct Security {
     pub psk: bool,
     pub psk_sha256: bool,
     pub sae: bool,
+    pub ft_sae: bool,
+    pub sae_ext_key: bool,
     pub owe: bool,
     pub eap: bool,
     pub tkip: bool, // pairwise ciphers
@@ -111,6 +124,7 @@ pub struct Security {
     pub gcmp: bool,
     pub pmf_capable: bool,
     pub pmf_required: bool,
+    pub group_mgmt_cipher: u32,
 }
 
 fn suites(p: &[u8], wpa1: bool, out: &mut Security, akm: bool) {
@@ -125,7 +139,15 @@ fn suites(p: &[u8], wpa1: bool, out: &mut Security, akm: bool) {
             match t {
                 2 | 4 => out.psk = true, // PSK, FT-PSK
                 6 => out.psk_sha256 = true,
-                8 | 9 | 24 | 25 if !wpa1 => out.sae = true, // SAE, FT-SAE and their extended-key kinds
+                8 if !wpa1 => out.sae = true,
+                9 if !wpa1 => {
+                    out.sae = true;
+                    out.ft_sae = true;
+                }
+                24 | 25 if !wpa1 => {
+                    out.sae = true;
+                    out.sae_ext_key = true;
+                }
                 18 if !wpa1 => out.owe = true,
                 1 | 3 | 5 | 11 | 12 | 13 => out.eap = true,
                 _ => {}
@@ -141,7 +163,7 @@ fn suites(p: &[u8], wpa1: bool, out: &mut Security, akm: bool) {
     }
 }
 
-/// version(2) group(4) pairwise count(2) + 4 each, AKM count(2) + 4 each, capabilities(2)
+/// version(2) group(4) pairwise count(2) + 4 each, AKM count(2) + 4 each, capabilities(2), optional PMKIDs + group mgmt cipher
 fn rsn_body(p: &[u8], wpa1: bool, out: &mut Security) {
     let n = p.len();
     if n < 8 {
@@ -172,6 +194,21 @@ fn rsn_body(p: &[u8], wpa1: bool, out: &mut Security) {
     let caps = count(at);
     out.pmf_required = caps & 0x40 != 0;
     out.pmf_capable = caps & 0x80 != 0;
+    at += 2;
+    if at + 2 <= n {
+        let pmkids = count(at);
+        at += 2;
+        if let Some(after_pmkids) = pmkids.checked_mul(16).and_then(|bytes| at.checked_add(bytes)) {
+            if after_pmkids + 4 <= n && p[after_pmkids..after_pmkids + 3] == [0x00, 0x0f, 0xac] {
+                out.group_mgmt_cipher = match p[after_pmkids + 3] {
+                    11 => GMC_BIP_GMAC_128,
+                    12 => GMC_BIP_GMAC_256,
+                    13 => GMC_BIP_CMAC_256,
+                    _ => 0,
+                };
+            }
+        }
+    }
 }
 
 pub fn security_parse(ies: &[u8]) -> Security {
@@ -203,18 +240,32 @@ pub struct Plan {
     pub proto: u32,
     pub pairwise: u32,
     pub group: u32,
+    pub group_mgmt: u32,
     pub psk_passphrase: bool, // which secret call takes the key
     pub psk_raw: bool,
     pub sae_password: bool,
+    pub sae_h2e: i32,
     pub require_pmf: bool,
     pub set_pmf: bool,      // false: the supplicant's own default
     pub scan_ssid: bool,    // probe for the name: the network was in no scan
     pub kind: &'static str, // for the log: "open", "WPA2 (passphrase)", ...
 }
 
+pub fn sae_h2e_mode(freq_mhz: u32) -> i32 {
+    if freq_mhz >= 5925 {
+        SAE_H2E_MANDATORY
+    } else {
+        SAE_H2E_OPTIONAL
+    }
+}
+
 /// `seen`: what the last scan saw of the network (None: not seen). -EINVAL when the key cannot open the network (a raw
 /// WPA2 key for a WPA3-only network).
 pub fn plan_join(join: &OwJoin, seen: Option<&Security>) -> Result<Plan, i32> {
+    plan_join_for_freq(join, seen, 0)
+}
+
+pub fn plan_join_for_freq(join: &OwJoin, seen: Option<&Security>, freq_mhz: u32) -> Result<Plan, i32> {
     let mut plan = Plan { scan_ssid: seen.is_none(), ..Default::default() };
     let key = join.key_length != 0 && join.security != OW_SECURITY_OPEN;
     if !key {
@@ -224,6 +275,7 @@ pub fn plan_join(join: &OwJoin, seen: Option<&Security>) -> Result<Plan, i32> {
             plan.proto = PROTO_RSN;
             plan.pairwise = PC_CCMP | PC_GCMP_256;
             plan.group = GC_CCMP | GC_GCMP_256;
+            plan.group_mgmt = seen.map_or(0, |s| s.group_mgmt_cipher);
             plan.set_pmf = true;
             plan.require_pmf = true;
             plan.kind = "enhanced open (OWE)";
@@ -242,26 +294,36 @@ pub fn plan_join(join: &OwJoin, seen: Option<&Security>) -> Result<Plan, i32> {
             return Err(-libc::EINVAL); // WPA3 needs the password itself
         }
         plan.psk_raw = true;
+        plan.key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256;
         plan.kind = "WPA2 (key)";
     } else if sae_only || join.security == OW_SECURITY_SAE {
         plan.key_mgmt = KM_SAE;
         plan.sae_password = true;
+        plan.sae_h2e = sae_h2e_mode(freq_mhz);
         plan.set_pmf = true;
         plan.require_pmf = true;
+        plan.group_mgmt = seen.map_or(0, |s| s.group_mgmt_cipher);
         plan.kind = "WPA3 (SAE)";
         return Ok(plan);
+    } else if seen.is_some_and(|s| s.sae) {
+        // WPA2/WPA3 transition with a passphrase: pass KM_SAE alongside PSK so supplicant can authenticate SAE
+        // and roam seamlessly to 6 GHz.
+        plan.psk_passphrase = true;
+        plan.sae_password = true;
+        plan.sae_h2e = sae_h2e_mode(freq_mhz);
+        plan.key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256 | KM_SAE;
+        plan.kind = "WPA2/WPA3 (passphrase)";
     } else {
         plan.psk_passphrase = true;
-        plan.kind = if seen.is_some_and(|s| s.sae) {
-            "WPA2 (passphrase; the network also offers WPA3)"
-        } else {
-            "WPA2 (passphrase)"
-        };
+        plan.key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256;
+        plan.kind = "WPA2 (passphrase)";
     }
-    plan.key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256;
     if seen.is_some_and(|s| s.pmf_required) {
         plan.set_pmf = true;
         plan.require_pmf = true;
+    }
+    if seen.is_some_and(|s| s.pmf_capable || s.pmf_required) {
+        plan.group_mgmt = seen.map_or(0, |s| s.group_mgmt_cipher);
     }
     if seen.is_none_or(|s| s.wpa || s.tkip) {
         // an old network, or one not seen: WPA and TKIP allowed too
@@ -779,6 +841,11 @@ impl Supplicant {
 
     /// One network: removes the last one, adds this, selects it. The result comes as an event.
     pub fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
+        self.join_freq(join, ies, 0)
+    }
+
+    /// One network with optional BSS center frequency (`freq_mhz` >= 5925 enforces SAE H2E_MANDATORY).
+    pub fn join_freq(&mut self, join: &OwJoin, ies: Option<&[u8]>, freq_mhz: u32) -> Result<(), i32> {
         if self.is_dead() {
             // it died: init starts it again on this lookup
             self.drop_handles();
@@ -786,7 +853,7 @@ impl Supplicant {
             self.connect_service(5000).map_err(|e| e.rc)?;
         }
         let seen = ies.map(security_parse);
-        let plan = plan_join(join, seen.as_ref()).inspect_err(|_| {
+        let plan = plan_join_for_freq(join, seen.as_ref(), freq_mhz).inspect_err(|_| {
             br_error!("wifi: join: the network is WPA3 only and iOS gave a WPA2 key, not the password: not joined")
         })?;
         let _ = self.leave(); // one network at a time
@@ -806,6 +873,9 @@ impl Supplicant {
             }
         };
         step(&mut rc, NET_SET_SSID, &mut parcel_bytes(SUP_STA_NETWORK, join.ssid()), "setSsid");
+        if join.bssid != [0; 6] {
+            step(&mut rc, NET_SET_BSSID, &mut parcel_bytes(SUP_STA_NETWORK, &join.bssid), "setBssid");
+        }
         step(&mut rc, NET_SET_KEY_MGMT, &mut parcel_i32(SUP_STA_NETWORK, plan.key_mgmt as i32), "setKeyMgmt");
         if plan.proto != 0 {
             step(&mut rc, NET_SET_PROTO, &mut parcel_i32(SUP_STA_NETWORK, plan.proto as i32), "setProto");
@@ -821,6 +891,9 @@ impl Supplicant {
         if plan.group != 0 {
             step(&mut rc, NET_SET_GROUP_CIPHER, &mut parcel_i32(SUP_STA_NETWORK, plan.group as i32), "setGroupCipher");
         }
+        if rc.is_ok() && plan.group_mgmt != 0 && (plan.require_pmf || seen.is_some_and(|s| s.pmf_capable)) {
+            let _ = self.call(n, NET_SET_GROUP_MGMT_CIPHER, &parcel_i32(SUP_STA_NETWORK, plan.group_mgmt as i32), None);
+        }
         if plan.set_pmf {
             step(
                 &mut rc,
@@ -834,20 +907,22 @@ impl Supplicant {
         }
         if rc.is_ok() && (plan.psk_passphrase || plan.sae_password) {
             let text = String::from_utf8_lossy(join.key()).into_owned();
-            let mut p = parcel_string(SUP_STA_NETWORK, &text);
-            let (code, what) = if plan.sae_password {
-                (NET_SET_SAE_PASSWORD, "setSaePassword")
-            } else {
-                (NET_SET_PSK_PASSPHRASE, "setPskPassphrase")
-            };
-            step(&mut rc, code, &mut p, what);
-            p.wipe();
+            if plan.sae_password {
+                let mut p = parcel_string(SUP_STA_NETWORK, &text);
+                step(&mut rc, NET_SET_SAE_PASSWORD, &mut p, "setSaePassword");
+                p.wipe();
+            }
+            if plan.psk_passphrase {
+                let mut p = parcel_string(SUP_STA_NETWORK, &text);
+                step(&mut rc, NET_SET_PSK_PASSPHRASE, &mut p, "setPskPassphrase");
+                p.wipe();
+            }
             let mut text = text.into_bytes();
             text.fill(0);
         }
         if rc.is_ok() && plan.sae_password {
-            // hash-to-element where the access point asks for it; an older supplicant has no such call
-            let _ = self.call(n, NET_SET_SAE_H2E_MODE, &parcel_i32(SUP_STA_NETWORK, 1 /* H2E_OPTIONAL */), None);
+            // hash-to-element: mandatory on 6 GHz, optional on 2.4/5 GHz; an older supplicant has no such call
+            let _ = self.call(n, NET_SET_SAE_H2E_MODE, &parcel_i32(SUP_STA_NETWORK, plan.sae_h2e), None);
         }
         if rc.is_ok() && plan.psk_raw {
             let mut p = parcel_bytes(SUP_STA_NETWORK, &join.key[..32]);
@@ -1088,11 +1163,42 @@ mod tests {
             plan.key_mgmt == KM_SAE && plan.sae_password && plan.set_pmf && plan.require_pmf && !plan.psk_passphrase
         );
         assert_eq!(plan_join(&raw, Some(&s)), Err(-libc::EINVAL)); // a WPA2 key cannot open it
-                                                                   // WPA2/WPA3 transition: the passphrase as WPA2.
+                                                                   // WPA2/WPA3 transition: passphrase configures both PSK and SAE so supplicant can roam to 6 GHz.
         let s = security_parse(&ies(&rsn(&[4], &[2, 8], 0x008c)));
         assert!(s.sae && s.psk && s.pmf_capable && !s.pmf_required);
         let plan = plan_join(&pass, Some(&s)).unwrap();
-        assert!(plan.psk_passphrase && plan.key_mgmt == KM_WPA_PSK | KM_WPA_PSK_SHA256 && !plan.set_pmf);
+        assert!(
+            plan.psk_passphrase
+                && plan.sae_password
+                && plan.key_mgmt == KM_WPA_PSK | KM_WPA_PSK_SHA256 | KM_SAE
+                && plan.sae_h2e == SAE_H2E_OPTIONAL
+                && !plan.set_pmf
+        );
+        // 6 GHz WPA3 / Wi-Fi 7 (AKM 8, 9 FT-SAE, 24/25 SAE-EXT-KEY) sets SAE_H2E_MANDATORY.
+        let plan_6g = plan_join_for_freq(&pass, Some(&s), 6175).unwrap();
+        assert_eq!(plan_6g.sae_h2e, SAE_H2E_MANDATORY);
+        assert_eq!(plan_6g.key_mgmt, KM_WPA_PSK | KM_WPA_PSK_SHA256 | KM_SAE);
+        for akm in [9u8, 24, 25] {
+            let s_ext = security_parse(&ies(&rsn(&[4], &[akm], 0x00cc)));
+            assert!(s_ext.sae);
+            assert_eq!(s_ext.ft_sae, akm == 9);
+            assert_eq!(s_ext.sae_ext_key, matches!(akm, 24 | 25));
+            let plan_ext = plan_join_for_freq(&pass, Some(&s_ext), 6415).unwrap();
+            assert_eq!(plan_ext.key_mgmt, KM_SAE);
+            assert!(plan_ext.sae_password && plan_ext.require_pmf && plan_ext.set_pmf);
+            assert_eq!(plan_ext.sae_h2e, SAE_H2E_MANDATORY);
+            let plan_5g = plan_join_for_freq(&pass, Some(&s_ext), 5180).unwrap();
+            assert_eq!(plan_5g.sae_h2e, SAE_H2E_OPTIONAL);
+        }
+        // RSN with optional Group Management Cipher (BIP-GMAC-256 = 12) populates group_mgmt.
+        let mut rsn_gmc = rsn(&[4], &[8], 0x00cc);
+        rsn_gmc.extend_from_slice(&[0, 0, 0x00, 0x0f, 0xac, 12]); // 0 PMKIDs + BIP-GMAC-256
+        rsn_gmc[1] = (rsn_gmc.len() - 2) as u8;
+        let s_gmc = security_parse(&ies(&rsn_gmc));
+        assert_eq!(s_gmc.group_mgmt_cipher, GMC_BIP_GMAC_256);
+        let plan_gmc = plan_join_for_freq(&pass, Some(&s_gmc), 5955).unwrap();
+        assert_eq!(plan_gmc.group_mgmt, GMC_BIP_GMAC_256);
+        assert_eq!(plan_gmc.sae_h2e, SAE_H2E_MANDATORY);
         // WPA2 PSK-SHA256 with PMF required (MFPR=1): must enforce PMF on supplicant network.
         let s = security_parse(&ies(&rsn(&[4], &[6], 0x00cc)));
         assert!(s.psk_sha256 && !s.sae && s.pmf_capable && s.pmf_required);

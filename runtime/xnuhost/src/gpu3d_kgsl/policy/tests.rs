@@ -1207,17 +1207,17 @@ fn slow_to_120hz_burst_snaps_budget_and_backs_off_mid_governor_pingpong() {
     assert!(p.interval_us <= SLOW_INTERVAL_US);
     p.frame_done(&f, 3000);
 
-    // 3. Repeated Governor misses with has_mid must back off mid_down_need (16 -> 32 -> 64) and survive a 150 ms gap.
+    // 3. Repeated Governor misses with has_mid must back off mid_down_need (60 -> 120 -> 128) and survive a 150 ms gap.
     p.level = Level::Governor;
     p.told = Level::Governor;
     t += 8333 * US;
     let (_, f1) = p.frame_start(Class::Render, t, 0);
     assert_eq!(f1.level, Level::Governor);
-    p.frame_done(&f1, 7400); // > 6666 us fit -> promotes to Mid and doubles mid_down_need (16 -> 32)
+    p.frame_done(&f1, 7400); // > 6666 us fit -> promotes to Mid and doubles mid_down_need (60 -> 120)
     assert_eq!(p.level, Level::Mid);
-    assert_eq!(p.mid_down_need, 32);
+    assert_eq!(p.mid_down_need, 120);
 
-    // Force a second miss at Governor -> 32 -> 64.
+    // Force a second miss at Governor -> 120 -> 128 (capped).
     p.level = Level::Governor;
     p.told = Level::Governor;
     p.gov_us = 0;
@@ -1225,17 +1225,17 @@ fn slow_to_120hz_burst_snaps_budget_and_backs_off_mid_governor_pingpong() {
     let (_, f2) = p.frame_start(Class::Render, t, 0);
     assert_eq!(f2.level, Level::Governor);
     p.frame_done(&f2, 7400);
-    assert_eq!(p.mid_down_need, 64);
+    assert_eq!(p.mid_down_need, 128);
 
-    // Brief 150 ms pause (< quiet_us = 500 ms): keeps half of backoff (64 -> 32), does not wipe to 16.
+    // Brief 150 ms pause (< quiet_us = 500 ms): keeps half of backoff (128 -> 64), does not wipe to 60.
     t += 150 * MS;
     let _ = p.frame_start(Class::Render, t, 0);
-    assert_eq!(p.mid_down_need, 32);
+    assert_eq!(p.mid_down_need, 64);
 
-    // Genuine 600 ms quiet pause (>= quiet_us = 500 ms): resets cleanly to 16.
+    // Genuine 600 ms quiet pause (>= quiet_us = 500 ms): resets cleanly to 60.
     t += 600 * MS;
     let _ = p.frame_start(Class::Render, t, 0);
-    assert_eq!(p.mid_down_need, 16);
+    assert_eq!(p.mid_down_need, 60);
 }
 
 /// Opt-in `gpu-anim-hold-ms` animation-window residency floor (default `0` = off):
@@ -1550,4 +1550,34 @@ fn guest_refresh_budget_respects_explicit_deadlines() {
     assert_eq!(frame.budget_us, 5000);
     assert!(p.set_refresh_budget(120));
     assert_eq!((p.budget_us, p.slow_budget_us), (8333, 16667));
+}
+
+#[test]
+fn steady_10hz_cold_updates_widen_budget_and_stay_off_top() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 120; // S25U 160-1200 MHz
+    p.configure_mid(25); // ~756 MHz (x1.56)
+    p.top_us = 5_000; // at_mid ~7812 us: exceeds 80% of 8333 (6666), fits 80% of 16667 (13333)
+    let mut t = 10_000 * MS;
+
+    // Seed initial render timestamp, then feed steady 10 Hz (~100.7 ms >= idle_us, < quiet_us) frames.
+    let (_, f0) = p.frame_start(Class::Render, t, 0);
+    p.frame_done(&f0, 5_000);
+    p.level = Level::Mid;
+    p.told = Level::Mid;
+    for _ in 0..8 {
+        t += 100_700 * US;
+        let (act, fr) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(fr.budget_us, p.slow_budget_us, "steady 10 Hz cold frame must widen budget to slow_budget_us");
+        assert_ne!(act, Action::Top, "10 Hz steady update must not slam Top 1200 MHz");
+        assert_eq!(fr.level, Level::Mid);
+        p.frame_done(&fr, 7_800);
+    }
+    assert_eq!(p.frames_top, 1);
+
+    // Active touch hold still keeps fast 120 Hz 8333 us budget even across a 100.7 ms cold gap.
+    t += 100_700 * US;
+    p.touch_activity(t);
+    let (_, f_touch) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f_touch.budget_us, 8333);
 }

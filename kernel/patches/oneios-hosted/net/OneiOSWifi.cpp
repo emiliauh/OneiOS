@@ -168,9 +168,9 @@ enum { kRssiStepDb = 3 };
 // the whole record, so the tail is never what its buffer held before.
 enum { kScanRecord27 = 2280, kScanRecordTimestamp = 0x8d0, kScanRecordPhyMode = 0x8e0, kChannelsInfoSize = 10016 };
 // PHY_MODE (IO80211's __addScanResultToList reads 32 bits at 0x8e0 of the 2280-byte record, after AP_MODE from the
-// capability's ESS and IBSS bits): APPLE80211_MODE_11A 0x2, 11B 0x4, 11G 0x8, 11N 0x10, 11AC 0x80, 11AX 0x100, the
-// ones the network's elements show. It was zero (no mode) until 2026-11-14.
-enum { kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80, kPhy11ax = 0x100 };
+// capability's ESS and IBSS bits): APPLE80211_MODE_11A 0x2, 11B 0x4, 11G 0x8, 11N 0x10, 11AC 0x80, 11AX 0x100,
+// 11BE 0x200, the ones the network's elements show. It was zero (no mode) until 2026-11-14.
+enum { kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80, kPhy11ax = 0x100, kPhy11be = 0x200 };
 static_assert(sizeof(apple80211req) == 0x28, "request layout");
 static_assert(sizeof(scan_result) == 1164 && __builtin_offsetof(scan_result, ssid_length) == 0x60 &&
               __builtin_offsetof(scan_result, age_ms) == 0x84 && __builtin_offsetof(scan_result, elements) == 0x8c, "scan result layout");
@@ -221,6 +221,7 @@ static bool gPower = true, gRadio;     // gRadio: the host said it has the phone
 static int gAssocResult = kAssocFailed;
 static bool gAssocModern;              // the last ASSOCIATE had the 24A446 layout: its ASSOC_DONE carries the result
 static bool gKeyed;                    // the last join had a key
+static uint32_t gAuthUpper;            // auth_upper from the last kAssociate (0 when none)
 static int32_t gRssi = -127, gNoise = -95;
 static uint32_t gRate;
 static bool gSignalSent;                // an RSSI_CHANGED record went out for this join: its values below
@@ -402,6 +403,7 @@ static void leave_locked(bool involuntary, uint32_t reason, bool *notify) {
     const bool was_up = gState == kStaUp;
     if (gState >= kStaAuth && gState < kStaUp && gAssocResult == kAssocRunning) gAssocResult = kAssocFailed;
     gState = gPower ? kStaIdle : kStaOff;
+    gAuthUpper = 0;
     *notify = was_up;
     gSignalSent = false;   // the next join posts its first record
     (void)involuntary; (void)reason;
@@ -479,7 +481,7 @@ static int scan() {
 }
 
 // A join request: the host joins with the vendor's supplicant and answers OW_JOIN_RESULT.
-static int join(const assoc_parameters &a) {
+static int join(const assoc_parameters &a, uint32_t auth_upper) {
     ow_join j; memset(&j, 0, sizeof j);
     if (a.ssid_length == 0 || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
     j.ssid_length = static_cast<uint8_t>(a.ssid_length); memcpy(j.ssid, a.ssid, a.ssid_length);
@@ -492,16 +494,24 @@ static int join(const assoc_parameters &a) {
     }
     else if (a.key_length) { log("join: a key of %u bytes of kind %u is not one the host can use", a.key_length, a.key_cipher); return EINVAL; }
     else j.security = OW_SECURITY_OPEN;
+    if (j.key_length != 0 && !j.key_raw && (auth_upper & (0x1000u | 0x2000u | 0x10000u | 0x20000u)) != 0)
+        j.security = OW_SECURITY_SAE;   // WPA3_SAE / FT_SAE / AKM_24 / AKM_25
     IOLockLock(gLock);
     if (!gRadio || !gPower) { gAssocResult = kAssocFailed; IOLockUnlock(gLock); post_assoc_done(); return ENXIO; }
     bool notify = false;
     if (gState == kStaUp) leave_locked(false, 0, &notify);
     memset(&gCurrent, 0, sizeof gCurrent);
     gCurrent.bss.ssid_length = j.ssid_length; memcpy(gCurrent.bss.ssid, j.ssid, j.ssid_length); memcpy(gCurrent.bss.bssid, j.bssid, 6);
+    bool have_bssid = false;
+    for (uint8_t b : j.bssid) if (b) { have_bssid = true; break; }
+    const Net *match = nullptr;
     for (unsigned i = 0; i < gScanCount; i++) {   // what the last scan knew of it, until the host says
-        if (gScan[i].bss.ssid_length == j.ssid_length && !memcmp(gScan[i].bss.ssid, j.ssid, j.ssid_length)) { gCurrent = gScan[i]; break; }
+        if (gScan[i].bss.ssid_length != j.ssid_length || memcmp(gScan[i].bss.ssid, j.ssid, j.ssid_length)) continue;
+        if (!match) match = &gScan[i];
+        if (!have_bssid || memcmp(gScan[i].bss.bssid, j.bssid, 6) == 0) { match = &gScan[i]; break; }
     }
-    gState = kStaAuth; gAssocResult = kAssocRunning; gKeyed = j.key_length != 0;
+    if (match) gCurrent = *match;
+    gState = kStaAuth; gAssocResult = kAssocRunning; gKeyed = j.key_length != 0; gAuthUpper = auth_upper;
     IOLockUnlock(gLock);
     if (notify) left(false, 0);
     log("join: a network name of %u bytes, %s", j.ssid_length, j.key_raw ? "a PSK" : j.key_length ? "a passphrase" : "open");
@@ -700,7 +710,7 @@ static void host_message(uint16_t type, const uint8_t *payload, size_t length) {
 // ---- Apple80211 ----
 static void fill_channel(channel &c, uint32_t mhz) {
     c.version = 1;
-    if (mhz >= 5925) { c.channel = (mhz - 5950) / 5; c.flags = 0x2 | 0x10 | 0x2000; }   // 6 GHz
+    if (mhz >= 5925) { c.channel = mhz == 5935 ? 2 : (mhz - 5950) / 5; c.flags = 0x2 | 0x2000; }   // 6 GHz (no 0x10 5 GHz bit; 5935 MHz = ch 2)
     else if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; }
     else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
 }
@@ -730,10 +740,12 @@ static unsigned rates_of(const Net &n, uint32_t *out, unsigned max) {
     return count;
 }
 // The network's PHY modes from its band, rates and elements: HT Capabilities (45) is 11n, VHT Capabilities (191)
-// 11ac, the HE Capabilities extension (255, extension 35) 11ax; 2.4 GHz is 11b, and 11g too with an OFDM rate.
+// 11ac, the HE Capabilities extension (255, extension 35) 11ax, EHT Capabilities (255, extension 108) 11be;
+// 6 GHz starts at 11ax (never 11a); 2.4 GHz is 11b, and 11g too with an OFDM rate.
 static uint32_t phy_mode_of(const Net &n) {
     uint32_t mode = 0;
-    if (n.bss.freq_mhz >= 4900) mode |= kPhy11a;
+    if (n.bss.freq_mhz >= 5925) mode |= kPhy11ax;
+    else if (n.bss.freq_mhz >= 4900) mode |= kPhy11a;
     else {
         uint32_t rates[15]; const unsigned count = rates_of(n, rates, 15);
         mode |= kPhy11b;
@@ -746,6 +758,7 @@ static uint32_t phy_mode_of(const Net &n) {
         if (id == 45) mode |= kPhy11n;
         else if (id == 191) mode |= kPhy11ac;
         else if (id == 255 && len >= 1 && n.ies[i + 2] == 35) mode |= kPhy11ax;
+        else if (id == 255 && len >= 1 && n.ies[i + 2] == 108) mode |= kPhy11be;
         i += 2u + len;
     }
     return mode;
@@ -862,7 +875,8 @@ static int answer(bool set, apple80211req &rq) {
                 modern ? out.assoc27.network.key_cipher : out.assoc.network.key_cipher);
             gAssocModern = modern;
             first_time(kSeenJoin, "join request");
-            return join(modern ? out.assoc27.network : out.assoc.network); }
+            return join(modern ? out.assoc27.network : out.assoc.network,
+                        modern ? out.assoc27.auth_upper : out.assoc.auth_upper); }
         case kDisassociate: case kDeauth: log("leave"); leave(); return 0;
         case kVirtualIfCreate: case kVirtualIfDelete: {
             uint8_t vif[32];
@@ -899,6 +913,7 @@ static int answer(bool set, apple80211req &rq) {
     const uint32_t rate = gRate;
     const int assoc = gAssocResult;
     const bool keyed = gKeyed;
+    const uint32_t auth_upper = gAuthUpper;
     const bool power = gPower;
     char country[3] = { gCountry[0], gCountry[1], 0 };
     bool have = false;
@@ -919,18 +934,26 @@ static int answer(bool set, apple80211req &rq) {
     case kPower: { uint32_t w[6] = { 1, 1, power ? 1u : 0u, 0, 0, 0 }; return copy_out(rq, w, sizeof w); }
     case kState: return answer_value(rq, static_cast<uint32_t>(map_state(state)));
     case kOpMode: return answer_value(rq, 1);   // station
-    case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? 0x10u : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: WPA2 personal or none, extension}
+    case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? (auth_upper ? auth_upper : 0x8u) : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: auth_upper or WPA2-PSK fallback or none, extension}
     case kPowerSave: return answer_value(rq, 0);
-    case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval
-        static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
-        uint8_t caps[12] = {};
+    case kCardCaps: {   // 23-byte bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot/preamble, WPA2, WME, short GI 40/20 MHz, AWDL (32), MFP/PMF (48)
+        static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 18, 19, 48 };
+        uint8_t caps[23] = {};
         for (uint8_t b : has) caps[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
         if (oneios_awdl_capable()) caps[4] |= 1u;   // bit 32: AWDL (what wifip2pd gates awdl0 creation on)
         return answer_bytes(rq, caps, sizeof caps); }
     case kPhyMode: {
         uint32_t active = 0;
-        if (state == kStaUp) active = current.bss.freq_mhz >= 4900 ? 0x2 : 0x8;   // 11a, 11g as the active PHY of the band
-        uint32_t w[3] = { 1, 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40, active }; return copy_out(rq, w, sizeof w); }
+        if (state == kStaUp) {
+            const uint32_t m = phy_mode_of(current);
+            if (m & kPhy11be) active = kPhy11be;
+            else if (m & kPhy11ax) active = kPhy11ax;
+            else if (m & kPhy11ac) active = kPhy11ac;
+            else if (m & kPhy11n) active = kPhy11n;
+            else active = current.bss.freq_mhz >= 5925 ? kPhy11ax : current.bss.freq_mhz >= 4900 ? kPhy11a : kPhy11g;
+        }
+        const uint32_t supported = 0x1 | kPhy11a | kPhy11b | kPhy11g | kPhy11n | kPhy11ac | kPhy11ax | kPhy11be;
+        uint32_t w[3] = { 1, supported, active }; return copy_out(rq, w, sizeof w); }
     case kSsid: if (state < kStaAssoc) return ENOENT; return answer_bytes(rq, current.bss.ssid, current.bss.ssid_length);
     case kBssid: if (state < kStaAssoc) return ENOENT; return answer_bytes(rq, current.bss.bssid, 6);
     case kChannel: {

@@ -400,6 +400,40 @@ pub fn display(log: &Log) -> (Vec<Table>, Vec<String>) {
         "guest swaps (oneios-display-report: W records; t is the guest's clock; each record once)",
         &["swap", "line", "t", "since_last_ms", "offer_ms", "done_ms"],
     );
+    let mut frames = Table::new(
+        "host frames (xnuhost frame: N s; interval ms and touch slots)",
+        &[
+            "time",
+            "line",
+            "s",
+            "frames",
+            "fps",
+            "p50_ms",
+            "p95_ms",
+            "max_ms",
+            "jank_18",
+            "jank_35",
+            "jank_100",
+            "dropped_touch",
+            "touch_slots",
+        ],
+    );
+    let mut helper = Table::new(
+        "display helper (oneios-display: N s; ms)",
+        &[
+            "line",
+            "s",
+            "seen",
+            "unchanged",
+            "posted",
+            "read_mean_ms",
+            "read_max_ms",
+            "post_mean_ms",
+            "post_max_ms",
+            "coalesced",
+            "slow_reads",
+        ],
+    );
     // One row per report: the block's lines carry the same time.
     let mut open: Option<(usize, f64)> = None; // (row, time)
     let mut last_swaps: Option<f64> = None;
@@ -505,9 +539,73 @@ pub fn display(log: &Log) -> (Vec<Table>, Vec<String>) {
                 Cell::int(s.num("(")),
             ]);
             flushes.push(row);
+        } else if let Some(text) = host(r, "frame: ") {
+            let mut s = Scan::new(text);
+            let Some(p) = period(&mut s) else {
+                notes.unparsed("frame", r.line);
+                continue;
+            };
+            let Some(count) = s.num(": ") else {
+                notes.unparsed("frame", r.line);
+                continue;
+            };
+            notes.seen("frame", r);
+            let fps = s.num("guest frames (");
+            let p50 = s.num("interval ");
+            let (p95, max) = if p50.is_some() { (s.num("/"), s.num("/")) } else { (None, None) };
+            let jank_18 = s.num("jank >18/>35/>100ms ");
+            let (jank_35, jank_100) = if jank_18.is_some() { (s.num("/"), s.num("/")) } else { (None, None) };
+            let dropped_touch = s.num("dropped ");
+            let touch_slots = if dropped_touch.is_some() { s.num("/") } else { None };
+            let mut row = head(r);
+            row.extend([
+                Cell::Int(p as i64),
+                Cell::Int(count as i64),
+                Cell::float(fps, 1),
+                Cell::float(p50, 1),
+                Cell::float(p95, 1),
+                Cell::float(max, 1),
+                Cell::int(jank_18),
+                Cell::int(jank_35),
+                Cell::int(jank_100),
+                Cell::int(dropped_touch),
+                Cell::int(touch_slots),
+            ]);
+            frames.push(row);
+        } else if r.src != Src::Guest {
+            if let Some(text) = r.text.strip_prefix("oneios-display: ") {
+                let mut s = Scan::new(text);
+                let Some(p) = period(&mut s) else { continue };
+                let Some(seen) = s.num(": ") else { continue };
+                if !s.skip(" frames from xnuhost") {
+                    continue;
+                }
+                notes.seen("oneios-display", r);
+                let unchanged = s.num(", ");
+                let posted = s.num(", ");
+                let read_mean = s.num("guest pages read in one pass for mean ");
+                let read_max = if read_mean.is_some() { s.num(", max ") } else { None };
+                let post_mean = s.num("posted mean ");
+                let post_max = if post_mean.is_some() { s.num(", max ") } else { None };
+                let coalesced = s.num("of a core; ");
+                let slow_reads = if coalesced.is_some() { s.num("changed frames coalesced, ") } else { None };
+                helper.push(vec![
+                    Cell::Int(r.line as i64),
+                    Cell::Int(p as i64),
+                    Cell::Int(seen as i64),
+                    Cell::int(unchanged),
+                    Cell::int(posted),
+                    Cell::float(read_mean, 1),
+                    Cell::float(read_max, 1),
+                    Cell::float(post_mean, 1),
+                    Cell::float(post_max, 1),
+                    Cell::int(coalesced),
+                    Cell::int(slow_reads),
+                ]);
+            }
         }
     }
-    (vec![report, flushes, swaps], notes.lines())
+    (vec![report, flushes, swaps, frames, helper], notes.lines())
 }
 
 pub fn perf(log: &Log) -> (Vec<Table>, Vec<String>) {
@@ -1175,4 +1273,122 @@ pub fn thermal(log: &Log) -> (Vec<Table>, Vec<String>) {
          is the case rule at SLEEPING)"
     ));
     (vec![levels, caps, load, clocks, summary], note_lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display;
+    use crate::parse::{Log, Rec, Src};
+    use crate::table::Cell;
+
+    fn rec(line: usize, time: Option<f64>, src: Src, text: &str) -> Rec {
+        Rec { line, time, src, text: text.to_string(), appended: false, head_cut: false, tail_cut: false }
+    }
+
+    #[test]
+    fn display_parses_frame_and_oneios_display_lines() {
+        let log = Log {
+            path: "test.log".into(),
+            lines: 5,
+            recs: vec![
+                rec(
+                    1,
+                    Some(100.0),
+                    Src::Host('I'),
+                    "frame: 10 s: 120 guest frames (12.0/s), 119 of them under 0.5 s apart; ms p50/p95/max: interval 8.3/19.2/42.1; flush -> the next frame's first GPU submission (the render server's CPU and its waits) 1.0/2.0/3.0; first submission -> flush 4.0/8.0/12.0, of it GPU (submission -> retired, 119 fences) 3.0/6.0/9.0 and retired -> the guest's flush 1.0/2.0/3.0; the helper's answer 0.5/1.0/2.0; 1 flushes with no GPU work before them; jank >18/>35/>100ms 3/1/0; dropped 4/130 touch slots",
+                ),
+                rec(
+                    2,
+                    Some(110.0),
+                    Src::Host('I'),
+                    "frame: 10 s: 1 guest frames (0.1/s), 0 of them under 0.5 s apart; ms p50/p95/max: interval -; flush -> the next frame's first GPU submission (the render server's CPU and its waits) -; first submission -> flush -, of it GPU (submission -> retired, 0 fences) - and retired -> the guest's flush -; the helper's answer -; 1 flushes with no GPU work before them",
+                ),
+                rec(
+                    3,
+                    None,
+                    Src::Raw,
+                    "oneios-display: 10 s: 1200 frames from xnuhost, 50 unchanged (nothing posted), 1150 posted (1149 from guest RAM, 40% of the rows changed, 45% filled); guest pages read in one pass for mean 1.2 ms, max 4.5 ms, from 0.3 ms after xnuhost sent the frame (mean; max 2.1 ms); buffer wait mean 0.4 ms; copy mean 0.8 ms, max 1.9 ms; posted mean 1.5 ms, max 3.8 ms after the read's answer; 3 buffers seen (0 forgotten); this process 12% of a core; 2 changed frames coalesced, 1 slow reads (>8ms)",
+                ),
+                rec(
+                    4,
+                    None,
+                    Src::Raw,
+                    "oneios-display: 10 s: 600 frames from xnuhost, 10 unchanged (nothing posted), 590 posted (590 from guest RAM, 30% of the rows changed, 35% filled); guest pages read in one pass for mean 0.9 ms, max 2.0 ms, from 0.2 ms after xnuhost sent the frame (mean; max 1.0 ms); buffer wait mean 0.3 ms; copy mean 0.6 ms, max 1.2 ms; posted mean 1.1 ms, max 2.4 ms after the read's answer; 3 buffers seen (0 forgotten); this process 8% of a core",
+                ),
+                rec(5, Some(111.0), Src::Guest, "oneios-display: swap 1 accepted (reason 0)"),
+            ],
+        };
+        let (tables, notes) = display(&log);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(tables[3].columns.len(), 13);
+        assert_eq!(
+            tables[3].rows[0],
+            vec![
+                Cell::Float(100.0, 3),
+                Cell::Int(1),
+                Cell::Int(10),
+                Cell::Int(120),
+                Cell::Float(12.0, 1),
+                Cell::Float(8.3, 1),
+                Cell::Float(19.2, 1),
+                Cell::Float(42.1, 1),
+                Cell::Int(3),
+                Cell::Int(1),
+                Cell::Int(0),
+                Cell::Int(4),
+                Cell::Int(130),
+            ]
+        );
+        assert_eq!(
+            tables[3].rows[1],
+            vec![
+                Cell::Float(110.0, 3),
+                Cell::Int(2),
+                Cell::Int(10),
+                Cell::Int(1),
+                Cell::Float(0.1, 1),
+                Cell::None,
+                Cell::None,
+                Cell::None,
+                Cell::None,
+                Cell::None,
+                Cell::None,
+                Cell::None,
+                Cell::None,
+            ]
+        );
+        assert_eq!(tables[4].rows.len(), 2);
+        assert_eq!(
+            tables[4].rows[0],
+            vec![
+                Cell::Int(3),
+                Cell::Int(10),
+                Cell::Int(1200),
+                Cell::Int(50),
+                Cell::Int(1150),
+                Cell::Float(1.2, 1),
+                Cell::Float(4.5, 1),
+                Cell::Float(1.5, 1),
+                Cell::Float(3.8, 1),
+                Cell::Int(2),
+                Cell::Int(1),
+            ]
+        );
+        assert_eq!(
+            tables[4].rows[1],
+            vec![
+                Cell::Int(4),
+                Cell::Int(10),
+                Cell::Int(600),
+                Cell::Int(10),
+                Cell::Int(590),
+                Cell::Float(0.9, 1),
+                Cell::Float(2.0, 1),
+                Cell::Float(1.1, 1),
+                Cell::Float(2.4, 1),
+                Cell::None,
+                Cell::None,
+            ]
+        );
+    }
 }

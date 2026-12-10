@@ -51,7 +51,13 @@ echo rmnet0 > "$tmp/uplink"   # the default network the stand-in `ip route get` 
   printf '%s\n' 'case "$*" in *" -C "*) exit 1;; esac' # a fresh phone: no chain jump or rule yet
   printf '%s\n' 'exit 0'
 } > "$tmp/bin/iptables"
-chmod +x "$tmp/bin/ip" "$tmp/bin/iptables"
+{
+  printf '%s\n' '#!/bin/sh'
+  printf 'echo "ip6tables $*" >> %s\n' "$log"
+  printf '%s\n' 'case "$*" in *" -C "*) exit 1;; esac'
+  printf '%s\n' 'exit 0'
+} > "$tmp/bin/ip6tables"
+chmod +x "$tmp/bin/ip" "$tmp/bin/iptables" "$tmp/bin/ip6tables"
 
 run() {
   PATH=$tmp/bin:$PATH ONEIOS_NET_SYS=$tmp/sys ONEIOS_NET_PROC=$tmp/proc ONEIOS_NET_RT_TABLES=$tmp/rt_tables sh "$script" "$@"
@@ -88,6 +94,11 @@ refuse "no delete by priority alone" "ip rule del priority "
 check "the forward chain" "iptables -w -I FORWARD 1 -j oneios_fwd"
 check "the NAT" "iptables -w -t nat -A oneios_fwd -s 192.168.77.0/24 -o rmnet0 -j MASQUERADE"
 check "the NAT jumps" "iptables -w -t nat -I POSTROUTING 1 -j oneios_fwd"
+check "the IPv4 TTL clamp" "iptables -w -t mangle -A oneios_ttl -o rmnet0 -j TTL --ttl-set 64"
+check "the IPv4 TTL jump" "iptables -w -t mangle -I POSTROUTING 1 -j oneios_ttl"
+check "the IPv6 HL clamp" "ip6tables -w -t mangle -A oneios_ttl -o rmnet0 -j HL --hl-set 64"
+check "the IPv6 HL jump" "ip6tables -w -t mangle -I POSTROUTING 1 -j oneios_ttl"
+refuse "never use --ttl-inc" "--ttl-inc"
 check "the route check after up" "ip -4 route get 8.8.8.8 from 192.168.77.2 iif oneios0"
 if [ "$(cat "$tmp/proc/sys/net/ipv4/ip_forward")" != 1 ]; then echo "FAIL: forwarding not written"; exit 1; fi
 
@@ -118,6 +129,8 @@ check "the way back is deleted by its selector" "ip rule del to 192.168.77.0/24 
 refuse "no delete by priority alone (down)" "ip rule del priority "
 check "the forward jump removed" "iptables -w -D FORWARD -j oneios_fwd"
 check "the NAT jump removed" "iptables -w -t nat -D POSTROUTING -j oneios_fwd"
+check "the IPv4 TTL jump removed" "iptables -w -t mangle -D POSTROUTING -j oneios_ttl"
+check "the IPv6 HL jump removed" "ip6tables -w -t mangle -D POSTROUTING -j oneios_ttl"
 [ ! -e "$tmp/rule" ] || { echo "FAIL: down left the guest rule"; exit 1; }
 
 # 464XLAT (192.0.0.8 via 192.0.0.7 on rmnet_data7, table rmnet_data7 -> 1037, MTU 1436, dual-stack IPv6).

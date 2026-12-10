@@ -159,6 +159,8 @@ struct Stats {
     /// from a read's answer to the post that showed it (the buffer wait, the fill), per post
     shown_us: i64,
     shown_max: i64,
+    coalesced_changed: u64,
+    slow_reads: u64,
     since: i64,
     cpu: i64,
 }
@@ -192,7 +194,8 @@ impl Stats {
             "oneios-display: {:.0} s: {seen} frames from xnuhost, {} unchanged (nothing posted), {} posted ({} from guest \
              RAM, {:.0}% of the rows changed, {:.0}% filled); guest pages read in one pass for mean {:.1} ms, max {:.1} \
              ms, {delay}; buffer wait mean {:.1} ms; copy mean {:.1} ms, max {:.1} ms; posted mean {:.1} ms, max {:.1} \
-             ms after the read's answer; {} buffers seen ({} forgotten); this process {:.0}% of a core",
+             ms after the read's answer; {} buffers seen ({} forgotten); this process {:.0}% of a core; {} changed \
+             frames coalesced, {} slow reads (>8ms)",
             (now - self.since) as f64 / 1e6,
             self.unchanged,
             self.posted,
@@ -208,7 +211,9 @@ impl Stats {
             self.shown_max as f64 / 1000.0,
             buffers_seen,
             forgotten,
-            (cpu - self.cpu) as f64 * 100.0 / (now - self.since) as f64
+            (cpu - self.cpu) as f64 * 100.0 / (now - self.since) as f64,
+            self.coalesced_changed,
+            self.slow_reads
         );
         if self.reads != 0 {
             eprintln!(
@@ -667,6 +672,9 @@ fn read_loop(
             sh.stats.reads += 1;
             sh.stats.read_us += read;
             sh.stats.read_max = sh.stats.read_max.max(read);
+            if read > 8_000 {
+                sh.stats.slow_reads += 1;
+            }
             match error {
                 Err(e) => {
                     // Refused: xnuhost copies the frames itself from now on (they come as flushes of the memfd). What
@@ -698,6 +706,8 @@ fn read_loop(
         if notified {
             if sh.changed.w == 0 {
                 sh.changed_at = sys::now_us();
+            } else {
+                sh.stats.coalesced_changed += 1;
             }
             sh.changed.union(&changed);
             pipe.work.notify_one();

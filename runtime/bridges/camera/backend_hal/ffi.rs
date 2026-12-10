@@ -9,7 +9,7 @@
 use super::*;
 use crate::cam_log;
 use crate::convert::Yuv;
-use crate::core::{cameraserver_running, system_server_running, Backend, FrameSink, TorchControl};
+use crate::core::{system_server_running, Backend, FrameSink, TorchControl};
 use crate::meta::{
     set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
     FLASH_MODE_OFF, FLASH_MODE_TORCH,
@@ -748,11 +748,10 @@ impl HalBackend {
             }
             vintf(callback); // a vendor process may call it only with this
             vintf(provider_callback);
-            // Inside takeover sessions (no system_server/cameraserver running), replace One UI cameraserver's stale
-            // provider callback so torch/device notifications never target a stopped cameraserver; leave it untouched
-            // when running alongside Android cameraserver (session-mode=hosted or manual camctl under One UI).
-            if ((!system_server_running() && !cameraserver_running())
-                || std::env::var_os("ONEIOS_CAMERA_SET_CALLBACK").is_some())
+            // When system_server is stopped (hosted or takeover), cameraserver can remain running wedged in hosted mode
+            // and hold the HAL's stale AIDL callback, deadlocking DEVICE_TURN_ON_TORCH_STRENGTH and DEVICE_OPEN inside
+            // AIBinder_transact; oneios_return.sh unconditionally restarts cameraserver on return to One UI.
+            if (!system_server_running() || std::env::var_os("ONEIOS_CAMERA_SET_CALLBACK").is_some())
                 && call(provider, PROVIDER_SET_CALLBACK, "setCallback", |p| p.write_binder(provider_callback)).is_none()
             {
                 cam_log!("hal: ICameraProvider::setCallback failed (continuing)");
@@ -805,6 +804,7 @@ impl HalBackend {
     ) -> Result<(), &'static str> {
         let callback = self.callback as *mut AIBinder;
         let t_open = Instant::now();
+        cam_log!("hal: camera {}: calling DEVICE_OPEN", camera.id);
         let Some(reply) = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)) else {
             Self::log_stage_time(&camera.id, "DEVICE_OPEN", t_open, true);
             return Err("");
@@ -1190,6 +1190,7 @@ fn set_torch_with(
     let device = devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder);
     if level == 0 {
         let aidl_ok = device.is_some_and(|dev| {
+            cam_log!("hal: camera {torch_id} calling DEVICE_SET_TORCH_MODE (off)");
             call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some()
         });
         *torch_device_id = None;
@@ -1211,13 +1212,24 @@ fn set_torch_with(
     }
     let aidl_ok = match device {
         Some(dev) if camera.flash_max_level > 1 => {
+            cam_log!(
+                "hal: camera {} calling DEVICE_TURN_ON_TORCH_STRENGTH (strength {target_strength}/{})",
+                camera.id,
+                camera.flash_max_level
+            );
             call(dev, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
                 write_torch_strength(p, target_strength)
             })
             .is_some()
-                || call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+                || {
+                    cam_log!("hal: camera {} calling DEVICE_SET_TORCH_MODE (on)", camera.id);
+                    call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+                }
         }
-        Some(dev) => call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some(),
+        Some(dev) => {
+            cam_log!("hal: camera {} calling DEVICE_SET_TORCH_MODE (on)", camera.id);
+            call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        }
         None => false,
     };
     if aidl_ok {

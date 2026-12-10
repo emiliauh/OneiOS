@@ -317,6 +317,10 @@ pub fn trim_sweep_budget_exhausted_for(
 const TRIM_EMERGENCY_BYTES: u64 = 1536 << 20;
 #[cfg(any(xh_machine, test))]
 const TRIM_TOUCH_HOLD_MS: u64 = 500;
+#[cfg(any(xh_machine, test))]
+const TRIM_S25_SOFT_PRESSED_IDLE_S: u32 = 30;
+#[cfg(any(xh_machine, test))]
+const TRIM_S25_LRU_PROTECT: usize = 12;
 
 #[cfg(any(xh_machine, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,8 +343,7 @@ impl TrimPacing {
     fn budget(self) -> Option<(u32, u64, u64)> {
         // (unmaps per sweep, work budget in ms, pause between unmaps in ms)
         match self {
-            Self::Ordinary => Some((4, 32, 8)),
-            Self::Pressed => Some((16, 100, 4)),
+            Self::Ordinary | Self::Pressed => Some((4, 32, 8)),
             Self::Immediate => None,
         }
     }
@@ -357,6 +360,28 @@ impl TrimPacing {
             Self::Immediate => 1,
         }
     }
+}
+
+#[cfg(any(xh_machine, test))]
+fn trim_s25_idle_s(base_idle_s: u32, pacing: TrimPacing) -> u32 {
+    match pacing {
+        TrimPacing::Immediate => trim_idle_s(base_idle_s, true),
+        TrimPacing::Pressed => base_idle_s.min(TRIM_S25_SOFT_PRESSED_IDLE_S).max(1),
+        TrimPacing::Ordinary => base_idle_s.max(1),
+    }
+}
+
+/// Returns the task indices of up to `protect_count` live tasks with the largest `last_release` (`> 0`),
+/// breaking ties deterministically by smaller task index.
+#[cfg(any(xh_machine, test))]
+fn trim_s25_lru_protected(live: &[(usize, u64)], protect_count: usize) -> Vec<usize> {
+    if protect_count == 0 || live.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(usize, u64)> = live.iter().copied().filter(|&(_, last)| last > 0).collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(protect_count);
+    ranked.into_iter().map(|(idx, _)| idx).collect()
 }
 
 #[cfg(any(xh_machine, test))]
@@ -1567,7 +1592,7 @@ mod machine {
         loop {
             let pressed = TRIM_MODE.load(Relaxed) & TRIM_PRESSED != 0;
             let cap = if pressed && pacing != TrimPacing::Immediate { 2 } else { pacing.poll_cap() };
-            let sleep_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), pressed).min(cap);
+            let sleep_s = trim_s25_idle_s(TRIM_IDLE_S.load(Relaxed), pacing).min(cap);
             std::thread::sleep(Duration::from_secs(u64::from(sleep_s)));
             if SOCK.load(Acquire) < 0 {
                 return; // the stop
@@ -1576,8 +1601,15 @@ mod machine {
             pacing = sample(meminfo, pressed);
             // Unknown readings fall back to upstream eligibility (not a fabricated pressure signal).
             let base_idle_s = TRIM_IDLE_S.load(Relaxed);
-            let idle = u64::from(trim_idle_s(base_idle_s, pressed)) * hz;
+            let idle = u64::from(trim_s25_idle_s(base_idle_s, pacing)) * hz;
             let awake_for = u64::from(base_idle_s) * hz;
+            let mut live_releases = Vec::new();
+            for (idx, t) in TASKS.iter().enumerate() {
+                if t.used.load(Acquire) && !t.dead() && !t.killing.load(Relaxed) && t.pid() > 0 {
+                    live_releases.push((idx, t.last_release.load(Relaxed)));
+                }
+            }
+            let protected = trim_s25_lru_protected(&live_releases, TRIM_S25_LRU_PROTECT);
             let mut look = TrimLook::default();
             let mut unmaps = 0;
             let sweep_until = xh_core::time::monotonic_ms().saturating_add(TRIM_TOUCH_HOLD_MS);
@@ -1599,7 +1631,9 @@ mod machine {
                 let last_trim = t.last_trim.load(Relaxed);
                 let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
                 let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
+                let lru_protected = pacing != TrimPacing::Immediate && protected.contains(&index);
                 if resume_from.is_none()
+                    && !lru_protected
                     && trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown)
                 {
                     if let Some((_, _, pause_ms)) = pacing.budget() {
@@ -3276,7 +3310,7 @@ mod tests {
     fn trim_pacing_preserves_emergency_and_caps_background_work() {
         let emergency = TRIM_EMERGENCY_BYTES;
         assert_eq!(TrimPacing::from_sample(Some(emergency + 1), emergency, false).budget(), Some((4, 32, 8)));
-        assert_eq!(TrimPacing::from_sample(Some(emergency + 1), emergency, true).budget(), Some((16, 100, 4)));
+        assert_eq!(TrimPacing::from_sample(Some(emergency + 1), emergency, true).budget(), Some((4, 32, 8)));
         for pressed in [false, true] {
             assert_eq!(TrimPacing::from_sample(Some(emergency), emergency, pressed).budget(), None);
             assert_eq!(TrimPacing::from_sample(Some(0), emergency, pressed).budget(), None);
@@ -3286,13 +3320,38 @@ mod tests {
         assert!(!TrimPacing::Ordinary.budget_spent(3, 31));
         assert!(TrimPacing::Ordinary.budget_spent(4, 0));
         assert!(TrimPacing::Ordinary.budget_spent(1, 32));
-        assert!(!TrimPacing::Pressed.budget_spent(15, 99));
-        assert!(TrimPacing::Pressed.budget_spent(16, 0));
-        assert!(TrimPacing::Pressed.budget_spent(1, 100));
+        assert!(!TrimPacing::Pressed.budget_spent(3, 31));
+        assert!(TrimPacing::Pressed.budget_spent(4, 0));
+        assert!(TrimPacing::Pressed.budget_spent(1, 32));
         assert!(!TrimPacing::Immediate.budget_spent(u32::MAX, u128::MAX));
         assert_eq!(TrimPacing::Ordinary.poll_cap(), 5);
         assert_eq!(TrimPacing::Pressed.poll_cap(), 2);
         assert_eq!(TrimPacing::Immediate.poll_cap(), 1);
+    }
+
+    #[test]
+    fn trim_s25_two_tier_idle_and_lru_protection() {
+        assert_eq!(trim_s25_idle_s(60, TrimPacing::Ordinary), 60);
+        assert_eq!(trim_s25_idle_s(60, TrimPacing::Pressed), 30);
+        assert_eq!(trim_s25_idle_s(60, TrimPacing::Immediate), 10);
+        assert_eq!(trim_s25_idle_s(20, TrimPacing::Pressed), 20);
+        assert_eq!(trim_s25_idle_s(5, TrimPacing::Immediate), 5);
+        assert_eq!(trim_s25_idle_s(0, TrimPacing::Pressed), 1);
+
+        // Tasks with last_release == 0 are ignored; top 12 largest non-zero releases are protected.
+        let mut live: Vec<(usize, u64)> = (0..18).map(|i| (i * 2, (i as u64 + 1) * 100)).collect();
+        live.push((99, 0));
+        let protected = trim_s25_lru_protected(&live, TRIM_S25_LRU_PROTECT);
+        assert_eq!(protected.len(), 12);
+        for i in 6..18 {
+            assert!(protected.contains(&(i * 2)), "recent task {} must be protected", i * 2);
+        }
+        for i in 0..6 {
+            assert!(!protected.contains(&(i * 2)), "oldest task {} must remain trimmable", i * 2);
+        }
+        assert!(!protected.contains(&99), "never-released task must not consume a protect slot");
+        assert!(trim_s25_lru_protected(&live, 0).is_empty());
+        assert!(trim_s25_lru_protected(&[], TRIM_S25_LRU_PROTECT).is_empty());
     }
 
     #[test]

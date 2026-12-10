@@ -79,9 +79,11 @@ const ATTR_WIPHY_FREQ: u16 = 38;
 const ATTR_SCAN_SSIDS: u16 = 45;
 const ATTR_SCAN_FLAGS: u16 = 158;
 /// NL80211_SCAN_FLAG_LOW_PRIORITY: the driver may cut the scan short or pause it for traffic; LOW_SPAN: fewer or
-/// shorter dwells off the home channel (the wiphy says which it takes; cfg80211 refuses the others: EOPNOTSUPP)
+/// shorter dwells off the home channel; COLOCATED_6GHZ: scan 6 GHz channels colocated with 2.4/5 GHz APs via RNR
+/// (the wiphy says which it takes; cfg80211 refuses the others: EOPNOTSUPP)
 const SCAN_FLAG_LOW_PRIORITY: u32 = 1 << 0;
 const SCAN_FLAG_LOW_SPAN: u32 = 1 << 8;
+const SCAN_FLAG_COLOCATED_6GHZ: u32 = 1 << 14;
 const ATTR_BSS: u16 = 47;
 const ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
 const ATTR_VENDOR_ID: u16 = 195;
@@ -405,20 +407,48 @@ fn trigger_scan(nl: &mut Nl80211, ifindex: u32, flags: u32) -> Result<(), i32> {
     nl.call(CMD_TRIGGER_SCAN, NLM_F_ACK, w.finish().unwrap_or_default(), |_| {})
 }
 
-/// The flags of a scan while joined, best first: low priority and low span, low priority, none. The radio of the
-/// session's network goes off its channel for each channel scanned; iOS's wifid asks a full scan about every 35 s
-/// while joined (the phone, 2026-11-23: `sets 10`, then `event 10` 5 s later with 29 networks, each time), and a
-/// low-priority scan is one the driver may pause or cut short for the link's traffic.
-pub(crate) const JOINED_SCAN_FLAGS: [u32; 3] = [SCAN_FLAG_LOW_PRIORITY | SCAN_FLAG_LOW_SPAN, SCAN_FLAG_LOW_PRIORITY, 0];
+/// The flags of a scan while joined, best first: low priority, low span, and colocated 6 GHz discovery, falling back
+/// cleanly if the driver refuses any flag.
+pub(crate) const JOINED_SCAN_FLAGS: [u32; 6] = [
+    SCAN_FLAG_LOW_PRIORITY | SCAN_FLAG_LOW_SPAN | SCAN_FLAG_COLOCATED_6GHZ,
+    SCAN_FLAG_LOW_PRIORITY | SCAN_FLAG_LOW_SPAN,
+    SCAN_FLAG_LOW_PRIORITY | SCAN_FLAG_COLOCATED_6GHZ,
+    SCAN_FLAG_LOW_PRIORITY,
+    SCAN_FLAG_COLOCATED_6GHZ,
+    0,
+];
 
-/// The flags to try from `start` on (an index of [`JOINED_SCAN_FLAGS`]) after the driver answered `rc`: the next
-/// index when it refused the flags (cfg80211 answers a flag the wiphy does not offer with EOPNOTSUPP, an older
-/// kernel an unknown attribute with EINVAL), None when that answer is final.
-pub(crate) fn joined_scan_next(at: usize, rc: Result<(), i32>) -> Option<usize> {
+/// The flags of an unjoined scan: colocated 6 GHz discovery first, falling back to plain 0 if rejected.
+pub(crate) const UNJOINED_SCAN_FLAGS: [u32; 2] = [SCAN_FLAG_COLOCATED_6GHZ, 0];
+
+/// The flags to try from `at` on (an index of `table`) after the driver answered `rc`: the next index when it refused
+/// the flags (cfg80211 answers a flag the wiphy does not offer with EOPNOTSUPP, an older kernel an unknown attribute
+/// with EINVAL), None when that answer is final.
+pub(crate) fn scan_flags_next(table: &[u32], at: usize, rc: Result<(), i32>) -> Option<usize> {
     match rc {
-        Err(e) if (e == -libc::EOPNOTSUPP || e == -libc::EINVAL) && at + 1 < JOINED_SCAN_FLAGS.len() => Some(at + 1),
+        Err(e) if (e == -libc::EOPNOTSUPP || e == -libc::EINVAL) && at + 1 < table.len() => Some(at + 1),
         _ => None,
     }
+}
+
+pub(crate) fn joined_scan_next(at: usize, rc: Result<(), i32>) -> Option<usize> {
+    scan_flags_next(&JOINED_SCAN_FLAGS, at, rc)
+}
+
+pub(crate) fn unjoined_scan_next(at: usize, rc: Result<(), i32>) -> Option<usize> {
+    scan_flags_next(&UNJOINED_SCAN_FLAGS, at, rc)
+}
+
+fn trigger_scan_table(nl: &mut Nl80211, ifindex: u32, table: &[u32], start: usize) -> (usize, Result<(), i32>) {
+    let mut at = start.min(table.len().saturating_sub(1));
+    let rc = loop {
+        let rc = trigger_scan(nl, ifindex, table[at]);
+        match scan_flags_next(table, at, rc) {
+            Some(next) => at = next,
+            None => break rc,
+        }
+    };
+    (at, rc)
 }
 
 /// A station entry's fields (a station's only peer is its access point): its address, signal and rate.
@@ -569,6 +599,7 @@ struct Wlan {
     traffic: Traffic,
     control_dropped: AtomicU64,
     joined_scan_flags: AtomicUsize, // the index in JOINED_SCAN_FLAGS of the flags the driver took last
+    unjoined_scan_flags: AtomicUsize, // the index in UNJOINED_SCAN_FLAGS of the flags the driver took last
     dhcp_said: AtomicU32,           // iOS's DHCP messages logged since the last join (the first of them)
     dhcp_others: AtomicU32,         // other stations' DHCP messages seen since the last join (the first is logged)
     drops_said: AtomicU32,          // frames for iOS not handed on that had a line (the first DROPS_SAID)
@@ -1112,26 +1143,26 @@ impl Radio for WlanRadio {
             w.traffic.joined_scan_flags.store(0, Ordering::Relaxed);
             trigger_scan(&mut lock(&w.nl), w.ifindex, 0)
         } else if joined {
-            let mut at = w.joined_scan_flags.load(Ordering::Relaxed);
-            let mut nl = lock(&w.nl);
-            let rc = loop {
-                let rc = trigger_scan(&mut nl, w.ifindex, JOINED_SCAN_FLAGS[at]);
-                match joined_scan_next(at, rc) {
-                    Some(next) => at = next,
-                    None => break rc,
-                }
-            };
-            drop(nl);
+            let start = w.joined_scan_flags.load(Ordering::Relaxed);
+            let (at, rc) = trigger_scan_table(&mut lock(&w.nl), w.ifindex, &JOINED_SCAN_FLAGS, start);
             if w.joined_scan_flags.swap(at, Ordering::Relaxed) != at
                 || w.traffic.joined_scans.load(Ordering::Relaxed) == 0
             {
-                br_info!("wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100; the ones the driver takes)", JOINED_SCAN_FLAGS[at]);
+                br_info!(
+                    "wifi: scans while joined: flags 0x{:x} (low priority 0x1, low span 0x100, colocated 6 GHz 0x4000; the ones the driver takes)",
+                    JOINED_SCAN_FLAGS[at]
+                );
             }
             Traffic::add(&w.traffic.joined_scans, 1);
             w.traffic.joined_scan_flags.store(u64::from(JOINED_SCAN_FLAGS[at]), Ordering::Relaxed);
             rc
         } else {
-            trigger_scan(&mut lock(&w.nl), w.ifindex, 0)
+            let start = w.unjoined_scan_flags.load(Ordering::Relaxed);
+            let (at, rc) = trigger_scan_table(&mut lock(&w.nl), w.ifindex, &UNJOINED_SCAN_FLAGS, start);
+            if w.unjoined_scan_flags.swap(at, Ordering::Relaxed) != at {
+                br_info!("wifi: unjoined scans: flags 0x{:x}", UNJOINED_SCAN_FLAGS[at]);
+            }
+            rc
         };
         // Busy: a scan of the supplicant's (or the driver's) runs; its results come with NEW_SCAN_RESULTS all the same.
         match rc {
@@ -1154,10 +1185,24 @@ impl Radio for WlanRadio {
         if was_joined {
             w.notify_link_watch(false);
         }
+        let mut target = *join;
+        if target.bssid != [0; 6] {
+            if let Some(b) = bss.filter(|b| b.bss.bssid != [0; 6]) {
+                target.bssid = b.bss.bssid;
+            }
+        }
         let rc = match lock(&w.supplicant).as_mut() {
-            None => return Err(-libc::ENODEV),
-            Some(s) => s.join(join, bss.map(|b| &b.ies[..(b.bss.ie_length as usize).min(b.ies.len())])),
+            None => {
+                target.wipe();
+                return Err(-libc::ENODEV);
+            }
+            Some(s) => s.join_freq(
+                &target,
+                bss.map(|b| &b.ies[..(b.bss.ie_length as usize).min(b.ies.len())]),
+                bss.map_or(0, |b| b.bss.freq_mhz),
+            ),
         };
+        target.wipe();
         w.refresh_radio_mac();
         let mut c = lock(&w.ctl);
         c.joining = rc.is_ok();
@@ -1597,7 +1642,11 @@ fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8
         );
         return None;
     }
-    let (ifname, ifindex, mac, nl, events) = open_interface(ifname)?;
+    let (ifname, ifindex, mac, mut nl, events) = open_interface(ifname)?;
+    let initial_country = initial_reg_country(&mut nl, ifindex);
+    if let Some(cc) = initial_country {
+        br_info!("wifi: initial country {}{}", cc[0] as char, cc[1] as char);
+    }
     let packet = packet_open(&ifname, ifindex)
         .inspect_err(|rc| br_error!("wifi: off: AF_PACKET on {ifname}: {}", strerror(*rc)))
         .ok()?;
@@ -1624,7 +1673,7 @@ fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8
             station: Station::new(
                 Box::new(WlanRadio(me.clone())),
                 mac,
-                None,
+                initial_country,
                 Box::new(move |f: &[u8]| {
                     if let Some(w) = deliver.upgrade() {
                         let _ = w.deliver(f);
@@ -1652,6 +1701,7 @@ fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8
             traffic: Traffic::default(),
             control_dropped: AtomicU64::new(0),
             joined_scan_flags: AtomicUsize::new(0),
+            unjoined_scan_flags: AtomicUsize::new(0),
             dhcp_said: AtomicU32::new(0),
             dhcp_others: AtomicU32::new(0),
             drops_said: AtomicU32::new(0),
@@ -1745,7 +1795,7 @@ fn close_session(s: Session) {
 /// One scan on the interface, for the tool: `each` gets each network. The number of networks.
 pub fn scan_once(ifname: &str, wait_ms: u32, each: impl FnMut(&OwBss, &[u8])) -> Result<usize, i32> {
     let (ifname, ifindex, _, mut nl, events) = open_interface(ifname).ok_or(-libc::ENODEV)?;
-    match trigger_scan(&mut nl, ifindex, 0) {
+    match trigger_scan_table(&mut nl, ifindex, &UNJOINED_SCAN_FLAGS, 0).1 {
         Err(rc) if rc != -libc::EBUSY => {
             br_error!(
                 "wifi: nl80211 TRIGGER_SCAN on {ifname}: {} (the networks the driver has are listed)",
@@ -1788,6 +1838,55 @@ pub fn radios() -> Result<Radios, i32> {
     dump_radios(&mut nl)
 }
 
+fn reg_country(nl: &mut Nl80211, wiphy: Option<u32>) -> Result<String, i32> {
+    let valid = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()
+    };
+    let get = |nl: &mut Nl80211, attrs: &[u8], cc: &mut String| {
+        nl.call(CMD_GET_REG, 0, attrs, |a| {
+            if let Some((_, d)) = nl::attrs(a).find(|(t, d)| *t == ATTR_REG_ALPHA2 && d.len() >= 2) {
+                *cc = String::from_utf8_lossy(&d[..2]).into_owned();
+            }
+        })
+    };
+    let mut cc = String::new();
+    let mut rc = match wiphy {
+        Some(wiphy) => {
+            let mut w = nl::Writer::new(8);
+            w.u32(ATTR_WIPHY, wiphy);
+            get(nl, w.finish().unwrap_or_default(), &mut cc)
+        }
+        None => Err(-libc::ENOENT),
+    };
+    if rc.is_err() || !valid(&cc) {
+        let mut global = String::new();
+        let grc = get(nl, &[], &mut global);
+        if grc.is_ok() && (valid(&global) || cc.is_empty()) {
+            cc = global;
+            rc = grc;
+        } else if rc.is_err() {
+            rc = grc;
+        }
+    }
+    rc?;
+    if cc.is_empty() {
+        Err(-libc::ENOENT)
+    } else {
+        Ok(cc)
+    }
+}
+
+fn initial_reg_country(nl: &mut Nl80211, ifindex: u32) -> Option<[u8; 2]> {
+    let mut wiphy = None;
+    let _ = nl.call(CMD_GET_INTERFACE, 0, &ifindex_attrs(ifindex), |a| {
+        wiphy = nl::attrs(a).find(|(t, d)| *t == ATTR_WIPHY && d.len() == 4).and_then(|(_, d)| nl::u32_of(d));
+    });
+    let cc = reg_country(nl, wiphy).ok()?;
+    let b = cc.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase() && &b[..2] != b"XX").then_some([b[0], b[1]])
+}
+
 /// The phone's WonderOps: nl80211, SIOCSIFFLAGS, AF_PACKET.
 pub struct PhoneWonder {
     nl: Nl80211,
@@ -1809,37 +1908,7 @@ impl WonderOps for PhoneWonder {
     /// The wiphy's own regulatory domain (a self-managed one), else the kernel's: both answer GET_REG with the wiphy
     /// named. Falls back to global GET_REG if the per-wiphy query fails or returns a non-country code such as `"00"`.
     fn country(&mut self, wiphy: u32) -> Result<String, i32> {
-        let valid = |s: &str| {
-            let b = s.as_bytes();
-            b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()
-        };
-        let mut cc = String::new();
-        let get = |nl: &mut Nl80211, attrs: &[u8], cc: &mut String| {
-            nl.call(CMD_GET_REG, 0, attrs, |a| {
-                if let Some((_, d)) = nl::attrs(a).find(|(t, d)| *t == ATTR_REG_ALPHA2 && d.len() >= 2) {
-                    *cc = String::from_utf8_lossy(&d[..2]).into_owned();
-                }
-            })
-        };
-        let mut w = nl::Writer::new(8);
-        w.u32(ATTR_WIPHY, wiphy);
-        let mut rc = get(&mut self.nl, w.finish().unwrap_or_default(), &mut cc);
-        if rc.is_err() || !valid(&cc) {
-            let mut global = String::new();
-            let grc = get(&mut self.nl, &[], &mut global);
-            if grc.is_ok() && (valid(&global) || cc.is_empty()) {
-                cc = global;
-                rc = grc;
-            } else if rc.is_err() {
-                rc = grc;
-            }
-        }
-        rc?;
-        if cc.is_empty() {
-            Err(-libc::ENOENT)
-        } else {
-            Ok(cc)
-        }
+        reg_country(&mut self.nl, Some(wiphy))
     }
 
     fn new_monitor(&mut self, wiphy: u32, name: &str) -> Result<u32, i32> {
@@ -1972,6 +2041,7 @@ mod tests {
             ("NL80211_ATTR_WIPHY_FREQ", v(ATTR_WIPHY_FREQ)), ("NL80211_ATTR_SCAN_SSIDS", v(ATTR_SCAN_SSIDS)),
             ("NL80211_ATTR_SCAN_FLAGS", v(ATTR_SCAN_FLAGS)), ("NL80211_SCAN_FLAG_LOW_PRIORITY", SCAN_FLAG_LOW_PRIORITY.into()),
             ("NL80211_SCAN_FLAG_LOW_SPAN", SCAN_FLAG_LOW_SPAN.into()),
+            ("NL80211_SCAN_FLAG_COLOCATED_6GHZ", SCAN_FLAG_COLOCATED_6GHZ.into()),
             ("NL80211_ATTR_BSS", v(ATTR_BSS)), ("NL80211_ATTR_SPLIT_WIPHY_DUMP", v(ATTR_SPLIT_WIPHY_DUMP)),
             ("NL80211_ATTR_VENDOR_ID", v(ATTR_VENDOR_ID)), ("NL80211_ATTR_VENDOR_SUBCMD", v(ATTR_VENDOR_SUBCMD)),
             ("NL80211_ATTR_VENDOR_DATA", v(ATTR_VENDOR_DATA)),
@@ -2022,15 +2092,22 @@ mod tests {
         );
     }
 
-    /// A scan while joined tries low priority and low span, then low priority, then none, as the driver refuses.
+    /// Scans try colocated 6 GHz discovery (and low priority / low span while joined), falling back on EOPNOTSUPP / EINVAL.
     #[test]
-    fn joined_scan_flags_fall_back() {
-        assert_eq!(JOINED_SCAN_FLAGS, [0x101, 0x1, 0]);
+    fn scan_flags_fall_back() {
+        assert_eq!(SCAN_FLAG_COLOCATED_6GHZ, 1 << 14);
+        assert_eq!(JOINED_SCAN_FLAGS, [0x4101, 0x101, 0x4001, 0x1, 0x4000, 0]);
+        assert_eq!(UNJOINED_SCAN_FLAGS, [0x4000, 0]);
         assert_eq!(joined_scan_next(0, Err(-libc::EOPNOTSUPP)), Some(1));
         assert_eq!(joined_scan_next(1, Err(-libc::EINVAL)), Some(2));
-        assert_eq!(joined_scan_next(2, Err(-libc::EOPNOTSUPP)), None); // nothing left to drop
+        assert_eq!(joined_scan_next(4, Err(-libc::EOPNOTSUPP)), Some(5));
+        assert_eq!(joined_scan_next(5, Err(-libc::EOPNOTSUPP)), None); // nothing left to drop
         assert_eq!(joined_scan_next(0, Ok(())), None);
         assert_eq!(joined_scan_next(0, Err(-libc::EBUSY)), None); // busy is an answer, not a refusal of the flags
+        assert_eq!(unjoined_scan_next(0, Err(-libc::EOPNOTSUPP)), Some(1));
+        assert_eq!(unjoined_scan_next(0, Err(-libc::EINVAL)), Some(1));
+        assert_eq!(unjoined_scan_next(1, Err(-libc::EOPNOTSUPP)), None);
+        assert_eq!(unjoined_scan_next(0, Err(-libc::EBUSY)), None);
     }
 
     #[test]

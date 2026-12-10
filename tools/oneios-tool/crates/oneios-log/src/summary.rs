@@ -76,7 +76,7 @@ pub const PARTS: &[Part] = &[
     Part { name: "cpu", host: &["cpu"], guest: &[], raw: &[] },
     Part { name: "perf", host: &["perf:", "emulated:"], guest: &[], raw: &[] },
     Part { name: "thermal", host: &["thermal:"], guest: &[], raw: &[] },
-    Part { name: "display", host: &["display:", "guest ready"], guest: &[], raw: &[] },
+    Part { name: "display", host: &["display:", "guest ready", "frame:", "frame-gap:"], guest: &[], raw: &[] },
     Part { name: "gpu", host: &["gpu:", "drm2kgsl:"], guest: &[], raw: &[] },
     Part { name: "input", host: &["input:"], guest: &[], raw: &[] },
     Part { name: "brightness", host: &["brightness:"], guest: &[], raw: &[] },
@@ -172,6 +172,7 @@ pub fn part_of(r: &Rec) -> Option<usize> {
                     None
                 }
             }
+            b'f' if t.starts_with("frame:") || t.starts_with("frame-gap:") => Some(8),
             b'v' if t.starts_with("virtio") => Some(3),
             b'c' => {
                 if t.starts_with("cpu") {
@@ -338,7 +339,10 @@ fn problem_word_mask(text: &str) -> u32 {
 
 #[inline]
 fn is_zero_word(w: Option<&str>) -> bool {
-    matches!(w.map(|w| w.trim_end_matches([':', '.'])), Some("0") | Some("+0") | Some("0.0"))
+    w.map(|w| w.trim_end_matches([':', '.'])).is_some_and(|s| {
+        matches!(s, "0" | "+0" | "0.0")
+            || s.strip_prefix("0/").is_some_and(|den| !den.is_empty() && den.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Whether a line names a problem: one of PROBLEM_WORDS in a clause (split at `,;()`) that is not a zero count
@@ -867,6 +871,7 @@ mod tests {
             "memory: fixed RAM: held and locked; prefaulted 5632 of 5632 MiB, give-back refused 0 calls; since the last line: host swap-ins +171",
             "media: 30 s: worker woken 924: by data (commands, kicks, results, coded units) 903, by the timeout 21; 1 ms looks 0",
             "decoder: 60 s: decoded H.264 0, HEVC 0, VP9 1790, AV1 0 of 1791 fed; decode time avg 6.1 ms, max 19 ms; dropped 0; sessions 1, opens refused 0 (mediacodec-helper)",
+            "frame: 10 s: 120 guest frames (12.0/s), 119 of them under 0.5 s apart; ms p50/p95/max: interval 8.3/12.1/16.0; jank >18/>35/>100ms 0/0/0; dropped 0/119 touch slots",
         ] {
             assert!(!problem(line), "{line}");
         }
@@ -878,6 +883,7 @@ mod tests {
             "disk data: a flush failed: I/O error",
             "audio: speaker latency not measured (I/O error): the kernel's default output latency",
             "input: OneiOS touchscreen: the guest takes events again (12 lost since the boot)",
+            "frame: 10 s: 120 guest frames (12.0/s), 119 of them under 0.5 s apart; jank >18/>35/>100ms 3/1/0; dropped 4/119 touch slots",
         ] {
             assert!(problem(line), "{line}");
         }

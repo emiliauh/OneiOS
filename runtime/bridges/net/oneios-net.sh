@@ -24,6 +24,7 @@ PRIO_OUT=16010      # guest -> uplink: before netd's own rules (they start at 10
 PRIO_BACK=16020     # uplink -> guest: the tap's connected route is in main, which netd's rules do not consult.
                     # Not 16000: netd owns that priority (fwmark 0x10063/0x1ffff iif lo lookup local_network)
 CHAIN=oneios_fwd
+TTL_CHAIN=oneios_ttl
 # No state file: the table our rule routes to is the state (0.1.53-s25u.19: the file's folder is not in xnuhost's
 # mount namespace, so every `follow` found none and ran `up` again each minute).
 
@@ -193,6 +194,20 @@ up() {
     iptables -w -t mangle -F $CHAIN 2>/dev/null || true
     iptables -w -t mangle -X $CHAIN 2>/dev/null || true
   fi
+  # Host mangle safety net: clamp egress TTL/HL to 64 on the upstream interface (never --ttl-inc 1).
+  (iptables -w -t mangle -N $TTL_CHAIN 2>/dev/null || iptables -w -t mangle -F $TTL_CHAIN) 2>/dev/null || true
+  if iptables -w -t mangle -A $TTL_CHAIN -o "$UP" -j TTL --ttl-set 64 2>/dev/null; then
+    iptables -w -t mangle -C POSTROUTING -j $TTL_CHAIN 2>/dev/null || iptables -w -t mangle -I POSTROUTING 1 -j $TTL_CHAIN 2>/dev/null || true
+  fi
+  UP6_MANGLE=$UP
+  UP6=$(uplink_v6)
+  if [ -n "$UP6" ] && [ "$UP6" != "$TAP" ]; then
+    UP6_MANGLE=$UP6
+  fi
+  (ip6tables -w -t mangle -N $TTL_CHAIN 2>/dev/null || ip6tables -w -t mangle -F $TTL_CHAIN) 2>/dev/null || true
+  if ip6tables -w -t mangle -A $TTL_CHAIN -o "$UP6_MANGLE" -j HL --hl-set 64 2>/dev/null; then
+    ip6tables -w -t mangle -C POSTROUTING -j $TTL_CHAIN 2>/dev/null || ip6tables -w -t mangle -I POSTROUTING 1 -j $TTL_CHAIN 2>/dev/null || true
+  fi
   say "uplink: $UP"
   say "mtu: $TAP_MTU"
   if [ "$TAP_MTU" -lt 1500 ]; then
@@ -259,6 +274,12 @@ down() {
   iptables -w -t nat -F $CHAIN 2>/dev/null; iptables -w -t nat -X $CHAIN 2>/dev/null
   iptables -w -t mangle -D FORWARD -j $CHAIN 2>/dev/null
   iptables -w -t mangle -F $CHAIN 2>/dev/null; iptables -w -t mangle -X $CHAIN 2>/dev/null
+  iptables -w -t mangle -D POSTROUTING -j $TTL_CHAIN 2>/dev/null || true
+  iptables -w -t mangle -F $TTL_CHAIN 2>/dev/null || true
+  iptables -w -t mangle -X $TTL_CHAIN 2>/dev/null || true
+  ip6tables -w -t mangle -D POSTROUTING -j $TTL_CHAIN 2>/dev/null || true
+  ip6tables -w -t mangle -F $TTL_CHAIN 2>/dev/null || true
+  ip6tables -w -t mangle -X $TTL_CHAIN 2>/dev/null || true
   if [ -d "$SYS/class/net/$TAP" ]; then
     ip link set "$TAP" mtu 1500 2>/dev/null || true
     ip addr flush dev "$TAP" 2>/dev/null
@@ -274,6 +295,8 @@ status() {
   iptables -w -S $CHAIN 2>/dev/null | sed 's/^/  /'
   iptables -w -t nat -S $CHAIN 2>/dev/null | sed 's/^/  /'
   iptables -w -t mangle -S $CHAIN 2>/dev/null | sed 's/^/  /'
+  iptables -w -t mangle -S $TTL_CHAIN 2>/dev/null | sed 's/^/  /'
+  ip6tables -w -t mangle -S $TTL_CHAIN 2>/dev/null | sed 's/^/  /'
 }
 
 case "${1:-}" in

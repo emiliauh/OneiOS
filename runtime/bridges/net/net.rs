@@ -505,6 +505,73 @@ fn encapsulate_raw_ip_into(
     Ok(total)
 }
 
+/// Compensates for the Linux forwarding hop (`TTL`/`Hop Limit` decrement by 1) on guest egress packets so carrier
+/// networks do not detect `TTL=63` as tethered hotspot traffic.
+pub fn compensate_forwarded_hop_limit(frame: &mut [u8], host_ip: Option<[u8; 4]>) -> bool {
+    if frame.len() < 14 {
+        return false;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    match ethertype {
+        0x0800 => {
+            if frame.len() < 34 {
+                return false;
+            }
+            let ip = &mut frame[14..];
+            if (ip[0] >> 4) != 4 {
+                return false;
+            }
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            if ihl < 20 || ip.len() < ihl {
+                return false;
+            }
+            let dst = [ip[16], ip[17], ip[18], ip[19]];
+            if Some(dst) == host_ip
+                || dst[0] >= 224
+                || dst == [255, 255, 255, 255]
+                || dst == [0, 0, 0, 0]
+                || dst[0] == 127
+            {
+                return false;
+            }
+            let ttl = ip[8];
+            if !(2..255).contains(&ttl) {
+                return false;
+            }
+            ip[8] = ttl + 1;
+            let old = u16::from_be_bytes([ip[10], ip[11]]);
+            let sum = u32::from(!old) + 0x0100u32;
+            let folded = (sum & 0xffff) + (sum >> 16);
+            let mut new = !(folded as u16);
+            if new == 0xffff {
+                new = 0;
+            }
+            ip[10..12].copy_from_slice(&new.to_be_bytes());
+            true
+        }
+        0x86dd => {
+            if frame.len() < 54 {
+                return false;
+            }
+            let ip = &mut frame[14..];
+            if (ip[0] >> 4) != 6 {
+                return false;
+            }
+            let dst = &ip[24..40];
+            let is_loopback = dst[..15] == [0u8; 15] && (dst[15] == 0 || dst[15] == 1);
+            if dst[0] == 0xff || (dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80) || is_loopback {
+                return false;
+            }
+            if !(2..255).contains(&ip[7]) {
+                return false;
+            }
+            ip[7] += 1;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn set_nonblocking(fd: std::os::fd::RawFd) {
     // SAFETY: `fd` is an open file descriptor owned by `Net`/`DnsRelay`.
     unsafe {
@@ -1214,7 +1281,7 @@ impl Net {
 }
 
 impl Net {
-    fn send_eth(&self, frame: &[u8]) -> Result<(), i32> {
+    fn send_eth(&self, frame: &mut [u8]) -> Result<(), i32> {
         self.counts.guest_frame(frame);
         if self.config.dhcp && !self.config.pdp_raw_ip {
             if let Some(reply) = dhcp_reply(&self.config, frame) {
@@ -1230,6 +1297,7 @@ impl Net {
                 return Ok(());
             }
         }
+        compensate_forwarded_hop_limit(frame, Some(self.config.host_ip.to_be_bytes()));
         // SAFETY: `frame` is a readable buffer of its length.
         if unsafe { libc::write(self.fd.as_raw_fd(), frame.as_ptr().cast(), frame.len()) } < 0 {
             let e = errno();
@@ -1250,12 +1318,14 @@ impl NetBackend for Net {
             let tap_mac = mac_bytes(self.tap_mac.load(Ordering::Relaxed));
             let mut eth = [0u8; FRAME_MAX];
             let len = encapsulate_raw_ip_into(tap_mac, self.config.guest_mac, frame, &mut eth)?;
-            return self.send_eth(&eth[..len]);
+            return self.send_eth(&mut eth[..len]);
         }
         if frame.len() < 14 || frame.len() > FRAME_MAX {
             return Err(libc::EINVAL);
         }
-        self.send_eth(frame)
+        let mut buf = [0u8; FRAME_MAX];
+        buf[..frame.len()].copy_from_slice(frame);
+        self.send_eth(&mut buf[..frame.len()])
     }
 }
 
@@ -1390,7 +1460,10 @@ mod counts_tests {
         assert_eq!(&wire_buf[..6], &HOST_MAC);
         assert_eq!(&wire_buf[6..12], &guest_mac);
         assert_eq!(&wire_buf[12..14], &0x0800u16.to_be_bytes());
-        assert_eq!(&wire_buf[14..14 + ip4.len()], ip4.as_slice());
+        let mut expected_ip4 = ip4.clone();
+        expected_ip4[8] = 65;
+        expected_ip4[10..12].copy_from_slice(&[0x5f, 0xc0]);
+        assert_eq!(&wire_buf[14..14 + ip4.len()], expected_ip4.as_slice());
 
         // 2. Raw IPv6 TX -> encapsulated with 14-byte Ethernet header (ethertype 0x86dd).
         let mut ip6 = vec![0u8; 48];
@@ -1509,5 +1582,137 @@ mod counts_tests {
         assert_eq!(&wire_buf[12..14], &0x0800u16.to_be_bytes());
 
         drop(net);
+    }
+
+    fn full_ipv4_checksum(hdr: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for (i, w) in hdr.chunks_exact(2).enumerate() {
+            if i == 5 {
+                continue;
+            }
+            sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn make_eth_ipv4(dst: [u8; 4], ttl: u8, id: u16) -> Vec<u8> {
+        let mut f = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00];
+        let mut ip = vec![0x45u8, 0, 0, 28, 0, 0, 0x40, 0, ttl, 17, 0, 0, 192, 168, 77, 2];
+        ip[4..6].copy_from_slice(&id.to_be_bytes());
+        ip.extend_from_slice(&dst);
+        let csum = full_ipv4_checksum(&ip);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+        ip.extend_from_slice(&[0u8; 8]);
+        f.extend_from_slice(&ip);
+        f
+    }
+
+    #[test]
+    fn compensate_forwarded_hop_limit_ipv4_and_checksum_edge_cases() {
+        let host = Some([192, 168, 77, 1]);
+
+        let mut f = make_eth_ipv4([8, 8, 8, 8], 64, 0x1234);
+        assert!(compensate_forwarded_hop_limit(&mut f, host));
+        assert_eq!(f[14 + 8], 65);
+        assert_eq!(u16::from_be_bytes([f[14 + 10], f[14 + 11]]), full_ipv4_checksum(&f[14..34]));
+
+        // Construct headers whose initial checksums hit carry-wrap edge values (0xfeff, 0xff00, 0x0000) and 0xffff.
+        let base = make_eth_ipv4([1, 1, 1, 1], 64, 0);
+        let base_sum_without_csum_and_id = {
+            let mut sum = 0u32;
+            for (i, w) in base[14..34].chunks_exact(2).enumerate() {
+                if i == 2 || i == 5 {
+                    continue;
+                }
+                sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            sum as u16
+        };
+        for target_csum in [0xfeffu16, 0xff00u16, 0x0000u16] {
+            let want_sum = !target_csum;
+            let mut id = want_sum.wrapping_sub(base_sum_without_csum_and_id);
+            if want_sum < base_sum_without_csum_and_id {
+                id = id.wrapping_sub(1);
+            }
+            let mut edge = make_eth_ipv4([1, 1, 1, 1], 64, id);
+            assert_eq!(u16::from_be_bytes([edge[14 + 10], edge[14 + 11]]), target_csum);
+            assert!(compensate_forwarded_hop_limit(&mut edge, host));
+            assert_eq!(edge[14 + 8], 65);
+            assert_eq!(u16::from_be_bytes([edge[14 + 10], edge[14 + 11]]), full_ipv4_checksum(&edge[14..34]));
+        }
+
+        // Old checksum encoded as -0 (0xffff) when header sum is 0xffff.
+        let mut neg_zero = make_eth_ipv4([1, 1, 1, 1], 64, {
+            let want_sum = 0xffffu16;
+            let mut id = want_sum.wrapping_sub(base_sum_without_csum_and_id);
+            if want_sum < base_sum_without_csum_and_id {
+                id = id.wrapping_sub(1);
+            }
+            id
+        });
+        assert_eq!(u16::from_be_bytes([neg_zero[14 + 10], neg_zero[14 + 11]]), 0x0000);
+        neg_zero[14 + 10..14 + 12].copy_from_slice(&0xffffu16.to_be_bytes());
+        assert!(compensate_forwarded_hop_limit(&mut neg_zero, host));
+        assert_eq!(neg_zero[14 + 8], 65);
+        assert_eq!(u16::from_be_bytes([neg_zero[14 + 10], neg_zero[14 + 11]]), full_ipv4_checksum(&neg_zero[14..34]));
+
+        // Skip conditions: ttl <= 1, ttl == 255, host_ip, multicast, broadcast, unspecified, loopback.
+        for (dst, ttl) in [
+            ([8, 8, 8, 8], 0),
+            ([8, 8, 8, 8], 1),
+            ([8, 8, 8, 8], 255),
+            ([192, 168, 77, 1], 64),
+            ([224, 0, 0, 1], 64),
+            ([255, 255, 255, 255], 64),
+            ([0, 0, 0, 0], 64),
+            ([127, 0, 0, 1], 64),
+        ] {
+            let mut skip = make_eth_ipv4(dst, ttl, 1);
+            let orig = skip.clone();
+            assert!(!compensate_forwarded_hop_limit(&mut skip, host));
+            assert_eq!(skip, orig);
+        }
+    }
+
+    #[test]
+    fn compensate_forwarded_hop_limit_ipv6() {
+        let mut f = vec![0u8; 54];
+        f[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        f[14] = 0x60;
+        f[14 + 7] = 64;
+        f[14 + 24..14 + 40].copy_from_slice(&[0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]);
+        assert!(compensate_forwarded_hop_limit(&mut f, None));
+        assert_eq!(f[14 + 7], 65);
+
+        // Skip link-local fe80::, multicast ff02::, loopback ::1, unspecified ::, and boundary HL.
+        let mut ll = f.clone();
+        ll[14 + 7] = 64;
+        ll[14 + 24..14 + 40].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(!compensate_forwarded_hop_limit(&mut ll, None));
+        assert_eq!(ll[14 + 7], 64);
+
+        let mut mc = f.clone();
+        mc[14 + 7] = 64;
+        mc[14 + 24..14 + 40].copy_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(!compensate_forwarded_hop_limit(&mut mc, None));
+        assert_eq!(mc[14 + 7], 64);
+
+        let mut lo = f.clone();
+        lo[14 + 7] = 64;
+        lo[14 + 24..14 + 40].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(!compensate_forwarded_hop_limit(&mut lo, None));
+        assert_eq!(lo[14 + 7], 64);
+
+        let mut boundary = f.clone();
+        boundary[14 + 7] = 1;
+        assert!(!compensate_forwarded_hop_limit(&mut boundary, None));
+        boundary[14 + 7] = 255;
+        assert!(!compensate_forwarded_hop_limit(&mut boundary, None));
     }
 }

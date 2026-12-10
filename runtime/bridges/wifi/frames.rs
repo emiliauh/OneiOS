@@ -48,10 +48,12 @@ fn is_critical_ie(tlv: &[u8]) -> bool {
         return false;
     }
     match tlv[0] {
-        // SSID, Rates, DS, Country, HT Cap, RSN, Ext Rates, Mobility Domain, HT Op, VHT Cap/Op, RSNX
-        0 | 1 | 3 | 7 | 45 | 48 | 50 | 54 | 61 | 191 | 192 | 244 => true,
+        // SSID, Rates, DS, Country, HT Cap, RSN, Ext Rates, Mobility Domain, HT Op, VHT Cap/Op, RNR, RSNX
+        0 | 1 | 3 | 7 | 45 | 48 | 50 | 54 | 61 | 191 | 192 | 201 | 244 => true,
         // Vendor Specific: Microsoft WPA/WMM/WPS (00:50:f2) or WFA (50:6f:9a)
         221 if tlv.len() >= 6 => matches!(&tlv[2..5], [0x00, 0x50, 0xf2] | [0x50, 0x6f, 0x9a]),
+        // 802.11ax/be Extensions: HE Caps (35), HE Op (36), HE 6 GHz Band Caps (59), EHT Op (106), Multi-Link / MLO (107), EHT Caps (108)
+        255 if tlv.len() >= 3 => matches!(tlv[2], 35 | 36 | 59 | 106 | 107 | 108),
         _ => false,
     }
 }
@@ -1388,6 +1390,46 @@ pub(crate) mod tests {
         assert!(saw_tags.contains(&0), "SSID preserved");
         assert!(saw_tags.contains(&48), "RSN preserved");
         assert!(saw_tags.contains(&244), "RSNX preserved");
+    }
+
+    #[test]
+    fn tlv_clip_preserves_6ghz_and_wifi7_ies() {
+        let mut ies = Vec::new();
+        // SSID (tag 0)
+        ies.extend_from_slice(&[0, 5, b'W', b'i', b'F', b'i', b'7']);
+        // Bloated non-critical vendor & unknown extension IEs pushing critical 6 GHz / Wi-Fi 7 IEs past limit
+        ies.extend_from_slice(&[221, 200]);
+        ies.extend(std::iter::repeat_n(0xaa, 200));
+        ies.extend_from_slice(&[255, 200]);
+        ies.extend(std::iter::repeat_n(0xbb, 200));
+        // RNR (201), HE Caps (255 ext 35), HE Op (255 ext 36), HE 6GHz Band Caps (255 ext 59),
+        // EHT Op (255 ext 106), Multi-Link (255 ext 107), EHT Caps (255 ext 108)
+        ies.extend_from_slice(&[201, 16]);
+        ies.extend(std::iter::repeat_n(0x11, 16));
+        for ext in [35u8, 36, 59, 106, 107, 108] {
+            ies.extend_from_slice(&[255, 8, ext]);
+            ies.extend(std::iter::repeat_n(0x22, 7));
+        }
+
+        let clipped = clip_ies_tlv(&ies, 140);
+        assert!(clipped.len() <= 140);
+        let mut pos = 0usize;
+        let mut saw_rnr = false;
+        let mut saw_exts = Vec::new();
+        while pos + 2 <= clipped.len() {
+            let id = clipped[pos];
+            let len = clipped[pos + 1] as usize;
+            assert!(pos + 2 + len <= clipped.len());
+            if id == 201 {
+                saw_rnr = true;
+            } else if id == 255 && len >= 1 {
+                saw_exts.push(clipped[pos + 2]);
+            }
+            pos += 2 + len;
+        }
+        assert_eq!(pos, clipped.len());
+        assert!(saw_rnr, "RNR (201) preserved");
+        assert_eq!(saw_exts, vec![35, 36, 59, 106, 107, 108]);
     }
 
     #[test]

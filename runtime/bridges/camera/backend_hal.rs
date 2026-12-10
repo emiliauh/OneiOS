@@ -232,6 +232,11 @@ pub fn set_sysfs_torch_at(root: &str, level_milli: u32, active_path: Option<&str
             let max = read_sysfs_u32(&format!("{root}{dir}/max_brightness")).filter(|&m| m > 0).unwrap_or(100);
             let safe_max = max.clamp(1, 250);
             let val = sysfs_torch_brightness(level_milli, safe_max);
+            // Qualcomm pm8550 switch-gated LEDs sample led:torch_N/brightness on the switch's 0 -> 1 edge; zero
+            // the switch before updating brightness so level changes re-latch reliably.
+            for sw_dir in &switches {
+                let _ = std::fs::write(format!("{root}{sw_dir}/brightness"), "0\n");
+            }
             if std::fs::write(&brightness, format!("{val}\n")).is_ok() {
                 for sw_dir in &switches {
                     let sw_brightness = format!("{root}{sw_dir}/brightness");

@@ -2904,6 +2904,21 @@ fn peek_body_u32(iov: &[Viov]) -> Option<u32> {
     (virtio::read_chain(iov, 0, &mut buf) == HDR + 4).then(|| le::u32(&buf, HDR))
 }
 
+/// Extracts `(mem, nr_entries, size)` from a `CMD_RESOURCE_CREATE_BLOB` chain without consuming it.
+fn peek_blob_meta(iov: &[Viov]) -> Option<(u32, u32, u64)> {
+    let mut buf = [0u8; HDR + 32];
+    if virtio::read_chain(iov, 0, &mut buf) != HDR + 32 || Hdr::decode(&buf[..HDR]).kind != CMD_RESOURCE_CREATE_BLOB {
+        return None;
+    }
+    Some((le::u32(&buf, HDR + 4), le::u32(&buf, HDR + 12), le::u64(&buf, HDR + 24)))
+}
+
+/// Whether a fast-lane `CMD_RESOURCE_CREATE_BLOB` should release `fast_want` and pre-prepare its `udmabuf`s outside
+/// `core`/`lanes` (multi-chunk or >= 4 MiB guest blobs whose ioctls can stall `slow_worker` and fast submissions).
+fn fast_blob_needs_prep(mem: u32, entries: u32, size: u64) -> bool {
+    mem == gpu3d::BLOB_HOST3D_GUEST && (entries > 1 || size >= 4 << 20)
+}
+
 /// Extracts the referenced resource ID from a control-queue command chain when it failed with
 /// `RESP_ERR_INVALID_RESOURCE_ID`, so the fast lane can wake as soon as that specific resource is registered instead
 /// of draining every unrelated slow-lane `create_blob` queued behind it. Returns `None` for create commands or
@@ -3085,14 +3100,26 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             };
             let Some((head, n)) = popped else { break };
             let chain = &iov[..n];
-            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h, chain)) {
+            let hdr = peek_hdr(chain);
+            if hdr.is_some_and(|h| g.slow_lane(&h, chain)) {
                 let mut l = lock(&g.lanes);
                 l.slow.push_back(SlowJob { head, gen, iov: chain.to_vec() });
                 l.slow_queued += 1;
                 g.slow_cv.notify_all();
                 continue;
             }
-            if g.work(&mut scratch, head, chain, gen, true, None).is_none() {
+            let prepared = if g.prepare_blobs
+                && hdr.is_some_and(|h| h.kind == CMD_RESOURCE_CREATE_BLOB)
+                && peek_blob_meta(chain).is_some_and(|(mem, entries, size)| fast_blob_needs_prep(mem, entries, size))
+            {
+                g.fast_want(false);
+                let prep = g.prepare_blob(chain);
+                g.fast_want(true);
+                prep
+            } else {
+                None
+            };
+            if g.work(&mut scratch, head, chain, gen, true, prepared).is_none() {
                 let wanted_res = missing_resource_id(chain);
                 let mut handed_back = false;
                 {
@@ -4186,6 +4213,15 @@ mod blob_import_tests {
         assert_eq!(core.flush_note.invalid, 0);
         drop(core);
         shutdown(&dev);
+    }
+
+    #[test]
+    fn fast_blob_prep_gate_matches_large_or_multi_chunk_guest_blobs() {
+        assert!(fast_blob_needs_prep(gpu3d::BLOB_HOST3D_GUEST, 2, 4096));
+        assert!(fast_blob_needs_prep(gpu3d::BLOB_HOST3D_GUEST, 1, 4 << 20));
+        assert!(!fast_blob_needs_prep(gpu3d::BLOB_HOST3D_GUEST, 1, (4 << 20) - 4096));
+        assert!(!fast_blob_needs_prep(gpu3d::BLOB_HOST3D, 2, 8 << 20));
+        assert!(!fast_blob_needs_prep(gpu3d::BLOB_GUEST, 2, 8 << 20));
     }
 }
 

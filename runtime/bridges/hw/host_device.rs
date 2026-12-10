@@ -153,9 +153,9 @@ static TABLE: [HostDevice; 11] = [
     // Boot 3..12 tuning:
     // - display-zero-copy=0: use `display-present=ahb` AES tile diffing (~0.4 ms + unchanged-frame skip) instead of
     //   `XHDB`'s unconditional 9.64 MiB/frame CPU copy (`1.61-2.75 ms`).
-    // - ram-session-reserve=2048M, ram-view=auto, memory-class=auto, task-trim-idle=60, ram-tasks-awake=150: preserve
-    //   2 GiB One UI / return headroom (fixing Boot 16's 265 s host shortage, 806.7 MiB swap-outs, and 10,360 major
-    //   faults seen at 1536M) while 60 s idle trim avoids 30 s periodic-daemon trim/refault churn.
+    // - ram-session-reserve=1792M, ram-view=auto, memory-class=auto, task-trim-idle=60, ram-tasks-awake=150: preserve
+    //   1792 MiB One UI / return headroom (avoiding premature soft-pressure trim churn while still preventing Boot 16's
+    //   host shortage seen at 1536M) while 60 s idle trim avoids 30 s periodic-daemon trim/refault churn.
     // - artwork-subtype=2868, corner-radius=17, width=1320, height=2860, scale=3, hz=120: iPhone 17 Pro Max @3x
     //   geometry at 120 Hz (`sheng-vsync=120` + `sheng-vsync-fixed=1`); users can still opt into `display-hz=60`.
     // - host-storage-statfs=1, cpufreq-classes=968 (`0x3c8` via DT property), wifi-cell-if-no-wifi=1, wifi-mac=host,
@@ -186,7 +186,7 @@ static TABLE: [HostDevice; 11] = [
     //   the Settings left-edge tear seen with `display-ack=send`.
     // - clocks-top=oneui: mirrors One UI's SSRM `scaling_max_freq` / `cpufreq_max_limit` ceilings (floored >=60%),
     //   eliminating the 4.473 GHz / 105 C single-spot SoC spikes seen with `clocks-top=hardware` under active
-    //   Safari/Web load in Boot 21; `ONEIOS_THERMAL_SKIN=40,43,45,47,49` + `thermal-cap-uclamp-max=576` +
+    //   Safari/Web load in Boot 21; `ONEIOS_THERMAL_SKIN=39,42,44,46,48` + `thermal-cap-uclamp-max=512` +
     //   `thermal-cap-dwell-ms=60000` + `cpu-ui-hold-ms=200` balance sustained 120 Hz throughput with 60 s dwell.
     // - ONEIOS_DISPLAY_MIN_HZ=120: lock Samsung LTPO refresh range to 120..120 Hz so the panel stays at 120 Hz
     //   between bursty UI frames (propagated to `oneios-display` / `OneiOSDisplay` by `oneios_switch.sh`).
@@ -219,7 +219,7 @@ static TABLE: [HostDevice; 11] = [
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=200",
             "sensors-hz=20",
-            "ram-session-reserve=2048M",
+            "ram-session-reserve=1792M",
             "ram-view=auto",
             "memory-class=auto",
             "task-trim-idle=60",
@@ -244,14 +244,14 @@ static TABLE: [HostDevice; 11] = [
             "s25u-ui=1",
             "cell-ui=1",
             "container-fix=1",
-            "thermal-cap-uclamp-max=576",
+            "thermal-cap-uclamp-max=512",
             "thermal-cap-dwell-ms=60000",
             "clocks-top=oneui",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
-            "ONEIOS_THERMAL_SKIN=40,43,45,47,49",
+            "ONEIOS_THERMAL_SKIN=39,42,44,46,48",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",

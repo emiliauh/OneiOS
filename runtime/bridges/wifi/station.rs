@@ -349,15 +349,23 @@ fn is_sae_only(b: &Bss) -> bool {
 
 /// Picks the best matching BSS from the last scan for `j`:
 /// - when `j.key_raw != 0`, prefers non-`sae_only` BSS entries (e.g. 5 GHz PSK+SAE over 6 GHz SAE-only);
+/// - when `j.security == OW_SECURITY_SAE && j.key_raw == 0`, prefers SAE-capable BSS entries;
 /// - when `j.bssid != [0; 6]`, prefers an exact BSSID match;
 /// - breaks ties by strongest `signal_dbm` (preserving scan order on equal signal).
 fn select_join_bss(scan: &[Bss], j: &OwJoin) -> Option<Bss> {
     let want_bssid = j.bssid != [0; 6];
     let avoid_sae = j.key_raw != 0;
+    let want_sae = j.security == OW_SECURITY_SAE && j.key_raw == 0;
     let rank = |b: &Bss| {
-        let non_sae_ok = !avoid_sae || !is_sae_only(b);
+        let sec_ok = if avoid_sae {
+            !is_sae_only(b)
+        } else if want_sae {
+            super::supplicant::security_parse(&b.ies).sae
+        } else {
+            true
+        };
         let exact_bssid = want_bssid && b.bss.bssid == j.bssid;
-        (non_sae_ok, exact_bssid, b.bss.signal_dbm)
+        (sec_ok, exact_bssid, b.bss.signal_dbm)
     };
     scan.iter()
         .filter(|b| b.bss.ssid() == j.ssid())
@@ -788,6 +796,16 @@ pub(crate) mod tests {
         sta.scan_done(0);
         raw.bssid = [0; 6];
         msg(OW_JOIN, &raw.to_bytes());
+        assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x60; 6]));
+
+        // 6. OW_SECURITY_SAE with passphrase prefers SAE-capable 6 GHz BSS (including AKM 24) over stronger PSK-only BSS.
+        let bss_5g_psk = OwBss { signal_dbm: -35, ..bss_5g_trans };
+        msg(OW_SCAN, &[]);
+        sta.scan_add(&bss_5g_psk, &[b"\x00\x04mesh", &rsn_ie(&[2], 0x000c)[..]].concat());
+        sta.scan_add(&bss_6g_sae, &[b"\x00\x04mesh", &rsn_ie(&[24], 0x00cc)[..]].concat());
+        sta.scan_done(0);
+        let sae_join = OwJoin::new(b"mesh", OW_SECURITY_SAE, b"password", false);
+        msg(OW_JOIN, &sae_join.to_bytes());
         assert_eq!(r.lock().unwrap().bss.as_ref().map(|b| b.bss.bssid), Some([0x60; 6]));
     }
 }

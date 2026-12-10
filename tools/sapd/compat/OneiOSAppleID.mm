@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <os/log.h>
@@ -34,6 +35,12 @@
 #include <unistd.h>
 #include <zlib.h>
 
+enum OneiOSHookState {
+    kOneiOSHookPending = 0,
+    kOneiOSHookInstalled = 1,
+    kOneiOSHookFailed = 2,
+};
+
 static os_unfair_lock oneios_appleid_lock = OS_UNFAIR_LOCK_INIT;
 static IMP oneios_original_acd_add;
 static IMP oneios_original_acd_update;
@@ -44,13 +51,14 @@ static IMP oneios_original_bag_value;
 static Class oneios_bag_value_class;
 static Class oneios_failing_bag_value_class;
 static IMP oneios_frozen_bag_value_imp;
-static BOOL oneios_acd_add_hooked;
-static BOOL oneios_acd_update_hooked;
-static BOOL oneios_acd_mgr_add_hooked;
-static BOOL oneios_acd_mgr_set_hooked;
-static BOOL oneios_bag_array_hooked;
-static BOOL oneios_bag_value_hooked;
-static BOOL oneios_fairplay_agent_hooked;
+static OneiOSHookState oneios_acd_add_state;
+static OneiOSHookState oneios_acd_update_state;
+static OneiOSHookState oneios_acd_mgr_add_state;
+static OneiOSHookState oneios_acd_mgr_set_state;
+static OneiOSHookState oneios_bag_frozen_state;
+static OneiOSHookState oneios_bag_array_state;
+static OneiOSHookState oneios_bag_value_state;
+static OneiOSHookState oneios_fairplay_agent_state;
 
 /* Store hooks (ported from ios-redfin libmescal.m). */
 static IMP oneios_original_ssv_signature_with_data;
@@ -66,19 +74,19 @@ static IMP oneios_original_reverse_push_sampling_percentage;
 static IMP oneios_original_set_reverse_push_type;
 static IMP oneios_original_reverse_push_type;
 static IMP oneios_original_store_protocol_decode;
-static BOOL oneios_ssv_signature_with_data_hooked;
-static BOOL oneios_ssv_sign_data_completion_hooked;
-static BOOL oneios_ams_data_task_signpost_hooked;
-static BOOL oneios_ams_data_task_completion_hooked;
-static BOOL oneios_ams_data_task_hooked;
-static BOOL oneios_ac_set_storefront_hooked;
-static BOOL oneios_ac_set_storefront_media_type_hooked;
-static BOOL oneios_http_value_for_header_field_hooked;
-static BOOL oneios_http_all_header_fields_hooked;
-static BOOL oneios_reverse_push_sampling_percentage_hooked;
-static BOOL oneios_set_reverse_push_type_hooked;
-static BOOL oneios_reverse_push_type_hooked;
-static BOOL oneios_store_protocol_decode_hooked;
+static OneiOSHookState oneios_ssv_signature_with_data_state;
+static OneiOSHookState oneios_ssv_sign_data_completion_state;
+static OneiOSHookState oneios_ams_data_task_signpost_state;
+static OneiOSHookState oneios_ams_data_task_completion_state;
+static OneiOSHookState oneios_ams_data_task_state;
+static OneiOSHookState oneios_ac_set_storefront_state;
+static OneiOSHookState oneios_ac_set_storefront_media_type_state;
+static OneiOSHookState oneios_http_value_for_header_field_state;
+static OneiOSHookState oneios_http_all_header_fields_state;
+static OneiOSHookState oneios_reverse_push_sampling_percentage_state;
+static OneiOSHookState oneios_set_reverse_push_type_state;
+static OneiOSHookState oneios_reverse_push_type_state;
+static OneiOSHookState oneios_store_protocol_decode_state;
 static os_unfair_lock oneios_store_compat_cache_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSString *> *oneios_store_compat_cache;
 static char oneios_store_context_key;
@@ -275,6 +283,23 @@ static BOOL oneios_type_is_integer(const char *type)
     return type && (!strcmp(type, "q") || !strcmp(type, "Q") || !strcmp(type, "l") || !strcmp(type, "L"));
 }
 
+static BOOL oneios_type_is_object_or_block(const char *type)
+{
+    return type && (!strcmp(type, "@") || !strcmp(type, "@?"));
+}
+
+static void oneios_record_abi_error(NSError **errorOut, NSString *message)
+{
+    if (!errorOut)
+        return;
+    if (!*errorOut) {
+        *errorOut = oneios_appleid_error(message);
+    } else {
+        NSString *combined = [NSString stringWithFormat:@"%@; %@", (*errorOut).localizedDescription, message];
+        *errorOut = oneios_appleid_error(combined);
+    }
+}
+
 static BOOL oneios_matches_signature(Method method, const char *expectedRet, const char *const *expectedArgs,
                                      unsigned argCount)
 {
@@ -289,6 +314,8 @@ static BOOL oneios_matches_signature(Method method, const char *expectedRet, con
             ok = oneios_type_is_bool(arg);
         else if (!strcmp(expectedArgs[i], "INT"))
             ok = oneios_type_is_integer(arg);
+        else if (!strcmp(expectedArgs[i], "@?"))
+            ok = oneios_type_is_object_or_block(arg);
         else
             ok = arg && !strcmp(arg, expectedArgs[i]);
         free(arg);
@@ -298,23 +325,24 @@ static BOOL oneios_matches_signature(Method method, const char *expectedRet, con
 
 static BOOL oneios_replace_method(Class target, const char *selectorName, const char *expectedRet,
                                   const char *const *expectedArgs, unsigned argCount, IMP replacement, IMP *originalOut,
-                                  BOOL *hookedFlag, NSString *label, NSError **error)
+                                  OneiOSHookState *state, NSString *label, NSError **error)
 {
-    if (*hookedFlag)
+    if (*state != kOneiOSHookPending)
         return YES;
     SEL selector = sel_registerName(selectorName);
     Method method = class_getInstanceMethod(target, selector);
     if (!method || !oneios_is_own_method(target, method, selector))
         return YES;
     if (!oneios_matches_signature(method, expectedRet, expectedArgs, argCount)) {
-        if (error)
-            *error = oneios_appleid_error([NSString stringWithFormat:@"Unexpected %@ ABI", label]);
+        *state = kOneiOSHookFailed;
+        oneios_record_abi_error(
+            error, [NSString stringWithFormat:@"Unexpected %@ ABI (%s)", label, method_getTypeEncoding(method) ?: "?"]);
         return NO;
     }
     if (originalOut)
         *originalOut = method_getImplementation(method);
     class_replaceMethod(target, selector, replacement, method_getTypeEncoding(method));
-    *hookedFlag = YES;
+    *state = kOneiOSHookInstalled;
     return YES;
 }
 
@@ -329,34 +357,38 @@ BOOL oneios_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeycha
     BOOL ok = YES;
     if (acdKeychain) {
         Class meta = object_getClass(acdKeychain);
-        ok = oneios_replace_method(
-            meta, "addItemWithServiceName:username:accessGroup:passwordData:options:error:", "v", kAcdItemArgs,
-            sizeof(kAcdItemArgs) / sizeof(kAcdItemArgs[0]), reinterpret_cast<IMP>(oneios_acd_add_item),
-            &oneios_original_acd_add, &oneios_acd_add_hooked,
-            @"+[ACDKeychain addItemWithServiceName:username:accessGroup:passwordData:options:error:]", error);
-        if (ok) {
-            ok = oneios_replace_method(
+        if (!oneios_replace_method(
+                meta, "addItemWithServiceName:username:accessGroup:passwordData:options:error:", "v", kAcdItemArgs,
+                sizeof(kAcdItemArgs) / sizeof(kAcdItemArgs[0]), reinterpret_cast<IMP>(oneios_acd_add_item),
+                &oneios_original_acd_add, &oneios_acd_add_state,
+                @"+[ACDKeychain addItemWithServiceName:username:accessGroup:passwordData:options:error:]", error)) {
+            ok = NO;
+        }
+        if (!oneios_replace_method(
                 meta, "updateItemForServiceName:username:accessGroup:newValues:options:error:", "v", kAcdItemArgs,
                 sizeof(kAcdItemArgs) / sizeof(kAcdItemArgs[0]), reinterpret_cast<IMP>(oneios_acd_update_item),
-                &oneios_original_acd_update, &oneios_acd_update_hooked,
-                @"+[ACDKeychain updateItemForServiceName:username:accessGroup:newValues:options:error:]", error);
+                &oneios_original_acd_update, &oneios_acd_update_state,
+                @"+[ACDKeychain updateItemForServiceName:username:accessGroup:newValues:options:error:]", error)) {
+            ok = NO;
         }
     }
-    if (ok && acdKeychainManager) {
+    if (acdKeychainManager) {
         Class meta = object_getClass(acdKeychainManager);
-        ok = oneios_replace_method(
-            meta,
-            "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:",
-            "v", kAcdMgrAddArgs, sizeof(kAcdMgrAddArgs) / sizeof(kAcdMgrAddArgs[0]),
-            reinterpret_cast<IMP>(oneios_acd_mgr_add_item), &oneios_original_acd_mgr_add, &oneios_acd_mgr_add_hooked,
-            @"+[ACDKeychainManager _keychainLock_addItem:...]", error);
-        if (ok) {
-            ok = oneios_replace_method(
+        if (!oneios_replace_method(
+                meta,
+                "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:",
+                "v", kAcdMgrAddArgs, sizeof(kAcdMgrAddArgs) / sizeof(kAcdMgrAddArgs[0]),
+                reinterpret_cast<IMP>(oneios_acd_mgr_add_item), &oneios_original_acd_mgr_add, &oneios_acd_mgr_add_state,
+                @"+[ACDKeychainManager _keychainLock_addItem:...]", error)) {
+            ok = NO;
+        }
+        if (!oneios_replace_method(
                 meta,
                 "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:",
                 "v", kAcdMgrSetArgs, sizeof(kAcdMgrSetArgs) / sizeof(kAcdMgrSetArgs[0]),
                 reinterpret_cast<IMP>(oneios_acd_mgr_set_item), &oneios_original_acd_mgr_set,
-                &oneios_acd_mgr_set_hooked, @"+[ACDKeychainManager _setItem:...]", error);
+                &oneios_acd_mgr_set_state, @"+[ACDKeychainManager _setItem:...]", error)) {
+            ok = NO;
         }
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
@@ -372,36 +404,38 @@ BOOL oneios_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class 
     static const char *const kFrozenBagValueArgs[] = {"@", ":", "@", "@", "INT"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
-    if (bagValueClass) {
+    if (bagValueClass && oneios_bag_frozen_state == kOneiOSHookPending) {
         Class meta = object_getClass(bagValueClass);
         SEL frozenSel = sel_registerName("frozenBagValueWithKey:value:valueType:");
         Method frozenMethod = class_getInstanceMethod(meta, frozenSel);
         if (frozenMethod) {
             if (!oneios_matches_signature(frozenMethod, "@", kFrozenBagValueArgs,
                                           sizeof(kFrozenBagValueArgs) / sizeof(kFrozenBagValueArgs[0]))) {
-                if (error)
-                    *error =
-                        oneios_appleid_error(@"Unexpected +[AMSBagValue frozenBagValueWithKey:value:valueType:] ABI");
+                oneios_bag_frozen_state = kOneiOSHookFailed;
+                oneios_record_abi_error(
+                    error, [NSString stringWithFormat:@"Unexpected +[AMSBagValue frozenBagValueWithKey:value:valueType:] ABI (%s)",
+                                                      method_getTypeEncoding(frozenMethod) ?: "?"]);
                 ok = NO;
             } else {
                 oneios_bag_value_class = bagValueClass;
                 oneios_frozen_bag_value_imp = method_getImplementation(frozenMethod);
+                oneios_bag_frozen_state = kOneiOSHookInstalled;
             }
         }
     }
     if (failingBagValueClass)
         oneios_failing_bag_value_class = failingBagValueClass;
-    if (ok) {
-        ok = oneios_replace_method(bagShim, "arrayForKey:", "@", kArrayForKeyArgs,
-                                   sizeof(kArrayForKeyArgs) / sizeof(kArrayForKeyArgs[0]),
-                                   reinterpret_cast<IMP>(oneios_array_for_key), &oneios_original_array_for_key,
-                                   &oneios_bag_array_hooked, @"-[ISAMSBagShim arrayForKey:]", error);
+    if (!oneios_replace_method(bagShim, "arrayForKey:", "@", kArrayForKeyArgs,
+                               sizeof(kArrayForKeyArgs) / sizeof(kArrayForKeyArgs[0]),
+                               reinterpret_cast<IMP>(oneios_array_for_key), &oneios_original_array_for_key,
+                               &oneios_bag_array_state, @"-[ISAMSBagShim arrayForKey:]", error)) {
+        ok = NO;
     }
-    if (ok) {
-        ok = oneios_replace_method(bagShim, "_bagValueForKey:valueType:", "@", kBagValueForKeyArgs,
-                                   sizeof(kBagValueForKeyArgs) / sizeof(kBagValueForKeyArgs[0]),
-                                   reinterpret_cast<IMP>(oneios_bag_value_for_key), &oneios_original_bag_value,
-                                   &oneios_bag_value_hooked, @"-[ISAMSBagShim _bagValueForKey:valueType:]", error);
+    if (!oneios_replace_method(bagShim, "_bagValueForKey:valueType:", "@", kBagValueForKeyArgs,
+                               sizeof(kBagValueForKeyArgs) / sizeof(kBagValueForKeyArgs[0]),
+                               reinterpret_cast<IMP>(oneios_bag_value_for_key), &oneios_original_bag_value,
+                               &oneios_bag_value_state, @"-[ISAMSBagShim _bagValueForKey:valueType:]", error)) {
+        ok = NO;
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     return ok;
@@ -416,7 +450,7 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
     BOOL ok = oneios_replace_method(
         userAgent, "_sharedComponentFairPlayDeviceType", "@", kFairPlayArgs,
         sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(oneios_fairplay_device_type), NULL,
-        &oneios_fairplay_agent_hooked, @"-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
+        &oneios_fairplay_agent_state, @"-[AMSUserAgent _sharedComponentFairPlayDeviceType]", error);
     os_unfair_lock_unlock(&oneios_appleid_lock);
     return ok;
 }
@@ -1599,6 +1633,24 @@ static double oneios_reverse_push_sampling_percentage(id self, SEL selector, id 
     return 0.0;
 }
 
+static id oneios_reverse_push_sampling_percentage_promise(id self, SEL selector, id task)
+{
+    (void)task;
+    Class promiseClass = NSClassFromString(@"AMSPromise");
+    SEL promiseSel = sel_registerName("promiseWithResult:");
+    if (promiseClass && [promiseClass respondsToSelector:promiseSel]) {
+        auto fn = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend);
+        id promise = fn(promiseClass, promiseSel, @(0.0));
+        if (promise)
+            return promise;
+    }
+    if (oneios_original_reverse_push_sampling_percentage) {
+        auto original = reinterpret_cast<id (*)(id, SEL, id)>(oneios_original_reverse_push_sampling_percentage);
+        return original(self, selector, task);
+    }
+    return nil;
+}
+
 static void oneios_set_reverse_push_type(id self, SEL selector, long long type)
 {
     (void)type;
@@ -1790,19 +1842,22 @@ BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError 
     if (!ssvFairPlaySAPSession)
         return YES;
     static const char *const kSignatureArgs[] = {"@", ":", "@", "^@"};
-    static const char *const kCompletionArgs[] = {"@", ":", "@", "@"};
+    static const char *const kCompletionArgs[] = {"@", ":", "@", "@?"};
     os_unfair_lock_lock(&oneios_appleid_lock);
-    BOOL ok = oneios_replace_method(
-        ssvFairPlaySAPSession, "signatureWithData:error:", "@", kSignatureArgs,
-        sizeof(kSignatureArgs) / sizeof(kSignatureArgs[0]), reinterpret_cast<IMP>(oneios_ssv_signature_with_data),
-        &oneios_original_ssv_signature_with_data, &oneios_ssv_signature_with_data_hooked,
-        @"-[SSVFairPlaySAPSession signatureWithData:error:]", error);
-    if (ok) {
-        ok = oneios_replace_method(
+    BOOL ok = YES;
+    if (!oneios_replace_method(
+            ssvFairPlaySAPSession, "signatureWithData:error:", "@", kSignatureArgs,
+            sizeof(kSignatureArgs) / sizeof(kSignatureArgs[0]), reinterpret_cast<IMP>(oneios_ssv_signature_with_data),
+            &oneios_original_ssv_signature_with_data, &oneios_ssv_signature_with_data_state,
+            @"-[SSVFairPlaySAPSession signatureWithData:error:]", error)) {
+        ok = NO;
+    }
+    if (!oneios_replace_method(
             ssvFairPlaySAPSession, "signData:completionBlock:", "v", kCompletionArgs,
             sizeof(kCompletionArgs) / sizeof(kCompletionArgs[0]),
             reinterpret_cast<IMP>(oneios_ssv_sign_data_completion), &oneios_original_ssv_sign_data_completion,
-            &oneios_ssv_sign_data_completion_hooked, @"-[SSVFairPlaySAPSession signData:completionBlock:]", error);
+            &oneios_ssv_sign_data_completion_state, @"-[SSVFairPlaySAPSession signData:completionBlock:]", error)) {
+        ok = NO;
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     return ok;
@@ -1813,28 +1868,31 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
     if (!amsURLSession)
         return YES;
     static const char *const kDataTaskArgs[] = {"@", ":", "@"};
-    static const char *const kDataTaskCompletionArgs[] = {"@", ":", "@", "@"};
-    static const char *const kDataTaskSignpostArgs[] = {"@", ":", "@", "INT", "@"};
+    static const char *const kDataTaskCompletionArgs[] = {"@", ":", "@", "@?"};
+    static const char *const kDataTaskSignpostArgs[] = {"@", ":", "@", "INT", "@?"};
     os_unfair_lock_lock(&oneios_appleid_lock);
-    BOOL ok = oneios_replace_method(
-        amsURLSession, "dataTaskWithRequest:signpostID:completionHandler:", "@", kDataTaskSignpostArgs,
-        sizeof(kDataTaskSignpostArgs) / sizeof(kDataTaskSignpostArgs[0]),
-        reinterpret_cast<IMP>(oneios_ams_data_task_signpost), &oneios_original_ams_data_task_signpost,
-        &oneios_ams_data_task_signpost_hooked, @"-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]",
-        error);
-    if (ok) {
-        ok = oneios_replace_method(
+    BOOL ok = YES;
+    if (!oneios_replace_method(
+            amsURLSession, "dataTaskWithRequest:signpostID:completionHandler:", "@", kDataTaskSignpostArgs,
+            sizeof(kDataTaskSignpostArgs) / sizeof(kDataTaskSignpostArgs[0]),
+            reinterpret_cast<IMP>(oneios_ams_data_task_signpost), &oneios_original_ams_data_task_signpost,
+            &oneios_ams_data_task_signpost_state, @"-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]",
+            error)) {
+        ok = NO;
+    }
+    if (!oneios_replace_method(
             amsURLSession, "dataTaskWithRequest:completionHandler:", "@", kDataTaskCompletionArgs,
             sizeof(kDataTaskCompletionArgs) / sizeof(kDataTaskCompletionArgs[0]),
             reinterpret_cast<IMP>(oneios_ams_data_task_completion), &oneios_original_ams_data_task_completion,
-            &oneios_ams_data_task_completion_hooked, @"-[AMSURLSession dataTaskWithRequest:completionHandler:]",
-            error);
+            &oneios_ams_data_task_completion_state, @"-[AMSURLSession dataTaskWithRequest:completionHandler:]",
+            error)) {
+        ok = NO;
     }
-    if (ok) {
-        ok = oneios_replace_method(amsURLSession, "dataTaskWithRequest:", "@", kDataTaskArgs,
-                                   sizeof(kDataTaskArgs) / sizeof(kDataTaskArgs[0]),
-                                   reinterpret_cast<IMP>(oneios_ams_data_task), &oneios_original_ams_data_task,
-                                   &oneios_ams_data_task_hooked, @"-[AMSURLSession dataTaskWithRequest:]", error);
+    if (!oneios_replace_method(amsURLSession, "dataTaskWithRequest:", "@", kDataTaskArgs,
+                               sizeof(kDataTaskArgs) / sizeof(kDataTaskArgs[0]),
+                               reinterpret_cast<IMP>(oneios_ams_data_task), &oneios_original_ams_data_task,
+                               &oneios_ams_data_task_state, @"-[AMSURLSession dataTaskWithRequest:]", error)) {
+        ok = NO;
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     return ok;
@@ -1850,34 +1908,38 @@ BOOL oneios_appleid_activate_storefront(Class account, Class httpURLResponse, NS
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     if (account) {
-        ok = oneios_replace_method(account, "ams_setStorefront:forMediaType:", "v", kSetterMediaArgs,
+        if (!oneios_replace_method(account, "ams_setStorefront:forMediaType:", "v", kSetterMediaArgs,
                                    sizeof(kSetterMediaArgs) / sizeof(kSetterMediaArgs[0]),
                                    reinterpret_cast<IMP>(oneios_ac_set_storefront_media_type),
                                    &oneios_original_ac_set_storefront_media_type,
-                                   &oneios_ac_set_storefront_media_type_hooked,
-                                   @"-[ACAccount ams_setStorefront:forMediaType:]", error);
-        if (ok) {
-            ok = oneios_replace_method(account, "ams_setStorefront:", "v", kSetterArgs,
-                                       sizeof(kSetterArgs) / sizeof(kSetterArgs[0]),
-                                       reinterpret_cast<IMP>(oneios_ac_set_storefront),
-                                       &oneios_original_ac_set_storefront, &oneios_ac_set_storefront_hooked,
-                                       @"-[ACAccount ams_setStorefront:]", error);
+                                   &oneios_ac_set_storefront_media_type_state,
+                                   @"-[ACAccount ams_setStorefront:forMediaType:]", error)) {
+            ok = NO;
+        }
+        if (!oneios_replace_method(account, "ams_setStorefront:", "v", kSetterArgs,
+                                   sizeof(kSetterArgs) / sizeof(kSetterArgs[0]),
+                                   reinterpret_cast<IMP>(oneios_ac_set_storefront),
+                                   &oneios_original_ac_set_storefront, &oneios_ac_set_storefront_state,
+                                   @"-[ACAccount ams_setStorefront:]", error)) {
+            ok = NO;
         }
     }
-    if (ok && httpURLResponse) {
-        ok = oneios_replace_method(httpURLResponse, "valueForHTTPHeaderField:", "@", kSetterArgs,
+    if (httpURLResponse) {
+        if (!oneios_replace_method(httpURLResponse, "valueForHTTPHeaderField:", "@", kSetterArgs,
                                    sizeof(kSetterArgs) / sizeof(kSetterArgs[0]),
                                    reinterpret_cast<IMP>(oneios_http_value_for_header_field),
                                    &oneios_original_http_value_for_header_field,
-                                   &oneios_http_value_for_header_field_hooked,
-                                   @"-[NSHTTPURLResponse valueForHTTPHeaderField:]", error);
-        if (ok) {
-            ok = oneios_replace_method(httpURLResponse, "allHeaderFields", "@", kGetterArgs,
-                                       sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
-                                       reinterpret_cast<IMP>(oneios_http_all_header_fields),
-                                       &oneios_original_http_all_header_fields,
-                                       &oneios_http_all_header_fields_hooked,
-                                       @"-[NSHTTPURLResponse allHeaderFields]", error);
+                                   &oneios_http_value_for_header_field_state,
+                                   @"-[NSHTTPURLResponse valueForHTTPHeaderField:]", error)) {
+            ok = NO;
+        }
+        if (!oneios_replace_method(httpURLResponse, "allHeaderFields", "@", kGetterArgs,
+                                   sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
+                                   reinterpret_cast<IMP>(oneios_http_all_header_fields),
+                                   &oneios_original_http_all_header_fields,
+                                   &oneios_http_all_header_fields_state,
+                                   @"-[NSHTTPURLResponse allHeaderFields]", error)) {
+            ok = NO;
         }
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
@@ -1889,29 +1951,62 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     if (!purchaseProtocolHandler && !urlRequestProperties)
         return YES;
     static const char *const kGetterArgs[] = {"@", ":"};
+    static const char *const kSamplingArgs[] = {"@", ":", "@"};
     static const char *const kSetterTypeArgs[] = {"@", ":", "INT"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
-    if (purchaseProtocolHandler) {
-        ok = oneios_replace_method(
-            object_getClass(purchaseProtocolHandler), "reversePushSamplingPercentageForTask:", "d", kGetterArgs,
-            sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
-            reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
-            &oneios_original_reverse_push_sampling_percentage, &oneios_reverse_push_sampling_percentage_hooked,
-            @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]", error);
+    if (purchaseProtocolHandler && oneios_reverse_push_sampling_percentage_state == kOneiOSHookPending) {
+        Class meta = object_getClass(purchaseProtocolHandler);
+        SEL selector = sel_registerName("reversePushSamplingPercentageForTask:");
+        Method method = class_getInstanceMethod(meta, selector);
+        if (method && oneios_is_own_method(meta, method, selector)) {
+            char *retType = method_copyReturnType(method);
+            if (retType && !strcmp(retType, "@")) {
+                if (!oneios_replace_method(
+                        meta, "reversePushSamplingPercentageForTask:", "@", kSamplingArgs,
+                        sizeof(kSamplingArgs) / sizeof(kSamplingArgs[0]),
+                        reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage_promise),
+                        &oneios_original_reverse_push_sampling_percentage,
+                        &oneios_reverse_push_sampling_percentage_state,
+                        @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]", error)) {
+                    ok = NO;
+                }
+            } else if (retType && !strcmp(retType, "d")) {
+                if (!oneios_replace_method(
+                        meta, "reversePushSamplingPercentageForTask:", "d", kSamplingArgs,
+                        sizeof(kSamplingArgs) / sizeof(kSamplingArgs[0]),
+                        reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
+                        &oneios_original_reverse_push_sampling_percentage,
+                        &oneios_reverse_push_sampling_percentage_state,
+                        @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]", error)) {
+                    ok = NO;
+                }
+            } else {
+                oneios_reverse_push_sampling_percentage_state = kOneiOSHookFailed;
+                oneios_record_abi_error(
+                    error,
+                    [NSString stringWithFormat:
+                                  @"Unexpected +[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:] ABI (%s)",
+                                  method_getTypeEncoding(method) ?: "?"]);
+                ok = NO;
+            }
+            free(retType);
+        }
     }
-    if (ok && urlRequestProperties) {
-        ok = oneios_replace_method(urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
+    if (urlRequestProperties) {
+        if (!oneios_replace_method(urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
                                    sizeof(kSetterTypeArgs) / sizeof(kSetterTypeArgs[0]),
                                    reinterpret_cast<IMP>(oneios_set_reverse_push_type),
-                                   &oneios_original_set_reverse_push_type, &oneios_set_reverse_push_type_hooked,
-                                   @"-[AMSURLRequestProperties setReversePushType:]", error);
-        if (ok) {
-            ok = oneios_replace_method(urlRequestProperties, "reversePushType", "q", kGetterArgs,
-                                       sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
-                                       reinterpret_cast<IMP>(oneios_reverse_push_type),
-                                       &oneios_original_reverse_push_type, &oneios_reverse_push_type_hooked,
-                                       @"-[AMSURLRequestProperties reversePushType]", error);
+                                   &oneios_original_set_reverse_push_type, &oneios_set_reverse_push_type_state,
+                                   @"-[AMSURLRequestProperties setReversePushType:]", error)) {
+            ok = NO;
+        }
+        if (!oneios_replace_method(urlRequestProperties, "reversePushType", "q", kGetterArgs,
+                                   sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
+                                   reinterpret_cast<IMP>(oneios_reverse_push_type),
+                                   &oneios_original_reverse_push_type, &oneios_reverse_push_type_state,
+                                   @"-[AMSURLRequestProperties reversePushType]", error)) {
+            ok = NO;
         }
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
@@ -1930,7 +2025,7 @@ BOOL oneios_appleid_activate_store_download(Class amsURLProtocolHandler, NSError
     BOOL ok = oneios_replace_method(amsURLProtocolHandler, "decodeMutableData:task:error:", "@", kDecodeArgs,
                                     sizeof(kDecodeArgs) / sizeof(kDecodeArgs[0]),
                                     reinterpret_cast<IMP>(oneios_store_protocol_decode),
-                                    &oneios_original_store_protocol_decode, &oneios_store_protocol_decode_hooked,
+                                    &oneios_original_store_protocol_decode, &oneios_store_protocol_decode_state,
                                     @"-[AMSURLProtocolHandler decodeMutableData:task:error:]", error);
     os_unfair_lock_unlock(&oneios_appleid_lock);
     return ok;
@@ -1949,13 +2044,14 @@ void oneios_appleid_reset_for_test(void)
     oneios_bag_value_class = Nil;
     oneios_failing_bag_value_class = Nil;
     oneios_frozen_bag_value_imp = NULL;
-    oneios_acd_add_hooked = NO;
-    oneios_acd_update_hooked = NO;
-    oneios_acd_mgr_add_hooked = NO;
-    oneios_acd_mgr_set_hooked = NO;
-    oneios_bag_array_hooked = NO;
-    oneios_bag_value_hooked = NO;
-    oneios_fairplay_agent_hooked = NO;
+    oneios_acd_add_state = kOneiOSHookPending;
+    oneios_acd_update_state = kOneiOSHookPending;
+    oneios_acd_mgr_add_state = kOneiOSHookPending;
+    oneios_acd_mgr_set_state = kOneiOSHookPending;
+    oneios_bag_frozen_state = kOneiOSHookPending;
+    oneios_bag_array_state = kOneiOSHookPending;
+    oneios_bag_value_state = kOneiOSHookPending;
+    oneios_fairplay_agent_state = kOneiOSHookPending;
     oneios_original_ssv_signature_with_data = NULL;
     oneios_original_ssv_sign_data_completion = NULL;
     oneios_original_ams_data_task_signpost = NULL;
@@ -1969,19 +2065,19 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_set_reverse_push_type = NULL;
     oneios_original_reverse_push_type = NULL;
     oneios_original_store_protocol_decode = NULL;
-    oneios_ssv_signature_with_data_hooked = NO;
-    oneios_ssv_sign_data_completion_hooked = NO;
-    oneios_ams_data_task_signpost_hooked = NO;
-    oneios_ams_data_task_completion_hooked = NO;
-    oneios_ams_data_task_hooked = NO;
-    oneios_ac_set_storefront_hooked = NO;
-    oneios_ac_set_storefront_media_type_hooked = NO;
-    oneios_http_value_for_header_field_hooked = NO;
-    oneios_http_all_header_fields_hooked = NO;
-    oneios_reverse_push_sampling_percentage_hooked = NO;
-    oneios_set_reverse_push_type_hooked = NO;
-    oneios_reverse_push_type_hooked = NO;
-    oneios_store_protocol_decode_hooked = NO;
+    oneios_ssv_signature_with_data_state = kOneiOSHookPending;
+    oneios_ssv_sign_data_completion_state = kOneiOSHookPending;
+    oneios_ams_data_task_signpost_state = kOneiOSHookPending;
+    oneios_ams_data_task_completion_state = kOneiOSHookPending;
+    oneios_ams_data_task_state = kOneiOSHookPending;
+    oneios_ac_set_storefront_state = kOneiOSHookPending;
+    oneios_ac_set_storefront_media_type_state = kOneiOSHookPending;
+    oneios_http_value_for_header_field_state = kOneiOSHookPending;
+    oneios_http_all_header_fields_state = kOneiOSHookPending;
+    oneios_reverse_push_sampling_percentage_state = kOneiOSHookPending;
+    oneios_set_reverse_push_type_state = kOneiOSHookPending;
+    oneios_reverse_push_type_state = kOneiOSHookPending;
+    oneios_store_protocol_decode_state = kOneiOSHookPending;
     os_unfair_lock_lock(&oneios_store_compat_cache_lock);
     oneios_store_compat_cache = nil;
     os_unfair_lock_unlock(&oneios_store_compat_cache_lock);

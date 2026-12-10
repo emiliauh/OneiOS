@@ -404,9 +404,6 @@ static void clamp_dock_item_view(UIView *sub,
         return;
     }
 
-    if (sub.window != nil) {
-        [sub layoutIfNeeded];
-    }
     s25u_rect_t glyph = {0.0, 0.0, 0.0, 0.0};
     for (UIView *child in sub.subviews) {
         if (child.hidden || child.alpha < 0.01) {
@@ -726,6 +723,25 @@ static BOOL aperture_is_animating(UIWindow *win) {
     return aperture_layer_tree_is_animating(win.layer, 0, &budget);
 }
 
+static BOOL is_provided_view_container_name(NSString *clsName) {
+    return clsName &&
+           ([clsName isEqualToString:@"_SAUIProvidedViewContainerView"] ||
+            [clsName containsString:@"ProvidedViewContainer"]);
+}
+
+static BOOL is_in_active_animation_transaction(void) {
+    if (![NSThread isMainThread]) {
+        return YES;
+    }
+    if ([UIView areAnimationsEnabled] && [UIView inheritedAnimationDuration] > 0.0) {
+        return YES;
+    }
+    if ([CATransaction valueForKey:kCATransactionAnimationTimingFunction] != nil) {
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL layer_or_window_is_animating(CALayer *layer, UIView *view) {
     if (layer && layer.animationKeys.count > 0) {
         return YES;
@@ -753,7 +769,7 @@ static void hook_aperture_set_transform(id self_obj, SEL _cmd, CGAffineTransform
         g_hooked_aperture_class && [self_obj isKindOfClass:g_hooked_aperture_class] &&
         [self_obj isKindOfClass:[UIWindow class]]) {
         UIWindow *win = (UIWindow *)self_obj;
-        if (g_aperture_expanded || aperture_is_animating(win)) {
+        if (g_aperture_expanded || is_in_active_animation_transaction() || aperture_is_animating(win)) {
             if (g_role == S25U_ROLE_SPRINGBOARD) {
                 [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
             }
@@ -812,7 +828,7 @@ static void hook_aperture_layout_subviews(id self_obj, SEL _cmd) {
         g_aperture_portrait_dy = 0.0;
         g_aperture_transform = (s25u_aperture_transform_t){1.0, 1.0, 0.0, true};
         set_aperture_window_alpha(win, 0.0, YES);
-        if (aperture_is_animating(win)) {
+        if (is_in_active_animation_transaction() || aperture_is_animating(win)) {
             if (g_role == S25U_ROLE_SPRINGBOARD) {
                 [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
             }
@@ -1260,9 +1276,15 @@ static void hook_dl_range(id self_obj, SEL _cmd, CAFrameRateRange asked) {
     }
 }
 
+static BOOL displaylink_swizzle_enabled(void) {
+    const char *dl_env = getenv("ONEIOS_S25U_UI_DISPLAYLINK");
+    return dl_env && strcmp(dl_env, "1") == 0 &&
+           strstr(g_bootargs, "oneios-dl-full=0") == NULL;
+}
+
 static void install_displaylink_120hz_hooks_once(void) {
     if (g_dl_hooks_installed || g_role != S25U_ROLE_UI_APP ||
-        strstr(g_bootargs, "oneios-dl-full=0") != NULL) {
+        !displaylink_swizzle_enabled()) {
         return;
     }
     Class linkCls = objc_getClass("CADisplayLink");
@@ -1382,7 +1404,7 @@ static void install_uikit_hooks_once(void) {
         install_statusbar_window_hooks_once(Nil);
     } else if (g_role == S25U_ROLE_UI_APP) {
         install_statusbar_window_hooks_once(Nil);
-        if (strstr(g_bootargs, "oneios-dl-full=0") == NULL) {
+        if (displaylink_swizzle_enabled()) {
             install_displaylink_120hz_hooks_once();
         }
     }
@@ -1731,7 +1753,17 @@ static BOOL is_aperture_capsule_class_name(NSString *clsName) {
 }
 
 static void enforce_aperture_subview_capsule(UIView *view, BOOL isKeyLine) {
-    if (!view) {
+    if (!view || is_provided_view_container_name(NSStringFromClass([view class]))) {
+        return;
+    }
+    // Never mutate layer/view geometry while expanded or during an active composite
+    // UIKit/AnimationKit animation transaction (triggers AnimationKit decomposition faults
+    // and re-entrant layout hangs in SpringBoard). Never attach CAShapeLayer layer.mask to live
+    // CABackdropLayers; rely on hardware-accelerated cornerRadius + kCACornerCurveCircular.
+    if (g_aperture_expanded || is_in_active_animation_transaction() || layer_or_window_is_animating(view.layer, view)) {
+        if (g_role == S25U_ROLE_SPRINGBOARD && !g_aperture_expanded) {
+            [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
+        }
         return;
     }
     if (isKeyLine) {
@@ -1752,16 +1784,6 @@ static void enforce_aperture_subview_capsule(UIView *view, BOOL isKeyLine) {
             }
             objc_setAssociatedObject(view, &kOneiOSHidKeyLineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-    }
-    // Never mutate layer cornerRadius/masksToBounds while expanded or during an active
-    // composite UIKit/AnimationKit animation (triggers AnimationKit decomposition faults and
-    // re-entrant layout hangs in SpringBoard). Never attach CAShapeLayer layer.mask to live
-    // CABackdropLayers; rely on hardware-accelerated cornerRadius + kCACornerCurveCircular.
-    if (g_aperture_expanded || layer_or_window_is_animating(view.layer, view)) {
-        if (g_role == S25U_ROLE_SPRINGBOARD && !g_aperture_expanded) {
-            [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
-        }
-        return;
     }
     CGRect b = view.bounds;
     if (b.size.width < 30.0 || b.size.height < 20.0 || b.size.width > 440.0 || b.size.height > 220.0) {
@@ -1903,9 +1925,12 @@ static void scan_system_aperture_layer(CALayer *layer,
         }
     }
     NSString *viewClsName = view ? NSStringFromClass([view class]) : nil;
+    BOOL canMutateNode = applyRounding && !g_aperture_expanded &&
+                         !is_provided_view_container_name(viewClsName) &&
+                         !is_in_active_animation_transaction() &&
+                         !layer_or_window_is_animating(layer, view);
     if (view && is_gain_map_class_name(viewClsName)) {
-        if (applyRounding && (!view.hidden || view.alpha > 0.0 || !layer.hidden) &&
-            layer.animationKeys.count == 0) {
+        if (canMutateNode && (!view.hidden || view.alpha > 0.0 || !layer.hidden)) {
             view.hidden = YES;
             view.alpha = 0.0;
             layer.hidden = YES;
@@ -1914,7 +1939,7 @@ static void scan_system_aperture_layer(CALayer *layer,
     }
     if (view && is_keyline_backdrop_class_name(viewClsName)) {
         if (g_aperture_landscape) {
-            if (applyRounding) {
+            if (canMutateNode) {
                 if (!view.hidden || view.alpha > 0.0) {
                     view.hidden = YES;
                     view.alpha = 0.0;
@@ -1925,7 +1950,7 @@ static void scan_system_aperture_layer(CALayer *layer,
             }
             return;
         }
-        if (applyRounding && [objc_getAssociatedObject(view, &kOneiOSHidKeyLineKey) boolValue]) {
+        if (canMutateNode && [objc_getAssociatedObject(view, &kOneiOSHidKeyLineKey) boolValue]) {
             if (view.hidden || view.alpha < 0.99) {
                 view.hidden = NO;
                 view.alpha = 1.0;
@@ -1942,7 +1967,7 @@ static void scan_system_aperture_layer(CALayer *layer,
     }
     (*budget)--;
 
-    BOOL canMutateLayer = applyRounding && !g_aperture_expanded && !layer_or_window_is_animating(layer, view);
+    BOOL canMutateLayer = canMutateNode;
     BOOL isShape = [layer isKindOfClass:[CAShapeLayer class]];
     BOOL shapeMatched = NO;
     CGRect pbWin = CGRectZero;
@@ -2128,7 +2153,7 @@ static void scan_system_aperture_layer(CALayer *layer,
             }
             NSString *subCls = NSStringFromClass([subView class]);
             if (is_gain_map_class_name(subCls)) {
-                if (applyRounding && (!subView.hidden || subView.alpha > 0.0 || !subView.layer.hidden) &&
+                if (canMutateLayer && (!subView.hidden || subView.alpha > 0.0 || !subView.layer.hidden) &&
                     subView.layer.animationKeys.count == 0) {
                     subView.hidden = YES;
                     subView.alpha = 0.0;
@@ -2196,6 +2221,7 @@ static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
     double targetPillY = 0.0;
     double targetPillH = 0.0;
 
+    BOOL inAnimTx = is_in_active_animation_transaction();
     NSSet<UIScene *> *scenes = [[UIApplication sharedApplication] connectedScenes];
     for (UIScene *s in scenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) {
@@ -2209,7 +2235,7 @@ static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
             BOOL isCurtain = is_system_aperture_curtain_window(w);
             if (shouldHide) {
                 set_aperture_window_alpha(w, 0.0, YES);
-                if (aperture_is_animating(w)) {
+                if (inAnimTx || aperture_is_animating(w)) {
                     if (g_role == S25U_ROLE_SPRINGBOARD) {
                         [[OneiOSS25UIslandOverlay sharedOverlay] scheduleSettledRefresh];
                     }
@@ -2235,7 +2261,7 @@ static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
                 double winTargetW = 0.0;
                 double winTargetY = 0.0;
                 double winTargetH = 0.0;
-                BOOL allowRounding = (!anyExpanded && !g_aperture_expanded && !aperture_is_animating(w));
+                BOOL allowRounding = (!anyExpanded && !g_aperture_expanded && !inAnimTx && !aperture_is_animating(w));
                 scan_system_aperture_window(
                     w, screenBounds, isCurtain, allowRounding, NO, &winFound, &winExpanded,
                     &winTarget, &winTargetW, &winTargetY, &winTargetH);
@@ -2289,7 +2315,7 @@ static void apply_aperture_windows_state(const s25u_ui_layout_t *portraitLayout,
 
     BOOL deferredForAnimation = NO;
     for (UIWindow *w in activeApertureWindows) {
-        if (aperture_is_animating(w)) {
+        if (inAnimTx || aperture_is_animating(w)) {
             deferredForAnimation = YES;
             continue;
         }
@@ -2908,7 +2934,7 @@ __attribute__((constructor)) static void oneios_s25u_ui_init(void) {
                                         g_applying_statusbar_transform = NO;
                                     }
                                 }
-                                if (strstr(g_bootargs, "oneios-dl-full=0") == NULL) {
+                                if (displaylink_swizzle_enabled()) {
                                     install_displaylink_120hz_hooks_once();
                                 }
                             }

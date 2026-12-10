@@ -262,8 +262,8 @@ pub const MID_TARGET_PCT: u64 = 63;
 /// 300 ms tail and prevents dropping `Mid -> Governor` mid-gesture).
 pub const TOUCH_HOLD_NS: u64 = 500_000_000;
 
-/// Consecutive easy frames at `Level::Mid` (outside touch hold) before stepping down `Mid -> Governor`.
-const MID_DOWN_FRAMES: u32 = 16;
+/// Consecutive easy frames at `Level::Mid` (outside touch hold) before stepping down `Mid -> Governor` (500 ms at 120 Hz).
+const MID_DOWN_FRAMES: u32 = 60;
 
 /// Hardware-derived interactive mid-tier clock from KGSL's descending `gpu_available_frequencies` (index 0 = fastest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,8 +716,12 @@ impl Policy {
         let mut budget = self.budget_us;
         if deadline_us != 0 {
             budget = deadline_us.max(1000);
-        } else if !cold && !in_touch_hold && !in_anim && self.interval_us > SLOW_INTERVAL_US {
-            budget = self.interval_us.min(self.slow_budget_us);
+        } else if !in_touch_hold && !in_anim {
+            if !cold && self.interval_us > SLOW_INTERVAL_US {
+                budget = self.interval_us.min(self.slow_budget_us);
+            } else if cold && gap_us < self.quiet_us as u64 {
+                budget = (gap_us as u32).min(self.slow_budget_us);
+            }
         }
         let fit = self.fit(budget);
         let mut want = self.level;

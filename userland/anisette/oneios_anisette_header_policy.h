@@ -57,7 +57,8 @@ oneios_anisette_host_has_subdomain_ci(const char *host, size_t host_len,
 /*
  * Returns true ONLY for Apple Auth/GSA/iCloud/iTunes auth hosts:
  *   gsa.apple.com, idmsa.apple.com, setup.icloud.com,
- *   *.itunes.apple.com, *.icloud.com, gsas.apple.com
+ *   *.itunes.apple.com, *.icloud.com, gsas.apple.com,
+ *   appleid.apple.com, auth.apple.com, gsa-ws.apple.com
  */
 static inline bool
 oneios_anisette_host_is_apple_auth(const char *host)
@@ -69,7 +70,10 @@ oneios_anisette_host_is_apple_auth(const char *host)
 	if (oneios_anisette_ascii_eq_ci(host, "gsa.apple.com") ||
 	    oneios_anisette_ascii_eq_ci(host, "idmsa.apple.com") ||
 	    oneios_anisette_ascii_eq_ci(host, "setup.icloud.com") ||
-	    oneios_anisette_ascii_eq_ci(host, "gsas.apple.com")) {
+	    oneios_anisette_ascii_eq_ci(host, "gsas.apple.com") ||
+	    oneios_anisette_ascii_eq_ci(host, "appleid.apple.com") ||
+	    oneios_anisette_ascii_eq_ci(host, "auth.apple.com") ||
+	    oneios_anisette_ascii_eq_ci(host, "gsa-ws.apple.com")) {
 		return true;
 	}
 	if (oneios_anisette_host_has_subdomain_ci(host, len, ".itunes.apple.com", 17)) {

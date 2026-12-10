@@ -30,16 +30,25 @@
 //!
 //! Cost: a lock and a few stores per event (about 2000 a second at most), no allocation, nothing when idle.
 use crate::perf::Hist;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 use xh_core::logi;
 
 /// Whether the frame-gap probe samples and reports (off: the default; session.rs, `frame-gap-probe`).
 static PROBE: AtomicBool = AtomicBool::new(false);
+static SLOT_US: AtomicU64 = AtomicU64::new(8_333);
 
 /// session.rs: turn the frame-gap probe on.
 pub fn set_probe(on: bool) {
     PROBE.store(on, Relaxed);
+}
+
+/// Sets the display refresh slot duration in microseconds (default 8333 us for 120 Hz).
+#[allow(dead_code)]
+pub fn set_slot_us(us: u64) {
+    if us > 0 {
+        SLOT_US.store(us, Relaxed);
+    }
 }
 
 /// Two flushes further apart than this are a pause, not a frame interval.
@@ -57,8 +66,16 @@ struct State {
     last_retire: u64,
     /// the first touch frame sent since the last flush (0: none)
     touch: u64,
+    /// the latest touch scan timestamp (us), kept across period rollovers
+    last_touch_us: u64,
+    slot_us: u64,
     flushes: u64,
     burst: u64,
+    jank_18: u64,
+    jank_35: u64,
+    jank_100: u64,
+    touch_missed_slots: u64,
+    touch_expected_slots: u64,
     no_gpu: u64,
     touches: u64,
     interval: Hist,
@@ -95,7 +112,7 @@ fn add(h: &mut Hist, us: u64) {
 
 impl State {
     fn submit(&mut self, now: u64) {
-        if self.first_submit == 0 {
+        if self.first_submit == 0 || now.saturating_sub(self.first_submit) >= BURST_US {
             self.first_submit = now;
         }
     }
@@ -106,8 +123,10 @@ impl State {
     }
 
     fn touched(&mut self, scan: u64) {
+        let scan = scan.max(1);
+        self.last_touch_us = self.last_touch_us.max(scan);
         if self.touch == 0 {
-            self.touch = scan.max(1);
+            self.touch = scan;
         }
     }
 
@@ -164,8 +183,24 @@ impl State {
             self.since = now;
         }
         if self.last_flush != 0 && now >= self.last_flush && now - self.last_flush < BURST_US {
+            let interval = now - self.last_flush;
             self.burst += 1;
-            add(&mut self.interval, now - self.last_flush);
+            add(&mut self.interval, interval);
+            if interval > 18_000 {
+                self.jank_18 += 1;
+            }
+            if interval > 35_000 {
+                self.jank_35 += 1;
+            }
+            if interval > 100_000 {
+                self.jank_100 += 1;
+            }
+            if self.last_touch_us != 0 && now.saturating_sub(self.last_touch_us) <= 300_000 {
+                let slot = if self.slot_us != 0 { self.slot_us } else { SLOT_US.load(Relaxed).max(1) };
+                let expected = ((interval + slot.div_ceil(2)) / slot).max(1);
+                self.touch_expected_slots += expected;
+                self.touch_missed_slots += expected - 1;
+            }
         }
         if self.first_submit != 0 && now >= self.first_submit {
             if self.last_flush != 0
@@ -250,9 +285,9 @@ impl State {
         let secs = (now - self.since) as f64 / 1e6;
         let line = format_line(self, secs);
         let gap_line = (self.gaps != 0).then(|| format_gap_line(self, secs));
-        let (last_flush, first_submit, last_retire, touch) =
-            (self.last_flush, self.first_submit, self.last_retire, self.touch);
-        *self = State { last_flush, first_submit, last_retire, touch, ..State::default() };
+        let (last_flush, first_submit, last_retire, touch, last_touch_us, slot_us) =
+            (self.last_flush, self.first_submit, self.last_retire, self.touch, self.last_touch_us, self.slot_us);
+        *self = State { last_flush, first_submit, last_retire, touch, last_touch_us, slot_us, ..State::default() };
         (line, gap_line)
     }
 }
@@ -292,7 +327,7 @@ fn format_line(s: &State, secs: f64) -> Option<String> {
         "frame: {secs:.0} s: {} guest frames ({:.1}/s), {} of them under 0.5 s apart; ms p50/p95/max: interval {}; flush \
          -> the next frame's first GPU submission (the render server's CPU and its waits) {}; first submission -> flush \
          {}, of it GPU (submission -> retired, {} fences) {} and retired -> the guest's flush {}; the helper's answer \
-         {}{touches}; {} flushes with no GPU work before them",
+         {}{touches}; {} flushes with no GPU work before them; jank >18/>35/>100ms {}/{}/{}; dropped {}/{} touch slots",
         s.flushes,
         s.flushes as f64 / secs.max(0.001),
         s.burst,
@@ -303,7 +338,12 @@ fn format_line(s: &State, secs: f64) -> Option<String> {
         three(&s.gpu),
         three(&s.retired_to_flush),
         three(&s.answer),
-        s.no_gpu
+        s.no_gpu,
+        s.jank_18,
+        s.jank_35,
+        s.jank_100,
+        s.touch_missed_slots,
+        s.touch_expected_slots
     ))
 }
 
@@ -343,6 +383,43 @@ mod tests {
         assert!(line.contains("retired -> the guest's flush 1.0/1.0/1.0"), "{line}");
         assert!(line.contains("touch -> next flush 7.0/7.0/7.0 (1 touches)"), "{line}");
         assert!(line.contains("the helper's answer -"), "{line}");
+        assert!(line.contains("; jank >18/>35/>100ms 0/0/0; dropped 0/20 touch slots"), "{line}");
+    }
+
+    #[test]
+    fn jank_touch_slots_and_stale_first_submit_reset() {
+        let mut s = State::default();
+        s.slot_us = 8_333;
+        let t0 = 1_000_000u64;
+        s.flush(t0);
+        s.touched(t0 + 1_000);
+        // Clean 120 Hz intervals (8.33 ms, 12.0 ms): 0 jank, 1 expected slot each, 0 missed.
+        s.flush(t0 + 8_333);
+        s.flush(t0 + 20_333);
+        // 25 ms stall (> 18 ms): 1 jank_18, ((25_000 + 4_167) / 8_333) = 3 slots -> 2 missed.
+        s.flush(t0 + 45_333);
+        // 50 ms stall (> 18, > 35): +1 jank_18, +1 jank_35, ((50_000 + 4_167) / 8_333) = 6 slots -> 5 missed.
+        s.flush(t0 + 95_333);
+        // 120 ms stall (> 18, > 35, > 100): +1 all three, ((120_000 + 4_167) / 8_333) = 14 slots -> 13 missed.
+        s.flush(t0 + 215_333);
+        // Outside 300 ms touch window (350 ms after last touch): jank still counts, touch slots do not.
+        s.flush(t0 + 400_000);
+
+        assert_eq!((s.jank_18, s.jank_35, s.jank_100), (4, 3, 1));
+        assert_eq!((s.touch_missed_slots, s.touch_expected_slots), (20, 25));
+        let line = format_line(&s, 10.0).unwrap();
+        assert!(line.ends_with("; jank >18/>35/>100ms 4/3/1; dropped 20/25 touch slots"), "{line}");
+
+        // Stale un-flushed submit >= BURST_US ago is replaced so first submission -> flush does not inflate.
+        s.submit(t0 + 500_000);
+        s.submit(t0 + 1_500_000);
+        assert_eq!(s.first_submit, t0 + 1_500_000);
+
+        // Period rollover resets per-period counters while preserving last_touch_us.
+        let (rep, _) = s.take(t0 + PERIOD_US);
+        assert!(rep.is_some());
+        assert_eq!((s.jank_18, s.jank_35, s.jank_100, s.touch_missed_slots, s.touch_expected_slots), (0, 0, 0, 0, 0));
+        assert_eq!(s.last_touch_us, t0 + 1_000);
     }
 
     /// A period is reported once 10 s have passed since its first flush, and the next starts empty but for what spans

@@ -24,6 +24,10 @@ test_host_classifier(void)
 	CHECK(oneios_anisette_host_is_apple_auth("setup.icloud.com"));
 	CHECK(oneios_anisette_host_is_apple_auth("gsas.apple.com"));
 	CHECK(oneios_anisette_host_is_apple_auth("GSAS.Apple.com"));
+	CHECK(oneios_anisette_host_is_apple_auth("appleid.apple.com"));
+	CHECK(oneios_anisette_host_is_apple_auth("APPLEID.APPLE.COM"));
+	CHECK(oneios_anisette_host_is_apple_auth("auth.apple.com"));
+	CHECK(oneios_anisette_host_is_apple_auth("gsa-ws.apple.com"));
 	CHECK(oneios_anisette_host_is_apple_auth("buy.itunes.apple.com"));
 	CHECK(oneios_anisette_host_is_apple_auth("P12-BUY.ITUNES.APPLE.COM"));
 	CHECK(oneios_anisette_host_is_apple_auth("p45-ckdatabasews.icloud.com"));
@@ -38,6 +42,10 @@ test_host_classifier(void)
 	CHECK(!oneios_anisette_host_is_apple_auth("notapple.com"));
 	CHECK(!oneios_anisette_host_is_apple_auth("apple.com.evil.com"));
 	CHECK(!oneios_anisette_host_is_apple_auth("gsa.apple.com.evil.com"));
+	CHECK(!oneios_anisette_host_is_apple_auth("appleid.apple.com.evil.com"));
+	CHECK(!oneios_anisette_host_is_apple_auth("evil-appleid.apple.com"));
+	CHECK(!oneios_anisette_host_is_apple_auth("evilauth.apple.com"));
+	CHECK(!oneios_anisette_host_is_apple_auth("gsa-ws.apple.com.evil.com"));
 	CHECK(!oneios_anisette_host_is_apple_auth("evil-itunes.apple.com"));
 	CHECK(!oneios_anisette_host_is_apple_auth("evilicloud.com"));
 	CHECK(!oneios_anisette_host_is_apple_auth(".icloud.com"));

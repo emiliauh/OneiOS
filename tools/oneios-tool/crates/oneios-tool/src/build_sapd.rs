@@ -23,11 +23,11 @@ const UNICORN_TAR_URL: &str = "https://github.com/unicorn-engine/unicorn/archive
 pub enum Component {
     /// Host sapd used by tests and the verified asset fetch.
     Host,
-    /// aarch64-apple-ios sapd-ios, signed when ldid is available.
+    /// aarch64-apple-ios sapd-ios, signed when ldid or codesign_allocate is available.
     Ios,
     /// The four pinned CoreFP assets, verified by sapd itself.
     Assets,
-    /// Optional hakios Mescal/store injection dylibs (requires ldid).
+    /// Optional hakios Mescal/store injection dylibs (requires ldid or codesign_allocate).
     Inject,
 }
 
@@ -252,8 +252,15 @@ impl<'a> SapdBuild<'a> {
                 "sign iOS sapd",
             )?;
             println!("sapd-build: sapd-ios signed with tools/sapd/sapd-ent.plist");
+        } else if let Some(alloc) = find_codesign_allocate(self.root, &ios) {
+            let ent_bytes = fs::read(self.root.join("tools/sapd/sapd-ent.plist"))?;
+            let built_str = built
+                .to_str()
+                .ok_or_else(|| format!("sapd-build: output path is not valid UTF-8: {}", built.display()))?;
+            let signed = oneios_ios::sign::sign(built_str, "org.oneios.sapd", Some(&ent_bytes), &alloc)?;
+            println!("sapd-build: sapd-ios signed with tools/sapd/sapd-ent.plist ({})", signed.line());
         } else {
-            eprintln!("sapd-build: warning: ldid missing — sapd-ios left unsigned");
+            eprintln!("sapd-build: warning: neither ldid nor codesign_allocate found — sapd-ios left unsigned");
         }
         let output = self.out.join("sapd-ios");
         copy_artifact(&built, &output)?;
@@ -278,10 +285,16 @@ impl<'a> SapdBuild<'a> {
     fn inject(&self, jobs: usize) -> Result<()> {
         job::step("sapd optional injection");
         let ios = IosEnv::load(self.root)?;
+        let expected_arch = expected_ios_arch(&ios, "sapd-build")?;
         require_tool("curl")?;
-        let ldid = find_ldid(&ios).ok_or(
-            "sapd-build: ldid missing: the default inject dylibs must be signed; install it in PATH or the iOS cctools directory, or select components without inject",
-        )?;
+        let ldid = find_ldid(&ios);
+        let allocator = if ldid.is_none() { find_codesign_allocate(self.root, &ios) } else { None };
+        if ldid.is_none() && allocator.is_none() {
+            return Err(
+                "sapd-build: neither ldid nor codesign_allocate found: the default inject dylibs must be signed; install ldid or cctools (scripts/setup/ios-toolchain.sh --ld), or select components without inject"
+                    .into(),
+            );
+        }
         let work = self.out.join("inject-src");
         if work.exists() {
             fs::remove_dir_all(&work)?;
@@ -349,8 +362,19 @@ impl<'a> SapdBuild<'a> {
                 checked(&mut clang, "compile sapd injection dylib")
             })
         })?;
-        for library in [&mescal, &store, &fairplay] {
-            checked(Command::new(&ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
+        for (library, ident) in
+            [(&mescal, "org.hakios.mescal"), (&store, "org.hakios.store"), (&fairplay, "org.oneios.fairplay")]
+        {
+            if let Some(ldid) = ldid.as_deref() {
+                checked(Command::new(ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
+            } else if let Some(alloc) = allocator.as_deref() {
+                let lib_str = library
+                    .to_str()
+                    .ok_or_else(|| format!("sapd-build: path is not valid UTF-8: {}", library.display()))?;
+                let signed = oneios_ios::sign::sign(lib_str, ident, None, alloc)?;
+                println!("{}", signed.line());
+            }
+            verify_signed_macho(library, expected_arch, allocator.is_some(), "sapd-build")?;
             copy_artifact(library, &self.out.join("lib").join(library.file_name().unwrap()))?;
         }
         let compat_dir = build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?;
@@ -415,13 +439,7 @@ pub fn build_compat(root: &Path, out: Option<PathBuf>) -> Result<PathBuf> {
 fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Result<PathBuf> {
     job::step("compat compile and sign");
     let ios = IosEnv::load(root)?;
-    let expected_arch = if ios.target.starts_with("arm64e-") {
-        "arm64e"
-    } else if ios.target.starts_with("arm64-") {
-        "arm64"
-    } else {
-        return Err(format!("compat: {}: not an arm64 or arm64e iOS target", ios.target).into());
-    };
+    let expected_arch = expected_ios_arch(&ios, "compat")?;
     let out = out.unwrap_or_else(|| root.join("out/compat"));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
@@ -523,22 +541,7 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
             );
         }
 
-        let signed_bytes = fs::read(&output)?;
-        let slices = oneios_tweaks::macho::describe(&signed_bytes)
-            .map_err(|e| format!("compat: {} failed Mach-O signature verification: {e}", output.display()))?;
-        if slices.is_empty()
-            || slices.iter().any(|slice| {
-                slice.arch != expected_arch
-                    || slice.cdhash.len() != 40
-                    || (allocator.is_some() && slice.page_size != 4096)
-            })
-        {
-            return Err(format!(
-                "compat: {} must be a signed {expected_arch} Mach-O with a valid CDHash",
-                output.display()
-            )
-            .into());
-        }
+        let slices = verify_signed_macho(&output, expected_arch, allocator.is_some(), "compat")?;
         if allocator.is_none() {
             let s = &slices[0];
             let line = format!("{} {} pages={} {} {}", s.cdhash, s.arch, s.page_size, s.identifier, output.display());
@@ -549,6 +552,37 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
     fs::write(out.join("cdhashes.txt"), format!("{}\n", cdhash_lines.join("\n")))?;
     println!("compat: built 3 shims in {}", out.display());
     Ok(out)
+}
+
+fn expected_ios_arch(ios: &IosEnv, label: &str) -> Result<&'static str> {
+    if ios.target.starts_with("arm64e-") {
+        Ok("arm64e")
+    } else if ios.target.starts_with("arm64-") {
+        Ok("arm64")
+    } else {
+        Err(format!("{label}: {}: not an arm64 or arm64e iOS target", ios.target).into())
+    }
+}
+
+fn verify_signed_macho(
+    path: &Path,
+    expected_arch: &str,
+    require_4k_pages: bool,
+    label: &str,
+) -> Result<Vec<oneios_tweaks::macho::Slice>> {
+    let signed_bytes = fs::read(path)?;
+    let slices = oneios_tweaks::macho::describe(&signed_bytes)
+        .map_err(|e| format!("{label}: {} failed Mach-O signature verification: {e}", path.display()))?;
+    if slices.is_empty()
+        || slices.iter().any(|slice| {
+            slice.arch != expected_arch || slice.cdhash.len() != 40 || (require_4k_pages && slice.page_size != 4096)
+        })
+    {
+        return Err(
+            format!("{label}: {} must be a signed {expected_arch} Mach-O with a valid CDHash", path.display()).into()
+        );
+    }
+    Ok(slices)
 }
 
 fn find_codesign_allocate(root: &Path, ios: &IosEnv) -> Option<PathBuf> {

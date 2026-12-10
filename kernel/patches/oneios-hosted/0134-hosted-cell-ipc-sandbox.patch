@@ -4,18 +4,19 @@
 # - callservicesd/MobilePhone for /dev/oneios-cell-voice
 # - locationd for /dev/oneios-gnss
 # - biometrickitd only for /dev/oneios-bio
-# - read-only sysctls: kern.oneios_cell_state (SMS/voice/UI procs + oneios-pdpd), kern.oneios_cell_manager &
-#   kern.oneios_cell_rf_state (UI procs: SpringBoard, Preferences, FTMInternal),
+# - read-only sysctls: kern.oneios_cell_state (SMS/voice/UI procs + oneios-pdpd), kern.oneios_cell_manager,
+#   kern.oneios_cell_rf_state, kern.oneios_cell_local_info & kern.oneios_cell_rat_pref (UI procs: SpringBoard,
+#   Preferences, FTMInternal),
 #   kern.oneios_cell_pdp (SpringBoard, Preferences, FTMInternal, oneios-pdpd),
 #   kern.oneios_bio_mode & kern.oneios_bio_state (biometrickitd, SpringBoard, Preferences, coreauthd)
 # - write sysctls: kern.oneios_cell_data_enabled / kern.oneios_cell_data, kern.oneios_cell_data_slot,
-#   kern.oneios_cell_roaming, kern.oneios_cell_apn (Preferences and SpringBoard only)
+#   kern.oneios_cell_roaming, kern.oneios_cell_apn, kern.oneios_cell_rat_pref (Preferences and SpringBoard only)
 # Gated on oneios_cell_ipc_sandbox_mask() (default 0 leaves S24 Ultra and default boots untouched).
 # Gate is checked before dereferencing vnode, vnode_getname, proc, or namestring.
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -848,6 +848,245 @@
+@@ -848,6 +848,248 @@
  #define HOSTED_MAC_WRAP(m, v, e) (e)
  #endif /* XNU_HOSTED */
  
@@ -186,7 +187,8 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		    strcmp(namestring, "kern.oneios_cell_data") != 0 &&
 +		    strcmp(namestring, "kern.oneios_cell_data_slot") != 0 &&
 +		    strcmp(namestring, "kern.oneios_cell_roaming") != 0 &&
-+		    strcmp(namestring, "kern.oneios_cell_apn") != 0) {
++		    strcmp(namestring, "kern.oneios_cell_apn") != 0 &&
++		    strcmp(namestring, "kern.oneios_cell_rat_pref") != 0) {
 +			return 0;
 +		}
 +		struct proc *p = current_proc();
@@ -229,7 +231,9 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +		    pname != NULL && strcmp(pname, "oneios-pdpd") == 0) ? 1 : 0;
 +	}
 +	if (strcmp(namestring, "kern.oneios_cell_manager") == 0 ||
-+	    strcmp(namestring, "kern.oneios_cell_rf_state") == 0) {
++	    strcmp(namestring, "kern.oneios_cell_rf_state") == 0 ||
++	    strcmp(namestring, "kern.oneios_cell_local_info") == 0 ||
++	    strcmp(namestring, "kern.oneios_cell_rat_pref") == 0) {
 +		if ((mask & ONEIOS_CELL_IPC_UI_BIT) == 0) {
 +			return 0;
 +		}
@@ -261,7 +265,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  void
  mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp, off_t offset,
      struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl, u_int *csflags,
-@@ -1815,6 +2054,12 @@
+@@ -1815,6 +2057,12 @@
  	if ((acc_mode & FWRITE) == 0 && droidvm_owner_debug_vnode_read()) {
  		return 0;
  	}

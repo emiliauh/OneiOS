@@ -7,32 +7,41 @@
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#include <dispatch/dispatch.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 
 #include "oneios_anisette_headers.h"
 #include "oneios_anisette_header_policy.h"
 
+static pthread_mutex_t g_header_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static IMP g_orig_addLocalUserUUIDHash = NULL;
 static IMP g_orig_addDeviceUDID = NULL;
 static IMP g_orig_addClientInfo = NULL;
+static IMP g_orig_addDeviceSerialNumber = NULL;
 static IMP g_orig_signRequestWithCommonHeaders = NULL;
 
+static bool g_hooked_addLocalUserUUIDHash = false;
+static bool g_hooked_addDeviceUDID = false;
+static bool g_hooked_addClientInfo = false;
+static bool g_hooked_addDeviceSerialNumber = false;
+static bool g_hooked_signRequestWithCommonHeaders = false;
+
 static void
-oa_swizzle_instance(Class cls, SEL sel, IMP newImp, IMP *origOut)
+oa_swizzle_instance_once(Class cls, SEL sel, IMP newImp, IMP *origOut, bool *hookedFlag)
 {
-	if (!cls || !sel || !newImp) {
+	if (!cls || !sel || !newImp || !hookedFlag || *hookedFlag) {
 		return;
 	}
 	Method m = class_getInstanceMethod(cls, sel);
 	if (!m) {
 		return;
 	}
-	IMP old = method_setImplementation(m, newImp);
 	if (origOut && !*origOut) {
-		*origOut = old;
+		*origOut = method_getImplementation(m);
 	}
+	(void)method_setImplementation(m, newImp);
+	*hookedFlag = true;
 }
 
 static bool
@@ -151,6 +160,32 @@ oa_hook_ak_addClientInfoHeader(id self, SEL _cmd)
 }
 
 static void
+oa_hook_ak_addDeviceSerialNumberHeader(id self, SEL _cmd)
+{
+	if (g_orig_addDeviceSerialNumber) {
+		((void (*)(id, SEL))g_orig_addDeviceSerialNumber)(self, _cmd);
+	}
+	if (!self || ![self isKindOfClass:[NSMutableURLRequest class]]) {
+		return;
+	}
+	NSMutableURLRequest *req = (NSMutableURLRequest *)self;
+	if (!oa_host_is_empty_or_apple_auth(req.URL)) {
+		return;
+	}
+	char md_lu[256];
+	char device_id[256];
+	char client_info[512];
+	char user_agent[256];
+	if (!oneios_anisette_current_identity(md_lu, sizeof(md_lu),
+	                                      device_id, sizeof(device_id),
+	                                      client_info, sizeof(client_info),
+	                                      user_agent, sizeof(user_agent))) {
+		return;
+	}
+	[req setValue:@"0" forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+}
+
+static void
 oa_hook_signRequestWithCommonHeaders(id self, SEL _cmd, id reqObj)
 {
 	if (g_orig_signRequestWithCommonHeaders) {
@@ -175,6 +210,7 @@ oa_hook_signRequestWithCommonHeaders(id self, SEL _cmd, id reqObj)
 	}
 	oa_set_header_cstr(req, @"X-Apple-I-MD-LU", md_lu);
 	oa_set_header_cstr(req, @"X-Mme-Device-Id", device_id);
+	[req setValue:@"0" forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
 	if (client_info[0] != '\0') {
 		oa_set_header_cstr(req, @"X-Mme-Client-Info", client_info);
 		if (user_agent[0] != '\0') {
@@ -186,29 +222,37 @@ oa_hook_signRequestWithCommonHeaders(id self, SEL _cmd, id reqObj)
 void
 oneios_anisette_install_header_hooks(void)
 {
-	static dispatch_once_t once;
-	dispatch_once(&once, ^{
-		Class reqCls = NSClassFromString(@"NSMutableURLRequest");
-		if (reqCls != Nil) {
-			oa_swizzle_instance(reqCls,
-			                    NSSelectorFromString(@"ak_addLocalUserUUIDHashHeader"),
-			                    (IMP)oa_hook_ak_addLocalUserUUIDHashHeader,
-			                    &g_orig_addLocalUserUUIDHash);
-			oa_swizzle_instance(reqCls,
-			                    NSSelectorFromString(@"ak_addDeviceUDIDHeader"),
-			                    (IMP)oa_hook_ak_addDeviceUDIDHeader,
-			                    &g_orig_addDeviceUDID);
-			oa_swizzle_instance(reqCls,
-			                    NSSelectorFromString(@"ak_addClientInfoHeader"),
-			                    (IMP)oa_hook_ak_addClientInfoHeader,
-			                    &g_orig_addClientInfo);
-		}
-		Class delCls = NSClassFromString(@"AKAppleIDServerResourceLoadDelegate");
-		if (delCls != Nil) {
-			oa_swizzle_instance(delCls,
-			                    NSSelectorFromString(@"signRequestWithCommonHeaders:"),
-			                    (IMP)oa_hook_signRequestWithCommonHeaders,
-			                    &g_orig_signRequestWithCommonHeaders);
-		}
-	});
+	pthread_mutex_lock(&g_header_hook_lock);
+	Class reqCls = NSClassFromString(@"NSMutableURLRequest");
+	if (reqCls != Nil) {
+		oa_swizzle_instance_once(reqCls,
+		                         NSSelectorFromString(@"ak_addLocalUserUUIDHashHeader"),
+		                         (IMP)oa_hook_ak_addLocalUserUUIDHashHeader,
+		                         &g_orig_addLocalUserUUIDHash,
+		                         &g_hooked_addLocalUserUUIDHash);
+		oa_swizzle_instance_once(reqCls,
+		                         NSSelectorFromString(@"ak_addDeviceUDIDHeader"),
+		                         (IMP)oa_hook_ak_addDeviceUDIDHeader,
+		                         &g_orig_addDeviceUDID,
+		                         &g_hooked_addDeviceUDID);
+		oa_swizzle_instance_once(reqCls,
+		                         NSSelectorFromString(@"ak_addClientInfoHeader"),
+		                         (IMP)oa_hook_ak_addClientInfoHeader,
+		                         &g_orig_addClientInfo,
+		                         &g_hooked_addClientInfo);
+		oa_swizzle_instance_once(reqCls,
+		                         NSSelectorFromString(@"ak_addDeviceSerialNumberHeader"),
+		                         (IMP)oa_hook_ak_addDeviceSerialNumberHeader,
+		                         &g_orig_addDeviceSerialNumber,
+		                         &g_hooked_addDeviceSerialNumber);
+	}
+	Class delCls = NSClassFromString(@"AKAppleIDServerResourceLoadDelegate");
+	if (delCls != Nil) {
+		oa_swizzle_instance_once(delCls,
+		                         NSSelectorFromString(@"signRequestWithCommonHeaders:"),
+		                         (IMP)oa_hook_signRequestWithCommonHeaders,
+		                         &g_orig_signRequestWithCommonHeaders,
+		                         &g_hooked_signRequestWithCommonHeaders);
+	}
+	pthread_mutex_unlock(&g_header_hook_lock);
 }

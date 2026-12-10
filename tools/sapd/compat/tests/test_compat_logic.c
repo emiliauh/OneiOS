@@ -92,6 +92,10 @@ static void test_store_host_and_headers(void)
     assert(oneios_store_host_is_itunes_c("") == 0);
 
     // Case-insensitive X-Set-Apple-Store-Front match, exact name only.
+    assert(oneios_store_name_equals_case_insensitive_c("Content-Length", "content-length") == 1);
+    assert(oneios_store_name_equals_case_insensitive_c("Content-Length", "content-type") == 0);
+    assert(oneios_store_name_equals_case_insensitive_c(NULL, "content-length") == 0);
+    assert(oneios_store_name_equals_case_insensitive_c("Content-Length", NULL) == 0);
     assert(oneios_store_header_is_store_front_c("x-set-apple-store-front") == 1);
     assert(oneios_store_header_is_store_front_c("X-Set-Apple-Store-Front") == 1);
     assert(oneios_store_header_is_store_front_c("X-SET-APPLE-STORE-FRONT") == 1);

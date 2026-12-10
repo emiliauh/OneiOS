@@ -1207,6 +1207,65 @@ test_local_info_rat_pref_usage_throttle_and_msisdn_format(void)
 	assert(!cellui_format_display_phone_number("", disp, sizeof(disp)));
 }
 
+static uint64_t
+test_sat_add_u64(uint64_t a, uint64_t b)
+{
+	return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+static uint64_t
+test_usage_since_baseline(uint64_t raw, uint64_t baseline, bool *stale_cleared)
+{
+	if (stale_cleared) {
+		*stale_cleared = false;
+	}
+	if (raw < baseline) {
+		if (stale_cleared) {
+			*stale_cleared = true;
+		}
+		return raw;
+	}
+	return raw - baseline;
+}
+
+static void
+test_rat_pref_ordering_and_usage_baseline_math(void)
+{
+	/* Both legacy <=2 and CTDataRate4G=3 map to LTE; CTDataRate5G=4 maps to 5G Auto/On per smart mode. */
+	assert(cellui_rat_pref_from_ct_selection(2L, true) == OB_CELL_RAT_PREF_LTE);
+	assert(cellui_rat_pref_from_ct_selection(2L, false) == OB_CELL_RAT_PREF_LTE);
+	assert(cellui_rat_pref_from_ct_selection(3L, false) == OB_CELL_RAT_PREF_LTE);
+	assert(cellui_rat_pref_from_ct_selection(3L, true) == OB_CELL_RAT_PREF_LTE);
+	assert(cellui_rat_pref_from_ct_selection(4L, true) == OB_CELL_RAT_PREF_5G_AUTO);
+	assert(cellui_rat_pref_from_ct_selection(4L, false) == OB_CELL_RAT_PREF_5G_ON);
+
+	/* Simulated Darwin 27 sequence: setSmartDataMode:enable: runs before setMaxDataRate:rate:. */
+	bool smart = true;
+	uint8_t pref = OB_CELL_RAT_PREF_5G_AUTO;
+	/* Switch 5G Auto -> LTE: smart=false, then maxDataRate=3 -> LTE */
+	smart = false;
+	pref = cellui_rat_pref_from_ct_selection(3L, smart);
+	assert(pref == OB_CELL_RAT_PREF_LTE);
+	assert((cellui_rat_pref_encode_sysctl(pref, OB_CELL_NR_SA_UNCHANGED) & 0xFF) == OB_CELL_RAT_PREF_LTE);
+	/* Switch LTE -> 5G Auto: smart=true (no LTE overwrite yet), then maxDataRate=4 -> 5G_AUTO */
+	smart = true;
+	pref = cellui_rat_pref_from_ct_selection(4L, smart);
+	assert(pref == OB_CELL_RAT_PREF_5G_AUTO);
+	/* Switch 5G Auto -> 5G On: smart=false, rate stays 4 -> 5G_ON */
+	smart = false;
+	pref = cellui_rat_pref_from_ct_selection(4L, smart);
+	assert(pref == OB_CELL_RAT_PREF_5G_ON);
+
+	/* Usage counter saturation + reset baseline subtraction / reboot recovery. */
+	assert(test_sat_add_u64(1024ULL, 2048ULL) == 3072ULL);
+	assert(test_sat_add_u64(UINT64_MAX - 10ULL, 100ULL) == UINT64_MAX);
+
+	bool stale = false;
+	assert(test_usage_since_baseline(500000ULL, 125000ULL, &stale) == 375000ULL && !stale);
+	assert(test_usage_since_baseline(125000ULL, 125000ULL, &stale) == 0ULL && !stale);
+	assert(test_usage_since_baseline(4096ULL, 125000ULL, &stale) == 4096ULL && stale);
+}
+
 int
 main(void)
 {
@@ -1227,6 +1286,7 @@ main(void)
 	test_plmn_and_ctplan_dynamic_helpers();
 	test_ims_registration_and_voice_vs_sms_caps();
 	test_local_info_rat_pref_usage_throttle_and_msisdn_format();
+	test_rat_pref_ordering_and_usage_baseline_math();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

@@ -364,12 +364,14 @@ impl MemoryWatch {
             } else {
                 format!("tasks idle {} s are trimmed again", config.task_trim_idle)
             };
-            logi!(
-                "tasks: trim: host MemAvailable {} MiB: {}, {}",
-                available >> 20,
-                what,
-                if budgeted { "PSI budgeted" } else { "legacy unpaced reclaim" }
-            );
+            let reclaim = if budgeted {
+                "PSI budgeted"
+            } else if config.host.is_some_and(|h| h.0.name == "galaxy-s25-ultra") {
+                "S25U paced reclaim"
+            } else {
+                "legacy unpaced reclaim"
+            };
+            logi!("tasks: trim: host MemAvailable {} MiB: {}, {}", available >> 20, what, reclaim);
         }
         match self.pressure.step(now, available, rate, seconds, reserve) {
             None => {}

@@ -96,6 +96,9 @@ bluetooth = "AIDL android.hardware.bluetooth.IBluetoothHci/default v1 (hash f0eb
 wonder = "Google Wonder 1.6+ on wiphy 0 (wonder.ko loaded, physical_name=wondertap0, mosey_server in /system_ext/bin); 12 OUI 00:1a:11 subcommands: 1 SET_FREQUENCY, 2 SET_FILTER, 3 SET_FIXED_TX_RATE, 4 SET_REGULATORY, 5 GET_IF_MAC_ADDR, 6 SET_CHANNEL_SCHEDULE_REQ, 7 GET_MAC_TSF, 8 GET_CAP, 9 GET_CHANNEL_STATUS_REPORT, 10 SET_STATION_INFO, 11 SET_FEATURES, 15 SET_TX_RATE_TEST (SM-S938U wifictl p2p [F])"
 hals = "AIDL: health, thermal, power (v5), vibrator (+ VibratorManager), lights, sensors, wifi (IWifi + ISupplicant), bluetooth (IBluetoothHci v1 + ISehBluetooth), audio core, codec2, camera internal/0 + external/0, composer3, allocator [F SM-S938U]"
 
+# Boot 26 S25U defaults (host_device.rs): ram-session-reserve=2048M (with 128 MiB self-mlock accounting in FitTerms),
+# cell-fresh-pdu=1, sheng-vsync-grid=1, oneios-wifi-sae=1, ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333,
+# ONEIOS_CAMERA_TORCH_SYSFS=1, and ONEIOS_CAMERA_SENSOR_STUB=1.
 [switch]
 stage = "/data/local/tmp/oneios"
 session_abi = 1

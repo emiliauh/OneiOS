@@ -314,9 +314,9 @@ pub fn trim_sweep_budget_exhausted_for(
 
 // S25 Ultra: cap only the background work. The emergency threshold is not a RAM sizing or swap policy.
 #[cfg(any(xh_machine, test))]
-const TRIM_EMERGENCY_BYTES: u64 = 1536 << 20;
+const TRIM_EMERGENCY_BYTES: u64 = 1024 << 20;
 #[cfg(any(xh_machine, test))]
-const TRIM_TOUCH_HOLD_MS: u64 = 500;
+const TRIM_TOUCH_HOLD_MS: u64 = 1500;
 #[cfg(any(xh_machine, test))]
 const TRIM_S25_SOFT_PRESSED_IDLE_S: u32 = 30;
 #[cfg(any(xh_machine, test))]
@@ -387,6 +387,36 @@ fn trim_s25_lru_protected(live: &[(usize, u64)], protect_count: usize) -> Vec<us
 #[cfg(any(xh_machine, test))]
 fn trim_ui_wait_ms(now_ms: u64, touch_until_ms: u64, sweep_until_ms: u64) -> u64 {
     touch_until_ms.min(sweep_until_ms).saturating_sub(now_ms)
+}
+
+#[cfg(any(xh_machine, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrimTouchStep {
+    Proceed,
+    Wait(u64),
+    Yield,
+}
+
+#[cfg(any(xh_machine, test))]
+fn trim_s25_touch_step(
+    pacing: TrimPacing,
+    now_ms: u64,
+    touch_until_ms: u64,
+    sweep_until_ms: u64,
+    unmaps: u32,
+) -> TrimTouchStep {
+    if pacing == TrimPacing::Immediate || touch_until_ms == 0 || now_ms >= touch_until_ms {
+        return TrimTouchStep::Proceed;
+    }
+    if unmaps > 0 {
+        return TrimTouchStep::Yield;
+    }
+    let wait_ms = trim_ui_wait_ms(now_ms, touch_until_ms, sweep_until_ms);
+    if wait_ms > 0 {
+        TrimTouchStep::Wait(wait_ms)
+    } else {
+        TrimTouchStep::Proceed
+    }
 }
 /// What the trim did, summed from the session's start (the trim's 60 s line).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1614,7 +1644,6 @@ mod machine {
             let mut unmaps = 0;
             let sweep_until = xh_core::time::monotonic_ms().saturating_add(TRIM_TOUCH_HOLD_MS);
             let mut budget_began = Instant::now();
-            let mut waited_for_touch = false;
             let mut resume_from = None;
             for step in 0..TASKS.len() {
                 let index = (cursor + step) % TASKS.len();
@@ -1637,48 +1666,72 @@ mod machine {
                     && trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown)
                 {
                     if let Some((_, _, pause_ms)) = pacing.budget() {
-                        let wait_ms = if waited_for_touch {
-                            0
-                        } else {
-                            trim_ui_wait_ms(
-                                xh_core::time::monotonic_ms(),
-                                TRIM_TOUCH_UNTIL_MS.load(Relaxed),
-                                sweep_until,
-                            )
-                        };
-                        if wait_ms > 0 {
-                            // Sleep off the UI thread, bounded once per sweep even during a sustained gesture.
-                            // Recheck outside the input path, and don't charge a touch wait to the first work budget.
-                            let until = Instant::now() + Duration::from_millis(wait_ms);
-                            while pacing != TrimPacing::Immediate {
-                                let left = until.saturating_duration_since(Instant::now());
-                                if left.is_zero() {
-                                    break;
+                        match trim_s25_touch_step(
+                            pacing,
+                            xh_core::time::monotonic_ms(),
+                            TRIM_TOUCH_UNTIL_MS.load(Relaxed),
+                            sweep_until,
+                            unmaps,
+                        ) {
+                            TrimTouchStep::Wait(_) => {
+                                // Sleep off the UI thread while touch is active, capped at `sweep_until` so reclaim
+                                // cannot be starved indefinitely.
+                                while pacing != TrimPacing::Immediate {
+                                    let left_ms = trim_ui_wait_ms(
+                                        xh_core::time::monotonic_ms(),
+                                        TRIM_TOUCH_UNTIL_MS.load(Relaxed),
+                                        sweep_until,
+                                    );
+                                    if left_ms == 0 {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(left_ms.min(25)));
+                                    if SOCK.load(Acquire) < 0 {
+                                        return;
+                                    }
+                                    pacing = sample(meminfo, pressed);
                                 }
-                                std::thread::sleep(left.min(Duration::from_millis(25)));
-                                if SOCK.load(Acquire) < 0 {
-                                    return;
+                                if unmaps == 0 {
+                                    budget_began = Instant::now();
                                 }
-                                pacing = sample(meminfo, pressed);
                             }
-                            waited_for_touch = true;
-                            if unmaps == 0 {
-                                budget_began = Instant::now();
+                            TrimTouchStep::Yield => {
+                                resume_from = Some(index);
                             }
-                        } else if unmaps > 0 && !pacing.budget_spent(unmaps, budget_began.elapsed().as_millis()) {
-                            std::thread::sleep(Duration::from_millis(pause_ms));
+                            TrimTouchStep::Proceed => {
+                                if unmaps > 0 && !pacing.budget_spent(unmaps, budget_began.elapsed().as_millis()) {
+                                    std::thread::sleep(Duration::from_millis(pause_ms));
+                                    if SOCK.load(Acquire) < 0 {
+                                        return;
+                                    }
+                                }
+                            }
                         }
                         if SOCK.load(Acquire) < 0 {
                             return;
                         }
-                        // Fresh reading after any wait and before throttling the sweep. If the host is in an
-                        // emergency, immediately continue with the unchanged reclaim path.
+                        // Fresh sample and touch check before every `trim_one` candidate so touches arriving during
+                        // inter-unmap pacing yield the sweep immediately.
                         pacing = sample(meminfo, pressed);
                     }
-                    if pacing.budget_spent(unmaps, budget_began.elapsed().as_millis()) {
+                    if resume_from.is_none()
+                        && matches!(
+                            trim_s25_touch_step(
+                                pacing,
+                                xh_core::time::monotonic_ms(),
+                                TRIM_TOUCH_UNTIL_MS.load(Relaxed),
+                                sweep_until,
+                                unmaps,
+                            ),
+                            TrimTouchStep::Yield
+                        )
+                    {
+                        resume_from = Some(index);
+                    } else if resume_from.is_none() && pacing.budget_spent(unmaps, budget_began.elapsed().as_millis()) {
                         // Still look at all the tasks for counters; first skipped candidate gets first turn next time.
                         resume_from = Some(index);
-                    } else if !t.dead()
+                    } else if resume_from.is_none()
+                        && !t.dead()
                         && !t.killing.load(Relaxed)
                         && t.running.load(SeqCst) == 0
                         && t.last_release.load(Relaxed) == last
@@ -3309,6 +3362,9 @@ mod tests {
     #[test]
     fn trim_pacing_preserves_emergency_and_caps_background_work() {
         let emergency = TRIM_EMERGENCY_BYTES;
+        assert_eq!(emergency, 1024 << 20);
+        assert_eq!(TrimPacing::from_sample(Some(1200 << 20), emergency, false), TrimPacing::Ordinary);
+        assert_eq!(TrimPacing::from_sample(Some(1200 << 20), emergency, true), TrimPacing::Pressed);
         assert_eq!(TrimPacing::from_sample(Some(emergency + 1), emergency, false).budget(), Some((4, 32, 8)));
         assert_eq!(TrimPacing::from_sample(Some(emergency + 1), emergency, true).budget(), Some((4, 32, 8)));
         for pressed in [false, true] {
@@ -3356,10 +3412,21 @@ mod tests {
 
     #[test]
     fn trim_touch_wait_cannot_starve_reclaim() {
+        assert_eq!(TRIM_TOUCH_HOLD_MS, 1500);
         assert_eq!(trim_ui_wait_ms(100, 150, 100 + TRIM_TOUCH_HOLD_MS), 50);
         assert_eq!(trim_ui_wait_ms(100, 80, 100 + TRIM_TOUCH_HOLD_MS), 0);
         assert_eq!(trim_ui_wait_ms(490, 900, 500), 10);
         assert_eq!(trim_ui_wait_ms(500, 900, 500), 0);
+
+        // Per-candidate touch deferral: first candidate waits up to sweep_until; subsequent candidates immediately
+        // yield if a new touch arrives mid-sweep, while Immediate (<= 1024 MiB emergency) always proceeds.
+        let sweep_until = 100 + TRIM_TOUCH_HOLD_MS;
+        assert_eq!(trim_s25_touch_step(TrimPacing::Ordinary, 100, 500, sweep_until, 0), TrimTouchStep::Wait(400));
+        assert_eq!(trim_s25_touch_step(TrimPacing::Pressed, 100, 2500, sweep_until, 0), TrimTouchStep::Wait(1500));
+        assert_eq!(trim_s25_touch_step(TrimPacing::Ordinary, 1600, 2500, sweep_until, 0), TrimTouchStep::Proceed);
+        assert_eq!(trim_s25_touch_step(TrimPacing::Ordinary, 600, 1200, sweep_until, 1), TrimTouchStep::Yield);
+        assert_eq!(trim_s25_touch_step(TrimPacing::Pressed, 1200, 1200, sweep_until, 1), TrimTouchStep::Proceed);
+        assert_eq!(trim_s25_touch_step(TrimPacing::Immediate, 600, 1200, sweep_until, 1), TrimTouchStep::Proceed);
     }
 
     #[test]

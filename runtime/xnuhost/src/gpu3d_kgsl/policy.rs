@@ -378,6 +378,8 @@ pub struct Policy {
     pub budget_us: u32,
     /// the longest cadence budget (60 Hz): 16667
     pub slow_budget_us: u32,
+    /// optional cap on `slow_budget_us` for sparse intervals `<= 250_000 us` (`ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US`)
+    pub sparse_budget_us: Option<u32>,
     /// the top clock over the lowest, x16 (KGSL's gpu_available_frequencies; 64 = 4.0)
     pub ratio_x16: u32,
     /// a frame fits when it takes at most this share of its budget: 80
@@ -467,6 +469,21 @@ pub const DOWN_GUESS_X16: u32 = 32;
 /// the 120 Hz `budget_us` so KGSL stays at TOP instead of stepping down to Governor and entering a clock-drop spiral.
 pub const SLOW_INTERVAL_US: u32 = 35_000;
 
+/// Bounds and interval threshold for optional `ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US` sparse-cadence capping.
+pub const SPARSE_BUDGET_MIN_US: u64 = 4_000;
+pub const SPARSE_BUDGET_MAX_US: u64 = 16_667;
+pub const SPARSE_INTERVAL_MAX_US: u64 = 250_000;
+
+/// Parses `ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US` (`None` when unset/empty/non-numeric, else clamped to `4_000..=16_667`).
+pub fn parse_sparse_budget_us(raw: Option<&str>) -> Option<u32> {
+    let val = raw?.trim();
+    if val.is_empty() {
+        return None;
+    }
+    let parsed = val.parse::<u64>().ok()?;
+    Some(parsed.clamp(SPARSE_BUDGET_MIN_US, SPARSE_BUDGET_MAX_US) as u32)
+}
+
 /// Consecutive fast frames at TOP required after a governor miss (`misses > 0`) before `gov_x16` begins decaying back
 /// toward [`DOWN_GUESS_X16`]: strictly above short heavy bursts so genuinely heavy workloads stay stably at TOP, while
 /// a single boot-time miss can no longer pin the GPU at TOP (and vCPU `uclamp.min 1024`) for the entire session.
@@ -497,6 +514,9 @@ impl Policy {
             mode,
             budget_us: 8333,
             slow_budget_us: 16667,
+            sparse_budget_us: parse_sparse_budget_us(
+                std::env::var("ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US").ok().as_deref(),
+            ),
             ratio_x16: 64,
             fit_pct: 80,
             down_frames: 8,
@@ -508,6 +528,11 @@ impl Policy {
             bg_bound_us: 50_000,
             ..Policy::default()
         }
+    }
+
+    /// Sets the optional sparse-cadence cap on `slow_budget_us` (clamped to `4_000..=16_667 us`).
+    pub fn set_sparse_budget_us(&mut self, us: Option<u64>) {
+        self.sparse_budget_us = us.map(|v| v.clamp(SPARSE_BUDGET_MIN_US, SPARSE_BUDGET_MAX_US) as u32);
     }
 
     /// Use the guest's refresh when no explicit work-interval deadline is available.
@@ -717,10 +742,15 @@ impl Policy {
         if deadline_us != 0 {
             budget = deadline_us.max(1000);
         } else if !in_touch_hold && !in_anim {
+            let slow_cap = if self.mode == Mode::Deadline && gap_us <= SPARSE_INTERVAL_MAX_US {
+                self.sparse_budget_us.map_or(self.slow_budget_us, |s| self.slow_budget_us.min(s))
+            } else {
+                self.slow_budget_us
+            };
             if !cold && self.interval_us > SLOW_INTERVAL_US {
-                budget = self.interval_us.min(self.slow_budget_us);
+                budget = self.interval_us.min(slow_cap);
             } else if cold && gap_us < self.quiet_us as u64 {
-                budget = (gap_us as u32).min(self.slow_budget_us);
+                budget = (gap_us as u32).min(slow_cap);
             }
         }
         let fit = self.fit(budget);

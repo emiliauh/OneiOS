@@ -248,10 +248,12 @@ pub struct Counts {
     /// DHCP requests the bridge answered, and the answers the guest took (its receive function said true).
     dhcp_answered: AtomicU64,
     dhcp_taken: AtomicU64,
-    /// Frames written to the tap, writes that failed, and the last failure's errno.
+    /// Frames written to the tap, writes that failed, the last failure's errno, and outbound IPv4/IPv6 frames
+    /// whose TTL/Hop Limit was incremented by 1 before tap write.
     to_tap: AtomicU64,
     tap_errors: AtomicU64,
     tap_last_errno: AtomicU64,
+    ttl_compensated: AtomicU64,
     /// Frames read from the tap, and of them handed to the guest, dropped (its receive ring full), and oversize (> 1514 B).
     from_tap: AtomicU64,
     to_guest: AtomicU64,
@@ -318,7 +320,8 @@ impl Counts {
     pub fn line(&self, seconds: u64) -> Option<String> {
         let g: Vec<u64> = self.from_guest.iter().map(Counts::take).collect();
         let (answered, taken) = (Counts::take(&self.dhcp_answered), Counts::take(&self.dhcp_taken));
-        let (to_tap, errors) = (Counts::take(&self.to_tap), Counts::take(&self.tap_errors));
+        let (to_tap, errors, ttl_comp) =
+            (Counts::take(&self.to_tap), Counts::take(&self.tap_errors), Counts::take(&self.ttl_compensated));
         let last = self.tap_last_errno.load(Ordering::Relaxed);
         let (from_tap, to_guest, dropped, oversize) = (
             Counts::take(&self.from_tap),
@@ -333,7 +336,7 @@ impl Counts {
             Counts::take(&self.relay_dropped),
             Counts::take(&self.dns_relay_failed),
         );
-        if total == 0 && from_tap == 0 && answered == 0 && relay_answers == 0 && relay_dropped == 0 {
+        if total == 0 && from_tap == 0 && answered == 0 && relay_answers == 0 && relay_dropped == 0 && ttl_comp == 0 {
             return None;
         }
         let back: Vec<u64> = self.back.iter().map(Counts::take).collect();
@@ -377,7 +380,7 @@ impl Counts {
         Some(
             format!(
                 "net: {seconds} s: from the guest {total} (arp {}, dhcp {}, dns {}, tcp syn {}, ipv4 other {}, ipv6 {}, other \
-                 {}); dhcp answered {answered}, taken {taken}; to the tap {to_tap} ({errors} failed{}); from the tap \
+                 {}); dhcp answered {answered}, taken {taken}; to the tap {to_tap} ({errors} failed{}); ttl_comp {ttl_comp}; from the tap \
                  {from_tap}: to the guest {to_guest}, dropped {dropped}{oversize_part}",
                 g[0],
                 g[1],
@@ -1297,7 +1300,9 @@ impl Net {
                 return Ok(());
             }
         }
-        compensate_forwarded_hop_limit(frame, Some(self.config.host_ip.to_be_bytes()));
+        if compensate_forwarded_hop_limit(frame, Some(self.config.host_ip.to_be_bytes())) {
+            self.counts.ttl_compensated.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: `frame` is a readable buffer of its length.
         if unsafe { libc::write(self.fd.as_raw_fd(), frame.as_ptr().cast(), frame.len()) } < 0 {
             let e = errno();
@@ -1714,5 +1719,36 @@ mod counts_tests {
         assert!(!compensate_forwarded_hop_limit(&mut boundary, None));
         boundary[14 + 7] = 255;
         assert!(!compensate_forwarded_hop_limit(&mut boundary, None));
+    }
+
+    #[test]
+    fn ttl_compensated_counter_tracks_send_eth_and_resets_in_line() {
+        let (mine, wire) = xh_core::fd::socket_pair(libc::SOCK_DGRAM | libc::SOCK_CLOEXEC).unwrap();
+        let cfg = NetConfig::default();
+        let net = Net::open_fd(&cfg, mine, Arc::new(|_| true)).unwrap();
+
+        // Forwarded IPv4 frame (dst 8.8.8.8, TTL 64) increments ttl_compensated.
+        let fwd = make_eth_ipv4([8, 8, 8, 8], 64, 1);
+        assert_eq!(net.send(&fwd), Ok(()));
+        // Host-local IPv4 frame (dst host_ip, TTL 64) is NOT compensated.
+        let local = make_eth_ipv4(cfg.host_ip.to_be_bytes(), 64, 2);
+        assert_eq!(net.send(&local), Ok(()));
+
+        let mut wire_buf = [0u8; 2048];
+        // SAFETY: `wire_buf` is valid for its full length.
+        let _ = unsafe { libc::recv(wire.as_raw_fd(), wire_buf.as_mut_ptr().cast(), wire_buf.len(), 0) };
+        // SAFETY: `wire_buf` is valid for its full length.
+        let _ = unsafe { libc::recv(wire.as_raw_fd(), wire_buf.as_mut_ptr().cast(), wire_buf.len(), 0) };
+
+        let line = net.counts.line(60).unwrap();
+        assert!(line.contains("; ttl_comp 1;"), "{line}");
+
+        // Next reporting interval resets ttl_comp back to 0.
+        assert_eq!(net.send(&local), Ok(()));
+        // SAFETY: `wire_buf` is valid for its full length.
+        let _ = unsafe { libc::recv(wire.as_raw_fd(), wire_buf.as_mut_ptr().cast(), wire_buf.len(), 0) };
+        let next = net.counts.line(60).unwrap();
+        assert!(next.contains("; ttl_comp 0;"), "{next}");
+        drop(net);
     }
 }

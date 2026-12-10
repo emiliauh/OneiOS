@@ -1604,9 +1604,9 @@ fn host_device() {
     // The S25 Ultra: 1440x3120@120 panel fallback, a 1320x2860 @3x frame (subtype 2868, corner-radius 17) at 120 Hz,
     // built-in side keys, deferred libmalloc reclaim, background job disables, oneios-fault-around=8, S Pen, hardware
     // encoder, deadline A830 GPU pacing + 1200 ms anim hold, display-ack=done, 200 ms CPU UI hold, opt-in V54 DT +
-    // UI/cell dylibs, 1792M reserve, 60 s idle trim, auto data-store sizing, live host-storage statfs clamping,
+    // UI/cell dylibs, 2048M reserve, 60 s idle trim, auto data-store sizing, live host-storage statfs clamping,
     // clocks-top=oneui, thermal-cap-uclamp-max=512 (60 s dwell), and SoC thermal + Oryon CPU placement + UI thread hold
-    // + self-mlock + unchanged flush skip + 120 Hz LTPO min-Hz environment defaults (set by the session, not here).
+    // + self-mlock + unchanged flush skip + 120 Hz LTPO min-Hz + sparse deadline + sysfs torch/sensor stub defaults.
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
@@ -1619,7 +1619,8 @@ fn host_device() {
     assert!(c.touch_exclusive);
     assert!(!c.display_ack_send && !c.display_zero_copy && c.gpu_level == GpuLevel::Deadline);
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 200, 20));
-    assert_eq!(c.ram_session_reserve, 1792 << 20);
+    assert_eq!(c.ram_session_reserve, 2048 << 20);
+    assert!(c.cell_fresh_pdu);
     assert_eq!(c.ram_view, RAM_VIEW_AUTO);
     assert_eq!(c.memory_class, MemoryClass::Auto);
     assert_eq!(c.task_trim_idle, 60);
@@ -1663,6 +1664,8 @@ fn host_device() {
             && c.boot_args.contains("oneios-button-haptics=1")
             && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
             && c.boot_args.contains("oneios-fault-around=8")
+            && c.boot_args.contains("sheng-vsync-grid=1")
+            && c.boot_args.contains("oneios-wifi-sae=1")
             && !c.boot_args.contains("oneios-disable-jobs-add=")
             && !c.boot_args.contains("oneios-cpufreq-classes=")
     );
@@ -1677,11 +1680,12 @@ fn host_device() {
     assert!(
         c.host_line.contains(
             "; defaults: panel-fallback=1440x3120@120, width=1320, height=2860, scale=3, hz=120, artwork-subtype=2868, corner-radius=17, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
-        ) && c.host_line.contains("oneios-fault-around=8")
+        ) && c.host_line.contains("oneios-fault-around=8 sheng-vsync-grid=1 oneios-wifi-sae=1")
             && c.host_line.contains("disable-jobs-add=.mediaanalysisd,")
             && c.host_line.contains(",.lskdd,.servicesintelligenced,.webkit.adattributiond,.powerlogHelperd")
-            && c.host_line.contains("display-ack=done, display-zero-copy=0, gpu-level=deadline, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200, sensors-hz=20, ram-session-reserve=1792M,")
+            && c.host_line.contains("display-ack=done, display-zero-copy=0, gpu-level=deadline, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200, sensors-hz=20, ram-session-reserve=2048M,")
             && c.host_line.contains("task-trim-idle=60,")
+            && c.host_line.contains("cell-fresh-pdu=1,")
             && c.host_line.contains("host-storage-statfs=1, cpufreq-classes=968,")
             && c.host_line.contains("thermal-cap-uclamp-max=512, thermal-cap-dwell-ms=60000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,48")
             && c.host_line.contains("ONEIOS_CPU_UI_HOLD_THREAD=1")
@@ -1689,18 +1693,21 @@ fn host_device() {
             && c.host_line.contains("ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2550")
             && c.host_line.contains("ONEIOS_AUDIO_PROBE_PREFILL=1")
-            && c.host_line.contains("ONEIOS_DISPLAY_MIN_HZ=120"),
+            && c.host_line.contains("ONEIOS_DISPLAY_MIN_HZ=120")
+            && c.host_line.contains("ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333")
+            && c.host_line.contains("ONEIOS_CAMERA_TORCH_SYSFS=1")
+            && c.host_line.contains("ONEIOS_CAMERA_SENSOR_STUB=1"),
         "{}",
         c.host_line
     );
-    // Default 120 Hz emits sheng-vsync=120 + sheng-vsync-fixed=1 (no sheng-vsync-grid=1 under display-ack=done); display-hz=60 still opts down.
+    // Default 120 Hz emits sheng-vsync=120 + sheng-vsync-fixed=1 and keeps sheng-vsync-grid=1 from boot-args-add; display-hz=60 still opts down.
     let mut s25u_disp_args = c.boot_args.clone();
     display_boot_args(&mut s25u_disp_args, BOOT_ARGS_SIZE, c.scale, c.hz, c.display_format, c.display_ack_send)
         .unwrap();
     assert!(
         s25u_disp_args.contains("sheng-vsync=120")
             && s25u_disp_args.contains("sheng-vsync-fixed=1")
-            && !s25u_disp_args.contains("sheng-vsync-grid=1"),
+            && s25u_disp_args.contains("sheng-vsync-grid=1"),
         "{s25u_disp_args}"
     );
     let cool60 = rig.finish_sets(Some(&props), None, &["display-hz=60"]).unwrap();

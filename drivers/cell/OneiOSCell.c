@@ -25,6 +25,7 @@
 #ifndef ONEIOS_CELL_TEST_PARAM_H
 #include <sys/select.h>
 #include <sys/vnode.h>
+#include <kern/clock.h>
 #endif
 #include <miscfs/devfs/devfs.h>
 #include <kern/locks.h>
@@ -76,6 +77,32 @@ int oneios_test_uiomove_in(void *dst, int n, struct uio *uio);
 #define OB_CELL_MINOR_SMS    1
 #define OB_CELL_MINOR_VOICE  2
 #define OC_IPC_RING_CAP      32u
+#define OC_RAT_PENDING_NS    5000000000ULL
+
+#ifdef ONEIOS_CELL_TEST_PARAM_H
+static uint64_t oc_test_uptime_ns = 0ULL;
+void oneios_test_cell_set_uptime_ns(uint64_t ns);
+void
+oneios_test_cell_set_uptime_ns(uint64_t ns)
+{
+	oc_test_uptime_ns = ns;
+}
+static inline uint64_t
+oc_uptime_ns(void)
+{
+	return oc_test_uptime_ns;
+}
+#else
+static inline uint64_t
+oc_uptime_ns(void)
+{
+	uint64_t t = 0ULL;
+	uint64_t ns = 0ULL;
+	clock_get_uptime(&t);
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns;
+}
+#endif
 
 struct oc_ipc_ring {
 	struct ob_cell_ipc_frame items[OC_IPC_RING_CAP];
@@ -96,6 +123,10 @@ static struct {
 	bool have_rf_state;
 	bool have_pdp_config;
 	bool have_local_info;
+	bool rat_pref_pending;
+	uint8_t pending_rat_pref;
+	uint8_t pending_nr_sa;
+	uint64_t pending_rat_deadline_ns;
 	void *node;
 	void *sms_node;
 	void *voice_node;
@@ -152,15 +183,36 @@ oc_ring_push_locked(struct oc_ipc_ring *ring, uint16_t msg_type, const uint8_t *
 }
 
 static void
-oc_zero_local_info_locked(void)
+oc_zero_local_info_locked(bool clear_prefs)
 {
-	uint32_t seq = oc.local_info.seq;
-	memset(&oc.local_info, 0, sizeof(oc.local_info));
-	ob_cell_local_info_init(&oc.local_info);
-	if (oc.have_local_info) {
-		oc.local_info.seq = seq + 1u;
+	if (clear_prefs) {
+		uint32_t seq = oc.local_info.seq;
+		bool had = oc.have_local_info;
+		memset(&oc.local_info, 0, sizeof(oc.local_info));
+		ob_cell_local_info_init(&oc.local_info);
+		if (had) {
+			oc.local_info.seq = seq + 1u;
+		}
+		oc.have_local_info = false;
+		oc.rat_pref_pending = false;
+		oc.pending_rat_pref = OB_CELL_RAT_PREF_5G_AUTO;
+		oc.pending_nr_sa = 1u;
+		oc.pending_rat_deadline_ns = 0ULL;
+		return;
 	}
-	oc.have_local_info = false;
+	bool changed = (oc.local_info.flags != 0u || oc.local_info.tac != 0u ||
+	    oc.local_info.pci != 0u || oc.local_info.cell_id != 0u ||
+	    oc.local_info.msisdn[0] != '\0');
+	memset(oc.local_info.msisdn, 0, sizeof(oc.local_info.msisdn));
+	oc.local_info.tac = 0u;
+	oc.local_info.cell_id = 0u;
+	oc.local_info.pci = 0u;
+	oc.local_info.flags = 0u;
+	oc.local_info.version = OB_CELL_LOCAL_INFO_VERSION;
+	if (changed || !oc.have_local_info) {
+		oc.local_info.seq = oc.local_info.seq + 1u;
+	}
+	oc.have_local_info = true;
 }
 
 bool
@@ -185,6 +237,10 @@ oneios_cell_shutdown(void)
 	oc.have_rf_state = false;
 	oc.have_pdp_config = false;
 	oc.have_local_info = false;
+	oc.rat_pref_pending = false;
+	oc.pending_rat_pref = OB_CELL_RAT_PREF_5G_AUTO;
+	oc.pending_nr_sa = 1u;
+	oc.pending_rat_deadline_ns = 0ULL;
 	memset(&oc.local_info, 0, sizeof(oc.local_info));
 	lck_mtx_unlock(&oc_lock);
 }
@@ -411,13 +467,31 @@ oneios_cell_rx(void *context __unused, uint16_t type, const uint8_t *payload, ui
 		if (!ob_cell_local_info_from_payload(payload, length, &next_local)) {
 			return;
 		}
+		uint64_t now_ns = oc_uptime_ns();
 		lck_mtx_lock(&oc_lock);
-		if (oc.have_state &&
-		    (oc.state.sim_state == OB_CELL_SIM_ABSENT || oc.state.reg_state == OB_CELL_REG_NOT_REG)) {
-			oc_zero_local_info_locked();
+		if (oc.have_state && oc.state.sim_state == OB_CELL_SIM_ABSENT) {
+			oc_zero_local_info_locked(true);
 			wakeup(&oc.local_info);
 			lck_mtx_unlock(&oc_lock);
 			return;
+		}
+		if (oc.have_state && oc.state.reg_state == OB_CELL_REG_NOT_REG) {
+			oc_zero_local_info_locked(false);
+			wakeup(&oc.local_info);
+			lck_mtx_unlock(&oc_lock);
+			return;
+		}
+		if (oc.rat_pref_pending) {
+			bool host_matches = (next_local.rat_pref == oc.pending_rat_pref &&
+			    next_local.nr_sa_enabled == oc.pending_nr_sa);
+			bool expired = (now_ns >= oc.pending_rat_deadline_ns);
+			if (host_matches || expired) {
+				oc.rat_pref_pending = false;
+				oc.pending_rat_deadline_ns = 0ULL;
+			} else {
+				next_local.rat_pref = oc.pending_rat_pref;
+				next_local.nr_sa_enabled = oc.pending_nr_sa;
+			}
 		}
 		if (oc.have_local_info && ob_cell_local_infos_equal(&oc.local_info, &next_local)) {
 			lck_mtx_unlock(&oc_lock);
@@ -437,8 +511,11 @@ oneios_cell_rx(void *context __unused, uint16_t type, const uint8_t *payload, ui
 		return;
 	}
 	lck_mtx_lock(&oc_lock);
-	if (next.sim_state == OB_CELL_SIM_ABSENT || next.reg_state == OB_CELL_REG_NOT_REG) {
-		oc_zero_local_info_locked();
+	if (next.sim_state == OB_CELL_SIM_ABSENT) {
+		oc_zero_local_info_locked(true);
+		wakeup(&oc.local_info);
+	} else if (next.reg_state == OB_CELL_REG_NOT_REG) {
+		oc_zero_local_info_locked(false);
 		wakeup(&oc.local_info);
 	}
 	if (oc.have_state && ob_cell_states_equal(&oc.state, &next)) {
@@ -870,6 +947,7 @@ oneios_cell_set_rat(const struct ob_cell_set_rat *in)
 		label_len = OB_CELL_RAT_LABEL_MAX - 1u;
 	}
 
+	uint64_t now_ns = oc_uptime_ns();
 	lck_mtx_lock(&oc_lock);
 	oc.local_info.rat_pref = msg.rat_pref;
 	if (msg.nr_sa_enabled <= 1u) {
@@ -878,6 +956,10 @@ oneios_cell_set_rat(const struct ob_cell_set_rat *in)
 	sa_now = oc.local_info.nr_sa_enabled;
 	oc.local_info.seq = oc.local_info.seq + 1u;
 	oc.have_local_info = true;
+	oc.rat_pref_pending = true;
+	oc.pending_rat_pref = msg.rat_pref;
+	oc.pending_nr_sa = sa_now;
+	oc.pending_rat_deadline_ns = now_ns + OC_RAT_PENDING_NS;
 	memset(oc.mgr_state.preferred_rat, 0, sizeof(oc.mgr_state.preferred_rat));
 	memcpy(oc.mgr_state.preferred_rat, rat_label, label_len);
 	oc.mgr_state.seq = oc.mgr_state.seq + 1u;
@@ -1321,6 +1403,10 @@ oneios_cell_start(void)
 	oc.have_rf_state = false;
 	oc.have_pdp_config = false;
 	oc.have_local_info = false;
+	oc.rat_pref_pending = false;
+	oc.pending_rat_pref = OB_CELL_RAT_PREF_5G_AUTO;
+	oc.pending_nr_sa = 1u;
+	oc.pending_rat_deadline_ns = 0ULL;
 	memset(&oc.sms_ring, 0, sizeof(oc.sms_ring));
 	memset(&oc.voice_ring, 0, sizeof(oc.voice_ring));
 	oc.ready = true;

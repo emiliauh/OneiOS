@@ -14,11 +14,12 @@ use crate::meta::{
     set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
     FLASH_MODE_OFF, FLASH_MODE_TORCH,
 };
+use crate::proto::OC_FACING_BACK;
 use crate::util::verbose;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -326,6 +327,7 @@ struct Buffer {
 
 struct Stream {
     session: *mut AIBinder,
+    opening: bool,
     running: bool,
     submitting: bool,
     hal_buffers: bool,
@@ -358,6 +360,7 @@ unsafe impl Send for Stream {}
 
 static STREAM: Mutex<Stream> = Mutex::new(Stream {
     session: null_mut(),
+    opening: false,
     running: false,
     submitting: false,
     hal_buffers: false,
@@ -646,7 +649,157 @@ fn submit() {
 
 // ---- the back end ------------------------------------------------------------------------------------------------
 type CheckService = extern "C" fn(*const c_char) -> *mut AIBinder;
+type AddService = extern "C" fn(*mut AIBinder, *const c_char) -> i32;
 type MarkVintf = extern "C" fn(*mut AIBinder);
+type FromServiceSpecificError = extern "C" fn(i32) -> *mut AStatus;
+
+static SENSOR_VINTF: OnceLock<usize> = OnceLock::new();
+static SENSOR_FROM_SSE: OnceLock<usize> = OnceLock::new();
+static SENSOR_EVENT_QUEUE_CLASS: OnceLock<usize> = OnceLock::new();
+static SENSOR_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn log_sensor_call(iface: &str, code: u32) {
+    if SENSOR_LOG_COUNT.load(Ordering::Relaxed) < 16 && SENSOR_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+        cam_log!("hal: sensor stub: {iface} code={code}");
+    }
+}
+
+fn reply_service_error(out: *mut AParcel, err: i32) {
+    // SAFETY: `SENSOR_FROM_SSE` is populated before any sensor binder transaction runs; status is deleted after write.
+    unsafe {
+        let Some(&sym) = SENSOR_FROM_SSE.get() else {
+            reply_ok(out);
+            return;
+        };
+        let from_sse: FromServiceSpecificError = std::mem::transmute(sym);
+        let status = from_sse(err);
+        if !status.is_null() {
+            AParcel_writeStatusHeader(out, status);
+            AStatus_delete(status);
+        }
+    }
+}
+
+extern "C" fn sensor_event_queue_transact(_: *mut AIBinder, code: u32, _: *const AParcel, out: *mut AParcel) -> i32 {
+    log_sensor_call("IEventQueue", code);
+    match code {
+        EVENT_QUEUE_TX_DISABLE_SENSOR | EVENT_QUEUE_TX_ENABLE_SENSOR => reply_ok(out),
+        AIDL_TX_INTERFACE_VERSION => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(SENSOR_V1_VERSION);
+        }
+        AIDL_TX_INTERFACE_HASH => {
+            reply_ok(out);
+            AParcelRef(out).write_string(SENSOR_V1_HASH);
+        }
+        _ => return STATUS_UNKNOWN_TRANSACTION,
+    }
+    STATUS_OK
+}
+
+extern "C" fn sensor_manager_transact(_: *mut AIBinder, code: u32, _: *const AParcel, out: *mut AParcel) -> i32 {
+    log_sensor_call("ISensorManager", code);
+    match code {
+        SENSOR_TX_CREATE_ASHMEM_DIRECT_CHANNEL | SENSOR_TX_CREATE_GRALLOC_DIRECT_CHANNEL => {
+            reply_service_error(out, -libc::EINVAL);
+        }
+        SENSOR_TX_CREATE_EVENT_QUEUE => {
+            let Some(&eq_class) = SENSOR_EVENT_QUEUE_CLASS.get() else {
+                reply_service_error(out, -libc::ENOSYS);
+                return STATUS_OK;
+            };
+            let Some(&vintf_sym) = SENSOR_VINTF.get() else {
+                reply_service_error(out, -libc::ENOSYS);
+                return STATUS_OK;
+            };
+            // SAFETY: valid `IEventQueue` class and `AIBinder_markVintfStability`; mark VINTF before writing binder.
+            unsafe {
+                let eq = AIBinder_new(eq_class as *const AIBinderClass, null_mut());
+                if eq.is_null() {
+                    reply_service_error(out, -libc::ENOMEM);
+                    return STATUS_OK;
+                }
+                let vintf: MarkVintf = std::mem::transmute(vintf_sym);
+                vintf(eq);
+                reply_ok(out);
+                AParcelRef(out).write_binder(eq);
+                AIBinder_decStrong(eq);
+            }
+        }
+        SENSOR_TX_GET_DEFAULT_SENSOR => reply_service_error(out, -libc::ENOENT),
+        SENSOR_TX_GET_SENSOR_LIST => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(0);
+        }
+        AIDL_TX_INTERFACE_VERSION => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(SENSOR_V1_VERSION);
+        }
+        AIDL_TX_INTERFACE_HASH => {
+            reply_ok(out);
+            AParcelRef(out).write_string(SENSOR_V1_HASH);
+        }
+        _ => return STATUS_UNKNOWN_TRANSACTION,
+    }
+    STATUS_OK
+}
+
+/// Registers a lightweight VINTF-stable `android.frameworks.sensorservice.ISensorManager/default` stub in
+/// takeover mode when `ONEIOS_CAMERA_SENSOR_STUB=1`, preventing vendor camera provider `DEVICE_OPEN` loops.
+fn register_missing_sensor_service_stub() -> usize {
+    let env_stub = std::env::var("ONEIOS_CAMERA_SENSOR_STUB").as_deref() == Ok("1");
+    if !should_register_sensor_stub(system_server_running(), env_stub) {
+        return 0;
+    }
+    let (Some(check), Some(add), Some(vintf), Some(from_sse)) = (
+        crate::android::platform_symbol(c"AServiceManager_checkService"),
+        crate::android::platform_symbol(c"AServiceManager_addService"),
+        crate::android::platform_symbol(c"AIBinder_markVintfStability"),
+        crate::android::platform_symbol(c"AStatus_fromServiceSpecificError"),
+    ) else {
+        cam_log!("hal: sensor stub: skipped (missing libbinder_ndk symbols)");
+        return 0;
+    };
+    let _ = SENSOR_VINTF.set(vintf as usize);
+    let _ = SENSOR_FROM_SSE.set(from_sse as usize);
+    let instance = CString::new(SENSOR_MANAGER_INSTANCE).unwrap();
+    let mgr_desc = CString::new(SENSOR_MANAGER).unwrap();
+    let eq_desc = CString::new(SENSOR_EVENT_QUEUE).unwrap();
+    // SAFETY: valid C strings and libbinder_ndk symbols; retained strong ref is released in `HalBackend::drop`.
+    unsafe {
+        let check: CheckService = std::mem::transmute(check);
+        let existing = check(instance.as_ptr());
+        if !existing.is_null() {
+            AIBinder_decStrong(existing);
+            cam_log!("hal: sensor stub: ISensorManager/default=present");
+            return 0;
+        }
+        let eq_class =
+            AIBinder_Class_define(eq_desc.as_ptr(), class_create, class_destroy, sensor_event_queue_transact);
+        let mgr_class = AIBinder_Class_define(mgr_desc.as_ptr(), class_create, class_destroy, sensor_manager_transact);
+        if eq_class.is_null() || mgr_class.is_null() {
+            cam_log!("hal: sensor stub: class-null");
+            return 0;
+        }
+        let _ = SENSOR_EVENT_QUEUE_CLASS.set(eq_class as usize);
+        let binder = AIBinder_new(mgr_class, null_mut());
+        if binder.is_null() {
+            cam_log!("hal: sensor stub: binder-null");
+            return 0;
+        }
+        let vintf: MarkVintf = std::mem::transmute(vintf);
+        vintf(binder);
+        let add: AddService = std::mem::transmute(add);
+        let rc = add(binder, instance.as_ptr());
+        if rc != STATUS_OK {
+            AIBinder_decStrong(binder);
+            cam_log!("hal: sensor stub: ISensorManager/default=add-failed({rc})");
+            return 0;
+        }
+        cam_log!("hal: sensor stub: ISensorManager/default=stubbed");
+        binder as usize
+    }
+}
 
 /// The provider-HAL back end: its binder objects (the set-up of `hal_init`) and the request thread.
 #[derive(Default)]
@@ -657,6 +810,7 @@ pub struct HalBackend {
     provider: usize,
     callback: usize,
     provider_callback: usize,
+    sensor_manager: usize,
     devices: Vec<(String, usize)>,
     submitter: Option<JoinHandle<()>>,
     /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
@@ -686,6 +840,9 @@ impl HalBackend {
             return Err(libc::ENOSYS);
         };
         let _ = BUFFER_HANDLE.set(handle as usize);
+        if self.sensor_manager == 0 {
+            self.sensor_manager = register_missing_sensor_service_stub();
+        }
         // SAFETY: the platform functions by their C signatures; the classes live for the process's life.
         unsafe {
             let check: CheckService = std::mem::transmute(check);
@@ -785,6 +942,7 @@ impl HalBackend {
         st.base_settings = Vec::new();
         st.active_id.clear();
         st.torch_level = 0;
+        st.opening = false;
     }
 
     fn log_stage_time(camera_id: &str, stage: &str, started: Instant, failed: bool) {
@@ -803,6 +961,14 @@ impl HalBackend {
         fps: [i32; 2],
     ) -> Result<(), &'static str> {
         let callback = self.callback as *mut AIBinder;
+        if camera.facing == OC_FACING_BACK && sysfs_torch_lit() {
+            let _ = force_sysfs_torch_off(self.torch_sysfs.take().as_deref());
+            let mut st = stream();
+            if st.torch_level == 0 {
+                st.torch_level = 1000;
+            }
+            cam_log!("hal: camera {}: released sysfs torch ({}/1000) for CamX takeover", camera.id, st.torch_level);
+        }
         let t_open = Instant::now();
         cam_log!("hal: camera {}: calling DEVICE_OPEN", camera.id);
         let Some(reply) = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)) else {
@@ -1073,8 +1239,11 @@ impl Backend for HalBackend {
             st.lock_err_logged = false;
             st.sink = Some(sink);
             st.stamps = [(u32::MAX, u64::MAX); 64];
+            st.opening = true;
         }
-        let failed = match self.open(camera, device, physical_id, [fps_lo, fps_hi]) {
+        let open_res = self.open(camera, device, physical_id, [fps_lo, fps_hi]);
+        stream().opening = false;
+        let failed = match open_res {
             Err("") => {
                 stream().sink = None;
                 return Err(libc::EBUSY); // open refused: in use, or the HAL said no
@@ -1187,6 +1356,30 @@ fn set_torch_with(
     {
         return Ok(());
     }
+    let (opening, rear_streaming) = {
+        let st = stream();
+        (st.opening, st.running && (st.active_id == camera.id || st.active_id == torch_id))
+    };
+    let env_sysfs = std::env::var("ONEIOS_CAMERA_TORCH_SYSFS").as_deref() == Ok("1");
+    if should_use_sysfs_torch(opening, env_sysfs, system_server_running(), rear_streaming) {
+        if level == 0 {
+            *torch_device_id = None;
+            let prev_sysfs = torch_sysfs.take();
+            let _ = force_sysfs_torch_off(prev_sysfs.as_deref());
+            *last_applied = Some((torch_id.to_owned(), 0));
+            stream().torch_level = 0;
+            cam_log!("hal: camera {} torch 0/1000 via sysfs", camera.id);
+            return Ok(());
+        }
+        if let Some(path) = set_sysfs_torch(level, torch_sysfs.as_deref()) {
+            cam_log!("hal: camera {} torch {level}/1000 via sysfs {path}", camera.id);
+            *torch_sysfs = Some(path);
+            *last_applied = Some((torch_id.to_owned(), target_strength));
+            stream().torch_level = level;
+            return Ok(());
+        }
+        return Err(libc::EIO);
+    }
     let device = devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder);
     if level == 0 {
         let aidl_ok = device.is_some_and(|dev| {
@@ -1205,6 +1398,7 @@ fn set_torch_with(
         };
         if aidl_ok || prev_sysfs.is_some() || sysfs_ok {
             *last_applied = Some((torch_id.to_owned(), 0));
+            stream().torch_level = 0;
             cam_log!("hal: camera {torch_id} torch off{}", if !aidl_ok && sysfs_ok { " (sysfs failsafe)" } else { "" });
             return Ok(());
         }
@@ -1247,6 +1441,7 @@ fn set_torch_with(
             }
         }
         *last_applied = Some((torch_id.to_owned(), target_strength));
+        stream().torch_level = level;
         cam_log!(
             "hal: camera {} torch {level}/1000 (strength {target_strength}/{})",
             camera.id,
@@ -1258,6 +1453,7 @@ fn set_torch_with(
         cam_log!("hal: camera {} torch {level}/1000 via sysfs {path}", camera.id);
         *torch_sysfs = Some(path);
         *last_applied = Some((torch_id.to_owned(), target_strength));
+        stream().torch_level = level;
         return Ok(());
     }
     Err(if device.is_none() { libc::ENODEV } else { libc::EIO })
@@ -1268,16 +1464,28 @@ fn torch_drop_cleanup(
     torch_device_id: &mut Option<String>,
     torch_sysfs: &mut Option<String>,
 ) {
+    let (opening, running) = {
+        let st = stream();
+        (st.opening, st.running)
+    };
+    let env_sysfs = std::env::var("ONEIOS_CAMERA_TORCH_SYSFS").as_deref() == Ok("1");
+    let use_sysfs = should_use_sysfs_torch(opening, env_sysfs, system_server_running(), running);
     let mut aidl_ok = true;
     if let Some(id) = torch_device_id.take() {
-        aidl_ok = devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder).is_some_and(|device| {
-            call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false)).is_some()
-        });
+        aidl_ok = if use_sysfs {
+            false
+        } else {
+            devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder).is_some_and(|device| {
+                call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false))
+                    .is_some()
+            })
+        };
     }
     let prev_sysfs = torch_sysfs.take();
-    if !aidl_ok || prev_sysfs.is_some() || sysfs_torch_lit() {
+    if use_sysfs || !aidl_ok || prev_sysfs.is_some() || sysfs_torch_lit() {
         let _ = force_sysfs_torch_off(prev_sysfs.as_deref());
     }
+    stream().torch_level = 0;
     for (_, ptr) in devices.drain(..) {
         if ptr != 0 {
             // SAFETY: each owned device binder reference released once on drop.
@@ -1324,7 +1532,7 @@ unsafe impl Send for HalTorchControl {}
 impl Drop for HalBackend {
     fn drop(&mut self) {
         torch_drop_cleanup(&mut self.devices, &mut self.torch_device_id, &mut self.torch_sysfs);
-        for ptr in [self.callback, self.provider_callback, self.provider] {
+        for ptr in [self.callback, self.provider_callback, self.provider, self.sensor_manager] {
             if ptr != 0 {
                 // SAFETY: each owned binder reference released once on drop.
                 unsafe { AIBinder_decStrong(ptr as *mut AIBinder) };

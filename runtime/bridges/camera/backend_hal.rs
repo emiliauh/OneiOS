@@ -52,10 +52,37 @@ pub const CALLBACK_NOTIFY: u32 = 0;
 pub const CALLBACK_RESULT: u32 = 1;
 pub const CALLBACK_REQUEST_BUFFERS: u32 = 2;
 pub const CALLBACK_RETURN_BUFFERS: u32 = 3;
-/// What every AIDL interface answers.
+/// What every AIDL interface answers (FIRST_CALL_TRANSACTION-relative for callback_transact, and raw transaction codes).
 pub const METHOD_INTERFACE_VERSION: u32 = 16_777_214;
 pub const METHOD_INTERFACE_HASH: u32 = 16_777_213;
 pub const FIRST_CALL_TRANSACTION: u32 = 1;
+pub const AIDL_TX_INTERFACE_VERSION: u32 = 16_777_215;
+pub const AIDL_TX_INTERFACE_HASH: u32 = 16_777_214;
+
+/// VINTF `android.frameworks.sensorservice.ISensorManager/default` stub constants (S25U `sensorservice-V1-ndk.so`).
+pub const SENSOR_MANAGER_INSTANCE: &str = "android.frameworks.sensorservice.ISensorManager/default";
+pub const SENSOR_MANAGER: &str = "android.frameworks.sensorservice.ISensorManager";
+pub const SENSOR_EVENT_QUEUE: &str = "android.frameworks.sensorservice.IEventQueue";
+pub const SENSOR_V1_HASH: &str = "8cdc9f2ea08fd57e6c60a600fea28a51a2ff12f9";
+pub const SENSOR_V1_VERSION: i32 = 1;
+pub const SENSOR_TX_CREATE_ASHMEM_DIRECT_CHANNEL: u32 = 1;
+pub const SENSOR_TX_CREATE_EVENT_QUEUE: u32 = 2;
+pub const SENSOR_TX_CREATE_GRALLOC_DIRECT_CHANNEL: u32 = 3;
+pub const SENSOR_TX_GET_DEFAULT_SENSOR: u32 = 4;
+pub const SENSOR_TX_GET_SENSOR_LIST: u32 = 5;
+pub const EVENT_QUEUE_TX_DISABLE_SENSOR: u32 = 1;
+pub const EVENT_QUEUE_TX_ENABLE_SENSOR: u32 = 2;
+
+/// Whether torch control should bypass AIDL RPCs and drive sysfs directly (during `DEVICE_OPEN` or when
+/// `ONEIOS_CAMERA_TORCH_SYSFS=1` in takeover mode, unless the target camera is already streaming).
+pub fn should_use_sysfs_torch(opening: bool, env_sysfs: bool, sys_server_up: bool, rear_streaming: bool) -> bool {
+    (opening || env_sysfs) && !sys_server_up && !rear_streaming
+}
+
+/// Whether `HalBackend::init()` should register the lightweight VINTF `ISensorManager/default` binder stub.
+pub fn should_register_sensor_stub(sys_server_up: bool, env_stub: bool) -> bool {
+    !sys_server_up && env_stub
+}
 pub const FORMAT_YCBCR_420_888: i32 = 0x23;
 pub const DATASPACE_JFIF: i32 = 0x08c2_0000;
 pub const MAX_BUFFERS: usize = 12;
@@ -1401,5 +1428,25 @@ pub(crate) mod tests {
         std::fs::write(&t0, "0\n").unwrap();
         assert!(!sysfs_torch_lit_at(&root));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sysfs_torch_and_sensor_stub_gates() {
+        // Never bypass AIDL while system_server is running or while the target rear camera is already streaming.
+        assert!(!should_use_sysfs_torch(true, true, true, false));
+        assert!(!should_use_sysfs_torch(true, true, false, true));
+        assert!(!should_use_sysfs_torch(false, false, false, false));
+
+        // Bypass AIDL during takeover when either opening is in flight or ONEIOS_CAMERA_TORCH_SYSFS=1.
+        assert!(should_use_sysfs_torch(true, false, false, false));
+        assert!(should_use_sysfs_torch(false, true, false, false));
+        assert!(should_use_sysfs_torch(true, true, false, false));
+
+        // ISensorManager stub only in takeover mode with ONEIOS_CAMERA_SENSOR_STUB=1.
+        assert!(!should_register_sensor_stub(true, true));
+        assert!(!should_register_sensor_stub(false, false));
+        assert!(should_register_sensor_stub(false, true));
+        assert_eq!(SENSOR_V1_HASH.len(), 40);
+        assert_eq!(SENSOR_V1_VERSION, 1);
     }
 }

@@ -64,7 +64,7 @@ pub const TABLE: &[HostDevice] = &[
             "hz=120",
             "artwork-subtype=2868",
             "corner-radius=17",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 sheng-vsync-grid=1 oneios-wifi-sae=1",
             "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd,.lskdd,.servicesintelligenced,.webkit.adattributiond,.powerlogHelperd",
             "pen=auto",
             "encoder=auto",
@@ -75,7 +75,7 @@ pub const TABLE: &[HostDevice] = &[
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=200",
             "sensors-hz=20",
-            "ram-session-reserve=1792M",
+            "ram-session-reserve=2048M",
             "ram-view=auto",
             "memory-class=auto",
             "task-trim-idle=60",
@@ -86,6 +86,7 @@ pub const TABLE: &[HostDevice] = &[
             "wifi-cell-if-no-wifi=1",
             "cell-iradio=1",
             "cell-pdp=1",
+            "cell-fresh-pdu=1",
             "display-bgrx-opaque=1",
             "wifi-mac=host",
             "product-name=auto",
@@ -117,6 +118,9 @@ pub const TABLE: &[HostDevice] = &[
             "ONEIOS_BRIGHT_MAX=2550",
             "ONEIOS_AUDIO_PROBE_PREFILL=1",
             "ONEIOS_DISPLAY_MIN_HZ=120",
+            "ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333",
+            "ONEIOS_CAMERA_TORCH_SYSFS=1",
+            "ONEIOS_CAMERA_SENSOR_STUB=1",
         ],
         takeover: true,
     },
@@ -579,11 +583,11 @@ mod tests {
         assert!(line(&f).ends_with("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
         let f = parse("ro.product.model=SM-S938B\nro.product.device=pa3q\nro.soc.model=SM8750\n");
         assert!(line(&f).starts_with("host: galaxy-s25-ultra (Galaxy S25 Ultra (SM-S938, SM8750)), matched by ro.product.model=SM-S938B; defaults: panel-fallback=1440x3120@120, width=1320, height=2860, scale=3, hz=120, artwork-subtype=2868, corner-radius=17, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"));
-        assert!(line(&f).contains("oneios-fault-around=8"));
+        assert!(line(&f).contains("oneios-fault-around=8 sheng-vsync-grid=1 oneios-wifi-sae=1"));
         assert!(line(&f).contains(",.lskdd,.servicesintelligenced,.webkit.adattributiond,.powerlogHelperd"));
-        assert!(line(&f).contains("display-ack=done, display-zero-copy=0, gpu-level=deadline, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200, sensors-hz=20, ram-session-reserve=1792M, ram-view=auto, memory-class=auto, task-trim-idle=60, ram-tasks-awake=150, data-store-size=auto, host-storage-statfs=1, cpufreq-classes=968,"));
-        assert!(line(&f).contains("cell-iradio=1, cell-pdp=1, display-bgrx-opaque=1, wifi-mac=host,"));
-        assert!(line(&f).ends_with("thermal-cap-uclamp-max=512, thermal-cap-dwell-ms=60000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,48, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1, ONEIOS_CPU_UI_HOLD_THREAD=1, ONEIOS_MLOCK_SELF=1, ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1, ONEIOS_BRIGHT_MAX=2550, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_DISPLAY_MIN_HZ=120"));
+        assert!(line(&f).contains("display-ack=done, display-zero-copy=0, gpu-level=deadline, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200, sensors-hz=20, ram-session-reserve=2048M, ram-view=auto, memory-class=auto, task-trim-idle=60, ram-tasks-awake=150, data-store-size=auto, host-storage-statfs=1, cpufreq-classes=968,"));
+        assert!(line(&f).contains("cell-iradio=1, cell-pdp=1, cell-fresh-pdu=1, display-bgrx-opaque=1, wifi-mac=host,"));
+        assert!(line(&f).ends_with("thermal-cap-uclamp-max=512, thermal-cap-dwell-ms=60000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,48, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1, ONEIOS_CPU_UI_HOLD_THREAD=1, ONEIOS_MLOCK_SELF=1, ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1, ONEIOS_BRIGHT_MAX=2550, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_DISPLAY_MIN_HZ=120, ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333, ONEIOS_CAMERA_TORCH_SYSFS=1, ONEIOS_CAMERA_SENSOR_STUB=1"));
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).contains("defaults: encoder=auto, session-mode=takeover, display-ack=send"));
         assert!(line(&f).ends_with(

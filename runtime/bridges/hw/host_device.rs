@@ -153,15 +153,17 @@ static TABLE: [HostDevice; 11] = [
     // Boot 3..12 tuning:
     // - display-zero-copy=0: use `display-present=ahb` AES tile diffing (~0.4 ms + unchanged-frame skip) instead of
     //   `XHDB`'s unconditional 9.64 MiB/frame CPU copy (`1.61-2.75 ms`).
-    // - ram-session-reserve=1792M, ram-view=auto, memory-class=auto, task-trim-idle=60, ram-tasks-awake=150: preserve
-    //   1792 MiB One UI / return headroom (avoiding premature soft-pressure trim churn while still preventing Boot 16's
-    //   host shortage seen at 1536M) while 60 s idle trim avoids 30 s periodic-daemon trim/refault churn.
+    // - ram-session-reserve=2048M, ram-view=auto, memory-class=auto, task-trim-idle=60, ram-tasks-awake=150: preserve
+    //   2048 MiB One UI / return headroom alongside `ONEIOS_MLOCK_SELF=1` accounting (128 MiB subtracted in
+    //   `FitTerms`), avoiding permanent `TRIM_PRESSED` churn while 60 s idle trim avoids 30 s periodic-daemon refaults.
     // - artwork-subtype=2868, corner-radius=17, width=1320, height=2860, scale=3, hz=120: iPhone 17 Pro Max @3x
-    //   geometry at 120 Hz (`sheng-vsync=120` + `sheng-vsync-fixed=1`); users can still opt into `display-hz=60`.
+    //   geometry at 120 Hz (`sheng-vsync=120` + `sheng-vsync-fixed=1` + `sheng-vsync-grid=1`); users can still opt
+    //   into `display-hz=60`.
     // - host-storage-statfs=1, cpufreq-classes=968 (`0x3c8` via DT property), wifi-cell-if-no-wifi=1, wifi-mac=host,
-    //   cell-iradio=1, cell-pdp=1, display-bgrx-opaque=1, s25u-ui=1, cell-ui=1, container-fix=1, and DT identity
-    //   properties (`product-*`, `board-id`, `soc-generation`, `island-notch-location`, `oled-display`,
-    //   `front-cam-offset`, `side-button-location`); `cell-baseband` and `display-rotation` remain off by default.
+    //   oneios-wifi-sae=1, cell-iradio=1, cell-pdp=1, cell-fresh-pdu=1, display-bgrx-opaque=1, s25u-ui=1, cell-ui=1,
+    //   container-fix=1, and DT identity properties (`product-*`, `board-id`, `soc-generation`, `island-notch-location`,
+    //   `oled-display`, `front-cam-offset`, `side-button-location`); `cell-baseband` and `display-rotation` remain off
+    //   by default.
     // DriftCore647/OneiOS-S25-Ultra (2c07baaf, SM-S938B sessions 1-19 on 2026-11-29..12-01, backported on metal2vulkan-rt):
     // - ONEIOS_CPU_FAST_FIRST=1 [F]: XNU fills P vCPUs from the lowest index, so placing P vCPUs fastest-first puts the
     //   busiest UI vCPUs on the 4.47 GHz Oryon prime cores instead of 3.53 GHz cores.
@@ -192,7 +194,10 @@ static TABLE: [HostDevice; 11] = [
     //   between bursty UI frames (propagated to `oneios-display` / `OneiOSDisplay` by `oneios_switch.sh`).
     // - ONEIOS_CPU_UI_HOLD_THREAD=1: carries the active `cpu-ui-hold-ms` floor onto running non-background iOS threads
     //   across bursty default/UI turns; ONEIOS_MLOCK_SELF=1: mlocks xnuhost's own exe/heap/stack mappings (up to 128 MiB)
-    //   after guest RAM lock; ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1: skips identical unchanged no-GPU scanout flushes (< 250 ms).
+    //   after guest RAM lock; ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1: skips identical unchanged no-GPU scanout flushes
+    //   across multi-buffer swapchains; ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333: caps sparse/10 Hz deadline budgets
+    //   at 8.33 ms so Governor frames lift cleanly to Mid; ONEIOS_CAMERA_TORCH_SYSFS=1 + ONEIOS_CAMERA_SENSOR_STUB=1:
+    //   sysfs torch + stubbed sensor manager on S25U HALs.
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -208,7 +213,7 @@ static TABLE: [HostDevice; 11] = [
             "hz=120",
             "artwork-subtype=2868",
             "corner-radius=17",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 sheng-vsync-grid=1 oneios-wifi-sae=1",
             "disable-jobs-add=.mediaanalysisd,.mediaanalysisd.service,.intelligenceflowd,.intelligenceplatformd,.PerfPowerServices,.biomed,.sirittsd,.modelcatalogd,.gpsd,.lskdd,.servicesintelligenced,.webkit.adattributiond,.powerlogHelperd",
             "pen=auto",
             "encoder=auto",
@@ -219,7 +224,7 @@ static TABLE: [HostDevice; 11] = [
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=200",
             "sensors-hz=20",
-            "ram-session-reserve=1792M",
+            "ram-session-reserve=2048M",
             "ram-view=auto",
             "memory-class=auto",
             "task-trim-idle=60",
@@ -230,6 +235,7 @@ static TABLE: [HostDevice; 11] = [
             "wifi-cell-if-no-wifi=1",
             "cell-iradio=1",
             "cell-pdp=1",
+            "cell-fresh-pdu=1",
             "display-bgrx-opaque=1",
             "wifi-mac=host",
             "product-name=auto",
@@ -261,6 +267,9 @@ static TABLE: [HostDevice; 11] = [
             "ONEIOS_BRIGHT_MAX=2550",
             "ONEIOS_AUDIO_PROBE_PREFILL=1",
             "ONEIOS_DISPLAY_MIN_HZ=120",
+            "ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333",
+            "ONEIOS_CAMERA_TORCH_SYSFS=1",
+            "ONEIOS_CAMERA_SENSOR_STUB=1",
         ],
         takeover: true,
     },

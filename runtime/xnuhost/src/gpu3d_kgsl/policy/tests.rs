@@ -1581,3 +1581,83 @@ fn steady_10hz_cold_updates_widen_budget_and_stay_off_top() {
     let (_, f_touch) = p.frame_start(Class::Render, t, 0);
     assert_eq!(f_touch.budget_us, 8333);
 }
+
+#[test]
+fn sparse_budget_lifts_governor_trap_and_preserves_idle_drop() {
+    assert_eq!(parse_sparse_budget_us(None), None);
+    assert_eq!(parse_sparse_budget_us(Some("")), None);
+    assert_eq!(parse_sparse_budget_us(Some("abc")), None);
+    assert_eq!(parse_sparse_budget_us(Some("1000")), Some(4_000));
+    assert_eq!(parse_sparse_budget_us(Some("8333")), Some(8_333));
+    assert_eq!(parse_sparse_budget_us(Some("25000")), Some(16_667));
+
+    let setup = |sparse: Option<u64>| {
+        let mut p = Policy::new(Mode::Deadline);
+        p.set_sparse_budget_us(sparse);
+        p.ratio_x16 = 120; // S25U 160-1200 MHz
+        p.configure_mid(26); // ~734 MHz (1200 / 734 * 16 ~= 26)
+        p.top_us = 2_400;
+        p.level = Level::Governor;
+        p.told = Level::Governor;
+        p
+    };
+
+    // 1. Default (`None`): 10 Hz / sparse 45-100 ms intervals widen to 16667 us (fit 13333 us), so 9.5 ms
+    // Governor frames stay below fit and remain trapped at Governor.
+    let mut p_default = setup(None);
+    let mut t = 10_000 * MS;
+    let (_, f0) = p_default.frame_start(Class::Render, t, 0);
+    p_default.frame_done(&f0, 2_400);
+    p_default.level = Level::Governor;
+    p_default.told = Level::Governor;
+    for _ in 0..4 {
+        t += 100_700 * US;
+        let (_, fr) = p_default.frame_start(Class::Render, t, 0);
+        assert_eq!(fr.budget_us, 16_667);
+        assert_eq!(fr.level, Level::Governor);
+        p_default.frame_done(&fr, 9_500);
+        assert_eq!(p_default.level, Level::Governor);
+    }
+
+    // 2. With `Some(8333)` (S25U `ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333`): intervals <= 250_000 us cap
+    // `slow_budget_us` at 8333 us (fit 6666 us), so 9.5-10.5 ms Governor frames lift cleanly to Mid and stay there.
+    let mut p_sparse = setup(Some(8333));
+    let mut t = 10_000 * MS;
+    let (_, f0) = p_sparse.frame_start(Class::Render, t, 0);
+    p_sparse.frame_done(&f0, 2_400);
+    p_sparse.level = Level::Governor;
+    p_sparse.told = Level::Governor;
+
+    // First 10 Hz frame at Governor (9.5 ms > fit 6666 us) misses and lifts Governor -> Mid.
+    t += 100_700 * US;
+    let (_, f_miss) = p_sparse.frame_start(Class::Render, t, 0);
+    assert_eq!(f_miss.budget_us, 8_333);
+    assert_eq!(f_miss.level, Level::Governor);
+    p_sparse.frame_done(&f_miss, 9_500);
+    assert_eq!(p_sparse.level, Level::Mid);
+
+    // Subsequent sparse 10 Hz / 45 ms frames run comfortably at Mid (~3.9 ms <= 6666 us) without oscillating.
+    let ups_at_mid = p_sparse.ups;
+    let downs_at_mid = p_sparse.downs;
+    for gap in [100_700 * US, 45_000 * US, 45_000 * US, 100_700 * US, 180_000 * US] {
+        t += gap;
+        let (_, fr) = p_sparse.frame_start(Class::Render, t, 0);
+        assert_eq!(fr.budget_us, 8_333);
+        assert_eq!(fr.level, Level::Mid);
+        p_sparse.frame_done(&fr, 3_900);
+        assert_eq!(p_sparse.level, Level::Mid);
+    }
+    assert_eq!((p_sparse.ups, p_sparse.downs), (ups_at_mid, downs_at_mid));
+
+    // Intervals > 250_000 us (still < quiet_us 500_000 us) retain slow_budget_us = 16667 us.
+    t += 300_000 * US;
+    let (_, f_very_slow) = p_sparse.frame_start(Class::Render, t, 0);
+    assert_eq!(f_very_slow.budget_us, 16_667);
+    p_sparse.frame_done(&f_very_slow, 3_900);
+
+    // 3. Truly idle gap (> 500_000 us) still drops cleanly from Mid back to Governor.
+    let dl = p_sparse.next_idle_deadline_ns().expect("Mid must schedule idle expiry");
+    assert!(dl - t <= TOUCH_HOLD_NS);
+    assert_eq!(p_sparse.expire_idle(dl), Some(Action::Governor));
+    assert_eq!(p_sparse.level, Level::Governor);
+}

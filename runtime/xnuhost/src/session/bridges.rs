@@ -994,6 +994,8 @@ struct ArbitratorCtx {
     ims_cid: Arc<Mutex<Option<i32>>>,
     cell_prefer: bool,
     cell_pdp: bool,
+    cell_fresh_pdu: bool,
+    fresh_pdu_cycled: bool,
     pdp_seq: u32,
     user_data_enabled: bool,
     net_up: Arc<AtomicBool>,
@@ -1281,6 +1283,43 @@ impl ArbitratorCtx {
                 uplink = None;
             } else {
                 self.deactivated_for_user = false;
+                if want_cell && !self.fresh_pdu_cycled {
+                    self.fresh_pdu_cycled = true;
+                    if self.cell_fresh_pdu {
+                        if let Some(stale) = select_internet_data_call(&client, &st.data_calls, active_ims_cid)
+                            .filter(|d| !client.owns_cid(d.cid))
+                        {
+                            let stale_cid = stale.cid;
+                            let stale_if = stale.ifname.clone();
+                            logi!("cell: en1 arbitrator cycling stale internet cid={stale_cid} for fresh PDU");
+                            match client.deactivate_data_call(
+                                stale_cid,
+                                DataRequestReason::Shutdown,
+                                Duration::from_millis(2000),
+                            ) {
+                                Ok(()) => {
+                                    st = client.refresh_all(Duration::from_millis(1000));
+                                    self.last_net_changes = st.network_state_changes;
+                                    self.last_sim_changes = st.sim_status_changes;
+                                    ipv4 = host_ipv4();
+                                    uplink = mobile_uplink_from_ipv4(&ipv4);
+                                    if select_internet_data_call(&client, &st.data_calls, active_ims_cid).is_none()
+                                        && uplink
+                                            .as_deref()
+                                            .is_some_and(|u| u == stale_if || u == format!("v4-{stale_if}"))
+                                    {
+                                        uplink = None;
+                                    }
+                                }
+                                Err(e) => {
+                                    logi!(
+                                        "cell: en1 arbitrator deactivate stale cid={stale_cid} failed: {e}; continuing"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 if want_cell && uplink.is_none() {
                     // Recover Linux route/address if rild already holds an active/dormant internet call (IPv4 or IPv6-only),
                     // or trigger setupDataCall when SIM is ready and data registered (15 s retry cooldown, no spin).
@@ -1368,7 +1407,11 @@ impl ArbitratorCtx {
                         if let Some(g) = guard {
                             let mut slot = self.route_cleanup.lock().unwrap_or_else(PoisonError::into_inner);
                             if let Some(old) = slot.replace(g) {
-                                old.teardown();
+                                if let Some(cur) = slot.as_ref() {
+                                    if old.ifname != cur.ifname || old.table != cur.table {
+                                        old.teardown();
+                                    }
+                                }
                             }
                             ipv4 = host_ipv4();
                         }
@@ -2046,17 +2089,25 @@ fn rule_uid0_uplink_args<'a>(family: &'a str, verb: &'a str, tbl: &'a str) -> [&
     [family, "rule", verb, "from", "all", "iif", "lo", "uidrange", "0-0", "lookup", tbl, "priority", "11050"]
 }
 
-fn select_internet_data_call<'a>(
-    client: &onecell::client::RadioClient,
+fn select_internet_data_call_with<'a>(
     calls: &'a [onecell::iradio::SetupDataCallResult],
     exclude_cid: Option<i32>,
+    owns_cid: impl Fn(i32) -> bool,
 ) -> Option<&'a onecell::iradio::SetupDataCallResult> {
     calls
         .iter()
         .filter(|d| Some(d.cid) != exclude_cid)
         .filter(|d| d.active.is_up() && valid_net_ifname(&d.ifname) && d.has_any_ip())
-        .filter(|d| client.owns_cid(d.cid) || d.pcscf.is_empty() || d.ipv4_addr_cidr().is_some())
-        .max_by_key(|d| (client.owns_cid(d.cid), d.ipv4_addr_cidr().is_some(), d.pcscf.is_empty()))
+        .filter(|d| owns_cid(d.cid) || d.pcscf.is_empty() || d.ipv4_addr_cidr().is_some())
+        .max_by_key(|d| (owns_cid(d.cid), d.ipv4_addr_cidr().is_some(), d.pcscf.is_empty()))
+}
+
+fn select_internet_data_call<'a>(
+    client: &onecell::client::RadioClient,
+    calls: &'a [onecell::iradio::SetupDataCallResult],
+    exclude_cid: Option<i32>,
+) -> Option<&'a onecell::iradio::SetupDataCallResult> {
+    select_internet_data_call_with(calls, exclude_cid, |cid| client.owns_cid(cid))
 }
 
 fn configure_rp_filter_zero(ifname: &str) {
@@ -2120,6 +2171,15 @@ fn tune_tap_and_inbound_tcpmss(up_if: &str, tap_name: &str) {
         add_in[3] = "-A";
         let _ = run_iptables(&add_in);
     }
+}
+
+fn should_configure_v6_uplink(
+    should_add_addr: bool,
+    _install_global_uplink: bool,
+    have_v6_on_host: bool,
+    has_cidr6: bool,
+) -> bool {
+    should_add_addr || have_v6_on_host || has_cidr6
 }
 
 fn ensure_data_call_link_with_flags(
@@ -2190,7 +2250,7 @@ fn ensure_data_call_link_with_flags(
     let have_v6_on_host = ipv6.iter().any(|(n, _)| n == &dc.ifname);
     let cidr6_opt = dc.ipv6_addr_cidr();
     let should_add_addr = !have_v6_on_host && cidr6_opt.is_some();
-    if should_add_addr || (!install_global_uplink && (have_v6_on_host || cidr6_opt.is_some())) {
+    if should_configure_v6_uplink(should_add_addr, install_global_uplink, have_v6_on_host, cidr6_opt.is_some()) {
         if v4_cidr.is_none() && should_add_addr {
             if let Some(m) = mtu {
                 let mtu_str = m.to_string();
@@ -4242,6 +4302,8 @@ impl Bridges {
                             ims_cid: Arc::clone(&self.cell_ims_cid),
                             cell_prefer: env_or_conf_default(None, "ONEIOS_CELL_PREFER", false),
                             cell_pdp: config.cell_pdp,
+                            cell_fresh_pdu: config.cell_fresh_pdu,
+                            fresh_pdu_cycled: false,
                             pdp_seq: 0,
                             user_data_enabled: self.cell_data_enabled.load(Acquire),
                             net_up: Arc::clone(&self.net_up_dynamic),
@@ -5237,5 +5299,50 @@ mod uplink_tests {
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
         publisher.shutdown();
         assert!(done_rx.try_recv().is_err(), "intermediate updates 2 and 3 must be coalesced");
+    }
+
+    #[test]
+    fn should_configure_v6_uplink_allows_slaac_global_uplink() {
+        // AT&T rmnet_data0 assigns host IPv6 via SLAAC: cidr6_opt is None (should_add_addr=false),
+        // have_v6_on_host=true, install_global_uplink=true. Must configure default v6 route & uid 0 rules.
+        assert!(super::should_configure_v6_uplink(false, true, true, false));
+        // IMS SLAAC path (install_global_uplink=false) still configures v6 route & rules.
+        assert!(super::should_configure_v6_uplink(false, false, true, false));
+        // Explicit IRadio IPv6 address also configures v6 route & rules.
+        assert!(super::should_configure_v6_uplink(true, true, false, true));
+        // No IPv6 on host and no IRadio IPv6 skips v6 setup.
+        assert!(!super::should_configure_v6_uplink(false, true, false, false));
+        assert!(!super::should_configure_v6_uplink(false, false, false, false));
+    }
+
+    #[test]
+    fn select_internet_data_call_distinguishes_stale_internet_from_ims() {
+        use onecell::iradio::{DataCallActive, LinkAddress, PdpProtocolType, SetupDataCallResult};
+
+        let internet = SetupDataCallResult {
+            cid: 1,
+            active: DataCallActive::Active,
+            protocol: PdpProtocolType::Ipv4v6,
+            ifname: "rmnet_data0".into(),
+            addresses: vec![LinkAddress { address: "10.4.141.241/32".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let ims = SetupDataCallResult {
+            cid: 2,
+            active: DataCallActive::Active,
+            protocol: PdpProtocolType::Ipv6,
+            ifname: "rmnet_data1".into(),
+            addresses: vec![LinkAddress { address: "2607:fb90::1/64".into(), ..Default::default() }],
+            pcscf: vec!["2001:4888::1".into()],
+            ..Default::default()
+        };
+        let calls = [ims.clone(), internet.clone()];
+
+        // Excludes IMS (cid 2) and selects pre-existing internet cid 1.
+        let picked = super::select_internet_data_call_with(&calls, Some(2), |_| false).unwrap();
+        assert_eq!(picked.cid, 1);
+
+        // With only IMS present (and excluded), no internet call is selected.
+        assert!(super::select_internet_data_call_with(&[ims], Some(2), |_| false).is_none());
     }
 }

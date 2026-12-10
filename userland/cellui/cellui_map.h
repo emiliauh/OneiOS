@@ -1933,6 +1933,87 @@ cellui_usage_refresh_should_suppress(uint64_t now_ns, uint64_t last_ns, uint64_t
 	return (now_ns - last_ns) < window_ns;
 }
 
+static inline size_t
+cellui_usage_period_count(size_t requested)
+{
+	if (requested < 2u) {
+		return 2u;
+	}
+	if (requested > 8u) {
+		return 8u;
+	}
+	return requested;
+}
+
+static inline const char *
+cellui_usage_system_service_label(void)
+{
+	return "General";
+}
+
+struct cellui_rat_coalesce_state {
+	bool     smart_data_mode;
+	bool     pending_smart_commit;
+	uint8_t  rat_pref;
+	uint32_t gen;
+};
+
+static inline void
+cellui_rat_coalesce_init(struct cellui_rat_coalesce_state *st, uint8_t initial_rat_pref)
+{
+	if (!st) {
+		return;
+	}
+	uint8_t rp = (initial_rat_pref <= OB_CELL_RAT_PREF_LTE) ? initial_rat_pref : OB_CELL_RAT_PREF_5G_AUTO;
+	st->rat_pref = rp;
+	st->smart_data_mode = (rp == OB_CELL_RAT_PREF_5G_ON) ? false : true;
+	st->pending_smart_commit = false;
+	st->gen = 0u;
+}
+
+static inline uint32_t
+cellui_rat_coalesce_begin_smart(struct cellui_rat_coalesce_state *st, bool enabled)
+{
+	if (!st) {
+		return 0u;
+	}
+	st->smart_data_mode = enabled;
+	st->pending_smart_commit = true;
+	st->gen += 1u;
+	return st->gen;
+}
+
+static inline uint8_t
+cellui_rat_coalesce_commit_max_rate(struct cellui_rat_coalesce_state *st, long max_data_rate)
+{
+	if (!st) {
+		return cellui_rat_pref_from_ct_selection(max_data_rate, true);
+	}
+	st->pending_smart_commit = false;
+	st->gen += 1u;
+	st->rat_pref = cellui_rat_pref_from_ct_selection(max_data_rate, st->smart_data_mode);
+	return st->rat_pref;
+}
+
+static inline bool
+cellui_rat_coalesce_finish_smart(
+    struct cellui_rat_coalesce_state *st, uint32_t scheduled_gen, uint8_t *out_rat_pref)
+{
+	if (!st || !st->pending_smart_commit || st->gen != scheduled_gen) {
+		return false;
+	}
+	st->pending_smart_commit = false;
+	if (st->rat_pref == OB_CELL_RAT_PREF_LTE) {
+		return false;
+	}
+	uint8_t next_pref = st->smart_data_mode ? OB_CELL_RAT_PREF_5G_AUTO : OB_CELL_RAT_PREF_5G_ON;
+	st->rat_pref = next_pref;
+	if (out_rat_pref) {
+		*out_rat_pref = next_pref;
+	}
+	return true;
+}
+
 /* Pure MSISDN display formatter; caller MUST NEVER log the output string. */
 static inline bool
 cellui_format_display_phone_number(const char *msisdn, char *out, size_t cap)

@@ -427,6 +427,79 @@ test_gsa_helpers(void)
 	assert(!oneios_anisette_format_utc_iso8601(0, NULL, sizeof(ts)));
 }
 
+static void
+test_server_pool_and_cache_helpers(void)
+{
+	struct oneios_anisette_url u, u2;
+	char hkey[ONEIOS_ANISETTE_HOST_MAX + 16u];
+
+	/* Normalized host:port keys (lowercased). */
+	assert(oneios_anisette_parse_url("https://ANI.JKCOXSON.COM/sub", &u));
+	assert(oneios_anisette_format_host_key(&u, hkey, sizeof(hkey)));
+	assert(strcmp(hkey, "ani.jkcoxson.com:443") == 0);
+
+	assert(oneios_anisette_parse_url("http://[FE80::1]:8080/", &u));
+	assert(oneios_anisette_format_host_key(&u, hkey, sizeof(hkey)));
+	assert(strcmp(hkey, "[fe80::1]:8080") == 0);
+
+	char tiny[6];
+	assert(!oneios_anisette_format_host_key(&u, tiny, sizeof(tiny)));
+	assert(!oneios_anisette_format_host_key(NULL, hkey, sizeof(hkey)));
+
+	/* URL equality (case-insensitive host). */
+	assert(oneios_anisette_parse_url("https://ani.jkcoxson.com", &u));
+	assert(oneios_anisette_parse_url("https://ANI.JKCOXSON.COM:443/", &u2));
+	assert(oneios_anisette_urls_equal(&u, &u2));
+	assert(oneios_anisette_parse_url("https://ani.jkcoxson.com:8443", &u2));
+	assert(!oneios_anisette_urls_equal(&u, &u2));
+
+	/* Empty or all-invalid URL list must return 0 (opt-in inertness). */
+	struct oneios_anisette_url pool[ONEIOS_ANISETTE_MAX_SERVERS];
+	assert(oneios_anisette_build_server_list(NULL, true, pool, ONEIOS_ANISETTE_MAX_SERVERS) == 0u);
+	assert(oneios_anisette_build_server_list("", true, pool, ONEIOS_ANISETTE_MAX_SERVERS) == 0u);
+	assert(oneios_anisette_build_server_list(" , ftp://bad , ws://bad ", true, pool, ONEIOS_ANISETTE_MAX_SERVERS) == 0u);
+
+	/* Single custom URL + 5 fallbacks. */
+	size_t n = oneios_anisette_build_server_list("http://192.168.77.1:6969", true, pool, ONEIOS_ANISETTE_MAX_SERVERS);
+	assert(n == 6u);
+	assert(!pool[0].is_tls && strcmp(pool[0].host, "192.168.77.1") == 0 && pool[0].port == 6969u);
+	assert(pool[1].is_tls && strcmp(pool[1].host, "mac-ani.jkcoxson.com") == 0);
+	assert(pool[2].is_tls && strcmp(pool[2].host, "ani.jkcoxson.com") == 0);
+	assert(pool[3].is_tls && strcmp(pool[3].host, "ani.sidestore.zip") == 0);
+	assert(pool[4].is_tls && strcmp(pool[4].host, "ani.sidestore.io") == 0);
+	assert(pool[5].is_tls && strcmp(pool[5].host, "ani.sidestore.app") == 0);
+
+	/* Comma-separated primary list with deduplication against fallbacks (case-insensitive). */
+	n = oneios_anisette_build_server_list(
+	    " https://ANI.SIDESTORE.APP/ , bad://ignored , https://custom.example.com:8443/v3 , https://ani.sidestore.app ",
+	    true, pool, ONEIOS_ANISETTE_MAX_SERVERS);
+	assert(n == 6u);
+	assert(strcmp(pool[0].host, "ANI.SIDESTORE.APP") == 0);
+	assert(strcmp(pool[1].host, "custom.example.com") == 0 && pool[1].port == 8443u);
+	assert(strcmp(pool[2].host, "mac-ani.jkcoxson.com") == 0);
+	assert(strcmp(pool[3].host, "ani.jkcoxson.com") == 0);
+	assert(strcmp(pool[4].host, "ani.sidestore.zip") == 0);
+	assert(strcmp(pool[5].host, "ani.sidestore.io") == 0);
+
+	/* Without fallbacks and bounded output capacity. */
+	n = oneios_anisette_build_server_list("https://a.example.com, https://b.example.com", false, pool, 1u);
+	assert(n == 1u);
+	assert(strcmp(pool[0].host, "a.example.com") == 0);
+
+	/* OTP cache TTL (15s) and host cooldown (60s) helpers. */
+	uint64_t t0 = 1000000000ULL;
+	assert(oneios_anisette_cache_is_fresh(t0, t0, ONEIOS_ANISETTE_OTP_CACHE_TTL_NS));
+	assert(oneios_anisette_cache_is_fresh(t0, t0 + 5000000ULL, ONEIOS_ANISETTE_OTP_CACHE_TTL_NS));
+	assert(oneios_anisette_cache_is_fresh(t0, t0 + ONEIOS_ANISETTE_OTP_CACHE_TTL_NS, ONEIOS_ANISETTE_OTP_CACHE_TTL_NS));
+	assert(!oneios_anisette_cache_is_fresh(t0, t0 + ONEIOS_ANISETTE_OTP_CACHE_TTL_NS + 1ULL, ONEIOS_ANISETTE_OTP_CACHE_TTL_NS));
+	assert(!oneios_anisette_cache_is_fresh(t0, t0 - 1ULL, ONEIOS_ANISETTE_OTP_CACHE_TTL_NS));
+
+	assert(!oneios_anisette_cooldown_active(0u, t0));
+	assert(oneios_anisette_cooldown_active(t0 + ONEIOS_ANISETTE_HOST_COOLDOWN_NS, t0 + 1ULL));
+	assert(!oneios_anisette_cooldown_active(t0 + ONEIOS_ANISETTE_HOST_COOLDOWN_NS, t0 + ONEIOS_ANISETTE_HOST_COOLDOWN_NS));
+	assert(!oneios_anisette_cooldown_active(t0 + ONEIOS_ANISETTE_HOST_COOLDOWN_NS, 0u));
+}
+
 int
 main(void)
 {
@@ -437,6 +510,7 @@ main(void)
 	test_ws_frames();
 	test_http_head_and_chunked();
 	test_gsa_helpers();
+	test_server_pool_and_cache_helpers();
 	printf("test_anisette: all assertions passed\n");
 	return 0;
 }

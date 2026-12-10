@@ -1977,13 +1977,21 @@ impl RadioClient {
         }
         self.dispatcher.on_state_change(None);
         self.dispatcher.set_sms_rx_sender(None);
-        // 1. Deactivate only data calls opened by this client.
+        // 1. Deactivate only data calls opened by this client, waiting synchronously (bounded)
+        // so Samsung rild completes teardown before binder handles are released.
         let cids: Vec<i32> = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
-        if let Ok(data_handle) = self.handle(RadioDomain::Data) {
+        if self.handle(RadioDomain::Data).is_ok() {
             for cid in cids {
-                let s = self.next_serial();
-                let p = encode_deactivate_data_call(s, cid, DataRequestReason::Shutdown);
-                let _ = self.conn.oneway(data_handle, DATA_DEACTIVATE_DATA_CALL, &p);
+                if let Err(e) = self.deactivate_data_call(cid, DataRequestReason::Shutdown, Duration::from_millis(800))
+                {
+                    onebridges::log::log(
+                        onebridges::log::Level::Info,
+                        &format!(
+                            "cell: iradio SIM{}: close deactivate_data_call cid={cid} warning: {e}",
+                            self.slot.number()
+                        ),
+                    );
+                }
             }
         }
         self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).clear();

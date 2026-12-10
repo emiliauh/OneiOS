@@ -901,6 +901,8 @@ struct Display {
     client: Mutex<Client>,
     /// wakes `xh-zc-copy` when zero-copy work arrives, a slot is freed (`DONE_SLOT`), or zero-copy shuts down
     zc_wake: Condvar,
+    /// Monotonic `seq` last confirmed presented/copied cleanly by the display helper or DRM flip.
+    confirmed_seq: AtomicU64,
 }
 
 static DISPLAY: OnceLock<Display> = OnceLock::new();
@@ -922,6 +924,11 @@ pub fn get() -> Option<Frame> {
 /// Always false for DRM, headless-by-design (`none`), and unit tests where no SHM display helper was disconnected.
 pub fn is_headless() -> bool {
     DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
+}
+
+/// The highest direct/DRM display `seq` confirmed presented cleanly (not timed out or failed).
+pub fn confirmed_seq() -> u64 {
+    DISPLAY.get().map_or(0, |d| d.confirmed_seq.load(Ordering::Acquire))
 }
 
 /// Metadata of the currently attached helper's zero-copy `XHDB` dma-buf pool `(width, height, stride, format, fd_count)`,
@@ -1498,7 +1505,11 @@ fn reader_main(fd: OwnedFd, gen: u64) {
                                     }
                                 }
                             } else {
-                                let taken = c.take_done(Message::wide(m.a, m.b), 0, &mut done, false);
+                                let acked_seq = Message::wide(m.a, m.b);
+                                let taken = c.take_done(acked_seq, 0, &mut done, false);
+                                if m.c & DONE_FAILED == 0 && taken.is_some() {
+                                    d.confirmed_seq.fetch_max(acked_seq, Ordering::Release);
+                                }
                                 if m.c & DONE_FAILED != 0 && gen == c.gen {
                                     let was_zc = match taken {
                                         Some(v) => v,
@@ -4350,6 +4361,9 @@ fn drm_events_main() {
                 let mut done = false;
                 if let Some(seq) = event_seq {
                     done = drm.chain.accept_flip_event(seq);
+                    if done {
+                        d.confirmed_seq.fetch_max(seq, Ordering::Release);
+                    }
                     let tracked = drm.chain.inflight[0].as_ref().map(|f| f.seq);
                     if let Some(oldest) = tracked {
                         if seq == oldest {
@@ -4862,6 +4876,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
             stats: Stats::default(),
         }),
         zc_wake: Condvar::new(),
+        confirmed_seq: AtomicU64::new(0),
     };
     if DISPLAY.set(display).is_err() {
         loge!("display: shared frame: {}", "already made");
@@ -5132,6 +5147,7 @@ mod zero_copy_tests {
                 stats: Stats::default(),
             }),
             zc_wake: Condvar::new(),
+            confirmed_seq: AtomicU64::new(0),
         };
 
         // 1. `flush_shm` with active zero_copy_pool marks all slots stale and emits NO `Kind::Flush` (`XHDF`).

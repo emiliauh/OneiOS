@@ -122,31 +122,100 @@ fn skip_same_no_gpu_flush() -> bool {
     *SKIP_SAME_NO_GPU_FLUSH.get_or_init(|| std::env::var_os("ONEIOS_SKIP_SAME_NO_GPU_FLUSH").is_some_and(|v| v == "1"))
 }
 
-/// Returns `true` only when a blob scanout flush repeats the exact same scanout resource, geometry/format, and GPU/2D
-/// generation within 1000 ms after the first guest frame has already appeared.
-#[allow(clippy::too_many_arguments)]
-fn should_skip_same_no_gpu_flush(
-    enabled: bool,
-    first_frame: bool,
+const VERIFIED_FLUSH_SLOTS: usize = 4;
+const NO_GPU_SKIP_WINDOW_NS: u64 = 1_000_000_000;
+const MAX_PENDING_DIRECT_FLUSHES: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VerifiedFlush {
+    id: u32,
+    scan: Scan,
+    last_ns: u64,
+}
+
+/// Small ring of `(id, scan)` entries verified by `display` for the current `(gpu_submit_gen, transfer_2d_gen)` so
+/// multi-buffer swapchains (`A -> B -> A -> B`) skip redundant no-GPU scans without serving stale unseen surfaces.
+#[derive(Clone, Copy, Debug, Default)]
+struct VerifiedFlushRing {
+    gpu_gen: u64,
+    xfer_gen: u64,
+    len: usize,
+    next: usize,
+    slots: [VerifiedFlush; VERIFIED_FLUSH_SLOTS],
+}
+
+impl VerifiedFlushRing {
+    fn invalidate(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    fn evict_id(&mut self, id: u32) {
+        let mut kept = 0usize;
+        for i in 0..self.len {
+            if self.slots[i].id != id {
+                self.slots[kept] = self.slots[i];
+                kept += 1;
+            }
+        }
+        self.len = kept;
+        self.next = if kept < VERIFIED_FLUSH_SLOTS { kept } else { 0 };
+    }
+
+    fn record(&mut self, id: u32, scan: Scan, gpu_gen: u64, xfer_gen: u64, now_ns: u64) {
+        if gpu_gen == 0 || id == 0 {
+            return;
+        }
+        if self.gpu_gen != gpu_gen || self.xfer_gen != xfer_gen {
+            self.invalidate();
+            self.gpu_gen = gpu_gen;
+            self.xfer_gen = xfer_gen;
+        }
+        if let Some(slot) = self.slots[..self.len].iter_mut().find(|s| s.id == id && s.scan == scan) {
+            slot.last_ns = now_ns;
+            return;
+        }
+        if self.len < VERIFIED_FLUSH_SLOTS {
+            self.slots[self.len] = VerifiedFlush { id, scan, last_ns: now_ns };
+            self.len += 1;
+            self.next = if self.len < VERIFIED_FLUSH_SLOTS { self.len } else { 0 };
+        } else {
+            self.slots[self.next] = VerifiedFlush { id, scan, last_ns: now_ns };
+            self.next = (self.next + 1) % VERIFIED_FLUSH_SLOTS;
+        }
+    }
+
+    /// Returns `true` only when `enabled`, `first_frame`, `gpu_gen > 0`, `(id, scan)` is already in the verified ring
+    /// for the exact current `(gpu_gen, xfer_gen)`, and it was verified within 1000 ms.
+    #[allow(clippy::too_many_arguments)]
+    fn can_skip(
+        &self,
+        enabled: bool,
+        first_frame: bool,
+        id: u32,
+        scan: Scan,
+        gpu_gen: u64,
+        xfer_gen: u64,
+        now_ns: u64,
+    ) -> bool {
+        enabled
+            && first_frame
+            && gpu_gen > 0
+            && self.gpu_gen == gpu_gen
+            && self.xfer_gen == xfer_gen
+            && self.slots[..self.len]
+                .iter()
+                .any(|s| s.id == id && s.scan == scan && now_ns.saturating_sub(s.last_ns) < NO_GPU_SKIP_WINDOW_NS)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingDirectFlush {
+    seq: u64,
     id: u32,
     scan: Scan,
     gpu_gen: u64,
     xfer_gen: u64,
-    last_id: u32,
-    last_scan: Scan,
-    last_gpu_gen: u64,
-    last_xfer_gen: u64,
-    now_ns: u64,
-    last_ns: u64,
-) -> bool {
-    enabled
-        && first_frame
-        && gpu_gen > 0
-        && id == last_id
-        && scan == last_scan
-        && gpu_gen == last_gpu_gen
-        && xfer_gen == last_xfer_gen
-        && now_ns.saturating_sub(last_ns) < 1_000_000_000
 }
 /// The live blobs at most (C: an open-addressed table of 1 << 15 slots, three quarters full at most).
 const MAX_BLOBS: usize = (1 << 15) / 4 * 3;
@@ -359,6 +428,10 @@ pub trait Board: Send + Sync {
     fn guest_frame(&self, lit: bool) -> bool;
     /// The guest's boot framebuffer (boot_args video), 0 when it has none.
     fn boot_framebuffer(&self) -> u64;
+    /// Highest `seq` cleanly confirmed presented by `display`, if tracked by the board (`None` in mock boards).
+    fn confirmed_seq(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// xnuhost's own: display.rs, the session, the host-call vector's boot arguments.
@@ -396,6 +469,9 @@ impl Board for Machine {
     }
     fn boot_framebuffer(&self) -> u64 {
         crate::hostcalls::info().video[0]
+    }
+    fn confirmed_seq(&self) -> Option<u64> {
+        Some(crate::display::confirmed_seq())
     }
 }
 
@@ -984,21 +1060,27 @@ enum OffLock {
     },
     FlushDirect {
         entries: BlobEntries,
+        id: u32,
         scan: Scan,
         rect: Rect,
         full: bool,
         start_ns: u64,
         seq: u64,
+        gpu_gen: u64,
+        xfer_gen: u64,
         need_first_frame: bool,
     },
     FlushCopy {
         entries: BlobEntries,
+        id: u32,
         scan: Scan,
         frame: Frame,
         rect: Rect,
         clipped: Rect,
         full: bool,
         start_ns: u64,
+        gpu_gen: u64,
+        xfer_gen: u64,
         need_first_frame: bool,
     },
 }
@@ -1034,11 +1116,8 @@ struct Core {
     display_seq: u64,
     gpu_submit_gen: u64,
     transfer_2d_gen: u64,
-    last_flushed_id: u32,
-    last_flushed_scan: Scan,
-    last_flushed_gpu_gen: u64,
-    last_flushed_2d_gen: u64,
-    last_flushed_ns: u64,
+    verified_flushes: VerifiedFlushRing,
+    pending_direct: VecDeque<PendingDirectFlush>,
     no_gpu_skips: u64,
     noted_no_gpu_skips: u64,
     flush_note: FlushNote,
@@ -1248,6 +1327,25 @@ impl Core {
         if let Some(b) = self.blobs.as_mut().and_then(|t| t.remove(&id)) {
             self.blob_bytes -= b.size;
         }
+        self.verified_flushes.evict_id(id);
+        self.pending_direct.retain(|p| p.id != id);
+    }
+
+    fn invalidate_verified_flushes(&mut self) {
+        self.verified_flushes.invalidate();
+        self.pending_direct.clear();
+    }
+
+    fn promote_confirmed_direct(&mut self, confirmed_seq: u64, now_ns: u64) {
+        while let Some(front) = self.pending_direct.front().copied() {
+            if front.seq > confirmed_seq {
+                break;
+            }
+            self.pending_direct.pop_front();
+            if self.first_frame && front.gpu_gen == self.gpu_submit_gen && front.xfer_gen == self.transfer_2d_gen {
+                self.verified_flushes.record(front.id, front.scan, front.gpu_gen, front.xfer_gen, now_ns);
+            }
+        }
     }
 
     /// The blobs the host holds, one line per 10 s while they change: `gpu: 10 s: host blobs N (M MiB), made +A unref'd
@@ -1412,52 +1510,63 @@ impl Gpu {
             return OffLock::Done(RESP_OK_NODATA);
         }
         let start_ns = time::monotonic_ns();
-        if should_skip_same_no_gpu_flush(
+        if !c.pending_direct.is_empty() {
+            if let Some(confirmed) = self.board.confirmed_seq() {
+                c.promote_confirmed_direct(confirmed, start_ns);
+            }
+        }
+        if c.verified_flushes.can_skip(
             skip_same_no_gpu_flush(),
             c.first_frame,
             id,
             c.scan,
             c.gpu_submit_gen,
             c.transfer_2d_gen,
-            c.last_flushed_id,
-            c.last_flushed_scan,
-            c.last_flushed_gpu_gen,
-            c.last_flushed_2d_gen,
             start_ns,
-            c.last_flushed_ns,
         ) {
             c.no_gpu_skips += 1;
             return OffLock::Done(RESP_OK_NODATA);
         }
         let entries = c.blobs.as_ref().unwrap().get(&id).unwrap().entries.clone();
-        c.last_flushed_id = id;
-        c.last_flushed_scan = c.scan;
-        c.last_flushed_gpu_gen = c.gpu_submit_gen;
-        c.last_flushed_2d_gen = c.transfer_2d_gen;
-        c.last_flushed_ns = start_ns;
         crate::frame_path::flush(start_ns / 1000);
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
         let full = rect.x == 0 && rect.y == 0 && w == d.width && hgt == d.height;
         if self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct() {
             c.display_seq += 1;
+            if c.pending_direct.len() >= MAX_PENDING_DIRECT_FLUSHES {
+                c.pending_direct.pop_front();
+            }
+            c.pending_direct.push_back(PendingDirectFlush {
+                seq: c.display_seq,
+                id,
+                scan: c.scan,
+                gpu_gen: c.gpu_submit_gen,
+                xfer_gen: c.transfer_2d_gen,
+            });
             return OffLock::FlushDirect {
                 entries,
+                id,
                 scan: c.scan,
                 rect: clipped,
                 full,
                 start_ns,
                 seq: c.display_seq,
+                gpu_gen: c.gpu_submit_gen,
+                xfer_gen: c.transfer_2d_gen,
                 need_first_frame: !c.first_frame,
             };
         }
         OffLock::FlushCopy {
             entries,
+            id,
             scan: c.scan,
             frame: d,
             rect: *rect,
             clipped,
             full,
             start_ns,
+            gpu_gen: c.gpu_submit_gen,
+            xfer_gen: c.transfer_2d_gen,
             need_first_frame: !c.first_frame,
         }
     }
@@ -1466,12 +1575,15 @@ impl Gpu {
     fn run_flush_copy(
         &self,
         entries: &[Entry],
+        id: u32,
         scan: &Scan,
         d: &Frame,
         rect: &Rect,
         clipped: &Rect,
         full: bool,
         start_ns: u64,
+        gpu_gen: u64,
+        xfer_gen: u64,
         need_first_frame: bool,
         gen: u64,
     ) -> u32 {
@@ -1511,6 +1623,10 @@ impl Gpu {
             if shown {
                 c.first_frame = true;
             }
+            if status == RESP_OK_NODATA && c.first_frame && c.gpu_submit_gen == gpu_gen && c.transfer_2d_gen == xfer_gen
+            {
+                c.verified_flushes.record(id, *scan, gpu_gen, xfer_gen, end_ns);
+            }
             return status;
         }
         let status = Gpu::rows_into(scan, entries, clipped, d, self.display_format());
@@ -1539,6 +1655,9 @@ impl Gpu {
         );
         if shown {
             c.first_frame = true;
+        }
+        if status == RESP_OK_NODATA && c.first_frame && c.gpu_submit_gen == gpu_gen && c.transfer_2d_gen == xfer_gen {
+            c.verified_flushes.record(id, *scan, gpu_gen, xfer_gen, end_ns);
         }
         status
     }
@@ -1640,6 +1759,14 @@ impl Gpu {
         for p in done.into_pending() {
             self.push_pending(&p);
         }
+        if ctx == 0 && ring == Some(0) && !self.stopping.load(Ordering::Acquire) {
+            let confirmed = self.board.confirmed_seq().unwrap_or(fence);
+            let now_ns = time::monotonic_ns();
+            let mut c = lock(&self.core);
+            if !c.pending_direct.is_empty() {
+                c.promote_confirmed_direct(confirmed, now_ns);
+            }
+        }
     }
 
     fn hold(&self, p: Pending) {
@@ -1729,6 +1856,7 @@ impl Gpu {
                 }
                 b?;
                 c.gpu_submit_gen = c.gpu_submit_gen.wrapping_add(1);
+                c.invalidate_verified_flushes();
                 (OffLock::Submit3d { ctx: h.ctx, hint: h.pad, off: HDR + 8, len: size }, HDR)
             }
             CMD_RESOURCE_CREATE_BLOB => return Some((self.plan_create_blob(c, h, body, prepared), HDR)),
@@ -2261,6 +2389,7 @@ impl Gpu {
                     convert_to(&mut r.pixels[to..], r.dformat, row, r.format, rect.w as usize);
                 }
                 c.transfer_2d_gen = c.transfer_2d_gen.wrapping_add(1);
+                c.invalidate_verified_flushes();
                 status
             }
             CMD_RESOURCE_FLUSH => {
@@ -2390,7 +2519,7 @@ impl Gpu {
         c.res.clear();
         c.scanout_resource = 0;
         c.scan.width = 0;
-        c.last_flushed_id = 0;
+        c.invalidate_verified_flushes();
         if c.no_gpu_skips > 0 {
             logi!("virtio-gpu: teardown: no_gpu_skips {}", c.no_gpu_skips);
             c.no_gpu_skips = 0;
@@ -2628,9 +2757,32 @@ impl Gpu {
                 lock(&self.core).busy_blobs.remove(&res);
                 RESP_OK_NODATA
             }
-            OffLock::FlushCopy { entries, scan, frame, rect, clipped, full, start_ns, need_first_frame } => {
-                self.run_flush_copy(&entries, &scan, &frame, &rect, &clipped, full, start_ns, need_first_frame, gen)
-            }
+            OffLock::FlushCopy {
+                entries,
+                id,
+                scan,
+                frame,
+                rect,
+                clipped,
+                full,
+                start_ns,
+                gpu_gen,
+                xfer_gen,
+                need_first_frame,
+            } => self.run_flush_copy(
+                &entries,
+                id,
+                &scan,
+                &frame,
+                &rect,
+                &clipped,
+                full,
+                start_ns,
+                gpu_gen,
+                xfer_gen,
+                need_first_frame,
+                gen,
+            ),
             OffLock::Submit3d { .. } | OffLock::FlushDirect { .. } => unreachable!("handled in work()"),
         }
     }
@@ -2708,7 +2860,19 @@ impl Gpu {
         if !matches!(op, OffLock::FlushDirect { .. } | OffLock::FlushCopy { .. }) {
             drop(frame_io.take());
         }
-        if let OffLock::FlushDirect { entries, scan, rect, full, start_ns, seq, need_first_frame } = op {
+        if let OffLock::FlushDirect {
+            entries,
+            id,
+            scan,
+            rect,
+            full,
+            start_ns,
+            seq,
+            gpu_gen,
+            xfer_gen,
+            need_first_frame,
+        } = op
+        {
             let live = || gen == self.gen.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire);
             if self.offload_frames && !live() {
                 return Some(RESP_ERR_UNSPEC);
@@ -2759,7 +2923,14 @@ impl Gpu {
             let end_ns = time::monotonic_ns();
             if !self.offload_frames || live() {
                 let bytes = rect.w as u64 * rect.h as u64 * format_bpp(scan.format) as u64;
-                lock(&self.core).flush_note_damage(start_ns, end_ns, bytes, ok && rect.w != 0 && rect.h != 0, full);
+                let mut c = lock(&self.core);
+                c.flush_note_damage(start_ns, end_ns, bytes, ok && rect.w != 0 && rect.h != 0, full);
+                if !posted {
+                    c.pending_direct.retain(|p| p.seq != seq);
+                    if ok && c.first_frame && c.gpu_submit_gen == gpu_gen && c.transfer_2d_gen == xfer_gen {
+                        c.verified_flushes.record(id, scan, gpu_gen, xfer_gen, end_ns);
+                    }
+                }
             }
             return Some(RESP_OK_NODATA);
         }
@@ -3328,11 +3499,8 @@ fn create_in_modes(
         display_seq: 0,
         gpu_submit_gen: 0,
         transfer_2d_gen: 0,
-        last_flushed_id: 0,
-        last_flushed_scan: Scan::default(),
-        last_flushed_gpu_gen: 0,
-        last_flushed_2d_gen: 0,
-        last_flushed_ns: 0,
+        verified_flushes: VerifiedFlushRing::default(),
+        pending_direct: VecDeque::new(),
         no_gpu_skips: 0,
         noted_no_gpu_skips: 0,
         flush_note: FlushNote::default(),
@@ -4253,53 +4421,111 @@ mod opaque_bgrx_tests {
         let last_ns = 1_000_000_000u64;
         let within_ns = last_ns + 999_999_999;
 
-        // Happy path: all conditions match within 1000 ms (including idle 268.4 ms scanout heartbeats).
-        assert!(should_skip_same_no_gpu_flush(true, true, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
-        assert!(should_skip_same_no_gpu_flush(
-            true,
-            true,
-            7,
-            scan,
-            42,
-            3,
-            7,
-            scan,
-            42,
-            3,
-            last_ns + 268_400_000,
-            last_ns
-        ));
+        let mut ring = VerifiedFlushRing::default();
+        // Unverified buffer is never skipped before display confirms it.
+        assert!(!ring.can_skip(true, true, 7, scan, 42, 3, within_ns));
+
+        ring.record(7, scan, 42, 3, last_ns);
+
+        // Happy path: verified entry skips within 1000 ms (including idle 268.4 ms scanout heartbeats).
+        assert!(ring.can_skip(true, true, 7, scan, 42, 3, within_ns));
+        assert!(ring.can_skip(true, true, 7, scan, 42, 3, last_ns + 268_400_000));
 
         // Disabled (S24U default).
-        assert!(!should_skip_same_no_gpu_flush(false, true, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        assert!(!ring.can_skip(false, true, 7, scan, 42, 3, within_ns));
         // Before first guest frame.
-        assert!(!should_skip_same_no_gpu_flush(true, false, 7, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        assert!(!ring.can_skip(true, false, 7, scan, 42, 3, within_ns));
         // No GPU submit yet (gpu_gen == 0).
-        assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 0, 3, 7, scan, 0, 3, within_ns, last_ns));
-        // Different resource id.
-        assert!(!should_skip_same_no_gpu_flush(true, true, 8, scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
+        assert!(!ring.can_skip(true, true, 7, scan, 0, 3, within_ns));
+        // Unseen resource id (never skips stale buffer before its own first flush is confirmed).
+        assert!(!ring.can_skip(true, true, 8, scan, 42, 3, within_ns));
         // Changed scan geometry/format/stride/offset.
         let mut diff_scan = scan;
         diff_scan.offset = 4096;
-        assert!(!should_skip_same_no_gpu_flush(true, true, 7, diff_scan, 42, 3, 7, scan, 42, 3, within_ns, last_ns));
-        // New GPU submit.
-        assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 43, 3, 7, scan, 42, 3, within_ns, last_ns));
-        // New 2D transfer.
-        assert!(!should_skip_same_no_gpu_flush(true, true, 7, scan, 42, 4, 7, scan, 42, 3, within_ns, last_ns));
+        assert!(!ring.can_skip(true, true, 7, diff_scan, 42, 3, within_ns));
+        // New GPU submit or 2D transfer.
+        assert!(!ring.can_skip(true, true, 7, scan, 43, 3, within_ns));
+        assert!(!ring.can_skip(true, true, 7, scan, 42, 4, within_ns));
         // 1000 ms safety refresh boundary (>= 1_000_000_000 ns).
-        assert!(!should_skip_same_no_gpu_flush(
-            true,
-            true,
-            7,
+        assert!(!ring.can_skip(true, true, 7, scan, 42, 3, last_ns + 1_000_000_000));
+    }
+
+    #[test]
+    fn verified_flush_ring_handles_alternating_swapchain_and_gen_invalidation() {
+        let scan = Scan { width: 1320, height: 2860, format: FMT_BGRX, stride: 5376, offset: 0 };
+        let t0 = 2_000_000_000u64;
+        let (buf_a, buf_b, buf_c, buf_d, buf_e) = (101u32, 102u32, 103u32, 104u32, 105u32);
+
+        let mut c = Core {
+            res: Vec::new(),
+            scanout_resource: 0,
+            first_frame: true,
+            blobs: None,
+            ctx: Vec::new(),
+            busy_blobs: HashSet::new(),
+            creating_ctx: HashSet::new(),
+            destroying_ctx: HashSet::new(),
+            reset_gen: 0,
+            teardown_ctxs: Vec::new(),
+            teardown_blobs: Vec::new(),
+            blob_bytes: 0,
+            blobs_made: 0,
+            blobs_unref: 0,
+            blob_note_us: 0,
+            noted_made: 0,
+            noted_unref: 0,
             scan,
-            42,
-            3,
-            7,
-            scan,
-            42,
-            3,
-            last_ns + 1_000_000_000,
-            last_ns
-        ));
+            display_seq: 0,
+            gpu_submit_gen: 10,
+            transfer_2d_gen: 2,
+            verified_flushes: VerifiedFlushRing::default(),
+            pending_direct: VecDeque::new(),
+            no_gpu_skips: 0,
+            noted_no_gpu_skips: 0,
+            flush_note: FlushNote::default(),
+            scratch: Scratch::default(),
+        };
+
+        // 1. Flush A: queued for display, not yet confirmed -> A cannot skip yet.
+        c.pending_direct.push_back(PendingDirectFlush { seq: 1, id: buf_a, scan, gpu_gen: 10, xfer_gen: 2 });
+        assert!(!c.verified_flushes.can_skip(true, c.first_frame, buf_a, scan, 10, 2, t0 + 1_000_000));
+
+        // Display confirms seq 1 (A). Now A can skip, while unseen B must still flush once!
+        c.promote_confirmed_direct(1, t0 + 2_000_000);
+        assert!(c.verified_flushes.can_skip(true, c.first_frame, buf_a, scan, 10, 2, t0 + 10_000_000));
+        assert!(!c.verified_flushes.can_skip(true, c.first_frame, buf_b, scan, 10, 2, t0 + 10_000_000));
+
+        // 2. First flush of B (seq 2) confirms -> alternating A -> B -> A -> B all skip cleanly.
+        c.pending_direct.push_back(PendingDirectFlush { seq: 2, id: buf_b, scan, gpu_gen: 10, xfer_gen: 2 });
+        c.promote_confirmed_direct(2, t0 + 12_000_000);
+        for dt in [20_000_000u64, 40_000_000, 60_000_000, 80_000_000] {
+            assert!(c.verified_flushes.can_skip(true, c.first_frame, buf_a, scan, 10, 2, t0 + dt));
+            assert!(c.verified_flushes.can_skip(true, c.first_frame, buf_b, scan, 10, 2, t0 + dt + 4_000_000));
+        }
+
+        // 3. GPU submit advances gpu_submit_gen -> clears ring and drops any stale in-flight pending_direct.
+        c.pending_direct.push_back(PendingDirectFlush { seq: 3, id: buf_c, scan, gpu_gen: 10, xfer_gen: 2 });
+        c.gpu_submit_gen += 1;
+        c.invalidate_verified_flushes();
+        c.promote_confirmed_direct(3, t0 + 100_000_000);
+        assert!(!c.verified_flushes.can_skip(true, c.first_frame, buf_a, scan, 11, 2, t0 + 105_000_000));
+        assert!(!c.verified_flushes.can_skip(true, c.first_frame, buf_b, scan, 11, 2, t0 + 105_000_000));
+        assert!(!c.verified_flushes.can_skip(true, c.first_frame, buf_c, scan, 11, 2, t0 + 105_000_000));
+
+        // 4. Transfer 2D advances transfer_2d_gen -> invalidates ring.
+        c.verified_flushes.record(buf_a, scan, 11, 2, t0 + 110_000_000);
+        assert!(c.verified_flushes.can_skip(true, c.first_frame, buf_a, scan, 11, 2, t0 + 120_000_000));
+        c.transfer_2d_gen += 1;
+        c.invalidate_verified_flushes();
+        assert!(!c.verified_flushes.can_skip(true, c.first_frame, buf_a, scan, 11, 3, t0 + 125_000_000));
+
+        // 5. Ring holds 4 swapchain buffers and evicts oldest (buf_a) when a 5th (buf_e) is confirmed.
+        for (i, id) in [buf_a, buf_b, buf_c, buf_d, buf_e].into_iter().enumerate() {
+            c.verified_flushes.record(id, scan, 11, 3, t0 + 200_000_000 + i as u64 * 1_000_000);
+        }
+        assert!(!c.verified_flushes.can_skip(true, c.first_frame, buf_a, scan, 11, 3, t0 + 210_000_000));
+        for id in [buf_b, buf_c, buf_d, buf_e] {
+            assert!(c.verified_flushes.can_skip(true, c.first_frame, id, scan, 11, 3, t0 + 210_000_000));
+        }
     }
 }

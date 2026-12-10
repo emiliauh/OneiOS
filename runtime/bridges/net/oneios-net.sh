@@ -195,9 +195,13 @@ up() {
     iptables -w -t mangle -X $CHAIN 2>/dev/null || true
   fi
   # Host mangle safety net: clamp egress TTL/HL to 64 on the upstream interface (never --ttl-inc 1).
+  TTL_WARNED=0
   (iptables -w -t mangle -N $TTL_CHAIN 2>/dev/null || iptables -w -t mangle -F $TTL_CHAIN) 2>/dev/null || true
   if iptables -w -t mangle -A $TTL_CHAIN -o "$UP" -j TTL --ttl-set 64 2>/dev/null; then
     iptables -w -t mangle -C POSTROUTING -j $TTL_CHAIN 2>/dev/null || iptables -w -t mangle -I POSTROUTING 1 -j $TTL_CHAIN 2>/dev/null || true
+  else
+    say "ttl mangle unavailable in host kernel; relying on net.rs hop-limit compensation"
+    TTL_WARNED=1
   fi
   UP6_MANGLE=$UP
   UP6=$(uplink_v6)
@@ -207,6 +211,8 @@ up() {
   (ip6tables -w -t mangle -N $TTL_CHAIN 2>/dev/null || ip6tables -w -t mangle -F $TTL_CHAIN) 2>/dev/null || true
   if ip6tables -w -t mangle -A $TTL_CHAIN -o "$UP6_MANGLE" -j HL --hl-set 64 2>/dev/null; then
     ip6tables -w -t mangle -C POSTROUTING -j $TTL_CHAIN 2>/dev/null || ip6tables -w -t mangle -I POSTROUTING 1 -j $TTL_CHAIN 2>/dev/null || true
+  elif [ "$TTL_WARNED" = 0 ]; then
+    say "ttl mangle unavailable in host kernel; relying on net.rs hop-limit compensation"
   fi
   say "uplink: $UP"
   say "mtu: $TAP_MTU"

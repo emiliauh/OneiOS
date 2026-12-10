@@ -18,6 +18,7 @@
 #import <arpa/inet.h>
 #import <dispatch/dispatch.h>
 #import <errno.h>
+#import <mach/mach_time.h>
 #import <mach-o/dyld.h>
 #import <netdb.h>
 #import <objc/message.h>
@@ -53,9 +54,11 @@ static NSString *const kGsaLookupV1URL = @"https://gsa.apple.com/grandslam/GsSer
 static NSString *const kGsaLookupV2URL = @"https://gsa.apple.com/grandslam/GsService2/lookup/v2";
 static NSString *const kDefaultsIdentifierKey = @"com.oneios.anisette.identifier";
 static NSString *const kDefaultsAdiPbKey = @"com.oneios.anisette.adi_pb";
+static NSString *const kDefaultsAdiPbPrefix = @"com.oneios.anisette.adi_pb.";
 static NSString *const kDefaultsLastUrlKey = @"com.oneios.anisette.last_url";
+static NSString *const kDefaultsLastRinfoKey = @"com.oneios.anisette.last_rinfo";
 
-static const int kTimeoutSeconds = 15;
+static const int kTimeoutSeconds = 22;
 static const uint64_t kV3BackoffDurationNs = 300ULL * 1000000000ULL;
 static const size_t kMaxHttpBodyBytes = 262144u;
 static const size_t kMaxHttpHeaderBytes = 16384u;
@@ -63,12 +66,28 @@ static const size_t kMaxWsFrameBytes = 65536u;
 
 /* ---- Global State ---- */
 
+struct oa_server_slot {
+	struct oneios_anisette_url url;
+	uint64_t cooldown_until_ns;
+	bool client_info_fetched;
+};
+
+struct oa_otp_cache_slot {
+	bool valid;
+	uint64_t created_ns;
+	struct oneios_anisette_headers hdrs;
+};
+
 static os_log_t g_log = NULL;
 static bool g_active = false;
-static struct oneios_anisette_url g_url;
+static struct oa_server_slot g_servers[ONEIOS_ANISETTE_MAX_SERVERS];
+static size_t g_server_count = 0;
 static char g_canonical_url[ONEIOS_ANISETTE_URL_MAX];
 
 static pthread_mutex_t g_id_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_otp_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_session_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct oa_otp_cache_slot g_otp_cache;
 static bool g_has_identity = false;
 static uint8_t g_identifier[16];
 static char g_md_lu[65];
@@ -83,7 +102,6 @@ static bool g_has_last_rinfo = false;
 
 static bool g_client_info_auto = false;
 static bool g_user_agent_explicit = false;
-static bool g_client_info_fetched = false;
 static uint64_t g_v3_backoff_until_ns = 0;
 
 static NSLock *g_net_lock = nil;
@@ -200,19 +218,39 @@ oa_random_bytes(uint8_t *buf, size_t len)
 }
 
 static NSURLSession *
+oa_create_url_session(void)
+{
+	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	cfg.timeoutIntervalForRequest = (NSTimeInterval)kTimeoutSeconds;
+	cfg.timeoutIntervalForResource = (NSTimeInterval)kTimeoutSeconds;
+	cfg.HTTPShouldSetCookies = NO;
+	cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+	cfg.URLCache = nil;
+	return [NSURLSession sessionWithConfiguration:cfg];
+}
+
+static NSURLSession *
 oa_get_url_session(void)
 {
-	static dispatch_once_t onceToken;
-	dispatch_once(&onceToken, ^{
-		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-		cfg.timeoutIntervalForRequest = (NSTimeInterval)kTimeoutSeconds;
-		cfg.timeoutIntervalForResource = (NSTimeInterval)kTimeoutSeconds;
-		cfg.HTTPShouldSetCookies = NO;
-		cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-		cfg.URLCache = nil;
-		g_url_session = [NSURLSession sessionWithConfiguration:cfg];
-	});
-	return g_url_session;
+	pthread_mutex_lock(&g_session_lock);
+	if (!g_url_session) {
+		g_url_session = oa_create_url_session();
+	}
+	NSURLSession *session = g_url_session;
+	pthread_mutex_unlock(&g_session_lock);
+	return session;
+}
+
+static void
+oa_reset_url_session(void)
+{
+	pthread_mutex_lock(&g_session_lock);
+	NSURLSession *old = g_url_session;
+	g_url_session = oa_create_url_session();
+	pthread_mutex_unlock(&g_session_lock);
+	if (old) {
+		[old invalidateAndCancel];
+	}
 }
 
 __attribute__((visibility("default")))
@@ -276,9 +314,9 @@ oa_load_config_strings(char *url_out, size_t url_cap,
 	if (!fp) {
 		return;
 	}
-	char line[1024];
+	char line[2048];
 	char key[64];
-	char val[768];
+	char val[1536];
 	while (fgets(line, (int)sizeof(line), fp) != NULL) {
 		if (!oneios_anisette_parse_conf_line(line, key, sizeof(key), val, sizeof(val))) {
 			continue;
@@ -304,6 +342,60 @@ oa_monotonic_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t
+oa_continuous_ns(void)
+{
+	static mach_timebase_info_data_t tb = {0, 0};
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	uint64_t t = mach_continuous_time();
+	if (tb.denom == 0) {
+		return 0;
+	}
+	uint64_t ns = (t / tb.denom) * tb.numer + ((t % tb.denom) * tb.numer) / tb.denom;
+	return ns == 0 ? 1ULL : ns;
+}
+
+static void
+oa_otp_cache_store(const struct oneios_anisette_headers *hdrs)
+{
+	if (!hdrs) {
+		return;
+	}
+	pthread_mutex_lock(&g_otp_lock);
+	g_otp_cache.hdrs = *hdrs;
+	g_otp_cache.created_ns = oa_continuous_ns();
+	g_otp_cache.valid = true;
+	pthread_mutex_unlock(&g_otp_lock);
+}
+
+static bool
+oa_otp_cache_take(struct oneios_anisette_headers *out)
+{
+	if (!out) {
+		return false;
+	}
+	uint64_t now_ns = oa_continuous_ns();
+	pthread_mutex_lock(&g_otp_lock);
+	bool hit = g_otp_cache.valid &&
+	           oneios_anisette_cache_is_fresh(g_otp_cache.created_ns, now_ns, ONEIOS_ANISETTE_OTP_CACHE_TTL_NS);
+	if (hit) {
+		*out = g_otp_cache.hdrs;
+	}
+	memset(&g_otp_cache, 0, sizeof(g_otp_cache));
+	pthread_mutex_unlock(&g_otp_lock);
+	return hit;
+}
+
+static void
+oa_otp_cache_clear(void)
+{
+	pthread_mutex_lock(&g_otp_lock);
+	memset(&g_otp_cache, 0, sizeof(g_otp_cache));
+	pthread_mutex_unlock(&g_otp_lock);
+}
+
 static bool
 oa_v3_in_backoff_locked(void)
 {
@@ -314,14 +406,38 @@ oa_v3_in_backoff_locked(void)
 	return now_ns != 0 && now_ns < g_v3_backoff_until_ns;
 }
 
+static NSString *
+oa_adi_pb_key_for_url(const struct oneios_anisette_url *u)
+{
+	char hp[ONEIOS_ANISETTE_HOST_MAX + 16u];
+	if (!oneios_anisette_format_host_key(u, hp, sizeof(hp))) {
+		return kDefaultsAdiPbKey;
+	}
+	NSString *suffix = [NSString stringWithUTF8String:hp];
+	return suffix ? [kDefaultsAdiPbPrefix stringByAppendingString:suffix] : kDefaultsAdiPbKey;
+}
+
+static void
+oa_erase_all_adi_pb(void)
+{
+	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+	[defaults removeObjectForKey:kDefaultsAdiPbKey];
+	[defaults removeObjectForKey:kDefaultsLastRinfoKey];
+	for (size_t i = 0; i < g_server_count; i++) {
+		[defaults removeObjectForKey:oa_adi_pb_key_for_url(&g_servers[i].url)];
+	}
+	[defaults synchronize];
+}
+
 static void
 oa_init_identity_locked(void)
 {
 	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
 	NSString *curURL = [NSString stringWithUTF8String:g_canonical_url];
 	NSString *lastURL = [defaults stringForKey:kDefaultsLastUrlKey];
-	if (!lastURL || ![lastURL isEqualToString:curURL]) {
-		[defaults removeObjectForKey:kDefaultsAdiPbKey];
+	bool url_changed = (!lastURL || ![lastURL isEqualToString:curURL]);
+	if (url_changed) {
+		[defaults removeObjectForKey:kDefaultsLastRinfoKey];
 		[defaults setObject:curURL forKey:kDefaultsLastUrlKey];
 	}
 
@@ -332,16 +448,25 @@ oa_init_identity_locked(void)
 		oneios_anisette_normalize_uuidv4(id_bytes);
 		idData = [NSData dataWithBytes:id_bytes length:sizeof(id_bytes)];
 		[defaults setObject:idData forKey:kDefaultsIdentifierKey];
-		[defaults removeObjectForKey:kDefaultsAdiPbKey];
+		oa_erase_all_adi_pb();
 	} else {
 		memcpy(id_bytes, idData.bytes, sizeof(id_bytes));
 		oneios_anisette_normalize_uuidv4(id_bytes);
 		if (memcmp(id_bytes, idData.bytes, sizeof(id_bytes)) != 0) {
 			idData = [NSData dataWithBytes:id_bytes length:sizeof(id_bytes)];
 			[defaults setObject:idData forKey:kDefaultsIdentifierKey];
-			[defaults removeObjectForKey:kDefaultsAdiPbKey];
+			oa_erase_all_adi_pb();
 			os_log(g_log, "oneios-anisette: normalized persisted identifier to UUIDv4");
 		}
+	}
+
+	NSNumber *rinfoNum = [defaults objectForKey:kDefaultsLastRinfoKey];
+	if ([rinfoNum isKindOfClass:[NSNumber class]]) {
+		g_last_rinfo = [rinfoNum unsignedLongLongValue];
+		g_has_last_rinfo = true;
+	} else {
+		g_last_rinfo = 17106176ULL;
+		g_has_last_rinfo = false;
 	}
 	[defaults synchronize];
 
@@ -355,21 +480,43 @@ oa_init_identity_locked(void)
 }
 
 static NSData *
-oa_load_adi_pb(void)
+oa_load_adi_pb_for_url(const struct oneios_anisette_url *u)
 {
+	if (!u) {
+		return nil;
+	}
 	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-	NSData *pb = [defaults dataForKey:kDefaultsAdiPbKey];
+	NSString *key = oa_adi_pb_key_for_url(u);
+	NSData *pb = [defaults dataForKey:key];
+	if ((!pb || pb.length == 0) && g_server_count > 0 &&
+	    oneios_anisette_urls_equal(u, &g_servers[0].url)) {
+		NSString *curURL = [NSString stringWithUTF8String:g_canonical_url];
+		NSString *lastURL = [defaults stringForKey:kDefaultsLastUrlKey];
+		if (curURL && lastURL && [lastURL isEqualToString:curURL]) {
+			NSData *legacy = [defaults dataForKey:kDefaultsAdiPbKey];
+			if (legacy && legacy.length > 0) {
+				[defaults setObject:legacy forKey:key];
+				[defaults removeObjectForKey:kDefaultsAdiPbKey];
+				[defaults synchronize];
+				pb = legacy;
+			}
+		}
+	}
 	return (pb && pb.length > 0) ? pb : nil;
 }
 
 static void
-oa_save_adi_pb(NSData *pb)
+oa_save_adi_pb_for_url(const struct oneios_anisette_url *u, NSData *pb)
 {
+	if (!u) {
+		return;
+	}
 	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+	NSString *key = oa_adi_pb_key_for_url(u);
 	if (pb && pb.length > 0) {
-		[defaults setObject:pb forKey:kDefaultsAdiPbKey];
+		[defaults setObject:pb forKey:key];
 	} else {
-		[defaults removeObjectForKey:kDefaultsAdiPbKey];
+		[defaults removeObjectForKey:key];
 	}
 	[defaults synchronize];
 }
@@ -759,7 +906,8 @@ oa_nsurl_http_request_on_session(NSURLSession *session,
 	}];
 	[task resume];
 
-	long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)kTimeoutSeconds * NSEC_PER_SEC));
+	long waited = dispatch_semaphore_wait(
+	    sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kTimeoutSeconds + 2) * NSEC_PER_SEC));
 	if (waited != 0) {
 		[task cancel];
 		if (error_out) {
@@ -816,7 +964,8 @@ oa_nsurl_ws_send_text(void *vctx, const char *text)
 		sendErr = error;
 		dispatch_semaphore_signal(sem);
 	}];
-	long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)kTimeoutSeconds * NSEC_PER_SEC));
+	long waited = dispatch_semaphore_wait(
+	    sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kTimeoutSeconds + 2) * NSEC_PER_SEC));
 	return waited == 0 && sendErr == nil;
 }
 
@@ -835,7 +984,8 @@ oa_nsurl_ws_recv_text(void *vctx, char *out, size_t out_cap)
 		recvErr = error;
 		dispatch_semaphore_signal(sem);
 	}];
-	long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)kTimeoutSeconds * NSEC_PER_SEC));
+	long waited = dispatch_semaphore_wait(
+	    sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kTimeoutSeconds + 2) * NSEC_PER_SEC));
 	if (waited != 0 || recvErr != nil || !msg) {
 		return false;
 	}
@@ -1299,25 +1449,26 @@ oa_run_ws_provisioning(const struct oa_ws_transport *ws,
 }
 
 static void
-oa_ensure_client_info_locked(void)
+oa_ensure_client_info_locked(struct oa_server_slot *slot)
 {
-	if (!g_client_info_auto || g_client_info_fetched) {
+	if (!slot || !g_client_info_auto || slot->client_info_fetched) {
 		return;
 	}
+	const struct oneios_anisette_url *srv = &slot->url;
 	int status = 0;
 	NSData *respBody = nil;
-	if (!g_url.is_tls) {
+	if (!srv->is_tls) {
 		char path[ONEIOS_ANISETTE_PATH_MAX + 32u];
-		if (!oneios_anisette_format_client_info_path(&g_url, path, sizeof(path))) {
+		if (!oneios_anisette_format_client_info_path(srv, path, sizeof(path))) {
 			return;
 		}
-		if (!oa_posix_http_request(&g_url, "GET", path, NULL, NULL, 0, &status, &respBody)) {
+		if (!oa_posix_http_request(srv, "GET", path, NULL, NULL, 0, &status, &respBody)) {
 			os_log_error(g_log, "oneios-anisette: GET /v3/client_info transport failed");
 			return;
 		}
 	} else {
 		char ci_url[ONEIOS_ANISETTE_URL_MAX];
-		if (!oneios_anisette_format_client_info_url(&g_url, ci_url, sizeof(ci_url))) {
+		if (!oneios_anisette_format_client_info_url(srv, ci_url, sizeof(ci_url))) {
 			return;
 		}
 		NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:ci_url]];
@@ -1330,7 +1481,7 @@ oa_ensure_client_info_locked(void)
 	}
 
 	if (status == 404 || status == 405) {
-		g_client_info_fetched = true;
+		slot->client_info_fetched = true;
 		os_log(g_log, "oneios-anisette: /v3/client_info not present status=%d; using built-in defaults", status);
 		return;
 	}
@@ -1354,14 +1505,22 @@ oa_ensure_client_info_locked(void)
 		oa_copy_str(g_user_agent, sizeof(g_user_agent), ua);
 	}
 	pthread_mutex_unlock(&g_id_lock);
-	g_client_info_fetched = true;
+	slot->client_info_fetched = true;
 	os_log(g_log, "oneios-anisette: loaded server /v3/client_info profile");
 }
 
 static bool
-oa_provision_v3_locked(NSData **adi_pb_out)
+oa_provision_v3_locked(struct oa_server_slot *slot, NSData **adi_pb_out, bool *gsa_failed_out)
 {
 	*adi_pb_out = nil;
+	if (gsa_failed_out) {
+		*gsa_failed_out = false;
+	}
+	if (!slot) {
+		return false;
+	}
+	const struct oneios_anisette_url *srv = &slot->url;
+
 	uint8_t id_copy[16];
 	pthread_mutex_lock(&g_id_lock);
 	memcpy(id_copy, g_identifier, sizeof(id_copy));
@@ -1370,11 +1529,14 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 	g_using_v1_identity = false;
 	pthread_mutex_unlock(&g_id_lock);
 
-	oa_ensure_client_info_locked();
+	oa_ensure_client_info_locked(slot);
 
 	NSString *startURL = nil;
 	NSString *finishURL = nil;
 	if (!oa_gsa_fetch_urls(&startURL, &finishURL)) {
+		if (gsa_failed_out) {
+			*gsa_failed_out = true;
+		}
 		g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 		return false;
 	}
@@ -1382,12 +1544,11 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 	NSData *pb = nil;
 	bool ok = false;
 
-	if (!g_url.is_tls) {
+	if (!srv->is_tls) {
 		char ws_path[ONEIOS_ANISETTE_PATH_MAX + 32u];
 		char host_hdr[ONEIOS_ANISETTE_HOST_MAX + 16u];
-		if (!oneios_anisette_format_ws_path(&g_url, ws_path, sizeof(ws_path)) ||
-		    !oneios_anisette_format_host_header(&g_url, host_hdr, sizeof(host_hdr))) {
-			g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
+		if (!oneios_anisette_format_ws_path(srv, ws_path, sizeof(ws_path)) ||
+		    !oneios_anisette_format_host_header(srv, host_hdr, sizeof(host_hdr))) {
 			return false;
 		}
 
@@ -1397,14 +1558,12 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 		char expected_accept[29];
 		if (!oneios_base64_encode(key_raw, sizeof(key_raw), ws_key, sizeof(ws_key), NULL) ||
 		    !oneios_ws_compute_accept_key(ws_key, expected_accept)) {
-			g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 			return false;
 		}
 
-		int fd = oa_posix_connect(&g_url);
+		int fd = oa_posix_connect(srv);
 		if (fd < 0) {
 			os_log_error(g_log, "oneios-anisette: WS TCP connect failed");
-			g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 			return false;
 		}
 
@@ -1419,7 +1578,6 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 		NSData *reqData = [upgradeReq dataUsingEncoding:NSUTF8StringEncoding];
 		if (!reqData || !oa_posix_send_all(fd, reqData.bytes, reqData.length)) {
 			close(fd);
-			g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 			return false;
 		}
 
@@ -1432,7 +1590,6 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 			}
 			if (rx.length >= kMaxHttpHeaderBytes) {
 				close(fd);
-				g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 				return false;
 			}
 			ssize_t n = recv(fd, buf, sizeof(buf), 0);
@@ -1441,12 +1598,10 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 					continue;
 				}
 				close(fd);
-				g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 				return false;
 			}
 			if (n == 0) {
 				close(fd);
-				g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 				return false;
 			}
 			[rx appendBytes:buf length:(NSUInteger)n];
@@ -1458,7 +1613,6 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 		    (head.ws_accept[0] != '\0' && strcmp(head.ws_accept, expected_accept) != 0)) {
 			os_log_error(g_log, "oneios-anisette: WS handshake rejected status=%d", head.status_code);
 			close(fd);
-			g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 			return false;
 		}
 		[rx replaceBytesInRange:NSMakeRange(0, hdr_end) withBytes:NULL length:0];
@@ -1474,13 +1628,11 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 		close(fd);
 	} else {
 		char ws_url_str[ONEIOS_ANISETTE_URL_MAX];
-		if (!oneios_anisette_format_ws_url(&g_url, ws_url_str, sizeof(ws_url_str))) {
-			g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
+		if (!oneios_anisette_format_ws_url(srv, ws_url_str, sizeof(ws_url_str))) {
 			return false;
 		}
 		NSURL *wsURL = [NSURL URLWithString:[NSString stringWithUTF8String:ws_url_str]];
 		if (!wsURL) {
-			g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 			return false;
 		}
 		NSURLSessionWebSocketTask *task = [oa_get_url_session() webSocketTaskWithURL:wsURL];
@@ -1497,35 +1649,34 @@ oa_provision_v3_locked(NSData **adi_pb_out)
 	}
 
 	if (ok && pb && pb.length > 0) {
-		oa_save_adi_pb(pb);
+		oa_save_adi_pb_for_url(srv, pb);
 		*adi_pb_out = pb;
 		g_v3_backoff_until_ns = 0;
-		os_log(g_log, "oneios-anisette: v3 provisioning succeeded");
+		os_log(g_log, "oneios-anisette: v3 provisioning succeeded host=%{public}s", srv->host);
 		return true;
 	}
-	g_v3_backoff_until_ns = oa_monotonic_ns() + kV3BackoffDurationNs;
 	return false;
 }
 
 /* ---- HTTP get_headers (v3 + auto-reprovision + v1 fallback on 404/405) ---- */
 
 static bool
-oa_http_get_v1_locked(struct oneios_anisette_headers *out)
+oa_http_get_v1_locked(const struct oneios_anisette_url *srv, struct oneios_anisette_headers *out)
 {
 	int status = 0;
 	NSData *respBody = nil;
 
-	if (!g_url.is_tls) {
+	if (!srv->is_tls) {
 		char path[ONEIOS_ANISETTE_PATH_MAX + 32u];
-		if (!oneios_anisette_format_v1_path(&g_url, path, sizeof(path))) {
+		if (!oneios_anisette_format_v1_path(srv, path, sizeof(path))) {
 			return false;
 		}
-		if (!oa_posix_http_request(&g_url, "GET", path, NULL, NULL, 0, &status, &respBody)) {
+		if (!oa_posix_http_request(srv, "GET", path, NULL, NULL, 0, &status, &respBody)) {
 			return false;
 		}
 	} else {
 		char v1_url[ONEIOS_ANISETTE_URL_MAX];
-		if (!oneios_anisette_format_v1_url(&g_url, v1_url, sizeof(v1_url))) {
+		if (!oneios_anisette_format_v1_url(srv, v1_url, sizeof(v1_url))) {
 			return false;
 		}
 		NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:v1_url]];
@@ -1537,7 +1688,7 @@ oa_http_get_v1_locked(struct oneios_anisette_headers *out)
 	}
 
 	if (status < 200 || status >= 300 || !respBody || respBody.length == 0) {
-		os_log_error(g_log, "oneios-anisette: v1 GET failed status=%d", status);
+		os_log_error(g_log, "oneios-anisette: v1 GET failed host=%{public}s status=%d", srv->host, status);
 		return false;
 	}
 	if (!oneios_anisette_parse_headers_json((const char *)respBody.bytes, respBody.length, out)) {
@@ -1549,7 +1700,10 @@ oa_http_get_v1_locked(struct oneios_anisette_headers *out)
 }
 
 static bool
-oa_http_post_v3_headers_locked(NSData *adi_pb, int *status_out, NSData **body_out)
+oa_http_post_v3_headers_locked(const struct oneios_anisette_url *srv,
+                               NSData *adi_pb,
+                               int *status_out,
+                               NSData **body_out)
 {
 	uint8_t id_copy[16];
 	pthread_mutex_lock(&g_id_lock);
@@ -1563,18 +1717,18 @@ oa_http_post_v3_headers_locked(NSData *adi_pb, int *status_out, NSData **body_ou
 		return false;
 	}
 
-	if (!g_url.is_tls) {
+	if (!srv->is_tls) {
 		char path[ONEIOS_ANISETTE_PATH_MAX + 32u];
-		if (!oneios_anisette_format_headers_path(&g_url, path, sizeof(path))) {
+		if (!oneios_anisette_format_headers_path(srv, path, sizeof(path))) {
 			return false;
 		}
-		return oa_posix_http_request(&g_url, "POST", path, "application/json",
+		return oa_posix_http_request(srv, "POST", path, "application/json",
 		                             (const uint8_t *)req_json, strlen(req_json),
 		                             status_out, body_out);
 	}
 
 	char hdr_url[ONEIOS_ANISETTE_URL_MAX];
-	if (!oneios_anisette_format_headers_url(&g_url, hdr_url, sizeof(hdr_url))) {
+	if (!oneios_anisette_format_headers_url(srv, hdr_url, sizeof(hdr_url))) {
 		return false;
 	}
 	NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:hdr_url]];
@@ -1592,24 +1746,12 @@ oa_http_post_v3_headers_locked(NSData *adi_pb, int *status_out, NSData **body_ou
 	                                           &nsStatus, body_out, &reqErr);
 	if (!ok && reqErr && [reqErr.domain isEqualToString:NSURLErrorDomain] &&
 	    (reqErr.code == NSURLErrorNetworkConnectionLost || reqErr.code == NSURLErrorTimedOut)) {
-		os_log(g_log, "oneios-anisette: v3 get_headers NSURLError code=%ld, retrying once with Connection: close",
+		os_log(g_log, "oneios-anisette: v3 get_headers NSURLError code=%ld, resetting persistent session and retrying",
 		       (long)reqErr.code);
-		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-		cfg.timeoutIntervalForRequest = (NSTimeInterval)kTimeoutSeconds;
-		cfg.timeoutIntervalForResource = (NSTimeInterval)kTimeoutSeconds;
-		cfg.HTTPShouldSetCookies = NO;
-		cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-		cfg.URLCache = nil;
-		NSURLSession *freshSession = [NSURLSession sessionWithConfiguration:cfg];
-		NSDictionary<NSString *, NSString *> *retryHdrs = @{
-		    @"Content-Type": @"application/json",
-		    @"Accept": @"application/json",
-		    @"Connection": @"close",
-		};
+		oa_reset_url_session();
 		reqErr = nil;
-		ok = oa_nsurl_http_request_on_session(freshSession, url, @"POST", retryHdrs, reqData,
+		ok = oa_nsurl_http_request_on_session(oa_get_url_session(), url, @"POST", hdrs, reqData,
 		                                      &nsStatus, body_out, &reqErr);
-		[freshSession finishTasksAndInvalidate];
 	}
 	if (!ok) {
 		return false;
@@ -1619,80 +1761,147 @@ oa_http_post_v3_headers_locked(NSData *adi_pb, int *status_out, NSData **body_ou
 }
 
 static bool
+oa_fetch_from_server_locked(struct oa_server_slot *slot,
+                            struct oneios_anisette_headers *out,
+                            bool *used_v1_out,
+                            bool *server_failed_out)
+{
+	*used_v1_out = false;
+	*server_failed_out = false;
+	const struct oneios_anisette_url *srv = &slot->url;
+
+	int status = 0;
+	NSData *respBody = nil;
+	NSData *adi_pb = oa_load_adi_pb_for_url(srv);
+	if (!adi_pb) {
+		if (oa_v3_in_backoff_locked()) {
+			os_log(g_log, "oneios-anisette: v3 provisioning in cooldown, using v1 fallback host=%{public}s", srv->host);
+			if (oa_http_get_v1_locked(srv, out)) {
+				*used_v1_out = true;
+				return true;
+			}
+			*server_failed_out = true;
+			return false;
+		}
+		bool gsa_failed = false;
+		if (!oa_provision_v3_locked(slot, &adi_pb, &gsa_failed)) {
+			os_log_error(g_log, "oneios-anisette: v3 provisioning failed host=%{public}s, trying v1 fallback",
+			             srv->host);
+			if (oa_http_get_v1_locked(srv, out)) {
+				*used_v1_out = true;
+				return true;
+			}
+			*server_failed_out = !gsa_failed;
+			return false;
+		}
+	}
+
+	if (!oa_http_post_v3_headers_locked(srv, adi_pb, &status, &respBody)) {
+		*server_failed_out = true;
+		return false;
+	}
+
+	if (status == 404 || status == 405) {
+		os_log(g_log, "oneios-anisette: v3 get_headers status=%d host=%{public}s, using v1 fallback",
+		       status, srv->host);
+		if (oa_http_get_v1_locked(srv, out)) {
+			*used_v1_out = true;
+			return true;
+		}
+		*server_failed_out = true;
+		return false;
+	}
+
+	if (respBody && respBody.length > 0 &&
+	    oneios_anisette_needs_reprovision((const char *)respBody.bytes, respBody.length)) {
+		os_log(g_log, "oneios-anisette: server requested reprovision host=%{public}s, refreshing adi_pb",
+		       srv->host);
+		oa_save_adi_pb_for_url(srv, nil);
+		if (oa_v3_in_backoff_locked()) {
+			os_log(g_log, "oneios-anisette: v3 reprovisioning in cooldown, using v1 fallback");
+			if (oa_http_get_v1_locked(srv, out)) {
+				*used_v1_out = true;
+				return true;
+			}
+			*server_failed_out = true;
+			return false;
+		}
+		NSData *fresh_pb = nil;
+		bool gsa_failed = false;
+		if (!oa_provision_v3_locked(slot, &fresh_pb, &gsa_failed)) {
+			os_log_error(g_log, "oneios-anisette: v3 reprovisioning failed host=%{public}s, trying v1 fallback",
+			             srv->host);
+			if (oa_http_get_v1_locked(srv, out)) {
+				*used_v1_out = true;
+				return true;
+			}
+			*server_failed_out = !gsa_failed;
+			return false;
+		}
+		status = 0;
+		respBody = nil;
+		if (!oa_http_post_v3_headers_locked(srv, fresh_pb, &status, &respBody)) {
+			*server_failed_out = true;
+			return false;
+		}
+	}
+
+	if (status >= 200 && status < 300 && respBody && respBody.length > 0) {
+		if (oneios_anisette_parse_headers_json((const char *)respBody.bytes, respBody.length, out)) {
+			return true;
+		}
+		os_log_error(g_log, "oneios-anisette: v3 get_headers JSON parse failed host=%{public}s status=%d body_len=%lu",
+		             srv->host, status, (unsigned long)respBody.length);
+		*server_failed_out = true;
+		return false;
+	}
+
+	os_log_error(g_log, "oneios-anisette: v3 get_headers failed host=%{public}s status=%d", srv->host, status);
+	*server_failed_out = true;
+	return false;
+}
+
+static bool
 oa_fetch_anisette_headers(struct oneios_anisette_headers *out)
 {
-	if (!g_active || !out) {
+	if (!g_active || !out || g_server_count == 0) {
 		return false;
 	}
 	[g_net_lock lock];
 
 	bool ok = false;
 	bool used_v1 = false;
-	int status = 0;
-	NSData *respBody = nil;
-	NSData *adi_pb = oa_load_adi_pb();
-	if (!adi_pb) {
-		if (oa_v3_in_backoff_locked()) {
-			os_log(g_log, "oneios-anisette: v3 provisioning in cooldown, using v1 fallback");
-			used_v1 = true;
-			ok = oa_http_get_v1_locked(out);
-			goto done;
+	uint64_t now_ns = oa_monotonic_ns();
+	size_t tried = 0;
+
+	for (int pass = 0; pass < 2 && !ok; pass++) {
+		for (size_t i = 0; i < g_server_count; i++) {
+			bool in_cooldown = oneios_anisette_cooldown_active(g_servers[i].cooldown_until_ns, now_ns);
+			if (pass == 0 && in_cooldown) {
+				continue;
+			}
+			if (pass == 1 && !in_cooldown) {
+				continue;
+			}
+			tried++;
+			bool server_failed = false;
+			if (oa_fetch_from_server_locked(&g_servers[i], out, &used_v1, &server_failed)) {
+				g_servers[i].cooldown_until_ns = 0;
+				ok = true;
+				break;
+			}
+			if (server_failed) {
+				uint64_t fail_ns = oa_monotonic_ns();
+				g_servers[i].cooldown_until_ns = fail_ns ? fail_ns + ONEIOS_ANISETTE_HOST_COOLDOWN_NS : 0;
+				os_log_error(g_log, "oneios-anisette: host=%{public}s failed, entering 60s cooldown",
+				             g_servers[i].url.host);
+			}
 		}
-		if (!oa_provision_v3_locked(&adi_pb)) {
-			/* Fallback: maybe server is anisette v1 only (404/405 on v3) or GSA throttled v3. */
-			os_log_error(g_log, "oneios-anisette: v3 provisioning failed, trying v1 fallback");
-			used_v1 = true;
-			ok = oa_http_get_v1_locked(out);
-			goto done;
+		if (tried > 0) {
+			break;
 		}
 	}
 
-	if (!oa_http_post_v3_headers_locked(adi_pb, &status, &respBody)) {
-		goto done;
-	}
-
-	if (status == 404 || status == 405) {
-		os_log(g_log, "oneios-anisette: v3 get_headers status=%d, using v1 fallback", status);
-		used_v1 = true;
-		ok = oa_http_get_v1_locked(out);
-		goto done;
-	}
-
-	if (respBody && respBody.length > 0 &&
-	    oneios_anisette_needs_reprovision((const char *)respBody.bytes, respBody.length)) {
-		os_log(g_log, "oneios-anisette: server requested reprovision, refreshing adi_pb");
-		oa_save_adi_pb(nil);
-		if (oa_v3_in_backoff_locked()) {
-			os_log(g_log, "oneios-anisette: v3 reprovisioning in cooldown, using v1 fallback");
-			used_v1 = true;
-			ok = oa_http_get_v1_locked(out);
-			goto done;
-		}
-		NSData *fresh_pb = nil;
-		if (!oa_provision_v3_locked(&fresh_pb)) {
-			os_log_error(g_log, "oneios-anisette: v3 reprovisioning failed, trying v1 fallback");
-			used_v1 = true;
-			ok = oa_http_get_v1_locked(out);
-			goto done;
-		}
-		status = 0;
-		respBody = nil;
-		if (!oa_http_post_v3_headers_locked(fresh_pb, &status, &respBody)) {
-			goto done;
-		}
-	}
-
-	if (status >= 200 && status < 300 && respBody && respBody.length > 0) {
-		ok = oneios_anisette_parse_headers_json((const char *)respBody.bytes, respBody.length, out);
-		if (!ok) {
-			os_log_error(g_log, "oneios-anisette: v3 get_headers JSON parse failed status=%d body_len=%lu",
-			             status, (unsigned long)respBody.length);
-		}
-	} else {
-		os_log_error(g_log, "oneios-anisette: v3 get_headers failed status=%d", status);
-	}
-
-done:
 	if (ok) {
 		pthread_mutex_lock(&g_id_lock);
 		g_last_rinfo = out->rinfo;
@@ -1715,6 +1924,12 @@ done:
 			oneios_anisette_format_uuid(g_identifier, g_device_id);
 		}
 		pthread_mutex_unlock(&g_id_lock);
+
+		NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+		[defaults setObject:@(out->rinfo) forKey:kDefaultsLastRinfoKey];
+		[defaults synchronize];
+
+		oa_otp_cache_store(out);
 	}
 	[g_net_lock unlock];
 	return ok;
@@ -1796,7 +2011,12 @@ oa_hook_adi_request_otp(id self, SEL _cmd, id dsid,
 {
 	if (outMID && outMIDSize && outOTP && outOTPSize) {
 		struct oneios_anisette_headers hdrs;
-		if (oa_fetch_anisette_headers(&hdrs)) {
+		bool have_hdrs = oa_otp_cache_take(&hdrs);
+		if (!have_hdrs && oa_fetch_anisette_headers(&hdrs)) {
+			oa_otp_cache_clear();
+			have_hdrs = true;
+		}
+		if (have_hdrs) {
 			size_t mid_b64_len = strlen(hdrs.md_m);
 			size_t otp_b64_len = strlen(hdrs.md);
 			size_t mid_cap = mid_b64_len + 4u;
@@ -1840,7 +2060,12 @@ oa_hook_adi_erase(id self, SEL _cmd, id dsid)
 	(void)_cmd;
 	(void)dsid;
 	[g_net_lock lock];
-	oa_save_adi_pb(nil);
+	oa_erase_all_adi_pb();
+	oa_otp_cache_clear();
+	pthread_mutex_lock(&g_id_lock);
+	g_has_last_rinfo = false;
+	g_last_rinfo = 17106176ULL;
+	pthread_mutex_unlock(&g_id_lock);
 	[g_net_lock unlock];
 	if (g_orig_adi_erase) {
 		(void)g_orig_adi_erase(self, _cmd, dsid);
@@ -1914,8 +2139,31 @@ oa_hook_native_provision(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
 {
 	dispatch_async(g_async_queue, ^{
 		[g_net_lock lock];
-		NSData *pb = oa_load_adi_pb();
-		bool ok = (pb != nil) || (!oa_v3_in_backoff_locked() && oa_provision_v3_locked(&pb));
+		bool ok = false;
+		uint64_t now_ns = oa_monotonic_ns();
+		for (size_t i = 0; i < g_server_count; i++) {
+			if (oneios_anisette_cooldown_active(g_servers[i].cooldown_until_ns, now_ns)) {
+				continue;
+			}
+			NSData *pb = oa_load_adi_pb_for_url(&g_servers[i].url);
+			if (pb != nil) {
+				ok = true;
+				break;
+			}
+			if (oa_v3_in_backoff_locked()) {
+				continue;
+			}
+			bool gsa_failed = false;
+			if (oa_provision_v3_locked(&g_servers[i], &pb, &gsa_failed)) {
+				g_servers[i].cooldown_until_ns = 0;
+				ok = true;
+				break;
+			}
+			if (!gsa_failed) {
+				uint64_t fail_ns = oa_monotonic_ns();
+				g_servers[i].cooldown_until_ns = fail_ns ? fail_ns + ONEIOS_ANISETTE_HOST_COOLDOWN_NS : 0;
+			}
+		}
 		[g_net_lock unlock];
 		if (ok) {
 			if (completion) {
@@ -1941,7 +2189,12 @@ oa_hook_native_erase(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
 	(void)_cmd;
 	dispatch_async(g_async_queue, ^{
 		[g_net_lock lock];
-		oa_save_adi_pb(nil);
+		oa_erase_all_adi_pb();
+		oa_otp_cache_clear();
+		pthread_mutex_lock(&g_id_lock);
+		g_has_last_rinfo = false;
+		g_last_rinfo = 17106176ULL;
+		pthread_mutex_unlock(&g_id_lock);
 		[g_net_lock unlock];
 		if (completion) {
 			completion(YES, nil);
@@ -2040,21 +2293,27 @@ oneios_anisette_init(void)
 		return;
 	}
 
-	char raw_url[ONEIOS_ANISETTE_URL_MAX];
+	char raw_url[1536];
 	char raw_ci[ONEIOS_ANISETTE_CLIENT_INFO_MAX];
 	char raw_ua[ONEIOS_ANISETTE_USER_AGENT_MAX];
 	oa_load_config_strings(raw_url, sizeof(raw_url),
 	                       raw_ci, sizeof(raw_ci),
 	                       raw_ua, sizeof(raw_ua));
 
-	struct oneios_anisette_url parsed;
-	if (!oneios_anisette_parse_url(raw_url, &parsed) ||
-	    !oneios_anisette_format_canonical_url(&parsed, g_canonical_url, sizeof(g_canonical_url))) {
+	struct oneios_anisette_url parsed_list[ONEIOS_ANISETTE_MAX_SERVERS];
+	size_t server_count = oneios_anisette_build_server_list(
+	    raw_url, true, parsed_list, ONEIOS_ANISETTE_MAX_SERVERS);
+	if (server_count == 0 ||
+	    !oneios_anisette_format_canonical_url(&parsed_list[0], g_canonical_url, sizeof(g_canonical_url))) {
 		return; /* Unconfigured or invalid URL -> 100% inert */
 	}
 
 	g_log = os_log_create("com.oneios.anisette", "akd");
-	g_url = parsed;
+	memset(g_servers, 0, sizeof(g_servers));
+	for (size_t i = 0; i < server_count; i++) {
+		g_servers[i].url = parsed_list[i];
+	}
+	g_server_count = server_count;
 	g_net_lock = [[NSLock alloc] init];
 	g_async_queue = dispatch_queue_create("com.oneios.anisette.work", DISPATCH_QUEUE_CONCURRENT);
 
@@ -2076,8 +2335,8 @@ oneios_anisette_init(void)
 	g_active = true;
 	pthread_mutex_unlock(&g_id_lock);
 
-	os_log(g_log, "oneios-anisette: active host=%{public}s port=%u tls=%d",
-	       g_url.host, (unsigned)g_url.port, g_url.is_tls ? 1 : 0);
+	os_log(g_log, "oneios-anisette: active primary=%{public}s port=%u tls=%d pool=%zu",
+	       g_servers[0].url.host, (unsigned)g_servers[0].url.port, g_servers[0].url.is_tls ? 1 : 0, g_server_count);
 
 	oa_try_install_hooks();
 	_dyld_register_func_for_add_image(oa_dyld_image_added);

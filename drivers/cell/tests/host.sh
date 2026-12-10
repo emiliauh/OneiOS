@@ -244,6 +244,7 @@ void oneios_cell_rx(void *context, uint16_t type, const uint8_t *payload, uint32
 bool oneios_cell_copy_local_info(struct ob_cell_local_info *out);
 bool oneios_cell_copy_manager_state(struct ob_cell_manager_state *out);
 int oneios_cell_set_rat(const struct ob_cell_set_rat *in);
+void oneios_test_cell_set_uptime_ns(uint64_t ns);
 extern int (*oneios_test_sysctl_oneios_cell_local_info)(struct sysctl_oid *, void *, int, struct sysctl_req *);
 extern int (*oneios_test_sysctl_oneios_cell_rat_pref)(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
@@ -373,16 +374,20 @@ int main(void) {
 	assert(oneios_cell_copy_local_info(&got) && got.seq == 2u);
 	assert(got.flags == 0u && got.msisdn[0] == '\0' && got.tac == 0u);
 
-	/* Re-populate valid PII then verify OB_CELL_REG_NOT_REG + OB_CELL_SIM_ABSENT wipe it */
+	/* Re-populate valid PII + non-default prefs, then verify NOT_REG preserves prefs while SIM_ABSENT clears them */
 	ob_cell_local_info_init(&info);
 	info.flags = OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC |
 	             OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI;
 	info.tac = 777u;
 	info.pci = 88u;
 	info.cell_id = 999999ULL;
+	info.slot_id = 2u;
+	info.rat_pref = OB_CELL_RAT_PREF_LTE;
+	info.nr_sa_enabled = 0u;
 	snprintf(info.msisdn, sizeof(info.msisdn), "+15550001111");
 	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
 	assert(oneios_cell_copy_local_info(&got) && got.tac == 777u && strcmp(got.msisdn, "+15550001111") == 0);
+	assert(got.rat_pref == OB_CELL_RAT_PREF_LTE && got.nr_sa_enabled == 0u && got.slot_id == 2u);
 
 	ob_cell_state_init(&st);
 	st.sim_state = OB_CELL_SIM_READY;
@@ -390,8 +395,9 @@ int main(void) {
 	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
 	assert(oneios_cell_copy_local_info(&got));
 	assert(got.flags == 0u && got.tac == 0u && got.pci == 0u && got.cell_id == 0u && got.msisdn[0] == '\0');
+	assert(got.rat_pref == OB_CELL_RAT_PREF_LTE && got.nr_sa_enabled == 0u && got.slot_id == 2u);
 
-	/* OB_CELL_STATE ready accepts local_info again, then SIM_ABSENT wipes it */
+	/* OB_CELL_STATE ready accepts local_info again, then SIM_ABSENT wipes identity + prefs */
 	st.reg_state = OB_CELL_REG_HOME;
 	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
 	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
@@ -399,10 +405,17 @@ int main(void) {
 	st.sim_state = OB_CELL_SIM_ABSENT;
 	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
 	assert(oneios_cell_copy_local_info(&got) && got.flags == 0u && got.tac == 0u && got.msisdn[0] == '\0');
+	assert(got.rat_pref == OB_CELL_RAT_PREF_5G_AUTO && got.nr_sa_enabled == 1u && got.slot_id == 1u);
 
-	/* kern.oneios_cell_rat_pref read/write + SA bits + validation + OB_CELL_SET_RAT wire send */
+	/* sysctl rat_pref read still succeeds even right after SIM_ABSENT (have_local_info=false) */
 	int rp_val = -1;
 	struct sysctl_req rp_req = { &rp_val, sizeof(rp_val), 0 };
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, NULL, 0, &rp_req) == 0);
+	assert(rp_val == OB_CELL_RAT_PREF_5G_AUTO);
+
+	/* kern.oneios_cell_rat_pref read/write + SA bits + validation + OB_CELL_SET_RAT wire send */
+	rp_val = -1;
+	rp_req = (struct sysctl_req){ &rp_val, sizeof(rp_val), 0 };
 	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, OB_CELL_RAT_PREF_LTE, &rp_req) == 0);
 	assert(mock_tx_count == 1 && mock_last_type == OB_CELL_SET_RAT && mock_last_len == 8u);
 	const struct ob_cell_set_rat *wire = (const struct ob_cell_set_rat *)mock_last_payload;
@@ -436,6 +449,53 @@ int main(void) {
 	mock_fail_send = true;
 	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 0, &rp_req) == EIO);
 	mock_fail_send = false;
+
+	/* Host echo race + transient detach: stale OB_CELL_LOCAL_INFO within 5 s updates RF/ID without reverting rat_pref */
+	ob_cell_state_init(&st);
+	st.sim_state = OB_CELL_SIM_READY;
+	st.reg_state = OB_CELL_REG_HOME;
+	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
+
+	oneios_test_cell_set_uptime_ns(10000000000ULL);
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 0x200 | OB_CELL_RAT_PREF_LTE, &rp_req) == 0);
+	assert(oneios_cell_copy_local_info(&got) && got.rat_pref == OB_CELL_RAT_PREF_LTE && got.nr_sa_enabled == 0u);
+
+	/* Transient detach during LTE switch preserves rat_pref=LTE, nr_sa=0 */
+	st.reg_state = OB_CELL_REG_NOT_REG;
+	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
+	assert(oneios_cell_copy_local_info(&got) && got.rat_pref == OB_CELL_RAT_PREF_LTE && got.nr_sa_enabled == 0u);
+
+	/* Re-register + stale host echo at t+2s (within 5s window): ID/RF updates, rat_pref stays LTE */
+	st.reg_state = OB_CELL_REG_HOME;
+	oneios_cell_rx(NULL, OB_CELL_STATE, (const uint8_t *)&st, sizeof(st));
+	oneios_test_cell_set_uptime_ns(12000000000ULL);
+	ob_cell_local_info_init(&info);
+	info.flags = OB_CELL_LOCAL_FLAG_MSISDN | OB_CELL_LOCAL_FLAG_TAC | OB_CELL_LOCAL_FLAG_CELL_ID | OB_CELL_LOCAL_FLAG_PCI;
+	info.tac = 456u;
+	info.pci = 12u;
+	info.cell_id = 789ULL;
+	info.rat_pref = OB_CELL_RAT_PREF_5G_AUTO;
+	info.nr_sa_enabled = 1u;
+	snprintf(info.msisdn, sizeof(info.msisdn), "+15551112222");
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got));
+	assert(got.tac == 456u && got.pci == 12u && got.cell_id == 789ULL && strcmp(got.msisdn, "+15551112222") == 0);
+	assert(got.rat_pref == OB_CELL_RAT_PREF_LTE && got.nr_sa_enabled == 0u);
+
+	/* Host echoes matching rat_pref=LTE, nr_sa=0 -> pending clears cleanly */
+	info.rat_pref = OB_CELL_RAT_PREF_LTE;
+	info.nr_sa_enabled = 0u;
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got) && got.rat_pref == OB_CELL_RAT_PREF_LTE && got.nr_sa_enabled == 0u);
+
+	/* After 5s deadline expires (t=26s after set at t=20s), host OB_CELL_LOCAL_INFO is authoritative again */
+	oneios_test_cell_set_uptime_ns(20000000000ULL);
+	assert(oneios_test_sysctl_oneios_cell_rat_pref(NULL, (void *)(uintptr_t)1, 0x101, &rp_req) == 0);
+	oneios_test_cell_set_uptime_ns(26000000000ULL);
+	info.rat_pref = OB_CELL_RAT_PREF_5G_AUTO;
+	info.nr_sa_enabled = 0u;
+	oneios_cell_rx(NULL, OB_CELL_LOCAL_INFO, (const uint8_t *)&info, sizeof(info));
+	assert(oneios_cell_copy_local_info(&got) && got.rat_pref == OB_CELL_RAT_PREF_5G_AUTO && got.nr_sa_enabled == 0u);
 
 	oneios_cell_shutdown();
 	assert(!oneios_cell_copy_local_info(&got));

@@ -1266,6 +1266,56 @@ test_rat_pref_ordering_and_usage_baseline_math(void)
 	assert(test_usage_since_baseline(4096ULL, 125000ULL, &stale) == 4096ULL && stale);
 }
 
+static void
+test_usage_period_clamp_label_and_rat_coalescing(void)
+{
+	assert(cellui_usage_period_count(0u) == 2u);
+	assert(cellui_usage_period_count(1u) == 2u);
+	assert(cellui_usage_period_count(2u) == 2u);
+	assert(cellui_usage_period_count(5u) == 5u);
+	assert(cellui_usage_period_count(8u) == 8u);
+	assert(cellui_usage_period_count(9u) == 8u);
+	assert(cellui_usage_period_count(64u) == 8u);
+	assert(strcmp(cellui_usage_system_service_label(), "General") == 0);
+
+	/* 5G Auto -> LTE: setSmartDataMode:NO followed ~0.5 ms later by setMaxDataRate:3 cancels deferred 5G_ON. */
+	struct cellui_rat_coalesce_state cs;
+	uint8_t deferred_pref = 0xFFu;
+	cellui_rat_coalesce_init(&cs, OB_CELL_RAT_PREF_5G_AUTO);
+	assert(cs.smart_data_mode && cs.rat_pref == OB_CELL_RAT_PREF_5G_AUTO);
+	uint32_t gen1 = cellui_rat_coalesce_begin_smart(&cs, false);
+	assert(!cs.smart_data_mode && cs.pending_smart_commit);
+	assert(cellui_rat_coalesce_commit_max_rate(&cs, 3L) == OB_CELL_RAT_PREF_LTE);
+	assert(cs.rat_pref == OB_CELL_RAT_PREF_LTE && !cs.pending_smart_commit);
+	assert(!cellui_rat_coalesce_finish_smart(&cs, gen1, &deferred_pref));
+	assert(deferred_pref == 0xFFu);
+
+	/* 5G Auto -> 5G On (no setMaxDataRate call): deferred timer commits OB_CELL_RAT_PREF_5G_ON once. */
+	cellui_rat_coalesce_init(&cs, OB_CELL_RAT_PREF_5G_AUTO);
+	uint32_t gen2 = cellui_rat_coalesce_begin_smart(&cs, false);
+	assert(cellui_rat_coalesce_finish_smart(&cs, gen2, &deferred_pref));
+	assert(deferred_pref == OB_CELL_RAT_PREF_5G_ON && cs.rat_pref == OB_CELL_RAT_PREF_5G_ON);
+	assert(!cellui_rat_coalesce_finish_smart(&cs, gen2, &deferred_pref));
+
+	/* 5G Auto -> 5G On (with setMaxDataRate:4 within 50 ms): commits 5G_ON and cancels timer. */
+	cellui_rat_coalesce_init(&cs, OB_CELL_RAT_PREF_5G_AUTO);
+	uint32_t gen3 = cellui_rat_coalesce_begin_smart(&cs, false);
+	assert(cellui_rat_coalesce_commit_max_rate(&cs, 4L) == OB_CELL_RAT_PREF_5G_ON);
+	assert(!cellui_rat_coalesce_finish_smart(&cs, gen3, &deferred_pref));
+
+	/* LTE -> 5G Auto: setSmartDataMode:YES then setMaxDataRate:4 -> 5G_AUTO, timer cancelled. */
+	cellui_rat_coalesce_init(&cs, OB_CELL_RAT_PREF_LTE);
+	uint32_t gen4 = cellui_rat_coalesce_begin_smart(&cs, true);
+	assert(cellui_rat_coalesce_commit_max_rate(&cs, 4L) == OB_CELL_RAT_PREF_5G_AUTO);
+	assert(!cellui_rat_coalesce_finish_smart(&cs, gen4, &deferred_pref));
+
+	/* Deferred smart-mode timer alone while in LTE never switches out of LTE. */
+	cellui_rat_coalesce_init(&cs, OB_CELL_RAT_PREF_LTE);
+	uint32_t gen5 = cellui_rat_coalesce_begin_smart(&cs, true);
+	assert(!cellui_rat_coalesce_finish_smart(&cs, gen5, &deferred_pref));
+	assert(cs.rat_pref == OB_CELL_RAT_PREF_LTE);
+}
+
 int
 main(void)
 {
@@ -1287,6 +1337,7 @@ main(void)
 	test_ims_registration_and_voice_vs_sms_caps();
 	test_local_info_rat_pref_usage_throttle_and_msisdn_format();
 	test_rat_pref_ordering_and_usage_baseline_math();
+	test_usage_period_clamp_label_and_rat_coalescing();
 	printf("userland/cellui: process/bootarg gates, CC/Settings/MG mapping, About anchor, status bar & firmware ok\n");
 	return 0;
 }

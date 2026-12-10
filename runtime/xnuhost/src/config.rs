@@ -68,6 +68,9 @@ pub const RAM_VALVE_MARGIN: u64 = 256 << 20;
 /// them. The phone, 2026-11-23 19:06: host blobs 1633 MiB, KGSL imported_mem 1640 MiB (the same pages), KGSL's own
 /// kernel memory 1.7 MiB; the blobs' udmabuf page arrays, sg tables and IOMMU tables are about 1 % of them [estimate].
 pub const RAM_GPU_RESERVE: u64 = 256 << 20;
+/// Host RAM budget (128 MiB, matching `ramfix::SELF_LOCK_MAX_TOTAL`) locked by `xnuhost` itself when
+/// `ONEIOS_MLOCK_SELF=1` is active.
+pub const RAM_SELF_MLOCK_RESERVE: u64 = 128 << 20;
 /// ram-pagetable-percent: page tables as a share of the guest's RAM, on top of the per-task cost. 0 since 2026-11-23:
 /// the tasks' page tables follow the tasks, not the RAM (RAM_TASK_COST). Was 8 (575 MiB for 7263 MiB, 2026-11-14).
 pub const RAM_PAGETABLE_PERCENT: u32 = 0;
@@ -774,6 +777,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cell-sms",
     "cell-voice",
     "cell-pdp",
+    "cell-fresh-pdu",
     "cell-baseband",
     "display-bgrx-opaque",
     "display-rotation",
@@ -1139,12 +1143,13 @@ pub struct Config {
     pub container_fix: bool,
     pub host_storage_statfs: bool,
     pub cpufreq_classes: u32,
-    /// Opt-in `/chosen/xnuhost/aks-passcode`, `cell-sms`, `cell-voice`, `cell-pdp`, `cell-baseband`,
+    /// Opt-in `/chosen/xnuhost/aks-passcode`, `cell-sms`, `cell-voice`, `cell-pdp`, `cell-fresh-pdu`, `cell-baseband`,
     /// `display-bgrx-opaque`, `display-rotation` (`default: false` preserves S24U defaults).
     pub aks_passcode: bool,
     pub cell_sms: bool,
     pub cell_voice: bool,
     pub cell_pdp: bool,
+    pub cell_fresh_pdu: bool,
     pub cell_baseband: bool,
     pub display_bgrx_opaque: bool,
     pub display_rotation: bool,
@@ -1744,6 +1749,7 @@ impl Config {
             cell_sms: false,
             cell_voice: false,
             cell_pdp: false,
+            cell_fresh_pdu: false,
             cell_baseband: false,
             display_bgrx_opaque: false,
             display_rotation: false,
@@ -2060,6 +2066,7 @@ impl Config {
             "cell-sms" => self.cell_sms = flag(value)?,
             "cell-voice" => self.cell_voice = flag(value)?,
             "cell-pdp" => self.cell_pdp = flag(value)?,
+            "cell-fresh-pdu" => self.cell_fresh_pdu = flag(value)?,
             "cell-baseband" => self.cell_baseband = flag(value)?,
             "display-bgrx-opaque" => self.display_bgrx_opaque = flag(value)?,
             "display-rotation" => self.display_rotation = flag(value)?,
@@ -2570,6 +2577,7 @@ impl Config {
         take_device!(self, image, device, "cell-sms", cell_sms);
         take_device!(self, image, device, "cell-voice", cell_voice);
         take_device!(self, image, device, "cell-pdp", cell_pdp);
+        take_device!(self, image, device, "cell-fresh-pdu", cell_fresh_pdu);
         take_device!(self, image, device, "cell-baseband", cell_baseband);
         take_device!(self, image, device, "display-bgrx-opaque", display_bgrx_opaque);
         take_device!(self, image, device, "display-rotation", display_rotation);
@@ -3319,6 +3327,7 @@ impl Config {
             | "cell-sms"
             | "cell-voice"
             | "cell-pdp"
+            | "cell-fresh-pdu"
             | "cell-baseband"
             | "display-bgrx-opaque"
             | "display-rotation"
@@ -3485,6 +3494,7 @@ fn device_key(key: &str) -> bool {
             | "cell-sms"
             | "cell-voice"
             | "cell-pdp"
+            | "cell-fresh-pdu"
             | "cell-baseband"
             | "display-bgrx-opaque"
             | "display-rotation"
@@ -4212,10 +4222,27 @@ impl Config {
         )
     }
 
-    /// ram_fit's terms from this configuration.
-    pub fn fit_terms(&self) -> FitTerms {
+    /// Whether `ONEIOS_MLOCK_SELF=1` is active for this session (non-empty process env wins over the host device row).
+    pub fn mlock_self_active_with(&self, env_val: Option<&str>) -> bool {
+        if let Some(v) = env_val.filter(|v| !v.is_empty()) {
+            return v == "1";
+        }
+        self.host.is_some_and(|h| {
+            h.0.env.iter().any(|pair| pair.split_once('=').is_some_and(|(k, v)| k == "ONEIOS_MLOCK_SELF" && v == "1"))
+        })
+    }
+
+    /// Whether `ONEIOS_MLOCK_SELF=1` is active for this session.
+    pub fn mlock_self_active(&self) -> bool {
+        self.mlock_self_active_with(std::env::var("ONEIOS_MLOCK_SELF").ok().as_deref())
+    }
+
+    /// ram_fit's terms from this configuration, accounting for `128 MiB` self-mlock overhead when `ONEIOS_MLOCK_SELF=1`
+    /// is active via `mlock_self_env` or the selected host device row.
+    pub fn fit_terms_with_mlock(&self, mlock_self_env: Option<&str>) -> FitTerms {
+        let self_mlock = if self.mlock_self_active_with(mlock_self_env) { RAM_SELF_MLOCK_RESERVE } else { 0 };
         FitTerms {
-            reserve: self.ram_session_reserve,
+            reserve: self.ram_session_reserve + self_mlock,
             gpu: self.ram_gpu_reserve,
             tasks: self.ram_tasks,
             task_cost: self.ram_task_cost,
@@ -4225,6 +4252,11 @@ impl Config {
             hold_percent: self.ram_hold_percent,
             pagetable_percent: self.ram_pagetable_percent,
         }
+    }
+
+    /// ram_fit's terms from this configuration.
+    pub fn fit_terms(&self) -> FitTerms {
+        self.fit_terms_with_mlock(std::env::var("ONEIOS_MLOCK_SELF").ok().as_deref())
     }
 }
 
@@ -4676,6 +4708,91 @@ mod tests_xiaomi_mi_a3 {
         assert_eq!(classes(&c), 1, "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-cpufreq-classes=0x188"), "{}", c.boot_args);
         assert_eq!(c.sensors_hz, 50);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_boot26_s25u {
+    use super::*;
+
+    #[test]
+    fn fit_terms_accounts_for_self_mlock_and_env_precedence() {
+        let s24 = Host(bhw::host_find("galaxy-s24-ultra").expect("s24u row"));
+        let s25 = Host(bhw::host_find("galaxy-s25-ultra").expect("s25u row"));
+
+        let mut cfg_s24 = Config::new();
+        cfg_s24.host = Some(s24);
+        cfg_s24.ram_session_reserve = 2048 << 20;
+        let t_s24 = cfg_s24.fit_terms_with_mlock(None);
+        assert_eq!(t_s24.reserve, 2048 << 20);
+        // Env override ONEIOS_MLOCK_SELF=1 adds 128 MiB even without host-row opt-in.
+        let t_s24_env = cfg_s24.fit_terms_with_mlock(Some("1"));
+        assert_eq!(t_s24_env.reserve, (2048 + 128) << 20);
+
+        let mut cfg_s25 = Config::new();
+        cfg_s25.host = Some(s25);
+        cfg_s25.ram_session_reserve = 2048 << 20;
+        // S25U host row sets ONEIOS_MLOCK_SELF=1 -> subtracts 128 MiB from what fits.
+        let t_s25 = cfg_s25.fit_terms_with_mlock(None);
+        assert_eq!(t_s25.reserve, (2048 + 128) << 20);
+        let avail = 9000 << 20;
+        let fit_with_mlock = ram_fit(avail, &t_s25);
+        let fit_without_mlock = ram_fit(avail, &t_s24);
+        assert!(fit_with_mlock < fit_without_mlock);
+        assert_eq!(fit_without_mlock - fit_with_mlock, (128 << 20) * 100 / (100 + t_s25.percent()));
+        // After subtracting 128 MiB self-mlock at peak, MemAvailable stays at or above ram-session-reserve (2048 MiB).
+        let (ram, _) = ram_fit_auto(11_400 << 20, 90, RAM_AUTO_FLOOR, Some(fit_with_mlock));
+        assert!(t_s25.left_at_peak(avail, ram) - (128 << 20) >= (2048 << 20) as i64);
+        // Explicit ONEIOS_MLOCK_SELF=0 in env overrides the S25U host row.
+        assert_eq!(cfg_s25.fit_terms_with_mlock(Some("0")).reserve, 2048 << 20);
+    }
+
+    #[test]
+    fn cell_fresh_pdu_parsing_and_precedence() {
+        let mut c = Config::new();
+        assert!(!c.cell_fresh_pdu);
+        assert!(device_key("cell-fresh-pdu"));
+        c.set("cell-fresh-pdu", "1").unwrap();
+        assert!(c.cell_fresh_pdu);
+        c.set("cell-fresh-pdu", "0").unwrap();
+        assert!(!c.cell_fresh_pdu);
+        assert!(c.set("cell-fresh-pdu", "maybe").is_err());
+
+        let dir = std::env::temp_dir().join(format!("xnuhost-config-{}-cell-fresh-pdu", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let image = dir.join("image");
+        let root = dir.join("root");
+        fs::create_dir_all(&image).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        for f in ["kernel.kc", "os.img", "systemos.img", "data.seed"] {
+            fs::write(image.join(f), "x").unwrap();
+        }
+        let finish = |extra: &[&str]| -> Config {
+            let mut argv: Vec<String> = vec![
+                "xnuhost".into(),
+                "--image".into(),
+                image.to_string_lossy().into_owned(),
+                "--ram".into(),
+                "4G".into(),
+                "--set".into(),
+                format!("host-root={}", root.display()),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let mut cfg = Config::new();
+            cfg.args_with_env(&argv, |_| None).unwrap();
+            cfg.finish_with(&|| false).unwrap();
+            cfg
+        };
+
+        // S25 Ultra defaults cell-fresh-pdu=1; explicit cell-fresh-pdu=0 overrides; S24 Ultra stays false.
+        let s25_def = finish(&["--host-device", "galaxy-s25-ultra"]);
+        assert!(s25_def.cell_fresh_pdu);
+        let s25_off = finish(&["--host-device", "galaxy-s25-ultra", "--set", "cell-fresh-pdu=0"]);
+        assert!(!s25_off.cell_fresh_pdu);
+        let s24_def = finish(&["--host-device", "galaxy-s24-ultra"]);
+        assert!(!s24_def.cell_fresh_pdu);
 
         let _ = fs::remove_dir_all(&dir);
     }

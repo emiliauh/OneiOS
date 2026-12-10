@@ -31,6 +31,9 @@ extern "C" {
 #define ONEIOS_ANISETTE_USER_AGENT_MAX 256u
 #define ONEIOS_ANISETTE_B64_MAX 8192u
 #define ONEIOS_ANISETTE_JSON_MAX 16384u
+#define ONEIOS_ANISETTE_MAX_SERVERS 16u
+#define ONEIOS_ANISETTE_OTP_CACHE_TTL_NS (15ULL * 1000000000ULL)
+#define ONEIOS_ANISETTE_HOST_COOLDOWN_NS (60ULL * 1000000000ULL)
 
 #define ONEIOS_ANISETTE_AUTO_CLIENT_INFO \
 	"<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>"
@@ -378,6 +381,145 @@ oneios_anisette_format_canonical_url(const struct oneios_anisette_url *u, char *
 	}
 	int n = snprintf(out, cap, "%s://%s%s", u->is_tls ? "https" : "http", hp, u->base_path);
 	return n > 0 && (size_t)n < cap;
+}
+
+static inline bool
+oneios_anisette_format_host_key(const struct oneios_anisette_url *u, char *out, size_t cap)
+{
+	if (!u || !out || cap == 0 || u->host[0] == '\0' || u->port == 0u) {
+		return false;
+	}
+	char lower_host[ONEIOS_ANISETTE_HOST_MAX];
+	size_t hlen = strlen(u->host);
+	if (hlen >= sizeof(lower_host)) {
+		return false;
+	}
+	for (size_t i = 0; i < hlen; i++) {
+		lower_host[i] = oneios_ascii_tolower(u->host[i]);
+	}
+	lower_host[hlen] = '\0';
+	int n;
+	if (u->is_ipv6) {
+		n = snprintf(out, cap, "[%s]:%u", lower_host, (unsigned)u->port);
+	} else {
+		n = snprintf(out, cap, "%s:%u", lower_host, (unsigned)u->port);
+	}
+	return n > 0 && (size_t)n < cap;
+}
+
+static inline bool
+oneios_anisette_urls_equal(const struct oneios_anisette_url *a, const struct oneios_anisette_url *b)
+{
+	if (!a || !b) {
+		return false;
+	}
+	return a->is_tls == b->is_tls &&
+	       a->is_ipv6 == b->is_ipv6 &&
+	       a->port == b->port &&
+	       oneios_ascii_streq_ci(a->host, b->host) &&
+	       strcmp(a->base_path, b->base_path) == 0;
+}
+
+static inline const char *const *
+oneios_anisette_default_fallbacks(size_t *count_out)
+{
+	static const char *const kFallbacks[5] = {
+	    "https://mac-ani.jkcoxson.com",
+	    "https://ani.jkcoxson.com",
+	    "https://ani.sidestore.zip",
+	    "https://ani.sidestore.io",
+	    "https://ani.sidestore.app",
+	};
+	if (count_out) {
+		*count_out = 5u;
+	}
+	return kFallbacks;
+}
+
+static inline bool
+oneios_anisette_append_unique_server(const struct oneios_anisette_url *candidate,
+                                     struct oneios_anisette_url *out,
+                                     size_t out_cap,
+                                     size_t *count)
+{
+	if (!candidate || !out || !count) {
+		return false;
+	}
+	for (size_t i = 0; i < *count; i++) {
+		if (oneios_anisette_urls_equal(&out[i], candidate)) {
+			return false;
+		}
+	}
+	if (*count >= out_cap) {
+		return false;
+	}
+	out[(*count)++] = *candidate;
+	return true;
+}
+
+static inline size_t
+oneios_anisette_build_server_list(const char *raw_urls,
+                                  bool append_fallbacks,
+                                  struct oneios_anisette_url *out,
+                                  size_t out_cap)
+{
+	if (!raw_urls || !out || out_cap == 0) {
+		return 0u;
+	}
+	size_t count = 0u;
+	const char *p = raw_urls;
+	while (*p != '\0') {
+		const char *comma = strchr(p, ',');
+		const char *seg_end = comma ? comma : (p + strlen(p));
+		const char *s = p;
+		while (s < seg_end && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
+			s++;
+		}
+		const char *e = seg_end;
+		while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) {
+			e--;
+		}
+		size_t slen = (size_t)(e - s);
+		if (slen > 0 && slen < ONEIOS_ANISETTE_URL_MAX) {
+			char buf[ONEIOS_ANISETTE_URL_MAX];
+			memcpy(buf, s, slen);
+			buf[slen] = '\0';
+			struct oneios_anisette_url parsed;
+			if (oneios_anisette_parse_url(buf, &parsed)) {
+				(void)oneios_anisette_append_unique_server(&parsed, out, out_cap, &count);
+			}
+		}
+		if (!comma) {
+			break;
+		}
+		p = comma + 1;
+	}
+	if (count == 0u) {
+		return 0u;
+	}
+	if (append_fallbacks) {
+		size_t fb_count = 0u;
+		const char *const *fb = oneios_anisette_default_fallbacks(&fb_count);
+		for (size_t i = 0; i < fb_count && count < out_cap; i++) {
+			struct oneios_anisette_url parsed;
+			if (oneios_anisette_parse_url(fb[i], &parsed)) {
+				(void)oneios_anisette_append_unique_server(&parsed, out, out_cap, &count);
+			}
+		}
+	}
+	return count;
+}
+
+static inline bool
+oneios_anisette_cache_is_fresh(uint64_t created_ns, uint64_t now_ns, uint64_t ttl_ns)
+{
+	return now_ns >= created_ns && (now_ns - created_ns) <= ttl_ns;
+}
+
+static inline bool
+oneios_anisette_cooldown_active(uint64_t cooldown_until_ns, uint64_t now_ns)
+{
+	return cooldown_until_ns != 0u && now_ns != 0u && now_ns < cooldown_until_ns;
 }
 
 /* ---- Config Line Helper ---- */

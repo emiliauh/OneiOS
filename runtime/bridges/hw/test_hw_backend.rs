@@ -163,9 +163,10 @@ fn host_device() {
     // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 with
     // oneios-fault-around=8; Boot 22+ iPhone 17 Pro Max @3x geometry (1320x2860 @3x subtype 2868 corner-radius 17 at
     // 120 Hz, display-ack=done, gpu-level=deadline + gpu-anim-hold-ms=1200, cpu-ui-hold-ms=200,
-    // ram-session-reserve=1792M, task-trim-idle=60, clocks-top=oneui, thermal-cap-uclamp-max=512,
+    // ram-session-reserve=2048M, task-trim-idle=60, clocks-top=oneui, thermal-cap-uclamp-max=512,
     // thermal-cap-dwell-ms=60000, ONEIOS_THERMAL_SKIN=39,42,44,46,48, ONEIOS_DISPLAY_MIN_HZ=120,
-    // ONEIOS_CPU_UI_HOLD_THREAD=1, ONEIOS_MLOCK_SELF=1, ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1).
+    // ONEIOS_CPU_UI_HOLD_THREAD=1, ONEIOS_MLOCK_SELF=1, ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1,
+    // ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333, ONEIOS_CAMERA_TORCH_SYSFS=1, ONEIOS_CAMERA_SENSOR_STUB=1).
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")
@@ -180,8 +181,9 @@ fn host_device() {
                 "gpu-level=deadline",
                 "gpu-anim-hold-ms=1200",
                 "cpu-ui-hold-ms=200",
-                "ram-session-reserve=1792M",
+                "ram-session-reserve=2048M",
                 "task-trim-idle=60",
+                "cell-fresh-pdu=1",
                 "thermal-cap-uclamp-max=512",
                 "thermal-cap-dwell-ms=60000",
                 "clocks-top=oneui",
@@ -197,9 +199,17 @@ fn host_device() {
             && s25u.env.contains(&"ONEIOS_MLOCK_SELF=1")
             && s25u.env.contains(&"ONEIOS_SKIP_SAME_NO_GPU_FLUSH=1")
             && s25u.env.contains(&"ONEIOS_DISPLAY_MIN_HZ=120")
+            && s25u.env.contains(&"ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=8333")
+            && s25u.env.contains(&"ONEIOS_CAMERA_TORCH_SYSFS=1")
+            && s25u.env.contains(&"ONEIOS_CAMERA_SENSOR_STUB=1")
             && s25u.config.contains(&"pen=auto")
             && s25u.config.contains(&"encoder=auto")
-            && s25u.config.iter().any(|c| c.starts_with("boot-args-add=") && c.contains("oneios-fault-around=8"))
+            && s25u.config.iter().any(|c| {
+                c.starts_with("boot-args-add=")
+                    && c.contains("oneios-fault-around=8")
+                    && c.contains("sheng-vsync-grid=1")
+                    && c.contains("oneios-wifi-sae=1")
+            })
             && s25u.config.iter().any(|c| {
                 c.starts_with("disable-jobs-add=")
                     && c.contains(".lskdd")

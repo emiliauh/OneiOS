@@ -55,6 +55,14 @@ pub fn set_slot_us(us: u64) {
 pub const BURST_US: u64 = 500_000;
 /// The report's period.
 pub const PERIOD_US: u64 = 10_000_000;
+/// Touch-active slot accounting window after sustained gestures or active animations (`300 ms`).
+pub const TOUCH_ACTIVE_US: u64 = 300_000;
+/// Gap between touch events separating distinct touch episodes (`150 ms`).
+const TOUCH_EPISODE_GAP_US: u64 = 150_000;
+/// Shorter post-up window for an isolated two-frame single tap when no active burst follows (`150 ms`).
+const TAP_IDLE_WINDOW_US: u64 = 150_000;
+/// Frame interval (`>= 85 ms`, <= 12 Hz) indicating idle 10 Hz ticks rather than active 120 Hz rendering.
+const IDLE_CADENCE_US: u64 = 85_000;
 
 #[derive(Default)]
 struct State {
@@ -68,6 +76,15 @@ struct State {
     touch: u64,
     /// the latest touch scan timestamp (us), kept across period rollovers
     last_touch_us: u64,
+    /// first touch scan timestamp and frame count of the current touch episode
+    touch_episode_start_us: u64,
+    touch_episode_count: u32,
+    /// true once an active (< IDLE_CADENCE_US) frame occurred during/after the current touch episode
+    touch_saw_active_frame: bool,
+    /// true once an isolated tap settled back to idle 10 Hz cadence
+    touch_window_closed: bool,
+    /// consecutive flush intervals >= IDLE_CADENCE_US
+    idle_10hz_streak: u32,
     slot_us: u64,
     flushes: u64,
     burst: u64,
@@ -124,7 +141,15 @@ impl State {
 
     fn touched(&mut self, scan: u64) {
         let scan = scan.max(1);
+        if self.last_touch_us == 0 || scan.saturating_sub(self.last_touch_us) > TOUCH_EPISODE_GAP_US {
+            self.touch_episode_start_us = scan;
+            self.touch_episode_count = 1;
+            self.touch_saw_active_frame = false;
+        } else if scan > self.last_touch_us {
+            self.touch_episode_count = self.touch_episode_count.saturating_add(1);
+        }
         self.last_touch_us = self.last_touch_us.max(scan);
+        self.touch_window_closed = false;
         if self.touch == 0 {
             self.touch = scan;
         }
@@ -195,7 +220,26 @@ impl State {
             if interval > 100_000 {
                 self.jank_100 += 1;
             }
-            if self.last_touch_us != 0 && now.saturating_sub(self.last_touch_us) <= 300_000 {
+            if interval >= IDLE_CADENCE_US {
+                self.idle_10hz_streak = self.idle_10hz_streak.saturating_add(1);
+            } else {
+                self.idle_10hz_streak = 0;
+                if self.last_touch_us != 0 && now >= self.touch_episode_start_us {
+                    self.touch_saw_active_frame = true;
+                }
+            }
+            let isolated_tap = self.touch_episode_count <= 2;
+            let two_frame_tap = self.touch_episode_count == 2
+                && self.last_touch_us.saturating_sub(self.touch_episode_start_us) >= 10_000;
+            let window_us =
+                if two_frame_tap && !self.touch_saw_active_frame { TAP_IDLE_WINDOW_US } else { TOUCH_ACTIVE_US };
+            if isolated_tap && self.idle_10hz_streak >= 2 {
+                self.touch_window_closed = true;
+            }
+            if self.last_touch_us != 0
+                && !self.touch_window_closed
+                && now.saturating_sub(self.last_touch_us) <= window_us
+            {
                 let slot = if self.slot_us != 0 { self.slot_us } else { SLOT_US.load(Relaxed).max(1) };
                 let expected = ((interval + slot.div_ceil(2)) / slot).max(1);
                 self.touch_expected_slots += expected;
@@ -285,9 +329,45 @@ impl State {
         let secs = (now - self.since) as f64 / 1e6;
         let line = format_line(self, secs);
         let gap_line = (self.gaps != 0).then(|| format_gap_line(self, secs));
-        let (last_flush, first_submit, last_retire, touch, last_touch_us, slot_us) =
-            (self.last_flush, self.first_submit, self.last_retire, self.touch, self.last_touch_us, self.slot_us);
-        *self = State { last_flush, first_submit, last_retire, touch, last_touch_us, slot_us, ..State::default() };
+        let (
+            last_flush,
+            first_submit,
+            last_retire,
+            touch,
+            last_touch_us,
+            touch_episode_start_us,
+            touch_episode_count,
+            touch_saw_active_frame,
+            touch_window_closed,
+            idle_10hz_streak,
+            slot_us,
+        ) = (
+            self.last_flush,
+            self.first_submit,
+            self.last_retire,
+            self.touch,
+            self.last_touch_us,
+            self.touch_episode_start_us,
+            self.touch_episode_count,
+            self.touch_saw_active_frame,
+            self.touch_window_closed,
+            self.idle_10hz_streak,
+            self.slot_us,
+        );
+        *self = State {
+            last_flush,
+            first_submit,
+            last_retire,
+            touch,
+            last_touch_us,
+            touch_episode_start_us,
+            touch_episode_count,
+            touch_saw_active_frame,
+            touch_window_closed,
+            idle_10hz_streak,
+            slot_us,
+            ..State::default()
+        };
         (line, gap_line)
     }
 }
@@ -482,5 +562,63 @@ mod tests {
         // the last flush survives into the new period (the pause's flush updates it)
         assert_eq!(s.last_flush, t0 + 1_050_000);
         assert_eq!(s.gaps, 0);
+    }
+
+    #[test]
+    fn isolated_single_tap_on_idle_10hz_does_not_inflate_dropped_slots() {
+        // 1. Steady 10 Hz idle screen hit by an isolated 2-frame tap (~68 ms, no subsequent touch motion):
+        // idle 100 ms ticks inside 300 ms must not charge 43/47 false dropped 120 Hz slots.
+        let mut s = State { slot_us: 8_333, ..State::default() };
+        let mut t = 1_000_000u64;
+        s.flush(t);
+        t += 100_000;
+        s.flush(t);
+        t += 100_000;
+        s.flush(t);
+
+        s.touched(t + 10_000);
+        s.touched(t + 78_000); // isolated tap up 68 ms later
+        for _ in 0..4 {
+            t += 100_000;
+            s.flush(t);
+        }
+        assert_eq!((s.touch_missed_slots, s.touch_expected_slots), (0, 0));
+
+        // 2. Isolated 2-frame tap that draws 1 response frame then returns to 10 Hz idle stops charging once
+        // idle cadence resumes (no 300 ms tail inflation).
+        let mut s_resp = State { slot_us: 8_333, ..State::default() };
+        let mut t = 2_000_000u64;
+        s_resp.flush(t);
+        s_resp.touched(t + 5_000);
+        s_resp.flush(t + 13_333); // 8.33 ms response frame: 1 expected, 0 missed
+        s_resp.touched(t + 73_000); // tap up 68 ms later
+        s_resp.flush(t + 173_333); // +160 ms interval -> streak=1, outside 150 ms tap window if inactive
+        s_resp.flush(t + 273_333); // +100 ms interval -> streak=2 (closed)
+        s_resp.flush(t + 373_333); // +100 ms interval -> closed
+        assert!(s_resp.touch_missed_slots <= 18, "unexpected idle inflation: {}", s_resp.touch_missed_slots);
+
+        // 3. Isolated 2-frame tap that launches an active 120 Hz animation with a genuine 33 ms frame drop
+        // still tracks all dropped slots strictly against 8333 us.
+        let mut s_launch = State { slot_us: 8_333, ..State::default() };
+        let t0 = 3_000_000u64;
+        s_launch.flush(t0);
+        s_launch.touched(t0 + 1_000);
+        s_launch.flush(t0 + 9_333); // 8.33 ms -> 1 slot, 0 missed
+        s_launch.flush(t0 + 42_665); // 33.33 ms drop -> 4 slots, 3 missed
+        s_launch.touched(t0 + 69_000); // tap up
+        s_launch.flush(t0 + 77_333); // 34.67 ms drop -> 4 slots, 3 missed
+        s_launch.flush(t0 + 85_666); // 8.33 ms -> 1 slot, 0 missed
+        assert_eq!((s_launch.touch_missed_slots, s_launch.touch_expected_slots), (6, 10));
+
+        // 4. Sustained scroll/drag (>= 3 touch frames) keeps the full 300 ms window even across heavy >100 ms drops.
+        let mut s_scroll = State { slot_us: 8_333, ..State::default() };
+        let t0 = 4_000_000u64;
+        s_scroll.flush(t0);
+        s_scroll.touched(t0 + 1_000);
+        s_scroll.touched(t0 + 9_000);
+        s_scroll.touched(t0 + 17_000);
+        s_scroll.flush(t0 + 100_000); // 100 ms stall -> 12 slots, 11 missed
+        s_scroll.flush(t0 + 200_000); // second 100 ms stall inside 300 ms -> +12 slots, +11 missed
+        assert_eq!((s_scroll.touch_missed_slots, s_scroll.touch_expected_slots), (22, 24));
     }
 }

@@ -103,7 +103,7 @@ enum {
     kAssociateResult = 21, kDisassociate = 22, kHostApMode = 25, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43,
     kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90,
     kVirtualIfCreate = 94, kVirtualIfDelete = 95, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207,
-    kHwSupportedChannels = 254, kVirtualIfState = 503,
+    kHwSupportedChannels = 254, kCountryBandSupport = 423, kVirtualIfState = 503,
 };
 // events: class IEEE 802.11 (6), subclass 1, the data starting with the interface name
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
@@ -226,6 +226,7 @@ static int32_t gRssi = -127, gNoise = -95;
 static uint32_t gRate;
 static bool gSignalSent;                // an RSSI_CHANGED record went out for this join: its values below
 static bool gSignalOn = true;           // oneios-wifi-rssi=0 (OneiOS docs/switches.md): no RSSI_CHANGED records (before cbf97ea)
+static bool gSaeCapsOn;                 // oneios-wifi-sae=1: expose kCardCaps bits 75 & 76 (WPA3-SAE & 6 GHz SAE)
 static int32_t gSignalRssi;
 static uint32_t gSignalRate;
 static char gCountry[3] = "XX";
@@ -936,11 +937,12 @@ static int answer(bool set, apple80211req &rq) {
     case kOpMode: return answer_value(rq, 1);   // station
     case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? (auth_upper ? auth_upper : 0x8u) : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: auth_upper or WPA2-PSK fallback or none, extension}
     case kPowerSave: return answer_value(rq, 0);
-    case kCardCaps: {   // 23-byte bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot/preamble, WPA2, WME, short GI 40/20 MHz, AWDL (32), MFP/PMF (48)
+    case kCardCaps: {   // 23-byte bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot/preamble, WPA2, WME, short GI 40/20 MHz, AWDL (32), MFP/PMF (48), optional SAE (75, 76)
         static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 18, 19, 48 };
         uint8_t caps[23] = {};
         for (uint8_t b : has) caps[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
         if (oneios_awdl_capable()) caps[4] |= 1u;   // bit 32: AWDL (what wifip2pd gates awdl0 creation on)
+        if (gSaeCapsOn) caps[9] |= static_cast<uint8_t>((1u << 3) | (1u << 4));   // bits 75 & 76: WPA3-SAE & 6 GHz SAE
         return answer_bytes(rq, caps, sizeof caps); }
     case kPhyMode: {
         uint32_t active = 0;
@@ -989,6 +991,17 @@ static int answer(bool set, apple80211req &rq) {
             n++;
         }
         out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
+    case kCountryBandSupport: {
+        ow_channel list[OW_MAX_CHANNELS];
+        const unsigned count = channel_list(list);
+        uint32_t mask = 0;
+        for (unsigned i = 0; i < count; i++) {
+            const uint16_t f = list[i].freq_mhz;
+            if (f >= 5925) mask |= 0x4u;
+            else if (f >= 4900) mask |= 0x2u;
+            else if (f > 0) mask |= 0x1u;
+        }
+        return answer_value(rq, mask ? mask : 0x3u); }
     case kChannelsInfo: {
         // 24A446's IO80211 (Apple80211GetWithIOCTL, type 207) reads a 10016-byte record: the count (16 bits) at 0x0c,
         // then per channel i (at most 400) the number at 0x32e+i, indoor only at 0x4be+i, DFS at 0x64e+i, passive at
@@ -1081,6 +1094,9 @@ static bool station_init() {
     PE_parse_boot_argn("oneios-wifi-rssi", &rssi, sizeof rssi);
     gSignalOn = rssi != 0;
     if (!gSignalOn) log("oneios-wifi-rssi=0: no RSSI_CHANGED records; wifid reads the signal at the join only (as before 2026-11-23)");
+    uint32_t sae = 0;
+    PE_parse_boot_argn("oneios-wifi-sae", &sae, sizeof sae);
+    gSaeCapsOn = sae != 0;
     return gLock && gScan && gFill && gScanTimeout && gJoinTimeout && gScanReuse && gRateCall && gRateLock;
 }
 

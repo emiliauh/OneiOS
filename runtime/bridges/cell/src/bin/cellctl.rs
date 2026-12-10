@@ -28,12 +28,16 @@
 //!                                      session-only listener on IRadioMessaging.newSms (off Binder thread);
 //!                                      decodes & reassembles incoming PDUs (prints lengths/timestamps only;
 //!                                      NACKs MemoryCapacityExceeded unless --ack is passed).
+//!   cellctl rat [get|lte|5g] [--slot 1|2] [--timeout-ms N] [--force]
+//!                                      session-only inspection or switching of modem RAT allowed-network-types
+//!                                      bitmap and NR dual-connectivity state (zero PII).
 //!
 //! Each command ends with `ok` or `failed`. Never prints ICCID, IMSI, EID, phone numbers, SMS bodies, or cell IDs.
 
 use onecell::apn::{PREFERRED_FULL_APN_XML, TELEPHONY_SHARED_PREFS_DIR, TELEPHONY_SHARED_PREFS_MIRROR_DIR};
 use onecell::client::{probe_config, probe_slot, RadioClient};
-use onecell::iradio::{RadioSlot, SmsAcknowledgeFailCause};
+use onecell::iradio::{RadioSlot, SmsAcknowledgeFailCause, RAF_LTE, RAF_LTE_CA, RAF_NR};
+use onecell::sim_manager::{OB_CELL_NR_SA_UNCHANGED, OB_CELL_RAT_PREF_5G_AUTO, OB_CELL_RAT_PREF_LTE};
 use onecell::sms_bridge::send_sms_with_fallback;
 use onecell::sms_pdu::{decode_deliver_pdu, ConcatReassembler};
 use onecell::Snapshot;
@@ -552,9 +556,162 @@ fn cmd_sms_watch(args: &[String]) -> bool {
     received_msgs > 0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RatAction {
+    Get,
+    Lte,
+    FiveG,
+}
+
+impl RatAction {
+    fn label(self) -> &'static str {
+        match self {
+            RatAction::Get => "get",
+            RatAction::Lte => "lte",
+            RatAction::FiveG => "5g",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RatArgs {
+    action: RatAction,
+    slot: Option<RadioSlot>,
+    timeout_ms: u64,
+    force: bool,
+}
+
+fn parse_rat_args(args: &[String]) -> Result<RatArgs, String> {
+    let mut action: Option<RatAction> = None;
+    let mut slot: Option<RadioSlot> = None;
+    let mut timeout_ms: u64 = 2500;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let val = args.get(i + 1).ok_or("--timeout-ms needs N")?;
+                let parsed = val.parse::<u64>().map_err(|_| format!("invalid --timeout-ms {val}"))?;
+                timeout_ms = parsed.clamp(200, 15_000);
+                i += 2;
+            }
+            "--slot" => {
+                let val = args.get(i + 1).ok_or("--slot needs 1 or 2")?;
+                let n: u8 = val.parse().map_err(|_| format!("invalid --slot {val} (want 1 or 2)"))?;
+                slot = Some(RadioSlot::from_number(n).ok_or_else(|| format!("invalid --slot {val} (want 1 or 2)"))?);
+                i += 2;
+            }
+            "get" | "lte" | "5g" if action.is_none() => {
+                action = Some(match args[i].as_str() {
+                    "get" => RatAction::Get,
+                    "lte" => RatAction::Lte,
+                    "5g" => RatAction::FiveG,
+                    _ => unreachable!(),
+                });
+                i += 1;
+            }
+            other => return Err(format!("unexpected rat argument '{other}' (expected get|lte|5g)")),
+        }
+    }
+    Ok(RatArgs { action: action.unwrap_or(RatAction::Get), slot, timeout_ms, force })
+}
+
+fn fmt_bitmap(bmp: Option<i32>) -> String {
+    bmp.map_or_else(|| "?".to_owned(), |b| format!("0x{:08x}", b as u32))
+}
+
+fn cmd_rat(args: &[String]) -> bool {
+    let opts = match parse_rat_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("cellctl: {e}");
+            return false;
+        }
+    };
+    if !opts.force && phone_process_running() {
+        eprintln!(
+            "cellctl: refused: com.android.phone is running (One UI active). \
+             Run inside a session or pass --force only if you accept re-registering rild callbacks."
+        );
+        return false;
+    }
+    let slot = opts.slot.unwrap_or_else(default_session_slot);
+    let client = match RadioClient::open(None, slot) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cellctl: slot{}: {e}", slot.number());
+            return false;
+        }
+    };
+    let timeout = Duration::from_millis(opts.timeout_ms);
+    let ok = match opts.action {
+        RatAction::Get => {
+            let bmp = client.get_allowed_network_types_bitmap(timeout);
+            let nr_dc = client.is_nr_dual_connectivity_enabled(timeout);
+            let reg = client.get_data_registration_state(timeout);
+            let nr = bmp.as_ref().map_or_else(|_| "?".to_owned(), |b| ((b & RAF_NR) != 0).to_string());
+            let lte = bmp.as_ref().map_or_else(|_| "?".to_owned(), |b| ((b & RAF_LTE) != 0).to_string());
+            let lte_ca = bmp.as_ref().map_or_else(|_| "?".to_owned(), |b| ((b & RAF_LTE_CA) != 0).to_string());
+            let dc = nr_dc.map_or_else(|_| "?".to_owned(), |v| v.to_string());
+            let reg_str = reg
+                .as_ref()
+                .map_or_else(|_| "unread".to_owned(), |r| format!("{}/{}", r.reg_state.word(), r.rat.name()));
+            if let Err(ref e) = bmp {
+                eprintln!("cellctl: rat slot{} getAllowedNetworkTypesBitmap failed: {e}", slot.number());
+            }
+            let bmp_ok = bmp.is_ok();
+            println!(
+                "cellctl: rat slot={} mode=get bitmap={} nr={nr} lte={lte} lte_ca={lte_ca} nr_dc={dc} reg={reg_str}",
+                slot.number(),
+                fmt_bitmap(bmp.ok()),
+            );
+            bmp_ok
+        }
+        RatAction::Lte | RatAction::FiveG => {
+            let before = client.get_allowed_network_types_bitmap(timeout).ok();
+            let pref = match opts.action {
+                RatAction::Lte => OB_CELL_RAT_PREF_LTE,
+                RatAction::FiveG => OB_CELL_RAT_PREF_5G_AUTO,
+                RatAction::Get => unreachable!(),
+            };
+            match client.apply_rat_preference(pref, OB_CELL_NR_SA_UNCHANGED, timeout) {
+                Ok(target) => {
+                    let after = client.get_allowed_network_types_bitmap(timeout).ok();
+                    let nr_dc = client.is_nr_dual_connectivity_enabled(timeout).ok();
+                    let st = client.state();
+                    let reg_str = st
+                        .data_reg
+                        .as_ref()
+                        .map_or_else(|| "unread".to_owned(), |r| format!("{}/{}", r.reg_state.word(), r.rat.name()));
+                    println!(
+                        "cellctl: rat slot={} mode={} before={} target=0x{:08x} after={} nr_dc={} reg={reg_str}",
+                        slot.number(),
+                        opts.action.label(),
+                        fmt_bitmap(before),
+                        target as u32,
+                        fmt_bitmap(after),
+                        nr_dc.map_or_else(|| "?".to_owned(), |v| v.to_string()),
+                    );
+                    true
+                }
+                Err(e) => {
+                    eprintln!("cellctl: rat slot{} mode={} failed: {e}", slot.number(), opts.action.label());
+                    false
+                }
+            }
+        }
+    };
+    client.close();
+    ok
+}
+
 fn usage() {
     eprintln!(
-        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | apn [--slot 1|2] [--apn NAME] | imsi-check [--slot 1|2] [--timeout-ms N] [--force] [--apn NAME] | status [--slot 1|2] [--timeout-ms N] [--force] | sms-send <to> <text> [--slot 1|2] [--timeout-ms N] [--force] | sms-watch [--slot 1|2] [--timeout-ms N] [--count N] [--ack] [--force]"
+        "usage: cellctl probe [--slot 1|2] | snapshot [--dumpsys] | apn [--slot 1|2] [--apn NAME] | imsi-check [--slot 1|2] [--timeout-ms N] [--force] [--apn NAME] | status [--slot 1|2] [--timeout-ms N] [--force] | sms-send <to> <text> [--slot 1|2] [--timeout-ms N] [--force] | sms-watch [--slot 1|2] [--timeout-ms N] [--count N] [--ack] [--force] | rat [get|lte|5g] [--slot 1|2] [--timeout-ms N] [--force]"
     );
 }
 
@@ -568,6 +725,7 @@ fn main() -> ExitCode {
         Some("status") => cmd_status(&args[2..]),
         Some("sms-send") => cmd_sms_send(&args[2..]),
         Some("sms-watch") => cmd_sms_watch(&args[2..]),
+        Some("rat") => cmd_rat(&args[2..]),
         _ => {
             usage();
             return ExitCode::from(2);
@@ -578,5 +736,36 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_rat_args_handles_modes_and_flags() {
+        assert_eq!(
+            parse_rat_args(&s(&[])).unwrap(),
+            RatArgs { action: RatAction::Get, slot: None, timeout_ms: 2500, force: false }
+        );
+        assert_eq!(
+            parse_rat_args(&s(&["lte", "--slot", "2", "--timeout-ms", "5000", "--force"])).unwrap(),
+            RatArgs { action: RatAction::Lte, slot: Some(RadioSlot::Slot2), timeout_ms: 5000, force: true }
+        );
+        assert_eq!(
+            parse_rat_args(&s(&["5g", "--slot", "1"])).unwrap(),
+            RatArgs { action: RatAction::FiveG, slot: Some(RadioSlot::Slot1), timeout_ms: 2500, force: false }
+        );
+        assert_eq!(parse_rat_args(&s(&["get", "--timeout-ms", "50"])).unwrap().timeout_ms, 200);
+        assert!(parse_rat_args(&s(&["bogus"])).is_err());
+        assert!(parse_rat_args(&s(&["lte", "5g"])).is_err());
+        assert!(parse_rat_args(&s(&["--slot", "3"])).is_err());
+        assert_eq!(fmt_bitmap(None), "?");
+        assert_eq!(fmt_bitmap(Some(RAF_LTE | RAF_NR)), "0x00104000");
     }
 }

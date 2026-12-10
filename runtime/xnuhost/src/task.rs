@@ -366,7 +366,7 @@ impl TrimPacing {
 fn trim_s25_idle_s(base_idle_s: u32, pacing: TrimPacing) -> u32 {
     match pacing {
         TrimPacing::Immediate => trim_idle_s(base_idle_s, true),
-        TrimPacing::Pressed => base_idle_s.min(TRIM_S25_SOFT_PRESSED_IDLE_S).max(1),
+        TrimPacing::Pressed => base_idle_s.clamp(1, TRIM_S25_SOFT_PRESSED_IDLE_S),
         TrimPacing::Ordinary => base_idle_s.max(1),
     }
 }

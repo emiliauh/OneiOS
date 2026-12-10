@@ -388,8 +388,7 @@ mod tests {
 
     #[test]
     fn jank_touch_slots_and_stale_first_submit_reset() {
-        let mut s = State::default();
-        s.slot_us = 8_333;
+        let mut s = State { slot_us: 8_333, ..State::default() };
         let t0 = 1_000_000u64;
         s.flush(t0);
         s.touched(t0 + 1_000);

@@ -431,10 +431,12 @@ pub(crate) fn scan_flags_next(table: &[u32], at: usize, rc: Result<(), i32>) -> 
     }
 }
 
+#[cfg(test)]
 pub(crate) fn joined_scan_next(at: usize, rc: Result<(), i32>) -> Option<usize> {
     scan_flags_next(&JOINED_SCAN_FLAGS, at, rc)
 }
 
+#[cfg(test)]
 pub(crate) fn unjoined_scan_next(at: usize, rc: Result<(), i32>) -> Option<usize> {
     scan_flags_next(&UNJOINED_SCAN_FLAGS, at, rc)
 }

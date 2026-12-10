@@ -383,7 +383,7 @@ mod tests {
         assert!(line.contains("retired -> the guest's flush 1.0/1.0/1.0"), "{line}");
         assert!(line.contains("touch -> next flush 7.0/7.0/7.0 (1 touches)"), "{line}");
         assert!(line.contains("the helper's answer -"), "{line}");
-        assert!(line.contains("; jank >18/>35/>100ms 0/0/0; dropped 0/20 touch slots"), "{line}");
+        assert!(line.contains("; jank >18/>35/>100ms 0/0/0; dropped 0/15 touch slots"), "{line}");
     }
 
     #[test]
@@ -402,13 +402,13 @@ mod tests {
         s.flush(t0 + 95_333);
         // 120 ms stall (> 18, > 35, > 100): +1 all three, ((120_000 + 4_167) / 8_333) = 14 slots -> 13 missed.
         s.flush(t0 + 215_333);
-        // Outside 300 ms touch window (350 ms after last touch): jank still counts, touch slots do not.
+        // Outside 300 ms touch window (184.7 ms interval, 399 ms after last touch): jank (>100ms) counts, touch slots do not.
         s.flush(t0 + 400_000);
 
-        assert_eq!((s.jank_18, s.jank_35, s.jank_100), (4, 3, 1));
+        assert_eq!((s.jank_18, s.jank_35, s.jank_100), (4, 3, 2));
         assert_eq!((s.touch_missed_slots, s.touch_expected_slots), (20, 25));
         let line = format_line(&s, 10.0).unwrap();
-        assert!(line.ends_with("; jank >18/>35/>100ms 4/3/1; dropped 20/25 touch slots"), "{line}");
+        assert!(line.ends_with("; jank >18/>35/>100ms 4/3/2; dropped 20/25 touch slots"), "{line}");
 
         // Stale un-flushed submit >= BURST_US ago is replaced so first submission -> flush does not inflate.
         s.submit(t0 + 500_000);

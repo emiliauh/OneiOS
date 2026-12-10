@@ -142,9 +142,10 @@
  }
  
  /* ONEIOS (0008): a background context's queue, at its submission: KGSL's lowest level while the context is told so
-@@ -2108,15 +2166,22 @@
+@@ -2108,15 +2166,23 @@
           kctx->constraint_on = false;
           kgsl_vcpu_animating(-1);   /* ONEIOS (0012): release vCPU boost refcount when lowest-level clears constraint */
++         kgsl_vcpu_set_idle(true);  /* ONEIOS (0015): drop tier>=2 vCPU boost when lowest-level clears constraint */
        }
 +      if (kctx->l3_on && kgsl_set_l3_constraint(kctx->base.fd, drawctxt_id, false))
 +         kctx->l3_on = false;

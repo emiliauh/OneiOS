@@ -320,6 +320,12 @@ addon).** Verified live on the phone:
   `MNT_CPROTECT` on userland `statfs`/`ATTR_VOL_MOUNTFLAGS` when `owner-dataprotect != 0`, and creating missing
   `/private/var/tmp` `01777` + `/private/var/containers/*` dirs before `launchd`) plus a bounded 32-line
   `oneios-mac-syscall: ... -> ENOTSUP (...)` logger (`docs/userland.md` §4c).
+- **Phone boot 2026-12-09 (S25 Ultra `SM-S938U` Boot 25, iOS 27.2.1 `24B156`, `v0.1.68-s25u.25`, merged addon):**
+  Verified `sapd-ios[99]` (`sapd: listening on 127.0.0.1:8099`, `sapd: signer ready`) + `libhakios-mescal.dylib`
+  (`Weather[447]` `signaturePromiseFromData 20 bytes -> sapd 501 bytes, finished promise (async)`, `228`
+  `sapd`/`mescal` log lines) delivering live GPS Weather widget & app forecasts, and `OneiOSAppleID` Darwin 27 ABI
+  mismatch storm reduced from `11,370` to `0` (`3` info lines across 32 min); Anisette provisioning remains blocked on
+  `https://ani.sidestore.zip/` request timeouts (`NSURLErrorDomain code=-1001` -> `AKAnisetteError -8004`/`-43004`).
 
 Before Wi-Fi connects sapd retries warm-up up to 90 times (3 s interval) without spinning up Unicorn until the
 certificate fetch succeeds. After a successful warm-up, requests reuse the same signer held by the listener,

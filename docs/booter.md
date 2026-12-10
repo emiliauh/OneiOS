@@ -1161,7 +1161,9 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
   signal stacks, the service page) stays. `trim_one` re-checks `running == 0` and `last_release` after reading
   `/proc/{pid}/status` so a task woken during that read is not unmapped; `trimmed` is set before the order and cleared
   by the next release, so a task is trimmed once per idle spell, and a release that comes while the unmap runs only
-  faults, as after a flush. The
+  faults, as after a flush. S25 Ultra paced reclaim also protects the 12 most recently released live tasks (LRU) and
+  scales pressed-mode idle thresholds (`10/30/60 s`, verified live in `SM-S938U` Boot 25 `v0.1.68-s25u.25` with `0 failed`
+  and `69–450 ms` typical unmaps / `451 ms` max single task, [s25.md](s25.md)). The
   kernel needs no change: it never assumes a host mapping is there (fills on every fault the tables allow; `task_read`
   and `task_write` fail and are filled on a missing page; `task_protect` is not called), and its own bookkeeping only
   gets more conservative (0045's nested-region bits stay set, so a flush still goes to the task; 0050's fault-around
@@ -2614,7 +2616,7 @@ before this change.
 | backboardd, SpringBoard | the first guest line that names them | - | indirect | indirect ("first seen") |
 | the first frame, ready | `display: the guest's first frame of its own: ...`, `guest ready: ...` | once | present, **wrong with direct frames** (below) | fixed |
 | display | `display: 10 s: N frames copied by the helper ... N not answered within 100 ms`; host copy: `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)` and `display-damage: mono_ms=M window_ms=W blob_full=F blob_partial=P blob_invalid_or_empty=I` | 10 s | present | present (+ `display-damage:`) |
-| one frame end to end (2026-11-24) | `frame: 10 s: N guest frames ...; ms p50/p95/max: interval ...; flush -> the next frame's first GPU submission ...; first submission -> flush ..., of it GPU ... and retired -> the guest's flush ...; the helper's answer ...; touch -> next flush ...` (`src/frame_path.rs`, docs/gpu.md 2.5a) | 10 s while the guest draws | **missing** | present |
+| one frame end to end (2026-11-24) | `frame: 10 s: N guest frames ...; ms p50/p95/max: interval ...; flush -> the next frame's first GPU submission ...; first submission -> flush ..., of it GPU ... and retired -> the guest's flush ...; the helper's answer ...; touch -> next flush ...; jank >18/>35/>100ms ...; dropped X/Y touch slots` (`src/frame_path.rs`, docs/gpu.md 2.5a) | 10 s while the guest draws | **missing** | present |
 | GPU | `gpu: 10 s ...`, guest `oneios-gpu-report: 10 s` and the other `oneios-gpu-*` lines | 10 s | present; drm2kgsl's facts were `xnuhost E` lines (below) | `xnuhost I` |
 | CPU, the trap path | `perf:`, `cpuN:`, guest `oneios-cpu: 10 s`, `oneios-top:` | periodic | present | present |
 | thermal | `thermal: 30 s: host CPU ...; battery ...; case ..., SoC ...` | 30 s | present | present |

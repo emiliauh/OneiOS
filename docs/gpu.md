@@ -885,7 +885,7 @@ frame: 10 s: 137 guest frames (13.7/s), 120 of them under 0.5 s apart; ms p50/p9
   flush -> the next frame's first GPU submission (the render server's CPU and its waits) 5.0/20.0/60.0; first
   submission -> flush 3.0/9.0/20.0, of it GPU (submission -> retired, 119 fences) 2.0/6.0/18.0 and retired -> the
   guest's flush 1.0/4.0/10.0; the helper's answer 6.0/12.0/40.0; touch -> next flush 20.0/60.0/90.0 (45 touches);
-  3 flushes with no GPU work before them
+  3 flushes with no GPU work before them; jank >18/>35/>100ms 12/4/1; dropped 2/45 touch slots
 ```
 
 (the numbers are an example, not a run; one line in the log.) A frame is the span between two flushes. "flush -> the
@@ -897,7 +897,10 @@ long the guest's flush waited for the display helper. Only intervals under 0.5 s
 frame rate). How to read it in an app-open: the stage whose p50 is near the interval's p50 is where the frame goes.
 If "flush -> first submission" is most of it, the render server's CPU is (the kernel cost of its faults and calls, the
 unmap-storm work; `oneios-top: backboardd`); if "GPU" is, the GPU level and the queue (2.2b); if "retired -> flush",
-the guest's interrupt and scheduling; if the helper's answer, the copy. Host tests: `frame_path::tests::stages` (a
+the guest's interrupt and scheduling; if the helper's answer, the copy. `jank >18/>35/>100ms` counts intervals over
+each threshold, and `dropped X/Y touch slots` counts missed 8.33 ms touch-window intervals (`1471/3262` dropped touch
+slots across `52` touch windows in `153` `frame:` windows, peak `120.1/s`, `0` panics in `SM-S938U` Boot 25
+`v0.1.68-s25u.25`, [s25.md](s25.md)). Host tests: `frame_path::tests::stages` (a
 stream of frames with known stages gives those stages back, a pause is no interval, a flush with no GPU work is
 counted), `period` (the 10 s period and what spans two). Cost: a lock and a few stores per event, nothing when idle.
 

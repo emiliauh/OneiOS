@@ -1027,7 +1027,13 @@ impl Policy {
         if f.render {
             self.gov_us = avg(self.gov_us, gpu_us);
             if f.cold {
-                self.cold_us = avg(self.cold_us, gpu_us);
+                self.cold_us = if gpu_us > fit {
+                    // A cold frame that just missed at Governor must not be dragged below `fit` by earlier
+                    // trivial idle frames in the 3:1 EMA, or the very next 100 ms cold frame drops Mid -> Governor.
+                    self.cold_us.max(gpu_us)
+                } else {
+                    avg(self.cold_us, gpu_us)
+                };
             } else if self.top_us != 0 {
                 // What the governor's clock costs this work in a burst, against the top's (bounded by KGSL's own ratio).
                 let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.ratio_x16.max(16) as u64) as u32;

@@ -113,6 +113,7 @@ fn host_device() {
                     | "cpufreq-classes"
                     | "disable-jobs-add"
                     | "cell-pdp"
+                    | "cell-fresh-pdu"
                     | "display-bgrx-opaque"
                     | "gnss"
                     | "bio"
@@ -137,7 +138,10 @@ fn host_device() {
                     || v.starts_with("ONEIOS_MLOCK_SELF=")
                     || v.starts_with("ONEIOS_SKIP_SAME_NO_GPU_FLUSH=")
                     || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI=")
-                    || v.starts_with("ONEIOS_DISPLAY_MIN_HZ="),
+                    || v.starts_with("ONEIOS_DISPLAY_MIN_HZ=")
+                    || v.starts_with("ONEIOS_GPU_DEADLINE_SPARSE_BUDGET_US=")
+                    || v.starts_with("ONEIOS_CAMERA_TORCH_SYSFS=")
+                    || v.starts_with("ONEIOS_CAMERA_SENSOR_STUB="),
                 "{v}"
             );
         }

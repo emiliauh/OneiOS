@@ -2089,11 +2089,11 @@ fn rule_uid0_uplink_args<'a>(family: &'a str, verb: &'a str, tbl: &'a str) -> [&
     [family, "rule", verb, "from", "all", "iif", "lo", "uidrange", "0-0", "lookup", tbl, "priority", "11050"]
 }
 
-fn select_internet_data_call_with<'a>(
-    calls: &'a [onecell::iradio::SetupDataCallResult],
+fn select_internet_data_call_with(
+    calls: &[onecell::iradio::SetupDataCallResult],
     exclude_cid: Option<i32>,
     owns_cid: impl Fn(i32) -> bool,
-) -> Option<&'a onecell::iradio::SetupDataCallResult> {
+) -> Option<&onecell::iradio::SetupDataCallResult> {
     calls
         .iter()
         .filter(|d| Some(d.cid) != exclude_cid)

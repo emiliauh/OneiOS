@@ -510,7 +510,7 @@ struct Ctx {
 }
 
 /// The scanout when it is a blob.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Scan {
     width: u32,
     height: u32,

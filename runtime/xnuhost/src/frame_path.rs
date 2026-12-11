@@ -587,7 +587,7 @@ mod tests {
         // 2. Isolated 2-frame tap that draws 1 response frame then returns to 10 Hz idle stops charging once
         // idle cadence resumes (no 300 ms tail inflation).
         let mut s_resp = State { slot_us: 8_333, ..State::default() };
-        let mut t = 2_000_000u64;
+        let t = 2_000_000u64;
         s_resp.flush(t);
         s_resp.touched(t + 5_000);
         s_resp.flush(t + 13_333); // 8.33 ms response frame: 1 expected, 0 missed

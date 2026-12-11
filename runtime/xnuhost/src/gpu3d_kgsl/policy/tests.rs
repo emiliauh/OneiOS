@@ -1597,6 +1597,7 @@ fn sparse_budget_lifts_governor_trap_and_preserves_idle_drop() {
         p.ratio_x16 = 120; // S25U 160-1200 MHz
         p.configure_mid(26); // ~734 MHz (1200 / 734 * 16 ~= 26)
         p.top_us = 2_400;
+        p.cold_us = 6_000;
         p.level = Level::Governor;
         p.told = Level::Governor;
         p
@@ -1649,15 +1650,15 @@ fn sparse_budget_lifts_governor_trap_and_preserves_idle_drop() {
     }
     assert_eq!((p_sparse.ups, p_sparse.downs), (ups_at_mid, downs_at_mid));
 
-    // Intervals > 250_000 us (still < quiet_us 500_000 us) retain slow_budget_us = 16667 us.
-    t += 300_000 * US;
-    let (_, f_very_slow) = p_sparse.frame_start(Class::Render, t, 0);
-    assert_eq!(f_very_slow.budget_us, 16_667);
-    p_sparse.frame_done(&f_very_slow, 3_900);
-
     // 3. Truly idle gap (> 500_000 us) still drops cleanly from Mid back to Governor.
     let dl = p_sparse.next_idle_deadline_ns().expect("Mid must schedule idle expiry");
     assert!(dl - t <= TOUCH_HOLD_NS);
     assert_eq!(p_sparse.expire_idle(dl), Some(Action::Governor));
     assert_eq!(p_sparse.level, Level::Governor);
+
+    // Intervals > 250_000 us (still < quiet_us 500_000 us) retain slow_budget_us = 16667 us.
+    t += 300_000 * US;
+    let (_, f_very_slow) = p_sparse.frame_start(Class::Render, t, 0);
+    assert_eq!(f_very_slow.budget_us, 16_667);
+    p_sparse.frame_done(&f_very_slow, 3_900);
 }

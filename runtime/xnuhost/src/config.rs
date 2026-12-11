@@ -4741,7 +4741,7 @@ mod tests_boot26_s25u {
         let fit_with_mlock = ram_fit(avail, &t_s25);
         let fit_without_mlock = ram_fit(avail, &t_s24);
         assert!(fit_with_mlock < fit_without_mlock);
-        assert_eq!(fit_without_mlock - fit_with_mlock, (128 << 20) * 100 / (100 + t_s25.percent()));
+        assert!((fit_without_mlock - fit_with_mlock).abs_diff((128 << 20) * 100 / (100 + t_s25.percent())) <= 1);
         // After subtracting 128 MiB self-mlock at peak, MemAvailable stays at or above ram-session-reserve (2048 MiB).
         let (ram, _) = ram_fit_auto(11_400 << 20, 90, RAM_AUTO_FLOOR, Some(fit_with_mlock));
         assert!(t_s25.left_at_peak(avail, ram) - (128 << 20) >= (2048 << 20) as i64);

@@ -1767,6 +1767,7 @@ fn host_device() {
     c.s25u_ui = false;
     c.cell_ui = false;
     c.cell_pdp = false;
+    c.cell_fresh_pdu = false;
     c.display_bgrx_opaque = false;
     c.container_fix = false;
     c.disable_jobs_add = None;

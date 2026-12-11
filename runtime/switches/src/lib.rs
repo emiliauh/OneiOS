@@ -1042,6 +1042,7 @@ pub const KEYS: &[Key] = &[
     flag("cell-sms"),
     flag("cell-voice"),
     flag("cell-pdp"),
+    flag("cell-fresh-pdu"),
     flag("cell-baseband"),
     flag("gnss"),
     // Opt-in biometric bridge (S25U QFS4008 ultrasonic fingerprint + front-camera Vision Face ID in takeover mode).

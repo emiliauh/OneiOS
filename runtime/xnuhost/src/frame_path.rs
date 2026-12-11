@@ -590,12 +590,14 @@ mod tests {
         let t = 2_000_000u64;
         s_resp.flush(t);
         s_resp.touched(t + 5_000);
-        s_resp.flush(t + 13_333); // 8.33 ms response frame: 1 expected, 0 missed
-        s_resp.touched(t + 73_000); // tap up 68 ms later
-        s_resp.flush(t + 173_333); // +160 ms interval -> streak=1, outside 150 ms tap window if inactive
-        s_resp.flush(t + 273_333); // +100 ms interval -> streak=2 (closed)
-        s_resp.flush(t + 373_333); // +100 ms interval -> closed
-        assert!(s_resp.touch_missed_slots <= 18, "unexpected idle inflation: {}", s_resp.touch_missed_slots);
+        s_resp.flush(t + 8_333); // 8.33 ms response frame: 1 expected, 0 missed
+        s_resp.touched(t + 68_000); // tap up 63 ms later
+        s_resp.flush(t + 168_333); // +160 ms interval -> streak=1 (18 missed)
+        let after_first_idle = s_resp.touch_missed_slots;
+        s_resp.flush(t + 268_333); // +100 ms interval -> streak=2 (closed, +0)
+        s_resp.flush(t + 368_333); // +100 ms interval -> closed (+0)
+        assert_eq!(after_first_idle, 18);
+        assert_eq!(s_resp.touch_missed_slots, 18, "unexpected idle inflation: {}", s_resp.touch_missed_slots);
 
         // 3. Isolated 2-frame tap that launches an active 120 Hz animation with a genuine 33 ms frame drop
         // still tracks all dropped slots strictly against 8333 us.
